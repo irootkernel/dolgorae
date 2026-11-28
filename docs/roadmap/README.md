@@ -36,8 +36,11 @@ trailers:
 4. `EPIC-031` follows `EPIC-030`.
 5. In `EPIC-032`, `TASK-122` follows `EPIC-030` and `EPIC-035` and does not wait for `EPIC-031`. `TASK-132` follows `EPIC-031`.
 6. `EPIC-033` follows `EPIC-030` and the Gul release that reads the capability fields added by `TASK-110`.
+7. `EPIC-036` is independent of the driver sequence. It runs alongside `EPIC-027`, which produces only documents, and completes before `EPIC-028` starts, so that the shared runtime port inherits a tested behavior. `EPIC-028` and `TASK-108` carry that dependency. Its store change therefore lands before `TASK-118` splits the store.
+8. `EPIC-037` is optional. It follows `EPIC-036` and depends on no other Epic. Master decides whether and when it runs. Its store changes land either before `TASK-118` starts or after it completes.
 
-Sections below appear in delivery order, not in ID order.
+Sections below appear in delivery order, not in ID order. `EPIC-037` comes last
+because it has no fixed slot.
 
 Every session constraint that `EPIC-034` and `EPIC-035` add is opt-in. A session
 that requests none of them behaves as it does today, so Gul needs no change.
@@ -49,6 +52,11 @@ session once it runs on the shared runtime: Codex from `TASK-109`, Agy from
 usage-billed authentication fails at creation once the driver reports the
 authentication mode: Codex from `TASK-124`, Agy from `TASK-133`, and Claude
 from `TASK-134`.
+
+`EPIC-036` changes one more thing for a session that requests nothing. From
+`TASK-139`, every provider process receives the `AQUARIUM_CONTEXT` variable.
+Everything else in `EPIC-036` and `EPIC-037` is additive, so Gul needs no
+change.
 
 ## EPIC-025: Dolgorae v2 Actor Core (Stage 1)
 
@@ -211,6 +219,11 @@ which held 11,633 at planning time. Size them for the scope of `EPIC-034` and
 `EPIC-035`. State the amendment to decision 1 of `ADR-001` that the ninth crate
 and any new budget require.
 
+`ADR-002` also states the environment rule from `EPIC-036`, which `TASK-137`
+records in `ADR-003`: Dolgorae sets or removes `AQUARIUM_CONTEXT` each time it
+starts a provider process. The shared runtime owns that rule once a driver is
+ported.
+
 Record these rejected alternatives: runtime helpers inside `dolgorae-spi`;
 per-driver deduplication only; repository traits over the single SQLite store;
 replacing fields in one release coordinated with Gul; and collapsing the three
@@ -266,10 +279,190 @@ Epic acceptance: the verified matrix, `ADR-002`, and the specification agree
 with one another; the draft contract has been sent to Haeryong and its review
 is resolved; and Master accepts the result as the basis for `EPIC-028`.
 
+## EPIC-036: Aquarium Correlation Context
+
+Status: `PLANNED`
+Depends on: none.
+
+Goal: Let other Aquarium tools record which Dolgorae session produced their
+records, and let a caller attach its own references to a session. Gul is
+becoming the single Aquarium frontend, and it links records across tools by
+typed references of the form `aq:<tool>:<kind>:<native-id>`. Dolgorae stays
+the agent execution runtime. It does not aggregate or proxy another tool's
+data. At planning time the session and root session IDs reached only the
+scoped `dolgorae mcp` entry, a provider process inherited the whole
+environment of `dolgorae serve`, and sessions could be listed only by parent,
+root, and status.
+
+Master decided this scope on 2026-11-29 as part of the cross-tool Aquarium
+cockpit direction, after Dolgorae reviewed Gul's proposal. The shared
+interface text is the "Aquarium interface set v1" in the Gul repository
+(`irootkernel/gul`), `docs/aquarium-interfaces/README.md`, at commit
+`a53dd0f35e14e687559f7a7f0cc8e32e719ea712`. It owns the reference grammar, the
+bounds, and the merge rule that the Tasks below apply, and its Appendix A
+records Master's decisions by number. The bounds are 16 references per record,
+256 bytes per reference, and 4 KiB for the serialized variable.
+
+Gul's work that links records across tools starts only after this Epic and
+the matching deliveries of Podway, Gaori, and Mulgae (D35).
+
+An independent review of the registered cockpit plans followed on the same
+day, and Master applied it to this registration (D31). A Task below lists the
+gaps it settles as review items, each under its review ID. An item that
+carries a question waits for Master's answer.
+
+The detail in these Tasks is planning input until `TASK-137` moves it into the
+owner documents. Master accepted these rules:
+
+- Dolgorae defines two reference kinds, `aq:dolgorae:session:<session_id>` and `aq:dolgorae:root-session:<session_id>`. The second also names a session and means membership of that session's delegation tree. A root session carries both with the same ID. The exported context carries no parent reference, because the session snapshot already returns the parent, the root, and the depth.
+- A session stores the references its caller supplied at creation as `context_refs`, up to the bound of sixteen. This replaces a separate free-form label. They do not change after creation.
+- A provider process receives one variable, `AQUARIUM_CONTEXT`. It holds the session's own two references, followed by the stored references that are not Dolgorae's, in stored order. A stored Dolgorae reference, such as that of the session that launched this one, stays on the record and is not exported, so a reader always finds exactly one session and one root session.
+- Dolgorae reserves two of the sixteen slots for the session's own references in the exported context only, never on the record. The export therefore carries at most fourteen other references. Any beyond the fourteenth stay on the record, are left out of the export, and produce one diagnostic (D10).
+- Dolgorae sets or removes the variable each time it starts a provider process (D13). A value inherited from the daemon's environment never reaches a provider.
+- `DOLGORAE_ACTOR_TOKEN` never enters a provider's environment, and Dolgorae adds no `DOLGORAE_*` variable there.
+- Only the short-lived `dolgorae session start` command reads the variable from its own environment. `dolgorae serve` and `dolgorae mcp` never read it. Work started through an MCP server carries references only when the caller passes `context_refs` (D13).
+- When explicit and ambient references meet, the explicit ones come first, the ambient ones follow, and duplicates are removed (D10). A malformed explicit reference, or more than sixteen explicit references, fails the request.
+- An ambient value that cannot be parsed, or whose `v` is not `1`, is ignored as a whole. Otherwise each invalid ambient reference is dropped on its own, and so is each one beyond the bound. In every such case the command proceeds and reports one diagnostic (D25).
+- References are attribution hints and grant nothing. Dolgorae checks the grammar and the bounds and does not resolve a reference. A reference never enters a digest, an idempotency key, or a prompt (D11).
+- Dolgorae computes no Git reference (D12). It accepts `aq:git:*` references from a caller like any other, and the workspace filter stays a path filter on Dolgorae's own API.
+- A session ID is an identifier and not a credential.
+- Gul registers one Dolgorae instance (D14). A reference does not name the daemon instance, so a reference to a session of another instance stays unresolved.
+
+If a provider does not pass the variable on to the commands it runs, report it
+to Master when it is found.
+
+### TASK-137: Specify the Correlation Context and Record ADR-003
+
+Status: `PLANNED`
+Depends on: none.
+
+Record `ADR-003` in `docs/architecture-decision-records/README.md` with the
+rules above and their rationale. Record these rejected alternatives: an opaque
+external label beside `context_refs`; a parent reference; exporting
+`DOLGORAE_SESSION_ID` and `DOLGORAE_ROOT_SESSION_ID` to providers; an MCP
+server that reads the variable from its launch environment; and a Dolgorae
+surface that relays another tool's observations.
+
+Update `docs/specs/README.md`, the owner of externally observable behavior,
+with a correlation context section: the two reference kinds and their native
+ID form, `context_refs` at session creation and in the snapshot, the bounds,
+the merge rule, the exported variable and its composition, the set-or-remove
+rule, which commands read the variable, and the two list filters. Add to
+section 4 that a session ID is not a secret and what an agent without an OS
+sandbox can already do with its own session. Update
+`docs/architecture/README.md`: the provider environment in section 4 and a
+non-goal row for aggregating other tools in section 5. Cite the shared
+interface text by repository, path, version, and commit.
+
+Decide the remaining details: whether a delegated child inherits the
+references stored on its parent; whether an `Aquarium-Context` header on
+session creation adds to the stored references or is only recorded for audit;
+how the store holds the references so that the reference filter stays exact
+and indexed; the filter's behavior for a workspace path that no longer
+exists; and where the export reports the diagnostic for references it leaves
+out. Name the implementing Task for each requirement, and the Task that
+synchronizes each protocol document.
+
+Review items for this Task. It also writes the rule for each item listed
+under `TASK-138` and `TASK-139`.
+
+- Review R1-28 and R3-18: the interface text names `Aquarium-Context` as an explicit carrier of references on a service call, so the header decision above must agree with it and cannot leave a caller's references unrecorded without saying so. If the header's references are stored, state their order and the duplicate rule when one request carries both the header and `context_refs`.
+- Review R3-17: the External Host and Scoped Actor MCP tools return whole session snapshots to the model as tool results, so `context_refs` in the snapshot would reach the model. Open question for Master, open item 17 of the interface text: does a model-facing MCP tool result count as forwarding references to a model provider under D11, so that these tools leave the references out, or does D11 cover prompts only? `TASK-138` implements the answer.
+
+Verification: `ADR-003` does not contradict `ADR-001`; the specification
+agrees with `ADR-003` and with the cited interface text; `make format-check`
+passes.
+
+### TASK-138: Record Context References and Add the Session List Filters
+
+Status: `PLANNED`
+Depends on: `TASK-137`.
+
+Accept `context_refs` at session creation through the API, the External Host
+MCP `dolgorae_session_start` tool, and `dolgorae session start --context-ref`.
+Validate the grammar and the bounds, store the references, and return them in
+the session snapshot. Report the field in `GET /v2/capabilities`, so that a
+caller can tell this daemon from an older one that ignores it. Make
+`dolgorae session start` merge the references in its own `AQUARIUM_CONTEXT`
+after the explicit ones. Add the `workspace` and `context_ref` filters to
+`GET /v2/sessions` and to `dolgorae session list`, with the indexes they need.
+The workspace filter matches the canonical path exactly. Synchronize
+`docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`, and
+`skills/use-dolgorae/SKILL.md`.
+
+Verification: core, API, MCP, and CLI tests cover a session with references, a
+malformed reference, each bound, sixteen explicit references accepted and a
+seventeenth refused, and both filters alone and combined with the existing
+ones; CLI tests cover the merge with a valid ambient value, an
+unparseable one, one whose `v` is not `1`, one invalid reference among valid
+ones, and an overflow, each with its single diagnostic; a session created
+without references reports an empty list, and so does a session stored before
+this change; existing responses keep every current field; `make test` passes.
+
+Review items for this Task:
+
+- Review R1-26: sixteen references of 256 bytes exceed 4,096 bytes before any JSON syntax, and the interface text does not say what happens when valid references overflow the byte bound. Define how the bytes are measured, how whole references are kept in merge order, and how a parseable value whose `refs` has the wrong shape is treated. Add vectors at 4,095, 4,096, and 4,097 bytes. `TASK-139` applies the same rule to the export.
+
+### TASK-139: Export the Context to Provider Processes
+
+Status: `PLANNED`
+Depends on: `TASK-138`.
+
+Add a provider-neutral environment map to the session and resume
+specifications in the SPI, with a default. Compose `AQUARIUM_CONTEXT` in core
+from the session's own two references and at most fourteen of its stored
+references that are not Dolgorae's, in stored order. Apply the map in
+`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` on start and on
+resume, and remove an inherited value when the map carries none. Set the same value in the `env` of each MCP entry
+that Dolgorae injects, so that what such a server's process holds does not
+depend on what the provider passes on. `dolgorae serve` and `dolgorae mcp` do
+not read the variable. Each driver has fewer than 80 lines of budget left, so
+the change in a driver stays minimal. Synchronize
+`docs/protocol/drivers-v2.md`.
+
+Verification: core tests cover the composition, including a stored Dolgorae
+reference that is not exported, a root session, records that store fourteen,
+fifteen, and sixteen references of other tools, and a nested launch whose
+record holds two Dolgorae references and fourteen others, all of which are
+exported; tests against each driver's
+fake confirm the value at start and at resume, that a value set in the
+daemon's environment is replaced, and that neither the actor token nor a
+`DOLGORAE_*` variable is added; a test confirms the value in an injected MCP
+entry; the guard reports every crate within budget; `make test` passes.
+
+Review items for this Task:
+
+- Review R1-15: "provider" means two things here. The local provider process receives the variable (D13), while a request to the provider's model API and a prompt never carry a reference (D11). State both boundaries in the driver protocol document.
+- Review R1-26: apply the byte rule from `TASK-138` to the exported value, and test it at 4,095, 4,096, and 4,097 bytes.
+- Review R3-19, with R5-20 on the consuming side: each driver also starts a provider for a version probe, outside start and resume, and every spawn inherits the daemon's environment. Set or remove the variable at every provider spawn, including a probe that has no session, and remove an inherited `DOLGORAE_ACTOR_TOKEN`. Seed both variables in the daemon's environment and check the child's actual environment for probe, start, and resume, apart from the scoped MCP entry.
+
+### TASK-140: Verify Context Propagation
+
+Status: `PLANNED`
+Depends on: `TASK-139`.
+
+Add an end-to-end test in an isolated temporary home: `dolgorae session start`
+with an ambient value and an explicit reference, the stored references, the
+filters, and the variable a fake provider received. Then observe each provider
+once against the live CLI: whether the variable reaches a command the provider
+runs, and whether it reaches an MCP server the provider starts. Record each
+result in `docs/protocol/drivers-v2.md` with the CLI version, marked observed
+or unobserved. Each live run requires Master's authorization for that run.
+
+Verification: the end-to-end test passes; every provider row cites an
+observation or is marked unobserved; no credential, token, or raw provider
+transcript is committed; `make test` passes.
+
+Epic acceptance: a caller can attach references to a session and find
+sessions by workspace or by reference; a command run by the provider sees the
+session's own references and the caller's on each provider where the live
+observation confirmed it; every provider that does not pass the variable on
+has been reported to Master; and Gul needs no change to keep working.
+
 ## EPIC-028: Driver Foundation and Codex Reference Adapter
 
 Status: `PLANNED`
-Depends on: `EPIC-027`.
+Depends on: `EPIC-027` and `EPIC-036`.
 
 Goal: Build the shared driver runtime and make `driver-codex-app` the reference
 adapter. At planning time the three drivers held 1,467, 1,424, and 1,432
@@ -279,7 +472,7 @@ runtime patterns, so no driver had room to close its gaps.
 ### TASK-108: Add the Shared Driver Crate and Amend the Guards
 
 Status: `PLANNED`
-Depends on: `EPIC-027`.
+Depends on: `EPIC-027` and `EPIC-036`.
 
 Update `docs/architecture/README.md` sections 1 through 3 first. Then align
 `tools/check_v2_guards.py` and its tests (expected crates, dependency rules, a
@@ -306,10 +499,16 @@ and whether the process group is empty, for `TASK-110` to report. This Task
 builds the shared reaper that `DF-V2-001` asked for and absorbs the Codex part
 of `DF-V2-003`.
 
-Verification: the existing Codex integration tests pass without modification;
-a test confirms that an API key variable set in the daemon's environment does
-not reach the child; the guard reports every crate within budget; the opt-in
-Codex live smoke test passes.
+The shared runtime also takes over the session environment that `TASK-139`
+added to each driver: it sets `AQUARIUM_CONTEXT` from the session specification
+and removes an inherited value. The Agy and Claude drivers keep their own
+implementation until their ports.
+
+Verification: the existing Codex integration tests pass without modification,
+including the environment tests from `TASK-139`; a test confirms that an API
+key variable set in the daemon's environment does not reach the child; the
+guard reports every crate within budget; the opt-in Codex live smoke test
+passes.
 
 ### TASK-110: Implement the Revised Driver Contract in the SPI and Core
 
@@ -879,3 +1078,94 @@ Verification: the released Gul version is confirmed to read the replacement
 fields; `make test` passes.
 
 Epic acceptance: no deprecated capability field remains, and Gul is unaffected.
+
+## EPIC-037: Aquarium Service Profile Conformance
+
+Status: `PLANNED`
+Depends on: `EPIC-036`. This Epic is optional, and Master decides whether and
+when it runs.
+
+Goal: Let Gul learn Dolgorae's contract from the daemon instead of from
+configuration: which API it serves, what each operation does, and how each
+error should be handled. The scope and the shared interface text are those
+cited in `EPIC-036`. At planning time the socket transport already met the
+shared service profile, while the daemon had no describe document, the error
+body carried only `code`, `message`, and `details`, the session list was
+unpaged, and no request recorded who sent it.
+
+Master accepted these rules on 2026-11-29:
+
+- Dolgorae keeps its native `/v2` response and error shapes and declares them (D7). It adds no second, enveloped API.
+- Every change is additive. A superseded behavior follows the deprecate, then remove procedure.
+- Error handling metadata is one static table per code in the manifest (D8). Gul never shows Dolgorae's `message` or `details` to a remote user, so neither needs to change.
+- The client context headers that Gul sends are advisory (D9). Dolgorae records them and refuses nothing because of them. A request without them comes from a local host. Gul alone enforces origin and re-authentication.
+- Gul keeps routing the operations it routes today (D16). Its existing Dolgorae integration is a recorded exception to the shared registration and manifest rules (D32): Gul finds the executable, starts `dolgorae serve` when it is absent, and uses its built-in v2 client with its current operations. Gul never terminates `dolgorae serve`. Gul therefore keeps working without this Epic, which stays optional.
+
+### TASK-141: Serve the Describe Document and the Operation Manifest
+
+Status: `PLANNED`
+Depends on: `EPIC-036`.
+
+Update `docs/specs/README.md` first. Serve `GET /aquarium/v1/describe` and
+`GET /aquarium/v1/operations` beside `/v2`. The describe document names the
+tool and its version, the peer check, the `/v2` API with its native envelope,
+the SHA-256 of `docs/protocol/openapi-v2.yaml`, the per-session event stream
+with its resynchronization event, and the session list as the source that Gul
+polls to discover sessions. The manifest lists every operation with its
+class, whether Gul may route it remotely, its idempotency mode, and its
+preconditions. An entry that is alone on its method and path takes the
+OpenAPI `operationId` as its ID; entries that share a method and path each
+take their own ID and name the shared `operationId`. The manifest also
+carries one static table of the canonical error codes with the HTTP status, action class, and retry rule
+of each. The operations marked remote are the ones Gul routes today. Master
+accepts the class of each operation before this Task completes. Synchronize
+`docs/protocol/openapi-v2.yaml`.
+
+Verification: API tests cover both documents; a test fails when the digest
+differs from the checked contract, and another when an operation or an error
+code exists in the contract and not in the manifest, or the reverse; existing
+responses keep every current field; `make test` passes.
+
+Review items for this Task:
+
+- Review R1-19: the digest covers the bytes of one contract file, while the manifest's classes, remote marks, and error table sit outside it, so a manifest can change them within the first-release remote scope of the interface text while the pinned digest still matches. Settle with the interface text how the manifest is bound to the pin.
+- Review R1-03 and R3-12: the interface text now gives each entry its own ID and names the shared `operationId` when several entries share a method and path, with a `variant` that names one request schema. Check every `/v2` operation for request shapes that share a method and path before fixing the manifest's IDs.
+
+### TASK-142: Add Error Fields, Download Headers, and Session List Paging
+
+Status: `PLANNED`
+Depends on: `TASK-141`.
+
+Add `retryable` to the error body, in agreement with the manifest table. Send
+`Content-Disposition: attachment` and `X-Content-Type-Options: nosniff` on
+artifact reads. Add a bounded `limit` and an opaque page token to the session
+list, in the API and the CLI. A request without `limit` returns the full list
+as it does today; mark that form deprecated, and bound it only after Gul reads
+pages. Synchronize `docs/protocol/openapi-v2.yaml` and
+`docs/protocol/mcp-v2.md`.
+
+Verification: API tests cover the error field for every code, the two headers,
+and a list that spans several pages, alone and with each filter; a request
+without `limit` returns what it returned before; `make test` passes.
+
+### TASK-143: Record the Client Context for Audit
+
+Status: `PLANNED`
+Depends on: `TASK-141`.
+
+Record the client context headers of each request that changes state in a
+durable audit record: the client, the actor, the principal reference, the
+request ID, the origin, and the authentication strength. Bound each value, and
+store a request without the headers as a local host. Decide in
+`docs/specs/README.md` how long a record is kept and how it is read. Dolgorae
+treats every value as opaque and branches on none of them. Synchronize
+`docs/protocol/openapi-v2.yaml`.
+
+Verification: core and API tests cover a request with every header, with
+none, and with an oversized or malformed value, and confirm that no request is
+refused because of a header; `make test` passes.
+
+Epic acceptance: Gul can read Dolgorae's contract digest, operation classes,
+and error table from the daemon; a state-changing request leaves an audit
+record of its client context; and every client that sends none of the new
+inputs behaves as it did before.
