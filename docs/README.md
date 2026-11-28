@@ -22,6 +22,14 @@ Checked protocol artifacts in `docs/protocol/`:
 - [mcp-v2.md](protocol/mcp-v2.md): External Host Mode and Scoped Actor Mode MCP tool contracts.
 - [drivers-v2.md](protocol/drivers-v2.md): Verified Tier-1 CLI protocol mappings and runtime quirks.
 
+## Roadmap Identity
+
+[roadmap/README.md](roadmap/README.md) is the single roadmap namespace. Epic IDs
+match `EPIC-[0-9]{3,}` and Task IDs match `TASK-[0-9]{3,}`. The two sequences
+are independent, continue the v0.1.4 roadmap numbering, and never reuse a
+number. An ID does not encode delivery order; the roadmap's order and
+dependencies do.
+
 ## Precedence and Synchronization
 
 Each role owner is authoritative only for its stated domain:
