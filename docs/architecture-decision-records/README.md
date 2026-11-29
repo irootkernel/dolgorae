@@ -250,7 +250,9 @@ classes:
 - **Effective settings report wire shape**: Every reported effective setting
   uses `{ "value": <T | null>, "evidence": "provider_reported" | "dolgorae_enforced" | "unverified" }`.
   When a setting cannot be observed on the active provider, `value` is `null`
-  and `evidence` is `"unverified"`.
+  and `evidence` is `"unverified"`, except `auth_mode`, which uses its explicit
+  enum value `"unknown"` with `"evidence": "unverified"` whenever the provider
+  cannot distinguish authentication modes.
 - **Tool surface judged by effect**: Native tools outside the requested surface
   are either removed or contained so they cannot write outside the write scope,
   run commands, or use the network. The effective report states which form
@@ -344,11 +346,11 @@ classes:
   update snapshot `auth_mode` to `usage_billed`, close the session, and refuse
   further turns, per `TASK-134`), and `agy` reads `session/new`
   `_meta.antigravity.tier` as verified evidence for an active `subscription`
-  login while reporting `unknown` whenever an ambiguous or missing response
-  cannot distinguish auth modes (per `TASK-133`, since pure API-key reporting
-  without an active OAuth login remains `unobserved` in
-  `docs/protocol/drivers-v2.md`). This behavioral change for unconstrained
-  sessions is intentional.
+  login while reporting `{ "value": "unknown", "evidence": "unverified" }`
+  whenever an ambiguous or missing response cannot distinguish auth modes (per
+  `TASK-133`, since pure API-key reporting without an active OAuth login
+  remains `unobserved` in `docs/protocol/drivers-v2.md`). This behavioral
+  change for unconstrained sessions is intentional.
 - **Child process environment policy (denylist + managed overrides)**: Instead
   of clearing the full environment (which would break OS keychain, `HOME`,
   and `PATH` lookups required for subscription OAuth), drivers inherit the base

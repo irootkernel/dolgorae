@@ -226,11 +226,17 @@ Artifacts are immutable, SHA-256 content-addressed, and readable in bounded byte
     (`codex-app` via `turn/start` `outputSchema`).
   - When a session or turn supplies a schema without native driver enforcement
     at that scope (any schema on `agy-acp`, or per-turn
-    `output_schema_override` on `claude-wire`, whose `--json-schema` is
-    launch/session-scoped only), Dolgorae appends the effective schema
+    `output_schema_override` on `claude-wire` when the session launched without
+    a session-level `output_schema`), Dolgorae appends the effective schema
     instructions to the role or turn prompt, validates the final assistant
     output against that schema in `dolgorae-core`, and records non-native
     validation status truthfully rather than claiming native enforcement.
+    Because `claude-wire` binds `--json-schema` at process launch, supplying a
+    different per-turn `output_schema_override` on a `claude-wire` session that
+    already has a session-level `output_schema` cannot replace the active
+    `--json-schema`; `dolgorae-core` and `driver-claude-wire` MUST reject that
+    conflicting override fail-closed with `BAD_REQUEST` before delivering the
+    turn (an identical override reuses the active session schema; `TASK-116`).
 
 ## 10. Canonical Error Codes
 
@@ -276,9 +282,11 @@ flags from Stage 1:
   - `output_schema` and per-turn `output_schema_override`: native per-session
     and per-turn `outputSchema` (`codex-app`); native launch/session-scoped
     `--json-schema` only, with per-turn `output_schema_override` using prompt
-    instructions plus `dolgorae-core` validation as in Section 9
-    (`claude-wire`); prompt instructions plus `dolgorae-core` validation at
-    both scopes (`agy-acp`).
+    instructions plus `dolgorae-core` validation when no session-level schema
+    is bound and failing closed with `BAD_REQUEST` if it conflicts with an
+    already-bound session `--json-schema` as in Section 9 (`claude-wire`,
+    `TASK-116`); prompt instructions plus `dolgorae-core` validation at both
+    scopes (`agy-acp`).
   - `model_scope` and `effort_scope`: `per_turn`, `session`, or `unsupported`:
     - `codex-app`: `model_scope = per_turn` (also accepted at `thread/start`
       and `thread/resume`), `effort_scope = per_turn` (`turn/start`, with
@@ -474,7 +482,10 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
 - **Effective settings report wire shape**: Every reported setting in the
   session snapshot uses
   `{ "value": <T | null>, "evidence": "provider_reported" | "dolgorae_enforced" | "unverified" }`.
-  Unobservable fields report `"value": null` with `"evidence": "unverified"`.
+  Unobservable fields report `"value": null` with `"evidence": "unverified"`,
+  except `auth_mode`, which uses its explicit enum value `"unknown"` with
+  `"evidence": "unverified"` (`{ "value": "unknown", "evidence": "unverified" }`)
+  whenever the provider cannot distinguish authentication modes (Section 13.2).
 - **Reported effective settings fields**:
   1. `working_directory` (`TASK-124`, `TASK-133`, `TASK-134`)
   2. `write_scope` (including temporary directory exclusion; `TASK-124`,
@@ -539,9 +550,10 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
     turn), the driver and core MUST immediately fail the active turn with a
     classified `auth` error, update `auth_mode` to `usage_billed` in the
     snapshot, close the session, and refuse further turns.
-  - `unknown` is used only where the provider gives no way to distinguish modes
-    (for example, ambiguous or missing Agy `_meta.antigravity.tier` in
-    `TASK-133`).
+  - `unknown` (`{ "value": "unknown", "evidence": "unverified" }` in effective
+    settings, never `null`) is used only where the provider gives no way to
+    distinguish modes (for example, ambiguous or missing Agy
+    `_meta.antigravity.tier` in `TASK-133`).
 
 ### 13.3 Write Scope, Temporary Directories, Tool Surface, and Web Search
 
@@ -629,11 +641,20 @@ workspace-editing verification).*
   that set reports `"evidence": "unverified"`, the unattended workspace-editing
   guarantee is not met (even if session creation succeeded via
   `required: false`). When every constraint in the workspace-editing set is
-  enforced, the session creates and modifies files inside the workspace without
-  a caller round trip, touches nothing outside the workspace (keeping enforced
-  `read_roots` read-only), runs with the shell off, and returns a structured
-  final output (native schema on Codex and Claude; appended instructions plus
-  core validation on Agy). Native file deletion is not required and is reported
+  enforced, the provider's built-in tools create and modify files inside the
+  workspace without a caller round trip, touch nothing outside the workspace
+  (with attached `read_roots` kept read-only only where write blocking is
+  enforced), run with the shell off, and return a structured final output
+  (native schema on Codex and Claude; appended instructions plus core
+  validation on Agy). Caller-supplied external MCP servers execute outside the
+  provider sandbox on all three providers (Section 13.6), so this guarantee
+  applies to the provider's enforced tool and filesystem boundaries and does
+  not cover unisolated external MCP server side effects; wherever external MCP
+  side effects or attached `read_roots` writes lack an explicit enforcement
+  mechanism (including Claude `--restricted` with `--add-dir` unless
+  driver-side write denial covers all write paths), those boundaries follow the
+  `required` / `"evidence": "unverified"` rule and are not guaranteed when
+  `"evidence": "unverified"`. Native file deletion is not required and is reported
   separately in the per-driver feature list. Codex applies the configuration in
   `TASK-124` and `TASK-125`, Agy in `TASK-133`, Claude in `TASK-134`, and live
   end-to-end verification runs in `TASK-127`, `TASK-114`, and `TASK-117`.

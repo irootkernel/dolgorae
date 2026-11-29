@@ -58,7 +58,9 @@ the session, and refuses further turns if `usage_billed` is detected
 post-creation.
 
 `EPIC-036` changes one more thing for a session that requests nothing. From
-`TASK-139`, every provider process receives the `AQUARIUM_CONTEXT` variable.
+`TASK-139`, every provider process spawn enforces the `AQUARIUM_CONTEXT`
+environment rule (setting it when the session supplies a value and removing any
+inherited value otherwise, including on session-less probes).
 Everything else in `EPIC-036` and `EPIC-037` is additive, so Gul needs no
 change.
 
@@ -71,7 +73,7 @@ Status: `COMPLETED`
 | `TASK-099` | Clean-break reset, 8-crate Rust 2024 workspace, complete driver-only `dolgorae-spi`, canonical v2 docs & OpenAPI/MCP/driver contracts, hardened offline static guards & `Makefile` | `COMPLETED` |
 | `TASK-100` | Tier-1 structured drivers (`driver-codex-app`, `driver-claude-wire`, `driver-agy-acp`), scoped MCP injection, PGID teardown, and per-driver fake-stdio integration test suites (`crates/drivers/*/tests/`; a shared conformance suite is planned in `TASK-111`) | `COMPLETED` |
 | `TASK-101` | `dolgorae-core`: Role/Persona loader, SQLite WAL event log & mailbox, decimal u64 cursor/revision ledger, optimistic concurrency checks, 256 KiB / 64 MiB content-addressed artifact store, delegation depth/cycle enforcement, writer lease, and actor token issuance | `COMPLETED` |
-| `TASK-102` | `dolgorae-api` (UDS HTTP/1.1 JSON + SSE, `LOCAL_PEERCRED`, `Last-Event-ID` replay, `refresh_required`, heartbeat), `dolgorae-mcp` (External Host + Scoped Actor Mode), and `dolgorae-cli` (`serve`, `mcp`, `driver list|doctor` with `drivers` alias, session/role commands) | `COMPLETED` |
+| `TASK-102` | `dolgorae-api` (UDS HTTP/1.1 JSON + SSE, `LOCAL_PEERCRED`, `Last-Event-ID` replay, `refresh_required`, heartbeat), `dolgorae-mcp` (External Host + Scoped Actor Mode), and `dolgorae-cli` (`serve`, `mcp`, `driver list` and `driver doctor` with `drivers` alias, session/role commands) | `COMPLETED` |
 | `TASK-103` | Cold end-to-end verification of Stage 1 across all 8 crates, static guards, mock-driver E2E tests, and bounded opt-in live CLI smoke verification | `COMPLETED` |
 
 ## EPIC-026: Gul v2 Consumer Migration (Stage 2)
@@ -644,8 +646,9 @@ separate configuration directory, which also removes the user-level permission
 settings that `DF-V2-002` describes. Map what the provider reports to the four
 authentication mode values as `TASK-105` observed them, determine the mode
 before session creation returns, and fail creation on usage-billed
-authentication. Use `unknown` only where the provider gives no way to tell the
-modes apart, and report that to Master. Keep the provider's default mode for a
+authentication. Report `{ "value": "unknown", "evidence": "unverified" }` only
+where the provider gives no way to tell the modes apart (such as an ambiguous or
+missing `_meta.antigravity.tier` response), and report that to Master. Keep the provider's default mode for a
 workspace-writing session: under `auto_approve_scoped` the driver already
 approves edits inside the workspace itself, with its path check, so there is
 no caller round trip and no mode change. Report the tool surface containment and remaining unprompted native tools
@@ -716,7 +719,10 @@ Make the Claude fake reject unexpected arguments and align it with the
 `TASK-105` observations first, so that the suite runs against observed
 behavior. Extend the interaction kinds and decision options to what `TASK-105`
 observed. Apply a per-turn effort, or report it as not applied without failing
-the turn. Stop a second turn from overwriting the active one. Emit no
+the turn. Enforce the Section 9 `output_schema_override` rule (prompt
+instructions plus core validation when no launch `--json-schema` is bound; fail
+closed with `BAD_REQUEST` when a conflicting per-turn override targets a
+session already launched with `--json-schema`). Stop a second turn from overwriting the active one. Emit no
 `turn_started` for a submission that fails to reach the process. Close an open
 turn when the process exits. Classify errors.
 
