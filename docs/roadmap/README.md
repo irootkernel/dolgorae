@@ -117,58 +117,18 @@ remain marked `unobserved`.
 
 ### TASK-106: Record ADR-002 for the Driver Runtime, Contract, and Activity Status
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-105`.
 
-Record `ADR-002` in `docs/architecture-decision-records/README.md`. Master
-accepted these directions during planning on 2026-11-28; the ADR states each
-with its rationale and refines it against the `TASK-105` matrix:
-
-- Provider differences fall into three classes: absorbed inside the driver, surfaced as a capability that core or a client branches on, or kept visibly distinct because unifying them would overstate a guarantee (for example, how strongly `read_only` is enforced).
-- A ninth workspace crate holds provider-neutral driver runtime mechanics: line framing, request correlation, process-group supervision, and binary probing. Policy and translation stay in each driver.
-- The drivers share one internal layout: `lib`, `launch`, `protocol`, `translate`, and `session`.
-- The repository pattern applies only to `dolgorae-core` persistence, as per-aggregate modules without traits.
-- A public contract change is additive first. A superseded field is marked deprecated and removed only after Gul reads its replacement.
-- Each session exposes an activity status in the herdr-core OSC 7501 vocabulary: states `idle`, `working`, `done`, `blocked`, and `error`, and blocked kinds `auth`, `quota`, `rate_limit`, `permission`, and `question`. The status is delivered through the API and MCP, stays separate from the lifecycle `status`, and adds no terminal or PTY path.
-
-Master also accepted these directions on 2026-11-29, after the requirements
-exchange with Haeryong:
-
-- A caller requests constraints at session creation, and each carries `required`. A required constraint that cannot be enforced fails creation. An optional one lets creation proceed and is reported as unverified.
-- A session reports what was actually applied. Each value carries one of three evidence levels: `provider_reported`, `dolgorae_enforced`, or `unverified`.
-- The tool surface is judged by effect. Native tools outside the requested surface are either removed, or contained so that they cannot write outside the write scope, run commands, or use the network. The session reports which form applies, what enforces it, and which native tools remain.
-- Provider configuration isolation is a per-session option reported in two groups. User hooks, plugin and connector tools, and user-level MCP servers must be removed. Instruction text, memory text, and skill lists are removed where the provider allows it and reported where it does not.
-- Web search is a separate per-session option that a restricted tool surface leaves off unless requested. A provider that cannot remove it reports it as present.
-- An `allow` rule lets tool calls to an MCP server run under any approval policy without an interaction. It applies only to servers the caller declared at session creation and to Dolgorae's own mailbox tools.
-- Dolgorae supports subscription login only. Drivers remove API key variables from the provider's environment for every session, because a key there can override the login, and a session whose provider reports usage-billed authentication fails at creation. This changes behavior for sessions that request no constraint, and the ADR records it as deliberate.
-- Each driver carries a plain list of qualified provider versions. There are no version ranges or compatibility profiles.
-- A consumer may run its own daemon with a dedicated home and socket. The CLI already accepts both. `ADR-002` amends decision 5 of `ADR-001`. `TASK-107` updates the documents that state the old rule.
-- Core decides that a turn ended because a request was denied. It derives this from the turn's denied interactions and the absence of a final answer. A driver reports such a turn as completed, not as failed.
-- The activity status vocabulary is adopted as Dolgorae's own. Core, API, and MCP source never name `herdr-core`, which the guard forbids there.
-
-Decide the remaining details: how long `done` persists; the status of a parent
-session while a delegated child works or waits for approval; the shared crate's
-name and how the guard's `driver-*` rules treat it; where the shared conformance
-suite and a shared mock driver live; how a removal deadline is expressed;
-whether drivers scrub more of the child process environment than API key
-variables; the wire shape of constraints and evidence levels; and the line
-budgets. The budgets are 1,500 lines per driver and 15,000 for the core group,
-which held 11,633 at planning time. Size them for the scope of `EPIC-034` and
-`EPIC-035`. State the amendment to decision 1 of `ADR-001` that the ninth crate
-and any new budget require.
-
-`ADR-002` also states the environment rule from `EPIC-036`, which `TASK-137`
-records in `ADR-003`: Dolgorae sets or removes `AQUARIUM_CONTEXT` each time it
-starts a provider process. The shared runtime owns that rule once a driver is
-ported.
-
-Record these rejected alternatives: runtime helpers inside `dolgorae-spi`;
-per-driver deduplication only; repository traits over the single SQLite store;
-replacing fields in one release coordinated with Gul; and collapsing the three
-drivers into a single ACP driver.
-
-Verification: `ADR-002` does not contradict `ADR-001`, and every departure from
-it is stated as an amendment; `make format-check` passes.
+Recorded `ADR-002` in `docs/architecture-decision-records/README.md`, amending
+`ADR-001` Decisions 1, 3, and 5, refining all 2026-11-28 and 2026-11-29
+accepted directions against the `TASK-105` matrix, settling all eight open
+design items (`done` persistence, parent status during child delegation,
+`dolgorae-driver-runtime` crate and guard rules, `test-support` placement for
+the shared mock driver and conformance suite, milestone-based deprecation
+removal conditions, child environment denylist plus `EPIC-036`
+`AQUARIUM_CONTEXT` ownership, constraint/effective-setting wire shapes, and
+updated line budgets), and documenting all five rejected alternatives.
 
 ### TASK-107: Specify the Driver Contract and Activity Status
 
