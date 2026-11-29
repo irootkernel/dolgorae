@@ -1,35 +1,108 @@
 # Dolgorae v2 Tier-1 Driver Protocol Mappings
 
-This document records the verified local CLI wire protocols and behavioral
-quirks for the three Tier-1 structured drivers implemented in `crates/drivers/`.
-Every driver implements `dolgorae_spi::AgentDriver` and `DriverSession`, owns
-all native ID and permission-grant mappings privately, and exposes only opaque
-`String` IDs and `NormalizedEvent` values across `dolgorae-spi`.
+This document records the local CLI wire protocols, behavioral quirks, live
+characterization matrices, and offline test-fake discrepancies for the three
+Tier-1 structured drivers in `crates/drivers/`. Every driver implements
+`dolgorae_spi::AgentDriver` and `DriverSession`, keeps native ID and permission
+grant mappings private, and exposes only opaque `String` IDs and
+`NormalizedEvent` values across `dolgorae-spi`.
 
 ## 1. `driver-codex-app` — Codex (`codex-cli 0.172.0`)
 
 - **Invocation**: `codex app-server --stdio`
-- **Framing gotcha**: Codex omits `"jsonrpc": "2.0"` on stdout responses and notifications (e.g., `{"id":1,"result":{...}}` and `{"method":"configWarning","params":...,"emittedAtMs":...}`). Parsers MUST NOT require a `"jsonrpc"` field.
+- **Framing**: Codex omits `"jsonrpc": "2.0"` on stdout responses and
+  notifications (for example, `{"id":1,"result":{...}}` and
+  `{"method":"configWarning","params":...,"emittedAtMs":...}`). Parsers must not
+  require a `"jsonrpc"` field.
 - **Handshake**:
-  1. Request `initialize`: `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"dolgorae","version":"0.2.0"},"capabilities":{"experimentalApi":true}}}` -> `{userAgent, codexHome, platformFamily, platformOs}`.
+  1. Request `initialize`:
+     `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"dolgorae","version":"0.2.0"},"capabilities":{"experimentalApi":true}}}`
+     returns `{userAgent, codexHome, platformFamily, platformOs}`.
   2. Notification `initialized`: `{"method":"initialized"}`.
-- **Session Lifecycle**:
-  - `thread/start`: optional `model`, `cwd`, `sandbox` (`"read-only" | "workspace-write" | "danger-full-access"`), `approvalPolicy` (`"untrusted" | "on-request" | "never"` or `{"granular": {...}}`), `developerInstructions`, `baseInstructions`, `config`, `ephemeral`, `runtimeWorkspaceRoots`. Note: response `sandbox` uses camelCase `SandboxPolicy` (`{type: "readOnly" | "workspaceWrite" | "dangerFullAccess", ...}`).
-  - `thread/resume`: required `threadId`; optional `model`, `cwd`, `sandbox`, `approvalPolicy`, `developerInstructions`, `baseInstructions`, `config`, `excludeTurns`.
-- **Turn Execution**:
-  - `turn/start`: required `threadId`, `input: [{"type":"text","text":"..."}]`; optional `effort` (`"low" | "medium" | "high" | "xhigh" | "ultra"`), `outputSchema` (native JSON Schema enforcement -> `native_output_schema = true`), `model`, `cwd`, `approvalPolicy`, `sandboxPolicy`.
-  - `turn/interrupt`: `{threadId, turnId}`.
-- **Streaming Notifications**:
-  - `turn/started`, `turn/completed`, `item/started`, `item/completed`, `item/agentMessage/delta`, `item/commandExecution/outputDelta`, `item/fileChange/outputDelta`, `item/fileChange/patchUpdated`, `item/reasoning/textDelta`, `item/reasoning/summaryTextDelta`, `item/plan/delta`, `item/mcpToolCall/progress`, `thread/tokenUsage/updated`, `thread/compacted`, `error` (`{error, threadId, turnId, willRetry}` -> `NormalizedEvent::Error`), `serverRequest/resolved`, `configWarning`. Process termination emits `NormalizedEvent::SessionClosed`.
-  - Tool notifications (`commandExecution`, `fileChange`, `mcpToolCall`) map into `NormalizedEvent::ToolActivity { command?, exit_status?, paths, ... }`.
-- **Reverse ServerRequests** (native integer/string JSON-RPC `id` mapped to opaque `interaction_id: String` inside the driver; reply `{"id": req_id, "result": {...}}`):
-  - `item/commandExecution/requestApproval` -> `InteractionKind::CommandApproval { command: Vec<String>, cwd, reason }` -> `{decision: "accept" | "acceptForSession" | "decline" | "cancel"}`
-  - `item/fileChange/requestApproval` -> `InteractionKind::FileChangeApproval { changes: [FileChangeEntry], reason }` -> `{decision: "accept" | "acceptForSession" | "decline" | "cancel"}`
-  - `item/permissions/requestApproval` -> `InteractionKind::PermissionRequest { permissions, reason }` (human-readable permission labels only; native `GrantedPermissionProfile` kept inside driver map!) -> `{permissions, scope: "turn" | "session"}`
-  - `item/tool/requestUserInput` -> `InteractionKind::UserQuestion { questions: [UserQuestionItem] }` (`isSecret` sets `is_secret = true` and `InteractionRequest.protected = true`) -> `{answers: {<q_id>: {answers: [...]}}}`
-  - `mcpServer/elicitation/request` -> `InteractionKind::McpElicitation { server_name, message, requested_schema }` -> `{action: "accept" | "decline" | "cancel", content?}`
-- **Stdio MCP Injection (Zero Secrets in `argv`)**:
-  - Actor tokens and MCP server secrets MUST NEVER be passed via CLI flags (`-c`). `driver-codex-app` sends `mcp_servers` exclusively over stdin JSON-RPC inside `thread/start` / `thread/resume` `config.mcp_servers`.
+  3. Account and MCP status RPCs (`account/read`, `account/rateLimits/read`,
+     `mcpServerStatus/list`) succeed immediately after `initialized`, before
+     `thread/start`.
+- **Session lifecycle**:
+  - `thread/start`: accepts `model`, `cwd`, `sandbox` (`"read-only" | "workspace-write" | "danger-full-access"`),
+    `approvalPolicy` (`"untrusted" | "on-request" | "never"` or
+    `{"granular": {...}}`), `approvalsReviewer`, `developerInstructions`,
+    `baseInstructions`, `config`, `ephemeral`, `modelProvider`, `personality`,
+    `serviceTier`, `sessionStartSource`, and `threadSource`. The response
+    returns `thread`, `cwd`, `model`, `modelProvider`, `reasoningEffort`,
+    `approvalPolicy`, `approvalsReviewer`, `sandbox` (camelCase `SandboxPolicy`:
+    `{type: "readOnly" | "workspaceWrite" | "dangerFullAccess" | "externalSandbox", ...}`),
+    `instructionSources`, `runtimeWorkspaceRoots`, `disabledPluginIds`, and
+    `multiAgentMode`.
+  - `thread/resume`: requires `threadId`; accepts `model`, `cwd`, `sandbox`,
+    `approvalPolicy`, `approvalsReviewer`, `developerInstructions`,
+    `baseInstructions`, `config`, and `excludeTurns`. Resuming an ephemeral
+    thread returns JSON-RPC error `-32600` (`no rollout found for thread id`).
+- **Turn execution**:
+  - `turn/start`: requires `threadId` and `input: [{"type":"text","text":"..."}]`;
+    accepts `effort` (`"low" | "medium" | "high" | "xhigh" | "ultra"`),
+    `outputSchema` (`native_output_schema = true`), `model`, `cwd`,
+    `approvalPolicy`, and `sandboxPolicy`.
+  - `turn/interrupt`: `{threadId, turnId}` returns `{}` and ends the active
+    turn with `turn/completed` (`status: "interrupted"`).
+- **Streaming notifications**:
+  - `thread/status/changed`, `turn/started` (`turn.status: "inProgress"`),
+    `turn/completed`, `hook/started`, `hook/completed`, `item/started`,
+    `item/completed`, `item/agentMessage/delta`,
+    `item/commandExecution/outputDelta`, `item/fileChange/outputDelta`,
+    `item/fileChange/patchUpdated`, `item/reasoning/textDelta`,
+    `item/reasoning/summaryTextDelta`, `item/plan/delta`,
+    `item/mcpToolCall/progress`, `mcpServer/startupStatus/updated`,
+    `turn/moderationMetadata`, `thread/tokenUsage/updated`, `account/updated`,
+    `account/rateLimits/updated`, `thread/compacted`, `error`
+    (`{error: {message, codexErrorInfo, additionalDetails}, threadId, turnId, willRetry}`),
+    `serverRequest/resolved`, and `configWarning`. Process exit emits
+    `NormalizedEvent::SessionClosed`.
+  - `ThreadItem` includes `userMessage`, `agentMessage`, `commandExecution`,
+    `fileChange`, `mcpToolCall`, `webSearch` (`{id, query, action, results}`
+    where `action` is `search | openPage | findInPage | other`),
+    `collabAgentToolCall`, `subAgentActivity`, `reasoning`, `plan`, and
+    `contextCompaction`. `driver-codex-app` currently maps `commandExecution`,
+    `fileChange`, and `mcpToolCall` items to `NormalizedEvent::ToolActivity`
+    (while `webSearch` is ignored until `TASK-136`).
+- **Reverse `ServerRequest` messages** (native integer/string JSON-RPC `id`
+  mapped privately to opaque `interaction_id: String`; reply
+  `{"id": req_id, "result": {...}}`):
+  - `item/commandExecution/requestApproval` -> `InteractionKind::CommandApproval`
+    (live Codex `0.172.0` sends `command` as a shell string such as
+    `"/bin/zsh -lc '...'"`, not an argv array; schema-declared decisions:
+    `"accept" | "acceptForSession" | "decline" | "cancel" | {"acceptWithExecpolicyAmendment": ...}`;
+    `"decline"` and `"cancel"` were live-observed, while `"accept"`,
+    `"acceptForSession"`, and execpolicy amendments are schema-declared and
+    `unobserved` live).
+  - `item/fileChange/requestApproval` -> `InteractionKind::FileChangeApproval`
+    (file paths arrive on preceding `item/started` `fileChange`; approval carries
+    `itemId` and `grantRoot`; schema-declared and driver-encoded decisions in
+    `crates/drivers/driver-codex-app/src/wire.rs`: `"accept" | "acceptForSession" | "decline" | "cancel"`;
+    outside-workspace prompting was live-observed on 2026-11-28, while live
+    wire reply verification was performed only on `item/commandExecution/requestApproval`
+    and all four `fileChange` reply variants remain `unobserved` live).
+  - `item/permissions/requestApproval` -> `InteractionKind::PermissionRequest`
+    (human-readable labels only; native `AdditionalFileSystemPermissions` and
+    `AdditionalNetworkPermissions` stay inside the driver; schema-declared
+    reply `{permissions, scope: "turn" | "session"}`; current driver decline
+    encoding `{"permissions": {}, "scope": "turn"}` comes from
+    `crates/drivers/driver-codex-app/src/wire.rs` and was `unobserved` live).
+  - `item/tool/requestUserInput` -> `InteractionKind::UserQuestion` (`isSecret`
+    sets `is_secret = true` and `protected = true`; schema-declared reply
+    `{answers: {<q_id>: {answers: [...]}}}`; current driver cancel/decline
+    encoding `{"answers": {}}` comes from
+    `crates/drivers/driver-codex-app/src/wire.rs` and was `unobserved` live).
+  - `mcpServer/elicitation/request` -> `InteractionKind::McpElicitation`
+    (schema-declared reply `{action: "accept" | "decline" | "cancel", content?}`;
+    `unobserved` live).
+  - Additional schema-declared server requests (`unobserved` live):
+    `item/tool/call`, `account/chatgptAuthTokens/refresh`,
+    `attestation/generate`, and legacy `applyPatchApproval` /
+    `execCommandApproval`.
+- **Stdio MCP injection (zero secrets in `argv`)**:
+  - Actor tokens and MCP environment values must never appear in CLI flags
+    (`-c`). `driver-codex-app` sends `mcp_servers` over stdin JSON-RPC inside
+    `thread/start` and `thread/resume` `config.mcp_servers`.
 
 ## 2. `driver-claude-wire` — Claude Code (`2.1.332`)
 
@@ -45,39 +118,366 @@ all native ID and permission-grant mappings privately, and exposes only opaque
     --permission-mode manual \
     --strict-mcp-config --mcp-config '<0600-file-in-0700-dir>'
   ```
-- **Verified Gotchas**:
-  1. `--verbose` is **mandatory** whenever `-p --output-format stream-json` is used (omitting it exits with code 1).
-  2. Always pass `--strict-mcp-config --mcp-config <path>` pointing to a `0600` config file inside a `0700` private temporary directory (removed on `close()` and `Drop`) so Claude neither loads unrelated user-global MCP servers nor exposes `DOLGORAE_ACTOR_TOKEN` in process `argv` (`ps`). Inline JSON secrets in `argv` are **FORBIDDEN**. Because `--mcp-config` is variadic (`<configs...>`), never place a positional prompt directly after it.
-  3. Do NOT pass `--bare` for subscription/OAuth users (it disables OAuth/keychain and forces `ANTHROPIC_API_KEY`).
-  4. Native `--json-schema <schema>` is supported (`native_output_schema = true`), alongside `--append-system-prompt`, `--system-prompt`, `--session-id <uuid>` (for fresh sessions so `provider_session_id` is stable before the first turn), `--resume <session_id>`, `--effort <low|medium|high|xhigh|max>`, `--model <alias|id>`, and `--permission-mode <acceptEdits|auto|bypassPermissions|manual|dontAsk|plan>`.
+- **Observed runtime quirks**:
+  1. `--verbose` is mandatory with `-p --output-format stream-json`; omitting it
+     exits with code 1.
+  2. Both `--permission-prompts host` and `--permission-prompt-tool stdio` are
+     accepted and required together to receive reverse `can_use_tool` control
+     requests on stdio. Omitting `--permission-prompt-tool stdio` causes
+     unapproved tool calls to fail without sending `can_use_tool`. Passing
+     `--permission-mode manual` reports `"permissionMode": "default"` inside
+     `system` (`subtype: "init"`).
+  3. Always pass `--strict-mcp-config --mcp-config <path>` pointing to a `0600`
+     file inside a `0700` private temporary directory (removed on `close()` and
+     `Drop`). Inline JSON secrets in `argv` are forbidden. Because
+     `--mcp-config` is variadic (`<configs...>`), never place a positional
+     prompt directly after it.
+  4. Never pass `--bare` for subscription logins (it skips OAuth and keychain
+     and forces `ANTHROPIC_API_KEY`), and do not use `--safe-mode` when caller
+     MCP servers are needed (it disables caller MCP servers).
+  5. Supported flags include `--setting-sources ""`, `--restricted`,
+     `--tools <list>`, `--disallowedTools <list>`, `--allowedTools <list>`,
+     `--add-dir <dirs...>`, `--no-session-persistence`, `--json-schema <schema>`
+     (`native_output_schema = true`, exposing an internal `StructuredOutput`
+     tool), `--append-system-prompt`, `--system-prompt`, `--session-id <uuid>`,
+     `--resume <session_id>`, `--effort <low|medium|high|xhigh|max>`,
+     `--model <alias|id>`, and `--permission-mode` (`acceptEdits`, `auto`,
+     `bypassPermissions`, `manual`, `dontAsk`, `plan` listed in `--help`;
+     `manual` was live-tested in stream-json sessions while the other five
+     modes are `--help`-documented and `unobserved` live).
 - **Wire NDJSON**:
-  - **Stdin user turn**: `{"type":"user","message":{"role":"user","content":"..."},"parent_tool_use_id":null,"session_id":"..."}`
-  - **Stdin control requests**: `{"type":"control_request","request_id":"<id>","request":{"subtype":"initialize"|"interrupt"|"set_permission_mode"|"set_model"|"mcp_status"|...}}`
-  - **Stdout stream**: `system` (`subtype: "init"`, ignore unknown hook subtypes), `stream_event` (Anthropic raw message deltas), `assistant`, `user` (replayed/tool results), `result` (`subtype: "success" | "error_*"`, `structured_output?`, `usage`, `total_cost_usd`, `session_id`), `keep_alive`.
-  - **Reverse `control_request` (`can_use_tool`)**: normalized to `CommandApproval`/`FileChangeApproval`/`PermissionRequest`; can be withdrawn by `control_cancel_request`.
+  - **Stdin user turn**:
+    `{"type":"user","message":{"role":"user","content":"..."},"parent_tool_use_id":null,"session_id":"..."}`
+  - **Stdin control requests**:
+    `{"type":"control_request","request_id":"<id>","request":{"subtype":"initialize"|"interrupt"|"set_permission_mode"|"set_model"|"mcp_status"|...}}`.
+    `initialize` returns `control_response` (`{commands, ...}`) without emitting
+    `system/init`; `system/init` arrives when the first user turn runs (and
+    re-emits on subsequent turns). `mcp_status` responds before the first turn.
+  - **Stdout stream**: `system` (`subtype: "init"`, carrying `apiKeySource`,
+    `permissionMode`, `model`, `tools`, `mcp_servers`, `claude_code_version`),
+    `stream_event` (Anthropic raw message deltas), `assistant`, `user`
+    (replayed prompts and tool results), `result` (`subtype: "success" | "error_during_execution" | "error_*"`,
+    `is_error`, `result`, `structured_output?`, `stop_reason`, `usage`,
+    `total_cost_usd`, `session_id`), and `keep_alive`.
+  - **Reverse `control_request` (`can_use_tool`)**: normalized to
+    `CommandApproval`, `FileChangeApproval`, or `PermissionRequest`; may be
+    withdrawn by `control_cancel_request` (`unobserved` live).
   - **Reply `control_response`**:
-    - Allow: `{"type":"control_response","response":{"subtype":"success","request_id":"<id>","response":{"behavior":"allow","updatedInput":<object>}}}` (**Gotcha**: `updatedInput` is required on allow; echo original `input` when unmodified).
-    - Deny: `{"type":"control_response","response":{"subtype":"success","request_id":"<id>","response":{"behavior":"deny","message":"<reason>","interrupt":false}}}`.
+    - Allow:
+      `{"type":"control_response","response":{"subtype":"success","request_id":"<id>","response":{"behavior":"allow","updatedInput":<object>}}}`
+      (`updatedInput` is mandatory on allow; echo original `input` when
+      unmodified).
+    - Deny:
+      `{"type":"control_response","response":{"subtype":"success","request_id":"<id>","response":{"behavior":"deny","message":"<reason>","interrupt":false}}}`.
 
-## 3. `driver-agy-acp` — Agy (`1.5.18`)
+## 3. `driver-agy-acp` — Agy (`1.5.20`)
 
 - **Invocation**: `agy acp --stdio --process-per-session`
+  (isolation and optional flags accepted by `1.5.20`: `--gemini-dir <dir>`,
+  `--include-default-customizations=false`, `--add-dir <dir>`, `--sandbox`).
 - **Framing**: Standard JSON-RPC 2.0 NDJSON.
-- **Handshake & Session Lifecycle**:
-  - `initialize` (`{protocolVersion: 1, clientCapabilities: {...}, clientInfo: {name, version}}`) -> `protocolVersion: 1`, `agentInfo`, `agentCapabilities` (`loadSession`, `sessionCapabilities: {resume, close, load, list, additionalDirectories}`, `_meta.antigravity: {tier: true, systemPrompt: {append: true}}`).
-  - `session/new`: `{cwd: "<abs>", mcpServers: [...], _meta?: {"antigravity": {"systemPrompt": {"append": "..."}}}}` -> `{sessionId, models, modes, configOptions: [model, thought_level, mode]}`. Observed `agy 1.5.18` `modes` (`currentModeId: "default"`, `availableModes`):
+- **Handshake and session lifecycle**:
+  - `initialize` (`{protocolVersion: 1, clientCapabilities: {...}, clientInfo: {name, version}}`)
+    returns `protocolVersion: 1`, `agentInfo` (`name: "Antigravity ACP Server"`,
+    `version: "1.5.20"`), `authMethods` (`oauth-personal`, `oauth-business`,
+    `gemini-api-key`, `agent-platform`), and `agentCapabilities` (both
+    camelCase and snake_case keys: `loadSession`, `promptCapabilities`,
+    `sessionCapabilities: {resume, close, load, list, additionalDirectories}`,
+    `mcpCapabilities: {http: true}`, `auth: {logout: {}}`, and
+    `_meta.antigravity: {tier: true, systemPrompt: {append: true}}`).
+  - `session/new`:
+    `{cwd: "<abs>", mcpServers: [...], _meta?: {"antigravity": {"systemPrompt": {"append": "..."}}}}`
+    returns `{sessionId, models, modes, configOptions: [model, thought_level, mode], _meta: {antigravity: {tier: {name, id, upgradeUri}}}}`.
+    Observed `agy 1.5.20` `modes` (`currentModeId: "default"`):
     - `default`: "Ask before edits and commands, per your permission settings."
     - `accept-edits`: "Approve file edits in the workspace without asking."
     - `auto`: "Approve edits and safe commands; ask before irreversible actions."
     - `plan`: "Plan carefully before executing a task."
-    Under `AccessMode::ReadOnly`, `driver-agy-acp` calls `session/set_mode` to select a safe advertised mode in preference order `["read-only", "read_only", "ask", "default"]` (selecting `"default"` on `agy 1.5.18`, never `"plan"`, `"auto"`, or `"accept-edits"`) and fails closed with `DriverError::Unsupported` if none is advertised. Residual risk: user-level Agy permission settings ("per your permission settings") may pre-allow edits before ACP prompts; any edit permission request that reaches `session/request_permission` is hard-denied by `evaluate_interaction`.
-  - `session/set_config_option`, `session/set_mode`, `session/set_model`, `session/resume`, `session/close`.
-- **Turn, Cancellation, and Permissions (ACP v1)**:
-  - `session/prompt`: `{sessionId, prompt: [{type: "text", text: "..."}]}` -> `{stopReason, usage?}`
-  - `session/cancel`: notification `{sessionId}`; client MUST answer any pending `session/request_permission` with `{"outcome": {"outcome": "cancelled"}}`.
-  - Reverse `session/request_permission`: options carry `optionId` and kinds `allow_once | allow_always | reject_once | reject_always`; reply `{"outcome": {"outcome": "selected", "optionId": "..."}}` or `{"outcome": {"outcome": "cancelled"}}`.
-  - Streaming notifications: `session/update`.
-- **Verified Gotchas**:
-  1. **Stdio MCP `env` shape**: `mcpCapabilities` (`http`/`sse`) is not advertised; pass stdio entries in `session/new` `mcpServers` where `env` is an **array** of `{"name": "...", "value": "..."}` objects (NOT a JSON object map!).
-  2. **Interleaved notifications**: `session/new` emits interleaved `session/update` notifications (`available_commands_update`, `usage_update`) before/alongside the JSON-RPC response; the client dispatcher must route notifications concurrently while awaiting request responses.
-  3. **No native `outputSchema`**: ACP v1 has no `outputSchema` field on `session/prompt`. `driver-agy-acp` advertises `native_output_schema = false`, injects schema guidance via `_meta.antigravity.systemPrompt.append`, and `dolgorae-core` validates the final output.
+    Under `AccessMode::ReadOnly`, `driver-agy-acp` selects a safe advertised
+    mode in order `["read-only", "read_only", "ask", "default"]` (selecting
+    `"default"` on `1.5.20`, never `"plan"`, `"auto"`, or `"accept-edits"`) and
+    fails closed if none is advertised. Without `--gemini-dir` isolation, user
+    permission settings may pre-allow edits before ACP prompts; any edit request
+    reaching `session/request_permission` is denied by `evaluate_interaction`.
+  - `session/set_config_option`, `session/set_mode`, `session/set_model`,
+    `session/resume`, and `session/close`.
+- **Turn, cancellation, and permissions (ACP v1)**:
+  - `session/prompt`: `{sessionId, prompt: [{type: "text", text: "..."}]}` ->
+    `{stopReason, usage: {inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}}`.
+  - `session/cancel`: notification `{sessionId}`; terminates the active
+    `session/prompt` with `stopReason: "cancelled"` while keeping the session
+    usable for subsequent turns. Clients must also answer any pending
+    `session/request_permission` with `{"outcome": {"outcome": "cancelled"}}`.
+  - Reverse `session/request_permission`: live `agy 1.5.20` offers two options
+    (`optionId: "allow"`, `kind: "allow_once"` and `optionId: "deny"`,
+    `kind: "reject_once"`); reply
+    `{"outcome": {"outcome": "selected", "optionId": "..."}}` or
+    `{"outcome": {"outcome": "cancelled"}}`.
+  - Streaming notifications: `session/update` (`available_commands_update`,
+    `usage_update`, `session_info_update`, `agent_thought_chunk`,
+    `agent_message_chunk`, `tool_call`, `tool_call_update`).
+- **Observed runtime quirks**:
+  1. **Stdio MCP `env` shape**: pass stdio entries in `session/new` `mcpServers`
+     with `env` as an array of `{"name": "...", "value": "..."}` objects, not a
+     JSON map.
+  2. **Notification timing**: `1.5.18` emitted `available_commands_update` and
+     `usage_update` interleaved during `session/new`; `1.5.20` emitted them at
+     the start of the first `session/prompt`. Clients must still route
+     notifications concurrently while awaiting RPC responses.
+  3. **No native `outputSchema`**: ACP v1 has no `outputSchema` field on
+     `session/prompt`. `driver-agy-acp` advertises `native_output_schema = false`,
+     appends schema instructions via `_meta.antigravity.systemPrompt.append`,
+     and `dolgorae-core` validates the final output.
+
+## 4. Verified Provider Characterization Matrix
+
+All observations below drove the installed CLIs directly in isolated temporary
+workspaces, not through the Dolgorae drivers:
+
+- **2026-11-28 authorized live rounds (two rounds)**: `codex-cli 0.172.0`,
+  `claude 2.1.332`, and `agy 1.5.19` (covering per-thread/CLI configuration
+  isolation, tool surface limits, MCP sandbox and approval behavior, `agy 1.5.19`
+  `--gemini-dir` isolation, `session/new` tier, isolated outside-read prompt,
+  `accept-edits` edit/delete/outside-write/network-command prompts, denied-turn
+  `end_turn` without assistant text, and unremovable `search_web`).
+- **2026-11-30 authorized live round**: `codex-cli 0.172.0` (unobserved rows),
+  `claude 2.1.332` (unobserved rows), and `agy 1.5.20` (full re-observation
+  because installed `1.5.20` differs from `1.5.19`, confirming every `1.5.19`
+  finding on `1.5.20` and probing previously unobserved rows).
+
+Account-disturbing failure states (forcing real credential expiry, quota
+exhaustion, or live rate limiting) were not provoked and are marked
+`unobserved`. Where only part of a dimension was tested live, the row is marked
+`observed (partial)` and explicitly separates live-observed behavior from
+`unobserved` sub-items, CLI `--help` / JSON Schema declarations, and planned
+driver behavior.
+
+### 4.1 Codex (`codex-cli 0.172.0`)
+
+| Dimension | Version | Status | Verified behavior |
+| --- | --- | --- | --- |
+| 1. Launch arguments | `0.172.0` | `observed` | `codex app-server --stdio` accepted (`--stdio` aliases `--listen stdio://`); `-c`, `--enable`, `--disable`, `--strict-config`, and `generate-json-schema` accepted. |
+| 2. Session start and resume | `0.172.0` | `observed` | `initialize` + `initialized`, then `thread/start` and `thread/resume`. Non-ephemeral `thread/resume` succeeds; ephemeral `thread/resume` fails with JSON-RPC `-32600` (`no rollout found`). |
+| 3. Complete turn frames | `0.172.0` | `observed` | `turn/start` returns `{turn: {id}}`, followed by `thread/status/changed`, `turn/started` (`inProgress`), optional `hook/*` and `mcpServer/startupStatus/updated`, `item/started`/`item/completed` (`userMessage`, tool items, `agentMessage`), `item/agentMessage/delta`, `turn/moderationMetadata`, `thread/tokenUsage/updated`, `account/rateLimits/updated`, `thread/status/changed`, and `turn/completed`. |
+| 4. Approval, permission, and question requests | `0.172.0` | `observed (partial)` | Live-observed: `item/commandExecution/requestApproval` (`command` sent as a shell string; `decline` and `cancel` replies tested live), `item/fileChange/requestApproval` outside-workspace prompting (2026-11-28), and MCP per-call approval prompting. Schema-declared and driver-encoded in `crates/drivers/driver-codex-app/src/wire.rs` (`unobserved` live): `accept` / `acceptForSession` command-approval replies, all four `fileChange` reply strings (`accept` / `acceptForSession` / `decline` / `cancel`), `item/permissions/requestApproval` (driver decline encodes `{"permissions": {}, "scope": "turn"}`), `item/tool/requestUserInput` (driver decline/cancel encodes `{"answers": {}}`), and `mcpServer/elicitation/request` (`accept` / `decline` / `cancel`). Schema-declared only (not driver-encoded and `unobserved` live): `acceptWithExecpolicyAmendment` command-approval reply, `item/tool/call`, `account/chatgptAuthTokens/refresh`, `attestation/generate`, and legacy `applyPatchApproval` / `execCommandApproval`. |
+| 5. Interrupt | `0.172.0` | `observed` | `turn/interrupt` (`{threadId, turnId}`) returns `{}` and ends only the targeted turn with `turn/completed` (`status: "interrupted"`). The thread remains usable. |
+| 6. Structured output | `0.172.0` | `observed` | Native `outputSchema` on `turn/start` constrains the final `agentMessage.text` to schema-conformant JSON. |
+| 7. Model and effort scope | `0.172.0` | `observed` | `model` applies at `thread/start`, `thread/resume`, or `turn/start`. `effort` applies per turn via `turn/start` (`reasoningEffort` default returned on `thread/start`). |
+| 8. MCP server injection | `0.172.0` | `observed` | Per-thread `config.mcp_servers` in `thread/start`/`thread/resume` injects stdio MCP servers without putting secrets in `argv`. Launch-level `-c` overrides do not remove user-configured MCP servers. |
+| 9. Process crash and EOF | `0.172.0` | `observed (partial)` | Live-observed: closing stdin exits cleanly with code `0` and stdout EOF; tracing logs write ANSI escapes to stderr only. Unobserved live: unplanned mid-turn process crash/SIGKILL on the real binary (current offline fake crash test in `crates/drivers/driver-codex-app/tests/codex_driver_integration.rs` asserts `SessionClosed` on unexpected exit; closing an open turn before `SessionClosed` is scheduled for `TASK-110`). |
+| 10. Expired auth, quota, and rate limits | `0.172.0` | `unobserved` | Live expiry, quota exhaustion, and rate-limit faults were not provoked to avoid disturbing the account. Schema-declared codes exist in `ErrorNotification` (`unauthorized`, `usageLimitExceeded`, `rateLimitExceeded`, `sessionBudgetExceeded`, `apiKeySpendLimitExceeded`); `account/updated` and `account/rateLimits/updated` notifications (plus `account/rateLimits/read`) report auth mode, plan, usage percentage, and reset time. Isolated empty `CODEX_HOME` without `auth.json` was observed returning `account: null, requiresOpenaiAuth: true`. |
+| 11. Inherited `HC_TERMINAL_ID` | `0.172.0` | `observed` | Inheriting `HC_TERMINAL_ID` emits zero terminal escape or OSC 7501 sequences on stdout (`STDOUT_ESC = False`); stderr contains only standard ANSI log colors. |
+| 12. Provider configuration isolation | `0.172.0` | `observed (partial)` | Live-observed: per-thread `config` in `thread/start` removes hooks, memory, plugin/connector tools, and user MCP servers (by setting each server `enabled: false`), while keeping `~/.codex/AGENTS.md` and skills (2026-11-28). Using a separate `CODEX_HOME` containing only `auth.json` keeps the ChatGPT subscription login and removes `~/.codex/AGENTS.md` (`instructionSources: []`), user `config.toml`, hooks, and user MCP servers, while shared `~/.agents/skills/` still appear in `skills/list` (2026-11-30). Unobserved: whether separate `CODEX_HOME` alone suppresses cloud connectors/plugins without per-thread overrides. |
+| 13. Native tool removal and containment | `0.172.0` | `observed (partial)` | Live-observed: `agents.enabled = false` removes sub-agent tools; `web_search = "disabled"` removes web search; disabling `features.shell_tool`, `features.unified_exec`, and `features.shell_snapshot` removes shell tools. Without the shell, no native file-read tool exists; `apply_patch` creates, modifies, and deletes workspace files without approval and prompts outside the workspace (2026-11-28). `functions.exec` remains declared after shell removal and runs JavaScript in a V8 isolate with no direct filesystem, shell, or network access (only host tool handles exposed in `tools`). On a non-ephemeral thread, sub-agents inherit a read-only sandbox, route `item/commandExecution/requestApproval` over the parent stdio stream with the child `threadId`, and respect host `decline`; on an ephemeral thread, sub-agent startup fails (`thread context could not be loaded`) (2026-11-30). Unobserved: what `functions.exec` can reach through `tools` when additional host/MCP tools are attached, and whether a parent-denied approval is inherited silently by a sub-agent without re-prompting. |
+| 14. Auth mode reporting and API key override | `0.172.0` | `observed (partial)` | Live-observed (2026-11-28 and 2026-11-30): `account/read` is callable immediately after `initialized`, before `thread/start` (and `account/updated` notifies changes), returning `account.type: "chatgpt"` + `planType` for subscription login, or `account: null` with `requiresOpenaiAuth: true` when logged out. Setting `OPENAI_API_KEY` in the subprocess environment did not override an existing ChatGPT `auth.json` (`account/read` stayed `"chatgpt"`) and returned `account: null` in an empty `CODEX_HOME`. Current `driver-codex-app` (`crates/drivers/driver-codex-app/src/lib.rs`) inherits the parent environment today; removing API key variables from child environments is scheduled for `TASK-109` and enforcing subscription-only mode for `TASK-124`. Unobserved live: schema-declared `account.type: "apiKey"` response under live API-key authentication. |
+| 15. Access-mode read and write scope | `0.172.0` | `observed (partial)` | Live-observed: `workspace-write` writes to `/tmp` without approval by default; setting `sandbox_workspace_write.exclude_slash_tmp = true`, `exclude_tmpdir_env_var = true`, and `network_access = false` excludes both temporary directories and disables network access, reflected in `thread/start` response `sandbox` and verified by live denial of `/tmp` writes. `read-only` reports `{type: "readOnly", networkAccess: false}` and prevents writes. Unobserved: live read-outside-workspace and `/tmp`-read boundaries across `read-only` and `workspace-write`. |
+| 16. Caller-supplied MCP server | `0.172.0` | `observed` | Runs outside the provider sandbox (2026-11-28). Tool calls prompt for approval per call, so current `auto_deny` and `auto_approve_scoped` deny every MCP tool call until `TASK-126` adds the `allow` rule. `mcpServerStatus/list` reports per-server connection status and tool catalog. |
+| 17. Turn end after denied request | `0.172.0` | `observed` | Replying `{"decision": "decline"}` returns "rejected by user" to the model, lets the model finish with a final `agentMessage`, and emits `turn/completed` with `status: "completed"`. Replying `{"decision": "cancel"}` interrupts immediately and emits `turn/completed` with `status: "interrupted"` and no final answer. |
+| 18. Web tool scope and observability | `0.172.0` | `observed (partial)` | Live-observed: completed `webSearch` items for `action.type: "search"` record `query` and `results` (titles, domains, snippets, URLs). Schema-declared (`unobserved` live): `WebSearchAction` also includes `openPage { url }` and `findInPage { pattern, url }`; whether `openPage` can fetch arbitrary caller-prompted URLs outside search results remains `unobserved`. |
+| 19. Extra read-only directories (`read_roots`) | `0.172.0` | `observed` | `thread/start` has no native read-only root attachment parameter (`sandbox_workspace_write.writable_roots` grants write access; `runtimeWorkspaceRoots` is response metadata). Reads outside the workspace follow OS sandbox and filesystem permissions with no explicit read-root allowlist; `TASK-135` applies the `required` constraint rule accordingly. |
+| 20. Non-persistent provider history | `0.172.0` | `observed` | Supported natively via `thread/start` `"ephemeral": true`. No rollout file is written and `thread/resume` fails with `-32600` (`no rollout found`). Note that sub-agent spawning failed on ephemeral threads. |
+
+### 4.2 Claude Code (`2.1.332`)
+
+| Dimension | Version | Status | Verified behavior |
+| --- | --- | --- | --- |
+| 1. Launch arguments | `2.1.332` | `observed (partial)` | Live-tested and accepted: `-p`, `--verbose`, `--input-format stream-json`, `--output-format stream-json`, `--include-partial-messages`, `--replay-user-messages`, `--permission-prompts host`, `--permission-prompt-tool stdio`, `--permission-mode manual`, `--strict-mcp-config`, `--mcp-config`, `--setting-sources ""`, `--restricted`, `--tools`, `--allowedTools`, `--add-dir`, `--no-session-persistence`, `--json-schema`, `--session-id`, `--resume`, `--model`, `--effort`. Confirmed in `--help` (`unobserved` live in stream-json): `--permission-mode` values `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`, `plan`, plus `--disallowedTools` (already passed by `driver-claude-wire`), `--system-prompt`, and `--append-system-prompt`. |
+| 2. Session start and resume | `2.1.332` | `observed` | `--session-id <uuid>` sets a fresh session ID; `--resume <id>` resumes a persisted session. `control_request` `initialize` returns `{commands, ...}`; `system/init` is not emitted until a user turn is submitted (and re-emits on each turn). |
+| 3. Complete turn frames | `2.1.332` | `observed` | User prompt triggers `system` (`subtype: "init"`), echoed `user`, `keep_alive`, `stream_event` deltas, `assistant` message blocks (`text`, `tool_use`), `user` (`tool_result`), and terminal `result` (`subtype`, `is_error`, `result`, optional `structured_output`, `stop_reason`, `usage`, `total_cost_usd`). |
+| 4. Approval, permission, and question requests | `2.1.332` | `observed (partial)` | Live-observed: reverse `control_request` `can_use_tool` (`Write` and `mcp__*`) carries `{subtype, tool_name, input, tool_use_id, decision_reason?}` when both `--permission-prompts host` and `--permission-prompt-tool stdio` are passed; replies `behavior: "allow"` (requiring `updatedInput`) and `behavior: "deny"` (`message`, `interrupt: false`) were verified live. Unobserved live: `control_cancel_request`, `interrupt: true` on deny, `Bash`/`Edit` `can_use_tool` shapes, and any structured user-question prompt over `stream-json`. |
+| 5. Interrupt | `2.1.332` | `observed` | `control_request` `interrupt` returns `control_response` (`subtype: "success"`, `response: {"still_queued": []}`) and terminates only the active turn with `result` `subtype: "error_during_execution"`, `is_error: true`, `result: null`. The session remains usable for later turns. |
+| 6. Structured output | `2.1.332` | `observed` | Native `--json-schema <schema>` adds the `StructuredOutput` tool and returns parsed JSON in `result.structured_output` (with `stop_reason: "tool_use"`). |
+| 7. Model and effort scope | `2.1.332` | `observed` | `--model` and `--effort` (`low`, `medium`, `high`, `xhigh`, `max`) take effect at launch. `control_request` `set_model` switches model mid-session (`{"model": "..."}`). No per-turn effort override exists on the `user` NDJSON message. |
+| 8. MCP server injection | `2.1.332` | `observed` | `--strict-mcp-config --mcp-config <0600-file>` injects only declared servers with zero secrets in `argv`. `control_request` `mcp_status` reports server list and connection status before the first turn; `system/init` reports `mcp_servers` (`connected`) and exposed `mcp__<server>__<tool>` names. |
+| 9. Process crash and EOF | `2.1.332` | `observed (partial)` | Live-observed: closing stdin exits cleanly with code `0` and EOF on stdout. Unobserved live: unplanned mid-turn process crash/SIGKILL on the real binary (current offline fake crash test in `crates/drivers/driver-claude-wire/tests/fake_stdio.rs` asserts `SessionClosed` on unexpected exit; closing an open turn before `SessionClosed` is scheduled for `TASK-116`). |
+| 10. Expired auth, quota, and rate limits | `2.1.332` | `unobserved` | Live expiry, quota exhaustion, and rate-limit faults were not provoked to avoid disturbing the account. An invalid `ANTHROPIC_API_KEY` in an isolated subprocess returned `result` (`subtype: "success"`, `is_error: true`, `result: "Invalid API key · Fix external API key"`) and exit code `1`. |
+| 11. Inherited `HC_TERMINAL_ID` | `2.1.332` | `observed` | Inheriting `HC_TERMINAL_ID` produces zero terminal escape or OSC 7501 sequences on stdout or stderr. |
+| 12. Provider configuration isolation | `2.1.332` | `observed (partial)` | Live-observed (2026-11-28 and 2026-11-30): `--setting-sources ""` plus `--strict-mcp-config --mcp-config <path>` keeps the OAuth subscription login and loads no user hooks, `CLAUDE.md` instruction files, plugins, or skills; `--safe-mode` drops caller MCP servers and `--bare` disables OAuth/keychain, so neither is usable for subscription sessions with MCP. Unobserved: separate auto-memory and hosted connector behavior under `--setting-sources ""`. |
+| 13. Native tool removal and containment | `2.1.332` | `observed` | `--tools <exact-list>` restricts built-in tools to an exact set (or `""` for none). `--restricted` removes shell/code-running tools and `WebFetch` unless `--tools` re-adds them, ignores user/project/local settings, and confines file tools to working directories (`--add-dir` included), but leaves `WebSearch` and sub-agent tools unless `--tools` removes them. There is no native file-delete tool (2026-11-28). |
+| 14. Auth mode reporting and API key override | `2.1.332` | `observed` | `claude auth status --json` works before session creation and reports `loggedIn`, `authMethod` (`"claude.ai"` vs `"api_key"`), `subscriptionType`, and `apiKeySource`. `system/init` reports `apiKeySource` (`"none"` for OAuth vs `"ANTHROPIC_API_KEY"` for env key), but only after the first turn starts. Setting `ANTHROPIC_API_KEY` in the environment overrides the OAuth login immediately. Current `driver-claude-wire` inherits the parent environment today; removing API key variables is scheduled for `TASK-115` and enforcing subscription-only mode for `TASK-134`. |
+| 15. Access-mode read and write scope | `2.1.332` | `observed (partial)` | Live-observed: `--restricted` confines file tools to the workspace and `--add-dir` directories and refuses paths outside them outright, which excludes `/tmp` and `$TMPDIR` unless inside the workspace or `--add-dir` (2026-11-28 and 2026-11-30). Without `--restricted`, current `driver-claude-wire` (`crates/drivers/driver-claude-wire/src/lib.rs`, `session.rs`) always launches with `--permission-mode manual` and evaluates `can_use_tool` through `evaluate_interaction` with `os_sandboxed = false`: `AccessMode::ReadOnly` adds `--disallowedTools Edit Write NotebookEdit MultiEdit` and hard-denies file-change requests, while under `AccessMode::WorkspaceWrite`, `auto_deny` denies all requests (including workspace edits), `auto_approve_scoped` allows file-change requests only when target paths are present and every path is inside the workspace (and denies commands because `os_sandboxed = false`), and `interactive` forwards decisions to the caller. Live read/write boundaries against `/tmp` and outside-workspace paths without `--restricted` remain `unobserved`. |
+| 16. Caller-supplied MCP server | `2.1.332` | `observed` | Runs outside any provider sandbox (2026-11-28). Without `--allowedTools`, every MCP tool call triggers `can_use_tool` (`tool_name: "mcp__<server>__<tool>"`), which current `auto_deny` and `auto_approve_scoped` deny. `--allowedTools <tool>` allows named MCP tools to run without a permission request (provider-enforced; scheduled for `TASK-134`). |
+| 17. Turn end after denied request | `2.1.332` | `observed` | Denying `can_use_tool` with `behavior: "deny", interrupt: false` returns the denial message to the tool call; the turn finishes normally with `result` (`subtype: "success"`, `is_error: false`, `stop_reason: "end_turn"`) and an assistant explanation. |
+| 18. Web tool scope and observability | `2.1.332` | `observed (partial)` | Live-observed: `WebSearch` is search-only (`assistant` `tool_use` exposes `input.query`, and `user` `tool_result` exposes returned link titles and URLs), and `--restricted` removes `WebFetch` unless listed in `--tools`. Unobserved live: invoking `WebFetch` against arbitrary URLs and inspecting its `tool_use` / `tool_result` payload fields. |
+| 19. Extra read-only directories (`read_roots`) | `2.1.332` | `observed` | Live-observed CLI behavior: `--add-dir <dir>` expands `--restricted` file access to `<dir>` for both reads and writes: reads succeed without prompting, while `Write` into `<dir>` triggers `can_use_tool` (`tool_name: "Write"`). Current `driver-claude-wire` does not pass `--add-dir` or enforce `read_roots` yet; driver-side write denial for `read_roots` is scheduled for `TASK-134`. |
+| 20. Non-persistent provider history | `2.1.332` | `observed` | Supported natively via `--no-session-persistence`. No session transcript is written to disk, and a subsequent `--resume <id>` exits with code `1` (`No conversation found with session ID`). |
+
+### 4.3 Agy (`1.5.20`; re-observed from 2026-11-28 `1.5.19` baseline)
+
+| Dimension | Version | Status | Verified behavior |
+| --- | --- | --- | --- |
+| 1. Launch arguments | `1.5.20` | `observed (partial)` | Live-tested and accepted: `agy acp --stdio --process-per-session`, `--gemini-dir <dir>`, `--include-default-customizations=false`, `--add-dir <dir>`, and `--sandbox`; `--app-data-dir` rejects absolute paths (`must not be absolute`). Confirmed in `--help` (`unobserved` live): `--dangerously-skip-permissions`. |
+| 2. Session start and resume | `1.5.20` | `observed` | `initialize`, `session/new`, `session/resume`, and `session/close` all succeed (`session/resume` restores a closed session across fresh processes). `agentCapabilities` advertises both camelCase and snake_case keys, including `sessionCapabilities: {resume, close, load, list, additionalDirectories}`. |
+| 3. Complete turn frames | `1.5.20` | `observed` | `session/prompt` emits `session/update` notifications (`available_commands_update`, `usage_update`, `session_info_update`, `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`) and returns `{stopReason: "end_turn", usage: {...}}`. |
+| 4. Approval, permission, and question requests | `1.5.20` | `observed (partial)` | Live-observed: `session/request_permission` carries `{sessionId, toolCall: {toolCallId, title, kind, locations?, rawInput?}, options}` with two options on `1.5.20`: `optionId: "allow"` (`allow_once`) and `optionId: "deny"` (`reject_once`). Observed `toolCall.kind` values on `session/request_permission` include `read`, `edit`, `execute`, and `other` (used for MCP calls); `kind: "search"` was observed on unprompted `search_web` `tool_call`/`tool_call_update` frames (row 18), not on `session/request_permission`. Unobserved live: any separate structured user-question RPC, a `search` permission prompt, or additional permission option kinds beyond `allow_once` / `reject_once`. |
+| 5. Interrupt | `1.5.20` | `observed` | Notification `session/cancel` (`{sessionId}`) has no JSON-RPC response, terminates the active `session/prompt` with `stopReason: "cancelled"`, and leaves the session alive and usable for subsequent turns. |
+| 6. Structured output | `1.5.20` | `observed` | No native `outputSchema` parameter exists in ACP v1; schema enforcement relies on appended system/turn instructions and core validation. |
+| 7. Model and effort scope | `1.5.20` | `observed` | Session-scoped via `session/set_model` and `session/set_config_option` (`configId: "model"`, `"thought_level"`, `"mode"`), returning updated `configOptions`. Changes persist across later turns in the same session and are not scoped to one turn. |
+| 8. MCP server injection | `1.5.20` | `observed` | `session/new` `mcpServers` accepts stdio entries with `env` encoded as `[{"name": ..., "value": ...}]` (zero secrets in `argv`). |
+| 9. Process crash and EOF | `1.5.20` | `observed (partial)` | Live-observed: closing stdin exits cleanly with code `0` and stdout EOF. Unobserved live: unplanned mid-turn process crash/SIGKILL on the real binary (driver EOF turn-closing behavior on unexpected exit is exercised by offline fake crash tests). |
+| 10. Expired auth, quota, and rate limits | `1.5.20` | `unobserved` | Live expiry, quota exhaustion, and rate-limit faults were not provoked to avoid disturbing the account. |
+| 11. Inherited `HC_TERMINAL_ID` | `1.5.20` | `observed` | Inheriting `HC_TERMINAL_ID` produces zero terminal escape or OSC 7501 sequences on stdout or stderr. |
+| 12. Provider configuration isolation | `1.5.20` | `observed (partial)` | Live-observed (2026-11-28 on `1.5.19`, re-confirmed 2026-11-30 on `1.5.20`): `agy acp --gemini-dir <separate-dir> --include-default-customizations=false` keeps the Google subscription login and loads no user rules, skills, or plugins from `~/.gemini`. Unobserved: whether separate hooks, connectors, or memory outside `--gemini-dir` can still load. |
+| 13. Native tool removal and containment | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): no launch flag or RPC removes individual built-in tools; containment relies on `session/request_permission` and mode selection. `search_web` runs without permission and cannot be removed. `invoke_subagent` executed without a `session/request_permission` prompt, while shell commands (`execute`) still prompted. `--sandbox` is accepted on `agy acp` and commands still trigger `session/request_permission` (`execute`). Unobserved: actual OS-level filesystem or network confinement enforced by `--sandbox` after a command is approved (to be evaluated in `TASK-114`). |
+| 14. Auth mode reporting and API key override | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): subscription tier is returned immediately in `session/new` `_meta.antigravity.tier` (`{name, id, upgradeUri}`) before session creation returns. Setting `GEMINI_API_KEY` in the environment alongside an active Google OAuth login did not override OAuth (`_meta.antigravity.tier` still reported the subscription tier). Current `driver-agy-acp` inherits the parent environment today; removing API key variables is scheduled for `TASK-112` and enforcing subscription-only mode for `TASK-133`. Unobserved: what `agy` reports under pure API-key authentication without an active Google OAuth login (because `--app-data-dir` rejects absolute isolated paths and testing would risk disturbing global login state). |
+| 15. Access-mode read and write scope | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): in an isolated `--gemini-dir` session, reading outside the workspace prompts (`kind: "read"`). In `accept-edits` mode, creating and modifying files inside the workspace requires no prompt, while file deletion (invoked via `rm`, `kind: "execute"`), outside writes (`kind: "edit"`), and network/shell commands (`kind: "execute"`) prompt. There is no native file-delete tool. Unobserved: explicit `/tmp` and `$TMPDIR` read/write boundaries across `default`, `accept-edits`, `auto`, and `plan` modes. |
+| 16. Caller-supplied MCP server | `1.5.20` | `observed` | Runs outside any provider sandbox (`1.5.19` and `1.5.20`). Every MCP tool call triggers `session/request_permission` (`kind: "other"`, title `"Run mcp_<server>_<tool>"`), so current `auto_deny` and `auto_approve_scoped` deny every MCP tool call until `TASK-133` adds the driver `allow` rule. |
+| 17. Turn end after denied request | `1.5.20` | `observed` | Rejecting `session/request_permission` (`optionId: "deny"`) ends `session/prompt` with `stopReason: "end_turn"` and no `agent_message_chunk`. The session stays usable for later turns (`1.5.19` and `1.5.20`). |
+| 18. Web tool scope and observability | `1.5.20` | `observed` | `search_web` runs without permission, performs web search only (no arbitrary URL fetch tool in the default ACP surface), and cannot be removed. `tool_call` and `tool_call_update` record `name: "search_web"`, `kind: "search"`, and `args.query` / `rawInput.query`, but do not expose returned URLs or `rawOutput`. |
+| 19. Extra read-only directories (`read_roots`) | `1.5.20` | `observed` | Live-observed CLI behavior: passing `--add-dir <dir>` allows prompt-free reads inside `<dir>`, while writing to `<dir>` still triggers `session/request_permission` (`kind: "edit"` with the target path in `locations`). Current `driver-agy-acp` (`crates/drivers/driver-agy-acp/src/session.rs`) does not pass `--add-dir` or enforce `read_roots` yet; driver-side `--add-dir` wiring and write denial for `read_roots` are scheduled for `TASK-133`. |
+| 20. Non-persistent provider history | `1.5.20` | `observed` | No non-persistent session flag or `session/new` parameter exists in `agy 1.5.20`; sessions remain resumable via `session/resume` even after `session/close`. |
+
+## 5. Offline Fake Discrepancies
+
+The offline Python fakes under `crates/drivers/*/tests/` were written before full
+live characterization and differ from the installed CLIs in the ways listed
+below (to be aligned in `EPIC-028`, `EPIC-029`, and `EPIC-030`). Intentional
+synthetic scenarios that exist solely to test driver edge cases or tolerant
+deserialization are labeled explicitly so they are preserved and not mistaken
+for protocol drift.
+
+### 5.1 `crates/drivers/driver-codex-app/tests/fake_codex.py` vs `codex-cli 0.172.0`
+
+1. **Strict argv validation**: `fake_codex.py` accepts only `--version` or the
+   exact argv `["app-server", "--stdio"]` and exits with code 2 on any other
+   flag (real Codex also accepts `-c`, `--enable`, `--disable`, `--strict-config`,
+   and `--listen`).
+2. **`thread/start` and `thread/resume` response fields and hardcoded sandbox**:
+   The fake returns only `thread`, `cwd`, hardcoded
+   `sandbox: {"type": "workspaceWrite"}` (regardless of the requested `sandbox`
+   parameter on `thread/start`), and `approvalPolicy` on `thread/start` (and
+   only `thread` and `cwd` on `thread/resume`). Real Codex `0.172.0` reflects
+   the requested sandbox policy and also returns `model`, `modelProvider`,
+   `reasoningEffort`, `approvalsReviewer`, `runtimeWorkspaceRoots`,
+   `instructionSources`, `disabledPluginIds`, `multiAgentMode`, and full
+   `SandboxPolicy` fields (`writableRoots`, `networkAccess`,
+   `excludeTmpdirEnvVar`, `excludeSlashTmp`). The fake also ignores
+   `config.mcp_servers`, `outputSchema`, `effort`, and `ephemeral` (producing
+   hardcoded JSON text in `basic_stream`).
+3. **`command` type in command items and approvals**: The fake sends `command`
+   as a JSON array (`["cargo", "check"]`, `["echo", "hello"]`) in both
+   `item/commandExecution/requestApproval` and `item/started`/`item/completed`
+   `commandExecution` items; real Codex `0.172.0` sends a shell string
+   (`"/bin/zsh -lc '...'"`).
+4. **`turn/interrupt` response payload**: The fake returns
+   `{"interrupted": true}`; real Codex `0.172.0` returns `{}`.
+5. **Turn notification sequence and fields**: The fake omits
+   `thread/status/changed`, `item/started`/`item/completed` for `userMessage`,
+   `mcpServer/startupStatus/updated`, `turn/moderationMetadata`,
+   `account/updated`, `account/rateLimits/updated`, and `turn.status: "inProgress"`
+   on `turn/started`.
+6. **Missing RPCs, items, MCP approval flow, and error codes**: The fake does
+   not implement `account/read`, `account/rateLimits/read`,
+   `mcpServerStatus/list`, `ephemeral: true` resume rejection (`-32600`),
+   `webSearch` items (`action`, `query`, `results`),
+   `collabAgentToolCall`/`subAgentActivity`, live per-call MCP tool approval
+   prompting (its synthetic `mcpServer/elicitation/request` scenario does not
+   reproduce per-call MCP tool approval), or `CodexErrorInfo` structured error
+   codes on `error` notifications.
+7. **`cancel` approval decision behavior**: The fake does not distinguish
+   `decision: "cancel"` (immediate `turn/completed` with `status: "interrupted"`
+   and no final answer) from `decision: "decline"` (`status: "completed"` with
+   explanation).
+8. **Intentional synthetic test scenarios (keep)**: `vendor/futureMetric`
+   (tolerant unknown notification), `vendor/unknownReverseRequest` (unknown
+   reverse request JSON-RPC error), `server_resolved_race` (resolved-before-reply
+   race), `crash_now` (unplanned exit 42), and `spawn_grandchild` (PGID
+   teardown verification).
+
+### 5.2 `crates/drivers/driver-claude-wire/tests/fake_claude.py` vs `claude 2.1.332`
+
+1. **Unvalidated CLI arguments**: The fake accepts any argv without validating
+   documented flags (`--permission-prompts`, `--permission-prompt-tool`,
+   `--permission-mode`, `--setting-sources`, `--restricted`, `--tools`, etc.) or
+   rejecting unknown flags.
+2. **MCP config handling**: The fake reads and logs `--mcp-config` JSON and file
+   permissions (`0600`/`0700`) to `.fake_claude_startup.json`, but never spawns
+   declared MCP servers or enforces `--strict-mcp-config` / `--allowedTools`.
+3. **`initialize` response and `system/init` timing**: The fake defaults to
+   `init_mode = "on_start"`, emitting `system/init` once during `initialize` and
+   returning `{"capabilities": {}}`. Real Claude `2.1.332` returns
+   `{"commands": [...]}` on `initialize`, waits until a user turn starts to emit
+   `system/init`, and re-emits `system/init` on each turn.
+4. **`system/init` fields**: The fake emits only `type`, `subtype`, and
+   `session_id`. Real Claude `2.1.332` includes `apiKeySource`,
+   `permissionMode` (reporting `"default"` for `--permission-mode manual`),
+   `model`, `tools`, `mcp_servers`, and `claude_code_version`.
+5. **Approval response validation and denial turn-end**: In
+   `SCENARIO:can_use_tool`, the fake accepts the first `control_response`
+   without checking `request_id` or mandatory `updatedInput` on allow, and
+   echoes the raw `perm_resp` JSON as a `success` `result` instead of modeling
+   how a denied request returns an assistant explanation.
+6. **`result` fields, unconditional `structured_output`, and `interrupt` subtype**:
+   The fake omits `stop_reason` on `result` frames (including
+   `stop_reason: "tool_use"` when `--json-schema` produces `structured_output`),
+   emits a hardcoded `structured_output` payload in `SCENARIO:stream_full`
+   regardless of whether `--json-schema` was passed on argv, and emits
+   `"subtype": "interrupted"` on interrupt; real Claude `2.1.332` emits
+   `"subtype": "error_during_execution", "is_error": true, "result": null` and
+   keeps the session usable afterward.
+7. **Missing control requests and capabilities**: The fake does not implement
+   `mcp_status`, `set_model`, `set_permission_mode`, `--no-session-persistence`
+   resume failure, `--allowedTools` bypass of `can_use_tool`, `WebSearch`
+   `tool_use`/`tool_result` frames, or `claude auth status --json`.
+8. **Intentional synthetic test scenarios (keep)**: `vendor_future_event`
+   (tolerant unknown event), `future_hook_probe` (unknown control request error
+   reply), `cancel_request` (`control_cancel_request` race), `crash_mid_turn`
+   (unplanned exit 42), and `spawn_grandchild` (PGID teardown verification).
+
+### 5.3 `crates/drivers/driver-agy-acp/tests/fake_agy_acp.py` vs `agy 1.5.20`
+
+1. **Version string and `agentInfo`**: The fake reports `agy 1.5.18` and
+   `agentInfo: {"name": "fake-agy", "version": "1.5.18"}`; live Agy is `1.5.20`
+   (`name: "Antigravity ACP Server"`).
+2. **`initialize` capabilities and `authMethods`**: The fake omits
+   `authMethods`, `mcpCapabilities`, `promptCapabilities`, `auth`,
+   `sessionCapabilities.{load, list, additionalDirectories}`, `_meta.antigravity.tier`,
+   and the dual snake_case keys emitted by `1.5.20`.
+3. **`session/new` response fields and notification timing**: The fake omits
+   `models`, `configOptions` (`model`, `thought_level`, `mode`), and
+   `_meta.antigravity.tier`, and always emits `available_commands_update` and
+   `usage_update` interleaved before the `session/new` response (whereas
+   `1.5.20` emits them on the first `session/prompt`). Existing tests in
+   `crates/drivers/driver-agy-acp/tests/acp_conformance.rs` rely on those
+   interleaved pre-response notifications to verify concurrent notification
+   routing while awaiting RPC responses; when aligning default fake behavior to
+   `1.5.20`, preserve interleaved pre-response notifications as an explicit
+   synthetic scenario.
+4. **Permission option count, IDs, and synthetic `fetch` kind**: The fake emits
+   four options (`allow_once`, `allow_always`, `reject_once`, `reject_always`)
+   and sends `kind: "fetch"` in `policy_matrix`. Live `agy 1.5.20` emits two
+   options (`optionId: "allow"` / `allow_once` and `optionId: "deny"` /
+   `reject_once`) and has no `fetch` tool in the default ACP surface. When
+   aligning default fake behavior to `1.5.20`, preserve the four-option and
+   synthetic `fetch` matrix inputs as a separate synthetic test scenario so
+   `acp_conformance.rs` continues to exercise all approval-policy branches.
+5. **Denied-permission turn end**: After a rejected permission in
+   `interactive_permissions`, `policy_matrix`, and `readonly_interactive`, the
+   fake continues the same turn with follow-up requests and emits a final
+   `agent_message_chunk` (`"interactive-done"`, `"matrix-complete"`,
+   `"readonly-ok"`). Live `agy 1.5.20` ends the turn with
+   `stopReason: "end_turn"` and no `agent_message_chunk`. Default fake denials
+   should match `1.5.20`, while multi-request approval sweeps stay as explicit
+   synthetic scenarios.
+6. **Usage, tool call, and `session/prompt` payloads**: The fake omits `usage`
+   on `session/prompt` results, uses `cachedInputTokens`/`reasoningTokens` on
+   `usage_update` (whereas `session/prompt` `usage` uses
+   `cachedReadTokens`/`cachedWriteTokens`/`thoughtTokens`/`totalTokens`), and
+   omits `session_info_update`, `agent_thought_chunk`, `name`/`args` fields on
+   `tool_call`/`tool_call_update`, MCP calls with `kind: "other"`, `search_web`
+   (`kind: "search"`), and unprompted `invoke_subagent` calls.
+7. **Stateless config/resume RPCs and unvalidated CLI flags**: The fake returns
+   `{}` from `session/set_model`, `session/set_config_option` (real `1.5.20`
+   returns `{configOptions: [...]}`), and `session/set_mode` without changing
+   session state; `session/resume` echoes any supplied `sessionId` without
+   checking persisted sessions; and argv does not validate `--gemini-dir`,
+   `--include-default-customizations`, `--add-dir`, or `--sandbox`.
+8. **Intentional synthetic test scenarios (keep)**: interleaved pre-`session/new`
+   notifications (concurrent notification routing while awaiting RPC responses),
+   multi-branch approval sweep and synthetic `kind: "fetch"` (`policy_matrix`,
+   `interactive_permissions`, `readonly_interactive` kept as explicit synthetic
+   scenarios alongside `1.5.20`-accurate default denial),
+   `future_vendor_widget` (tolerant unknown update), `readonly_switch_mode`
+   (mode-escalation hard deny), `scoped_allow_always_only` (policy refusal when
+   only `allow_always` is offered), `unknown_and_crash` (exit 42), and
+   `ignore_term` (SIGKILL fallback reaper verification).

@@ -103,79 +103,17 @@ document, and its completed entry here keeps only a summary and a pointer.
 
 ### TASK-105: Characterize the Three Provider CLIs Against Live Binaries
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: none.
 
-Run the installed `codex`, `claude`, and `agy` CLIs through their structured
-protocols from an isolated temporary Dolgorae home and workspace, and record
-what each one does:
-
-- whether every documented launch argument is accepted;
-- session start and resume;
-- the frames of one complete turn;
-- every approval, permission, and question request kind, with the decisions it accepts;
-- whether an interrupt is acknowledged and whether it addresses a turn or the whole session;
-- structured output;
-- where model and effort settings take effect (launch, session, or turn);
-- MCP server injection;
-- process crash and EOF;
-- how expired authentication, exhausted quota, and rate limiting are reported;
-- whether an inherited `HC_TERMINAL_ID` makes the CLI write terminal status sequences into the protocol stream;
-- how to keep the user's own provider configuration (hooks, plugins, connectors, MCP servers, instruction and memory text, skills) out of a session while keeping the subscription login;
-- how to remove or contain each native tool: shell, web, sub-agents, and file tools;
-- how the authentication mode is reported, whether it is known before session creation returns, and whether an API key in the environment overrides the login;
-- the read scope and write scope of each access mode, including temporary directories;
-- how a caller-supplied MCP server attaches, where it runs relative to the provider sandbox, and how its tool calls are approved;
-- how a turn ends after a request is denied;
-- whether the web tool only searches or also fetches arbitrary addresses, and whether the query and the addresses can be recorded;
-- whether extra directories can be attached read-only, and what read scope results;
-- whether the provider can run without keeping its own conversation history.
-
-Add a per-provider verified matrix to `docs/protocol/drivers-v2.md`. Each row
-carries the CLI version and is marked observed or unobserved. List every place
-where a Python fake under `crates/drivers/*/tests/` differs from the
-observation. Record a failure state as unobserved when provoking it would
-disturb the account. Each live run requires Master's authorization for that run.
-
-Two authorized live rounds on 2026-11-28 already produced the observations
-below. They drove each CLI directly, not through the Dolgorae drivers. Record
-them in the matrix, and re-observe a row only when the installed version
-differs. When this Task completes, the list lives in
-`docs/protocol/drivers-v2.md` and is removed from this entry.
-
-- Codex CLI 0.172.0:
-  - A per-thread `config` in `thread/start` removes hooks, memory, plugin and connector tools, and the user's MCP servers (each by name with `enabled: false`). Launch-level `-c` overrides did not remove the servers.
-  - `agents.enabled = false` removes the sub-agent tools, `web_search = "disabled"` removes the web tool, and turning off the shell features removes the shell.
-  - `sandbox_workspace_write` can exclude both temporary directories and turn network access off. The `thread/start` response reports the sandbox, the approval policy, and the instruction files it loaded.
-  - The user's global instruction file and a skill list still enter the session. No setting that removes them was found.
-  - Without the shell there is no native tool that reads a file. The patch tool creates, modifies, and deletes workspace files without approval and asks before touching a path outside the workspace.
-  - Account and rate-limit notifications report the authentication mode, the plan, the usage percentage, and the reset time.
-  - A sub-agent inherits a read-only sandbox.
-- Claude Code 2.1.332:
-  - `--setting-sources ""` with `--strict-mcp-config --mcp-config <path>` keeps the login and loads no user hooks, instruction files, plugins, or skills. `--safe-mode` drops the caller's MCP server, and `--bare` never reads the login, so neither is usable.
-  - `--tools` limits the native tools to an exact list. `--restricted` confines the file tools to the working directory and refuses outside paths outright, but leaves web search and the sub-agent tool unless `--tools` removes them.
-  - `--allowedTools` lets a named MCP tool run with no permission request.
-  - The session start event reports the API key source, and `claude auth status --json` reports the login method and subscription type.
-  - There is no native tool that deletes a file.
-- Agy 1.5.19:
-  - `agy acp --gemini-dir <separate directory>` keeps the login and loads no user rules, skills, or plugins.
-  - The `session/new` response reports the subscription tier.
-  - In an isolated session a read outside the workspace asks for permission. In `accept-edits` mode, creating and modifying workspace files asks for nothing, while deletion, outside writes, and network commands ask.
-  - A rejected permission ends the turn with `end_turn` and no assistant message. The session stays usable.
-  - `search_web` runs without permission, and no way to remove it was found.
-- All three:
-  - A caller-supplied MCP server runs outside the provider sandbox.
-  - Each provider asks for approval per MCP tool call, so `auto_deny` and `auto_approve_scoped` deny every MCP tool call today.
-
-Still unobserved: what the Codex `functions.exec` tool, which remains after the
-shell is removed, can reach; whether a Codex sub-agent inherits denied
-approvals; Codex isolation through a separate home directory; whether Agy's
-sub-agent tools ask for permission; Agy `--sandbox`; what Agy reports under
-API key authentication; and the web tool questions above.
-
-Verification: every matrix row cites an observation or is marked unobserved; no
-credential, token, or raw provider transcript is committed; `make format-check`
-passes.
+Characterized `codex-cli 0.172.0`, `claude 2.1.332`, and `agy 1.5.20`
+(re-observing the 2026-11-28 `agy 1.5.19` baseline on `1.5.20`) across all 20
+protocol dimensions in isolated temporary workspaces, and recorded the
+per-provider verified matrix (with explicit `observed`, `observed (partial)`,
+and `unobserved` status) and offline fake discrepancies in
+`docs/protocol/drivers-v2.md`. Account-disturbing failure states, Agy pure
+API-key auth without an active OAuth login, and explicitly listed sub-items
+remain marked `unobserved`.
 
 ### TASK-106: Record ADR-002 for the Driver Runtime, Contract, and Activity Status
 
@@ -665,14 +603,16 @@ Depends on: `TASK-124`.
 
 Accept `read_roots` at session creation: extra directories that the session
 may read and may not write. Report the effective read scope. In
-`driver-codex-app`, attach them by the mechanism that `TASK-105` observed.
-Where a provider cannot attach a directory read-only, the constraint follows
-the `required` rule. Synchronize `docs/protocol/openapi-v2.yaml` and
-`docs/protocol/drivers-v2.md`.
+`driver-codex-app`, `codex-cli 0.172.0` exposes no native read-only root
+attachment parameter on `thread/start` (per `TASK-105`). Where a provider
+cannot attach a directory read-only (including Codex unless an OS-enforced
+mechanism is available), the constraint follows the `required` rule.
+Synchronize `docs/protocol/openapi-v2.yaml` and `docs/protocol/drivers-v2.md`.
 
 Verification: core and API tests cover the request, the report, and a
 directory that does not exist; a test against the Codex fake covers the
-attached roots; `make test` passes.
+required/optional constraint handling when native read-only root attachment is
+absent; `make test` passes.
 
 ### TASK-136: Extend the Tool Activity Record
 
