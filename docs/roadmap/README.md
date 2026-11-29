@@ -49,9 +49,13 @@ There is one deliberate exception. Dolgorae supports subscription login only.
 A driver removes API key variables from the provider's environment for every
 session once it runs on the shared runtime: Codex from `TASK-109`, Agy from
 `TASK-112`, and Claude from `TASK-115`. A session whose provider reports
-usage-billed authentication fails at creation once the driver reports the
-authentication mode: Codex from `TASK-124`, Agy from `TASK-133`, and Claude
-from `TASK-134`.
+usage-billed authentication before creation returns fails at creation once the
+driver reports the authentication mode: Codex from `TASK-124`, Agy from
+`TASK-133`, and Claude from `TASK-134`; on Claude, re-checking `apiKeySource`
+on its first-turn `system/init` event immediately fails the active turn with a
+classified `auth` error, updates snapshot `auth_mode` to `usage_billed`, closes
+the session, and refuses further turns if `usage_billed` is detected
+post-creation.
 
 `EPIC-036` changes one more thing for a session that requests nothing. From
 `TASK-139`, every provider process receives the `AQUARIUM_CONTEXT` variable.
@@ -65,9 +69,9 @@ Status: `COMPLETED`
 | Task ID | Scope | Status |
 | --- | --- | --- |
 | `TASK-099` | Clean-break reset, 8-crate Rust 2024 workspace, complete driver-only `dolgorae-spi`, canonical v2 docs & OpenAPI/MCP/driver contracts, hardened offline static guards & `Makefile` | `COMPLETED` |
-| `TASK-100` | Tier-1 structured drivers (`driver-codex-app`, `driver-claude-wire`, `driver-agy-acp`), scoped MCP injection, PGID teardown, and shared fake-stdio conformance suite | `COMPLETED` |
+| `TASK-100` | Tier-1 structured drivers (`driver-codex-app`, `driver-claude-wire`, `driver-agy-acp`), scoped MCP injection, PGID teardown, and per-driver fake-stdio integration test suites (`crates/drivers/*/tests/`; a shared conformance suite is planned in `TASK-111`) | `COMPLETED` |
 | `TASK-101` | `dolgorae-core`: Role/Persona loader, SQLite WAL event log & mailbox, decimal u64 cursor/revision ledger, optimistic concurrency checks, 256 KiB / 64 MiB content-addressed artifact store, delegation depth/cycle enforcement, writer lease, and actor token issuance | `COMPLETED` |
-| `TASK-102` | `dolgorae-api` (UDS HTTP/1.1 JSON + SSE, `LOCAL_PEERCRED`, `Last-Event-ID` replay, `refresh_required`, heartbeat), `dolgorae-mcp` (External Host + Scoped Actor Mode), and `dolgorae-cli` (`serve`, `mcp`, `drivers`, session/role commands) | `COMPLETED` |
+| `TASK-102` | `dolgorae-api` (UDS HTTP/1.1 JSON + SSE, `LOCAL_PEERCRED`, `Last-Event-ID` replay, `refresh_required`, heartbeat), `dolgorae-mcp` (External Host + Scoped Actor Mode), and `dolgorae-cli` (`serve`, `mcp`, `driver list|doctor` with `drivers` alias, session/role commands) | `COMPLETED` |
 | `TASK-103` | Cold end-to-end verification of Stage 1 across all 8 crates, static guards, mock-driver E2E tests, and bounded opt-in live CLI smoke verification | `COMPLETED` |
 
 ## EPIC-026: Gul v2 Consumer Migration (Stage 2)
@@ -78,7 +82,7 @@ Status: `COMPLETED`
 | --- | --- | --- |
 | `TASK-104` | Migrate Gul consumer from `legacy/v0.1.4` gRPC to Dolgorae v2 UDS HTTP/1.1 JSON + SSE (`Cursor`/`Revision`, `highest_cursor`, `refresh_required`, `409` optimistic concurrency, generic interaction cards) | `COMPLETED` |
 
-> Note: Gul H4 stays pinned to `legacy/v0.1.4` until `TASK-104` is completed and qualified.
+> Note: Gul migrated to Dolgorae v2 in `TASK-104`; frozen v0.1.4 gRPC history remains preserved on branch `legacy/v0.1.4` (`b083146`).
 
 ## EPIC-027: Provider Characterization and Unified Driver Contract
 
@@ -132,46 +136,19 @@ updated line budgets), and documenting all five rejected alternatives.
 
 ### TASK-107: Specify the Driver Contract and Activity Status
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-106`.
 
-Update `docs/specs/README.md`, the owner of externally observable behavior, with:
-
-- the capability model that replaces the flat boolean flags;
-- driver error classification;
-- the invariants every driver must hold, including that a turn interrupt ends in `turn_completed` with `interrupted`, that a process exit closes an open turn before the session, and that a failed turn submission leaves no `turn_started` behind;
-- the activity status state machine and its mapping from interactions and errors;
-- the additive, deprecate, then remove procedure for public fields;
-- session constraints, each with `required`, and the effective settings report, each value with its evidence level or `null` when it cannot be observed: working directory, write scope, read scope, network access, model, effort, authentication mode, tool surface, configuration isolation by group, attached MCP servers with tool counts, mailbox output availability, approval behavior with a session-wide count of denied interactions, and driver binary identity (path, SHA-256, version, and whether the version is on the driver's published qualified list);
-- that "workspace only" excludes temporary directories, and that web search is an option a restricted tool surface leaves off;
-- authentication mode values `subscription`, `usage_billed`, `login_required`, and `unknown`, with subscription as the only supported mode;
-- read roots: extra directories attached read-only at session creation, and the effective read scope;
-- workspace editing: a workspace-writing session creates and modifies files inside the workspace without a caller round trip, touches nothing outside it, runs with the shell off, and returns a structured final output. Deletion is not required;
-- that a consumer may run a daemon with a dedicated home and socket. Update section 4 of this specification, section 4 of `docs/architecture/README.md`, and the rule in `AGENTS.md` that fixes the per-user home, so that all three say the default home is fixed and an explicit home and socket select a separate instance;
-- exit proof: the leader's exit and an empty process group reported separately, and `unknown` for escaped descendants and for sessions recovered after a daemon restart;
-- turn records in single and list form, with a count of denied interactions and a distinct status or error code for a turn that ends because a request was denied;
-- session purge;
-- non-persistent provider history as an optional constraint;
-- inline instructions passed at session creation with a name, and their SHA-256;
-- mailbox messages with a `kind`, sender attribution that separates host-posted messages from the session's own, guaranteed delivery with the first turn, a record of the message IDs delivered with each turn, an opt-in mailbox tool profile, and limits on count and size;
-- caller-supplied MCP servers, creation failure when a declared server does not attach, the `allow` rule with a report of who enforces it, and the rule that `env` values never appear in argv, events, logs, or snapshots;
-- the tool activity record: server, tool name, outcome, and time for every call, the paths read and written for native file tools, the query and addresses for web search where the provider exposes them, what was requested for a denied request, and whether each provider's web tool only searches or also fetches arbitrary addresses;
-- driver error codes that keep the provider's `native_code`, with a generic code for signals not yet observed;
-- a feature list per driver, including whether the provider can delete workspace files.
-
-Name the implementing Task for each requirement that is not yet implemented.
-Recheck and reconcile the documentation inconsistencies found during planning:
-the `agy` launch arguments in `ADR-001` against the other documents; the Gul
-migration wording in this roadmap, `docs/README.md`, the root `README.md`, and
-`ADR-001`; the CLI command name `driver` against `drivers`; provider status
-wording in `skills/use-dolgorae/SKILL.md` that does not reflect how far each
-driver has been verified; `DF-V2-006`, which still names the completed
-`TASK-104` as the place to verify it; and the `TASK-100` scope text, which
-names a shared conformance suite that was delivered as three separate
-per-driver test files.
-
-Verification: the specification agrees with `ADR-002`; each listed
-inconsistency is resolved or recorded with its owner; `make format-check` passes.
+Updated `docs/specs/README.md` (Section 4 and new Sections 11 through 14) with
+all 21 externally observable driver contract, activity status, session
+constraint, effective settings, and unattended-session specifications aligned
+with `ADR-002` and `docs/protocol/drivers-v2.md`, naming the implementing
+roadmap Tasks (`TASK-109` through `TASK-136`) for every unimplemented
+requirement. Reconciled the six planning-time documentation inconsistencies and
+the Section 4 dedicated home/socket rule across `docs/architecture/README.md`,
+`AGENTS.md`, `docs/architecture-decision-records/README.md`, `docs/README.md`,
+`README.md`, `skills/use-dolgorae/SKILL.md`,
+`docs/deferred-feedback/README.md`, and `docs/roadmap/README.md`.
 
 Epic acceptance: the verified matrix, `ADR-002`, and the specification agree
 with one another; the draft contract has been sent to Haeryong and its review
@@ -671,9 +648,12 @@ authentication. Use `unknown` only where the provider gives no way to tell the
 modes apart, and report that to Master. Keep the provider's default mode for a
 workspace-writing session: under `auto_approve_scoped` the driver already
 approves edits inside the workspace itself, with its path check, so there is
-no caller round trip and no mode change. Report the tool surface as contained
-by approvals, and web search as present, because Agy cannot remove it. Answer an allowed MCP tool
-call without an interaction. Attach read roots, fill the tool activity record,
+no caller round trip and no mode change. Report the tool surface containment and remaining unprompted native tools
+truthfully (treating constraints as unenforced under the `required` /
+`unverified` rule wherever unprompted tools such as `search_web` or
+`invoke_subagent`, or unisolated user settings, prevent guaranteeing the
+requested effect), and report web search as present because Agy cannot remove
+it. Answer an allowed MCP tool call without an interaction. Attach read roots, fill the tool activity record,
 and report non-persistent history, each by the mechanism `TASK-105` observed or
 as unverified where there is none.
 
@@ -754,9 +734,12 @@ confine file tools to the workspace with restricted mode. Let the provider
 allow the tools of a declared MCP server and of Dolgorae's own mailbox server,
 and report that enforcement as provider-enforced. Determine the authentication
 mode before session creation returns, by the mechanism `TASK-105` confirmed,
-because the session start event can arrive only after the first turn is
-submitted. Check it again against that event, and fail creation on
-usage-billed authentication. Attach read roots, fill the whole tool activity
+failing creation when pre-session auth reports usage-billed authentication.
+Because the session start event (`system/init`) arrives only after the first
+turn is submitted, re-check `apiKeySource` on that event and immediately fail
+the active turn with a classified `auth` error, update snapshot `auth_mode` to
+`usage_billed`, close the session, and refuse further turns if usage-billed
+authentication is detected after creation. Attach read roots, fill the whole tool activity
 record from `TASK-136`, including the paths a completed call touched, and
 request non-persistent history, each by the mechanism `TASK-105` observed or
 as unverified where there is none.

@@ -16,14 +16,33 @@ supporting Tier-1 structured CLI drivers (`codex-app`, `claude-wire`,
 
 ## Current Stage Status
 
-Dolgorae v2 Stage 1 (`EPIC-025`: `TASK-099` through `TASK-103`) is
-implemented across all 8 crates. `dolgorae serve` (independent UDS HTTP/1.1
-JSON+SSE daemon with `LOCAL_PEERCRED` auth), `dolgorae mcp [--scoped]`
-(External Host 15-tool mode and Scoped Actor 7-tool mode), and human-readable
-or `--json` CLI subcommands (`version`, `driver list|doctor`, `role list|show`,
+Dolgorae v2 Stage 1 (`EPIC-025`: `TASK-099` through `TASK-103`) and Stage 2 Gul
+migration (`EPIC-026`: `TASK-104`) are completed across all 8 crates.
+`dolgorae serve` (independent UDS HTTP/1.1 JSON+SSE daemon with
+`LOCAL_PEERCRED` auth; fixed `~/.dolgorae` default home, with explicit
+`--home`/`--socket` selecting a separate same-user instance), `dolgorae mcp
+[--scoped]` (External Host 15-tool mode and Scoped Actor 7-tool mode), and
+human-readable or `--json` CLI subcommands (`version`, `driver list|doctor`
+with top-level `drivers` alias for `driver list`, `role list|show`,
 `session ...`, `workspace lease|transfer|release`, `artifact read`) are
-operational across `codex-app`, `claude-wire`, and `agy-acp`. Expanded
-ecosystem workflows (Haeryong/Aquarium playbooks) remain scoped to `EPIC-032`.
+implemented.
+
+Current driver verification depth (`docs/protocol/drivers-v2.md`):
+
+- `codex-app`: offline fake-stdio tests, bounded opt-in live smoke verification
+  (`TASK-103`), and direct live CLI protocol characterization (`TASK-105`);
+  full contract conformance is scheduled in `EPIC-028` (`TASK-110`,
+  `TASK-111`), and session constraints plus live version qualification are
+  scheduled in `EPIC-034` (`TASK-124` through `TASK-127`).
+- `agy-acp` and `claude-wire`: offline fake-stdio tests, opt-in live `probe()`
+  tests, and direct live CLI protocol characterization (`TASK-105`); full
+  contract conformance and end-to-end live driver verification with qualified
+  version registration are scheduled in `EPIC-029` (`TASK-113`, `TASK-133`,
+  `TASK-114`) for `agy-acp` and `EPIC-030` (`TASK-116`, `TASK-134`, `TASK-117`)
+  for `claude-wire`.
+
+Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
+`EPIC-032`.
 
 ## Safety and Authorization Boundaries
 
@@ -36,7 +55,7 @@ ecosystem workflows (Haeryong/Aquarium playbooks) remain scoped to `EPIC-032`.
    ```sh
    command -v dolgorae
    dolgorae version --json
-   dolgorae drivers
+   dolgorae driver list    # shorthand alias: dolgorae drivers
    ```
 
 3. Consult the canonical v2 contracts in the repository before calling HTTP/SSE

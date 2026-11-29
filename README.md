@@ -7,9 +7,9 @@ Server-Sent Events) and exposes a dual-mode stdio MCP server (`dolgorae mcp`)
 for external hosts and scoped child actors.
 
 > **Legacy v0.1.4 notice**: The prior Codex-only gRPC v0.1.4 monolith is
-> preserved unmodified on branch `legacy/v0.1.4` (`b083146`). Consumers pinned
-> to the frozen v0.1.4 gRPC surface (including Gul H4) remain on
-> `legacy/v0.1.4` until Stage 2.
+> preserved unmodified on branch `legacy/v0.1.4` (`b083146`). Stage 2 Gul
+> migration to Dolgorae v2 completed in `EPIC-026` (`TASK-104`);
+> `legacy/v0.1.4` remains preserved as the frozen v0.1.4 historical archive.
 
 ## Workspace Layout
 
@@ -51,7 +51,7 @@ See [docs/README.md](docs/README.md) for the canonical authority map:
 
 - [docs/specs/README.md](docs/specs/README.md) — Product specification
 - [docs/architecture/README.md](docs/architecture/README.md) — Workspace architecture and invariants
-- [docs/architecture-decision-records/README.md](docs/architecture-decision-records/README.md) — Architecture decision records (ADR-001)
+- [docs/architecture-decision-records/README.md](docs/architecture-decision-records/README.md) — Architecture decision records (ADR-001, ADR-002)
 - [docs/protocol/openapi-v2.yaml](docs/protocol/openapi-v2.yaml) — UDS HTTP/1.1 JSON + SSE OpenAPI 3.1 contract
 - [docs/protocol/mcp-v2.md](docs/protocol/mcp-v2.md) — External Host and Scoped Actor MCP contract
 - [docs/protocol/drivers-v2.md](docs/protocol/drivers-v2.md) — Tier-1 CLI protocol mappings

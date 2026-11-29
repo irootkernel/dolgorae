@@ -112,7 +112,7 @@ This file is the canonical local agent guidance for the Dolgorae repository.
 ### Project-Specific Operating Rules
 
 - Keep `.sorage/` ignored and untracked. Mulgae uses Git ignore rules for workspace candidate selection and includes tracked files even when they match ignore patterns. Preserve existing `.mulgaeignore` files. Ignore rules do not restrict provider reads.
-- Preserve the fixed per-user `~/.dolgorae` home and the authorization boundaries for daemon, workspace, role, session, and MCP operations.
+- Keep the default per-user home fixed at `~/.dolgorae`, while explicit `--home` (`DOLGORAE_HOME`) and `--socket` (`DOLGORAE_SOCKET`) select a separate same-user daemon instance (`ADR-002` Amendment 3). Preserve the authorization boundaries for daemon, workspace, role, session, and MCP operations.
 - Dolgorae agent guidance is source-distributed at `skills/use-dolgorae/SKILL.md`. The skill's presence never authorizes starting daemons, spawning external CLI sessions, live account use, credential mutation, cancellation, or repair.
 - Preserve the roadmap, Podway, Git, and external publication as separate authorities. A passing check or completed Podway session does not itself change roadmap status, create a commit, or prove publication.
 - Treat tracked `.podway/procedures/aquarium-*-v2.yaml` files as portable workflow definitions. Preserve `.podway/runtime/**`, existing sessions, and runtime identifiers as local state.

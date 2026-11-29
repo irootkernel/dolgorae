@@ -58,10 +58,10 @@ Counting rules:
 ## 4. State Ownership and Process Topology
 
 ```text
-External Client (CLI / Gul / Aquarium / Host MCP)
-   │  UDS HTTP/1.1 JSON + SSE (`~/.dolgorae/run/dolgorae.sock`, LOCAL_PEERCRED)
+External Client (CLI / Gul / Haeryong / Aquarium / Host MCP)
+   │  UDS HTTP/1.1 JSON + SSE (`<socket>`, default `~/.dolgorae/run/dolgorae.sock`, LOCAL_PEERCRED)
    ▼
-dolgorae serve (single user-scoped daemon)
+dolgorae serve (standalone same-user daemon; default `~/.dolgorae` or explicit `--home`/`--socket`)
    ├── dolgorae-api  (peer_cred auth, HTTP/1.1 routes, SSE replay & heartbeat)
    ├── dolgorae-core (SQLite WAL state/event/mailbox DB, 256KiB/64MiB artifact store, Role loader)
    └── Driver Supervisors (one child process per active driver session)
@@ -75,8 +75,9 @@ dolgorae serve (single user-scoped daemon)
                                                   dolgorae serve
 ```
 
-- SQLite (`rusqlite` bundled, WAL mode) under `~/.dolgorae/state.db` is the single durable authority for sessions, actors, revisions, event logs, pending interactions, mailbox messages, and artifact metadata.
-- Artifact blobs live under `~/.dolgorae/artifacts/<sha256[0..2]>/<sha256>`.
+- The default per-user home is fixed at `~/.dolgorae`. A consumer that needs an isolated lifecycle or state (such as Haeryong) may run a separate same-user daemon instance by passing explicit `--home` (`DOLGORAE_HOME`) and `--socket` (`DOLGORAE_SOCKET`) paths (`ADR-002` Amendment 3).
+- SQLite (`rusqlite` bundled, WAL mode) under `<home>/state.db` (default `~/.dolgorae/state.db`) is the single durable authority for sessions, actors, revisions, event logs, pending interactions, mailbox messages, and artifact metadata.
+- Artifact blobs live under `<home>/artifacts/<sha256[0..2]>/<sha256>` (default `~/.dolgorae/artifacts/<sha256[0..2]>/<sha256>`).
 - No gRPC (`tonic`/`prost`/`buf`), no `unsafe` Rust (`tokio::net::UnixStream::peer_cred()` handles macOS `LOCAL_PEERCRED` safely), and no `libproc` FFI.
 
 ## 5. Responsibility Transfer and Explicit Non-Goals

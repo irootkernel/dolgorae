@@ -10,7 +10,7 @@ deferred during Dolgorae v2 development.
 
 - **DF-V2-001 (Driver teardown `setsid` caveat)**: Child processes spawned inside provider sandboxes that invoke `setsid()` escape the driver's `process_group(0)` PGID boundary. The `Drop` reaper alignment formerly recorded here is promoted to `TASK-109`, `TASK-112`, and `TASK-115`.
 - **DF-V2-005 (Daemon shutdown)**: Bound concurrent driver teardown + track in-flight HTTP tasks on SIGTERM shutdown, and add a dedicated stale-socket cleanup test. The shared `Store` transaction helper formerly recorded here is promoted to `TASK-118`.
-- **DF-V2-006 (Live streaming `expected_session_revision` UX check)**: Verify during Stage 2 (`TASK-104`) Gul interactive approval flows whether strict `expected_session_revision` equality causes spurious `409 SNAPSHOT_CONFLICT` responses while concurrent durable events (e.g., `usage` or `tool_activity`) append between card display and user click; if so, evaluate relaxing the check to `expected_interaction_revision` + per-interaction revision.
+- **DF-V2-006 (Live streaming `expected_session_revision` UX check)**: `TASK-104` completed Stage 2 Gul migration with no recorded verification outcome for this concurrency edge case. Re-verify during live multi-event interactive approval sessions (`EPIC-031` `TASK-121` cross-driver live parity or `EPIC-032` `TASK-122` / `TASK-132` consumer integration) whether strict `expected_session_revision` equality causes spurious `409 SNAPSHOT_CONFLICT` responses when concurrent durable events (such as `usage` or `tool_activity`) append between card display and user click; if reproduced, evaluate relaxing the check to `expected_interaction_revision` plus per-interaction revision.
 
 ## Promoted Items
 

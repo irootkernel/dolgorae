@@ -48,6 +48,6 @@ roadmap entries.
 ## Historical v0.1.4 Preservation
 
 The legacy v0.1.4 Codex-only gRPC monolith is preserved on branch
-`legacy/v0.1.4` (commit `b083146`). Consumer integrations pinned to the frozen
-v0.1.4 gRPC surface (such as Gul H4) remain on `legacy/v0.1.4` until their
-scheduled Stage 2 v2 migration.
+`legacy/v0.1.4` (commit `b083146`). Stage 2 Gul migration to Dolgorae v2
+completed in `EPIC-026` (`TASK-104`); `legacy/v0.1.4` remains preserved as the
+frozen historical archive for any remaining v0.1.4 gRPC reference.

@@ -25,11 +25,11 @@ complexity and lock every consumer to Codex-specific assumptions.
 3. **Pure Tier-1 Structured Drivers**: Implement only structured wire-protocol drivers behind `dolgorae-spi`:
    - `driver-codex-app` (`codex app-server --stdio`)
    - `driver-claude-wire` (`claude -p --verbose --input-format stream-json --output-format stream-json ...`)
-   - `driver-agy-acp` (`agy acp --stdio`)
+   - `driver-agy-acp` (`agy acp --stdio`; amended by `ADR-002` to base invocation `agy acp --stdio --process-per-session`)
 4. **Unified Session / Actor / Delegation / Mailbox (Model 1-A) + Scoped MCP**: Unify root sessions and delegated child actors under one Session model, injecting `dolgorae mcp --scoped` with a per-actor bearer token (`DOLGORAE_ACTOR_TOKEN`) into child agents.
 5. **Independent Local Daemon (`dolgorae serve`)**: Run Dolgorae as a standalone same-user local daemon rather than embedding it inside a UI wrapper or per-consumer helper process.
 6. **Tolerant Reader SPI**: All SPI structs ignore unknown fields, and SPI enums (`InteractionKind`, `DecisionKind`, `ToolActivityStatus`, `TurnTerminalStatus`, `NormalizedEvent`) deserialize unknown variants into explicit `Unknown` / `Unsupported` fallbacks so upstream CLI updates cannot break deserialization.
-7. **Consumer Compatibility Boundary**: Gul H4 and other frozen v0.1.4 gRPC consumers remain on `legacy/v0.1.4` until their dedicated Stage 2 migration task.
+7. **Consumer Compatibility Boundary**: Gul H4 and other frozen v0.1.4 gRPC consumers remain on `legacy/v0.1.4` until their dedicated Stage 2 migration task (Stage 2 Gul migration completed in `EPIC-026` / `TASK-104`).
 
 ### Rejected Alternatives
 
@@ -43,7 +43,7 @@ complexity and lock every consumer to Codex-specific assumptions.
 
 - Build and validation require only Rust 1.97.1 (`rustfmt`, `clippy`) and Python 3 stdlib (`make test`).
 - Driver isolation and line budgets are enforced mechanically in CI and local gates.
-- Stage 1 delivers the complete v2 daemon, core engine, 3 Tier-1 drivers, and dual-mode MCP; Stage 2 migrates Gul; Stage 3 integrates Haeryong and Aquarium.
+- Stage 1 delivers the complete v2 daemon, core engine, 3 Tier-1 drivers, and dual-mode MCP (`EPIC-025`, completed); Stage 2 migrates Gul (`EPIC-026`, completed); Stage 3 integrates Haeryong and Aquarium (`EPIC-032`).
 
 ## ADR-002: Driver Runtime Crate, Unified Driver Contract, Session Constraints, and Activity Status
 
@@ -333,16 +333,22 @@ classes:
   environment on **every** session (including sessions that request no
   constraints), because `TASK-105` verified that `ANTHROPIC_API_KEY` overrides
   an active Claude OAuth login immediately. Any session whose provider
-  explicitly reports `usage_billed` fails at creation before a turn runs:
+  explicitly reports `usage_billed` before session creation returns fails at
+  creation before a turn runs:
   `codex` checks `account/read` (where `account.type: "chatgpt"` confirms
   `subscription` and `account.type: "apiKey"` is schema-declared and
-  `unobserved` live), `claude` checks `claude auth status --json` pre-session,
-  and `agy` reads `session/new` `_meta.antigravity.tier` as verified evidence
-  for an active `subscription` login while reporting `unknown` whenever an
-  ambiguous or missing response cannot distinguish auth modes (per `TASK-133`,
-  since pure API-key reporting without an active OAuth login remains
-  `unobserved` in `docs/protocol/drivers-v2.md`). This behavioral change for
-  unconstrained sessions is intentional.
+  `unobserved` live), `claude` checks `claude auth status --json` pre-session
+  and also re-checks `apiKeySource` when `system/init` arrives after the first
+  turn is submitted (if `usage_billed` is detected post-creation, the driver
+  and core immediately fail the active turn with a classified `auth` error,
+  update snapshot `auth_mode` to `usage_billed`, close the session, and refuse
+  further turns, per `TASK-134`), and `agy` reads `session/new`
+  `_meta.antigravity.tier` as verified evidence for an active `subscription`
+  login while reporting `unknown` whenever an ambiguous or missing response
+  cannot distinguish auth modes (per `TASK-133`, since pure API-key reporting
+  without an active OAuth login remains `unobserved` in
+  `docs/protocol/drivers-v2.md`). This behavioral change for unconstrained
+  sessions is intentional.
 - **Child process environment policy (denylist + managed overrides)**: Instead
   of clearing the full environment (which would break OS keychain, `HOME`,
   and `PATH` lookups required for subscription OAuth), drivers inherit the base

@@ -13,7 +13,7 @@ server (`dolgorae mcp`) for external hosts and delegated actors.
 Dolgorae v2 leaves native model execution and provider conversation history with
 Tier-1 structured CLI runtimes while owning:
 
-- Reusable **Role / Persona** definitions (`.dolgorae/roles/*.md` and `~/.dolgorae/roles/*.md`).
+- Reusable **Role / Persona** definitions (`.dolgorae/roles/*.md` and `<home>/roles/*.md`, defaulting to `~/.dolgorae/roles/*.md`).
 - Unified **Session / Actor / Delegation / Mailbox** lifecycle (**Model 1-A**).
 - Monotonic per-session **Cursor / Revision** event ordering and durable replay.
 - Interactive **Approval & User-Input** routing with optimistic concurrency.
@@ -33,9 +33,14 @@ agent behavior:
 - `output_schema`: optional JSON Schema constraining final structured output.
 - Markdown body: system/developer instructions injected into the driver session.
 
-Resolution searches project-local `.dolgorae/roles/<name>.md` before user-global
-`~/.dolgorae/roles/<name>.md`. Callers may override `driver`, `model`, `effort`,
-`access`, `approval_policy`, or `output_schema` per session or turn.
+Resolution searches project-local `.dolgorae/roles/<name>.md` before daemon-home
+`<home>/roles/<name>.md` (defaulting to `~/.dolgorae/roles/<name>.md`). Callers
+may override `driver`, `model`, `effort`, `access`, `approval_policy`, or
+`output_schema` at session creation, and may supply `effort` or
+`output_schema_override` per turn (subject to each driver's `model_scope`,
+`effort_scope`, and per-turn `output_schema_override` support in
+[Section 9](#9-output-schema-and-approval-policy) and
+[Section 11.1](#111-structured-capabilities-and-per-driver-feature-list)).
 
 ## 3. Unified Session, Actor, Delegation, and Mailbox (1-A)
 
@@ -135,8 +140,9 @@ an optional single-writer lease keyed by canonicalized `workspace` path
 
 ## 4. Independent Daemon and Local Authentication
 
-- `dolgorae serve` acquires an exclusive lock file (`~/.dolgorae/run/dolgorae.lock`) BEFORE opening `state.db` or running startup recovery, refusing duplicate daemons without disturbing live sessions. It refuses to start if `<home>`/`run` has permissions looser than `0700`, is not owned by the daemon UID, or if the socket path is a symlink.
-- `dolgorae serve` binds a Unix domain socket under `~/.dolgorae/run/dolgorae.sock` (or an explicit `--socket` path) with `0600` permissions inside a `0700` directory, and unlinks the socket on clean shutdown only when its inode matches the bound socket.
+- **Default home and dedicated instances (`ADR-002` Amendment 3)**: The default per-user home is fixed at `~/.dolgorae` (`~/.dolgorae/run/dolgorae.lock`, `~/.dolgorae/run/dolgorae.sock`, `~/.dolgorae/state.db`, `~/.dolgorae/artifacts/`). A consumer (such as Haeryong) may run a separate same-user daemon instance by passing explicit `--home` (or `DOLGORAE_HOME`) and `--socket` (or `DOLGORAE_SOCKET`) paths; every security, locking, and permission invariant below applies identically to that instance's home and socket paths.
+- `dolgorae serve` acquires an exclusive lock file (`<home>/run/dolgorae.lock`, defaulting to `~/.dolgorae/run/dolgorae.lock`) BEFORE opening `state.db` or running startup recovery, refusing duplicate daemons for the same home without disturbing live sessions. It refuses to start if `<home>` or `<home>/run` has permissions looser than `0700`, is not owned by the daemon UID, or if the socket path is a symlink.
+- `dolgorae serve` binds a Unix domain socket at `<socket>` (defaulting to `<home>/run/dolgorae.sock`) with `0600` permissions inside a `0700` directory, and unlinks the socket on clean shutdown only when its inode matches the bound socket.
 - Every incoming UDS connection is authenticated via OS peer credentials (`LOCAL_PEERCRED` / `tokio::net::UnixStream::peer_cred()`); connections whose effective UID does not match the daemon UID are rejected before request dispatch.
 - Scoped Actor MCP bridges authenticate actor-scoped daemon requests with the single-actor token issued at session launch.
 - **Threat Model & Child Discovery**: Any process running as the same OS user passes `LOCAL_PEERCRED` and is treated as `ExternalHost` when no bearer token is sent. Scoped actor tokens constrain the MCP tool path (preventing accidental privilege escalation, cross-tree reads, or self-approval via MCP tools), while OS-level sandboxing remains the hard security boundary against malicious same-UID code. External hosts discover delegated child sessions via `GET /v2/sessions?root_session_id=<id>` and subscribe to each child's SSE stream to observe and answer child approvals.
@@ -213,8 +219,18 @@ Artifacts are immutable, SHA-256 content-addressed, and readable in bounded byte
   - `auto_deny`: decline interactive approval requests automatically.
   - `auto_approve_scoped`: permit workspace-scoped read/edit operations allowed by `access` while still refusing or escalating out-of-scope requests.
 - `output_schema`:
-  - Passed natively when the selected driver advertises `native_output_schema == true`.
-  - When `native_output_schema == false` (for example, `agy-acp`), Dolgorae appends schema instructions to the role/turn prompt and validates the final assistant output in `dolgorae-core`, recording validation status truthfully rather than claiming native enforcement.
+  - Session-level `output_schema` is passed natively when the driver supports
+    native session schema enforcement (`codex-app`, `claude-wire` via
+    `--json-schema` at launch). Per-turn `output_schema_override` is passed
+    natively only when the driver supports per-turn schema overrides
+    (`codex-app` via `turn/start` `outputSchema`).
+  - When a session or turn supplies a schema without native driver enforcement
+    at that scope (any schema on `agy-acp`, or per-turn
+    `output_schema_override` on `claude-wire`, whose `--json-schema` is
+    launch/session-scoped only), Dolgorae appends the effective schema
+    instructions to the role or turn prompt, validates the final assistant
+    output against that schema in `dolgorae-core`, and records non-native
+    validation status truthfully rather than claiming native enforcement.
 
 ## 10. Canonical Error Codes
 
@@ -233,3 +249,508 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 | `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB` or artifact `> 64 MiB` |
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
 | `INTERNAL_ERROR` | `500` | Unexpected local daemon or storage error |
+
+## 11. Unified Driver Contract, Capabilities, Invariants, and Errors
+
+This section defines the provider-neutral driver contract settled in `ADR-002`
+and grounded in the live CLI characterization in `docs/protocol/drivers-v2.md`.
+Unimplemented behaviors below name their implementing roadmap Tasks.
+
+### 11.1 Structured Capabilities and Per-Driver Feature List
+
+*Implementing Tasks: `TASK-110` (SPI, core, API, and Codex), `TASK-113` (Agy),
+`TASK-116` (Claude), `TASK-124` (qualified version list skeleton), `TASK-127` /
+`TASK-114` / `TASK-117` (live version qualification), `TASK-123` (removal of
+deprecated boolean flags).*
+
+Structured driver and session capabilities replace the flat boolean capability
+flags from Stage 1:
+
+- **Driver-level and session-level capabilities**: `probe()` advertises driver
+  capabilities, while handshake and session start/resume update session-level
+  capabilities from what the provider advertises dynamically (for example, Agy
+  advertises `agentCapabilities.sessionCapabilities` during `initialize` and
+  returns per-session `models`, `modes`, `configOptions`, and
+  `_meta.antigravity.tier` in `session/new`).
+- **Per-driver feature list**: Each driver declares structured support for:
+  - `output_schema` and per-turn `output_schema_override`: native per-session
+    and per-turn `outputSchema` (`codex-app`); native launch/session-scoped
+    `--json-schema` only, with per-turn `output_schema_override` using prompt
+    instructions plus `dolgorae-core` validation as in Section 9
+    (`claude-wire`); prompt instructions plus `dolgorae-core` validation at
+    both scopes (`agy-acp`).
+  - `model_scope` and `effort_scope`: `per_turn`, `session`, or `unsupported`:
+    - `codex-app`: `model_scope = per_turn` (also accepted at `thread/start`
+      and `thread/resume`), `effort_scope = per_turn` (`turn/start`, with
+      `reasoningEffort` default returned on `thread/start`).
+    - `claude-wire`: `model_scope = session` (`--model` at launch and
+      `control_request` `set_model` mid-session), `effort_scope = session`
+      (launch-only `--effort`; no per-turn effort override on `user` NDJSON).
+    - `agy-acp`: `model_scope = session` (`session/set_model` /
+      `session/set_config_option`), `effort_scope = session` (`thought_level`
+      persists across turns in the session).
+    When a caller requests a per-turn effort that the active driver cannot
+    apply, the engine reports it as not applied without failing the turn and
+    without dropping it silently (`TASK-110`, `TASK-113`, `TASK-116`).
+  - `resume`: whether the driver/session supports resuming a prior provider
+    session. The engine checks resume support before calling the driver
+    (`TASK-110`).
+  - `non_persistent_history`: native on `codex-app` (`ephemeral: true`, where
+    sub-agent startup fails) and `claude-wire` (`--no-session-persistence`);
+    unsupported on `agy-acp` (`TASK-124`, `TASK-133`, `TASK-134`).
+  - `read_roots`: whether the driver can attach extra read-only directories
+    (`claude-wire` and `agy-acp` attach paths via `--add-dir` and rely on
+    driver-side denial of observed write prompts as qualified in Section 13.4;
+    absent natively on `codex-app` `0.172.0` `thread/start`, following the
+    `required` rule unless an OS-enforced mechanism exists; `TASK-135`,
+    `TASK-133`, `TASK-134`).
+  - `web_tool_mode`: whether each provider's web tool only searches or can also
+    fetch arbitrary addresses (`claude-wire` `WebSearch` is search-only while
+    `WebFetch` is a separate tool removed by `--restricted` by default unless
+    `--tools` re-adds it, with live arbitrary-URL `WebFetch` invocations and
+    payloads `unobserved` in `docs/protocol/drivers-v2.md` row 18; `agy-acp`
+    `search_web` is search-only and cannot be removed; `codex-app` `webSearch`
+    observed `search` and schema-declares `openPage`/`findInPage` whose
+    arbitrary-URL fetch remains `unobserved`; `TASK-136`, `TASK-133`,
+    `TASK-134`).
+  - `workspace_file_deletion`: whether the provider can delete workspace files
+    natively (`true` on `codex-app` via `apply_patch`; `false` on `claude-wire`
+    and `agy-acp`, which have no native file-delete tool; `TASK-110`,
+    `TASK-113`, `TASK-116`).
+  - `qualified_versions`: plain list of verified provider CLI version strings
+    (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
+    and receives versions only after end-to-end live driver verification passes
+    in `TASK-127` (Codex), `TASK-114` (Agy), and `TASK-117` (Claude).
+
+### 11.2 Driver Invariants
+
+*Implementing Tasks: `TASK-110` (SPI/core/Codex), `TASK-111` (shared
+conformance suite in `dolgorae-driver-runtime` `test-support`), `TASK-113`
+(Agy), `TASK-116` (Claude).*
+
+Every Tier-1 driver MUST hold these invariants:
+
+1. **Interrupt invariant**: A host turn interrupt ends the active turn with
+   `turn_completed` (`status = interrupted`) while keeping the session usable
+   for later turns. On `claude-wire`, `result`
+   (`subtype: "error_during_execution"`) maps to `interrupted` specifically
+   when answering an explicit host `interrupt` control request, never for
+   unrelated execution errors.
+2. **Process-exit ordering invariant**: An unexpected provider process exit or
+   stdout EOF closes any open turn (`turn_completed` with `status = failed`)
+   **before** emitting `session_closed`.
+3. **Failed submission invariant**: When a turn submission fails before
+   delivery to the provider process OR the provider synchronously rejects the
+   turn-submission request (for example, Codex `turn/start` returning a
+   JSON-RPC error), the driver and core MUST emit no `turn_started` event and
+   MUST release the active-turn reservation. Distinguish two other failure
+   cases explicitly:
+   - **Ambiguous submission timeout** (request written to the provider, but
+     acceptance is unknown): emit no fabricated `turn_completed`, surface a
+     classified `timeout` error, and route to session error/recovery handling.
+   - **Post-start failure** (failure occurring after the provider accepted the
+     turn and `turn_started` was emitted): close the started turn cleanly with
+     `turn_completed` (`status = failed`).
+4. **Single active turn invariant**: Submitting a second turn while a turn is
+   active never overwrites the in-flight turn (`409 SNAPSHOT_CONFLICT`).
+5. **Denial-completed turn reporting**: When a provider finishes a turn after a
+   denied interaction without returning a provider error (such as Agy
+   `stopReason: "end_turn"` with no `agent_message_chunk`, Codex `decline`, or
+   Claude `deny` with `interrupt: false`), the driver reports `turn_completed`
+   with `status = completed`, not `failed`. Core alone derives denial-ended
+   turn status (Section 14.1).
+
+### 11.3 Driver Error Classification and `native_code`
+
+*Implementing Tasks: `TASK-110` (SPI/core/Codex), `TASK-113` (Agy), `TASK-116`
+(Claude).*
+
+Drivers classify provider and runtime failures into normalized driver error
+codes while always preserving the provider's original `native_code` when
+present:
+
+- Classified categories: `auth`, `quota`, `rate_limit`, `invalid_config`,
+  `protocol`, `timeout`, `process_exit`, and a generic fallback code
+  (`provider_error_unknown`) for provider signals not yet observed live.
+- Account-disturbing fault signals that were not provoked live in `TASK-105`
+  map through schema-declared codes where verified and fall back cleanly to
+  `provider_error_unknown` with `native_code` preserved when an unseen signal
+  arrives.
+
+### 11.4 Public Contract Evolution (Additive, Deprecate, Remove)
+
+*Implementing Tasks: `TASK-110` (adds replacement fields and marks old booleans
+deprecated), `TASK-123` / `EPIC-033` (removes deprecated capability fields).*
+
+- Every public API, MCP, and SPI schema evolution is additive first; existing
+  fields stay populated alongside their replacements.
+- Each deprecated field documents `deprecated_since` (Dolgorae version),
+  `replacement` (canonical field path), and `removal_condition` (a consumer
+  milestone condition, never a calendar date).
+- A deprecated field is removed only after its `removal_condition` is verified.
+  Specifically, the deprecated boolean capability fields from `TASK-110` may be
+  removed in `TASK-123` (`EPIC-033`) only after confirming that a released Gul
+  version reads their replacements.
+
+## 12. Session Activity Status
+
+*Implementing Tasks: `TASK-119` (core derivation and restart recovery),
+`TASK-120` (API snapshot, SSE transition event, MCP, and CLI), `TASK-121`
+(cross-driver parity verification).*
+
+Each session exposes a provider-neutral `activity_status` adopted as Dolgorae's
+own contract vocabulary (core, API, and MCP source never name `herdr-core`). It
+is included additively in session snapshots, emits a durable event on every
+`activity_status` transition (`TASK-120`), and is exposed through the HTTP
+JSON/SSE API, MCP session tools, and CLI. It stays strictly separate from
+lifecycle `status` (which remains unchanged) and introduces no terminal or PTY
+path.
+
+### 12.1 Vocabulary
+
+- **`state`**: `idle`, `working`, `done`, `blocked`, `error`.
+- **`blocked_kind`** (present only when `state == blocked`): `auth`, `quota`,
+  `rate_limit`, `permission`, `question`.
+
+### 12.2 Deterministic State Machine and Mappings
+
+| Trigger / Condition | Resulting `activity_status` | Notes |
+| --- | --- | --- |
+| Fresh session created or resumed (before first turn) | `idle` | No active turn yet |
+| `turn_started` | `working` | Active turn executing |
+| Pending interaction (`command_approval`, `file_change_approval`, `permission_request`, `mcp_elicitation`, `unsupported`) | `blocked` (`blocked_kind = permission`) | Subject to concurrent-blocker precedence below |
+| Pending interaction (`user_question`) | `blocked` (`blocked_kind = question`) | Subject to concurrent-blocker precedence below |
+| Classified provider error (`auth`, `quota`, `rate_limit`) awaiting operator action | `blocked` (`blocked_kind = auth \| quota \| rate_limit`) | Transitions via re-evaluation on recovery, or `error` on terminal failure |
+| Normal turn completion (`turn_completed` `completed` or `interrupted` without unrecovered error) | `done` | Persists deterministically until next `turn_started` (`working`), error (`error`), or session close; no timer expiry and never cleared by reads. When a provider reports `turn_completed` (`completed`) and core derives denial-ended turn status (`completed_after_denial` / `DENIED_INTERACTION`) in Section 14.1 turn records, `activity_status` still transitions to `done` |
+| Explicit clean `session_closed` | Retains `done`, `idle`, or `error`; from `working` or `blocked` transitions to `done` | Lifecycle `status` transitions to `closed`. When closing from `working` or `blocked`, core cancels/closes any in-flight turn, expires pending interactions (`interaction_expired`), and emits the durable `activity_status` transition to `done` before `session_closed`. No further active `activity_status` transitions emit until a later resume starts at `idle` |
+| Unrecovered turn or session failure (`turn_completed` `failed`, unexpected process exit, unrecovered classified error) | `error` | Cleared when a subsequent resumed/new turn enters `working` |
+| Daemon restart recovery (`interrupted_unknown`) | `idle` (if no unrecovered failure) or `error` (if failed) | Prior-generation pending interactions expire (`interaction_expired`), never leaving stale `blocked` state |
+
+- **Concurrent blocking conditions and precedence**: When more than one
+  blocking condition is active simultaneously on the same session (for example,
+  a pending `user_question` alongside a pending `permission_request`, or a
+  classified `auth`/`quota`/`rate_limit` block), `blocked_kind` follows a
+  strict deterministic precedence order:
+  `auth > quota > rate_limit > question > permission`. Whenever any single
+  pending interaction resolves or a blocking error clears, core re-evaluates
+  all remaining active blocking conditions: if any remain, `activity_status`
+  stays `blocked` with the highest-precedence remaining `blocked_kind`; when
+  zero blocking conditions remain, `activity_status` transitions to `error` if
+  an unrecovered failure remains, else `working` if a turn is still active,
+  else `done` if at least one turn completed cleanly in the session, or `idle`
+  otherwise (including before any turn has run or after a cleared prior failure
+  with no clean completed turn).
+
+- **Delegated child sessions**: A parent session reports only its own activity
+  status (`working` during its own turn, `done` or `idle` between its own
+  turns). A child's `working` or `blocked` state is never promoted onto its
+  parent; observers inspect child sessions directly via
+  `GET /v2/sessions?root_session_id=<id>`.
+
+## 13. Session Constraints, Effective Settings, and Unattended Execution
+
+All constraints below are opt-in at session creation: a session that requests
+no constraint keeps existing behavior, with the single deliberate exception of
+subscription-only authentication and API-key environment removal (Section
+13.2).
+
+### 13.1 Constraint Request and Effective Settings Report
+
+*Implementing Tasks: `TASK-124` (base constraints, effective settings, binary
+identity, auth, non-persistent history on SPI/core/API/Codex), `TASK-125` (tool
+surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
+`allow` rule), `TASK-131` (mailbox output availability), `TASK-135`
+(`read_roots`), `TASK-133` (Agy), `TASK-134` (Claude).*
+
+- **Request wire shape**: Each requested constraint uses
+  `{ "value": <T>, "required": <bool> }`.
+  - `required: true`: session creation fails before any turn runs if the active
+    driver or provider cannot enforce the constraint.
+  - `required: false`: if the active driver or provider cannot enforce the
+    constraint, session creation proceeds and the effective setting is reported
+    with `"evidence": "unverified"`; when the constraint is enforced, the
+    effective setting reports its actual evidence level (`provider_reported` or
+    `dolgorae_enforced`).
+- **Effective settings report wire shape**: Every reported setting in the
+  session snapshot uses
+  `{ "value": <T | null>, "evidence": "provider_reported" | "dolgorae_enforced" | "unverified" }`.
+  Unobservable fields report `"value": null` with `"evidence": "unverified"`.
+- **Reported effective settings fields**:
+  1. `working_directory` (`TASK-124`, `TASK-133`, `TASK-134`)
+  2. `write_scope` (including temporary directory exclusion; `TASK-124`,
+     `TASK-133`, `TASK-134`)
+  3. `read_scope` (effective read scope reported with its actual evidence level,
+     or `"value": null` with `"evidence": "unverified"` when the provider
+     cannot enforce or observe a bounded read scope; `TASK-124`, `TASK-135`,
+     `TASK-133`, `TASK-134`)
+  4. `network_access` (`TASK-124`, `TASK-133`, `TASK-134`)
+  5. `model` (`TASK-124`, `TASK-133`, `TASK-134`)
+  6. `effort` (`TASK-124`, `TASK-133`, `TASK-134`)
+  7. `auth_mode` (`TASK-124`, `TASK-133`, `TASK-134`)
+  8. `tool_surface` (form `removed` vs `contained`, enforcer, and remaining
+     native tools; `TASK-125`, `TASK-133`, `TASK-134`)
+  9. `web_search` (`TASK-125`, `TASK-133`, `TASK-134`)
+  10. `config_isolation` reported independently in two groups, each with its
+      own applied result and evidence level (`TASK-125`, `TASK-133`,
+      `TASK-134`):
+      - **Group 1 (must remove when requested)**: user hooks, plugin/connector
+        tools, and user-level MCP servers.
+      - **Group 2 (remove where provider allows, report where it does not)**:
+        instruction text (including loaded `instructionSources`), memory text,
+        and skill lists (`TASK-125` on Codex applies per-thread config
+        overrides that remove Group 1 and memory while leaving global
+        instructions and skills present and reported in Group 2).
+  11. `mcp_servers` (attached servers and tool counts; `TASK-126`, `TASK-133`,
+      `TASK-134`)
+  12. `mailbox_output_available` (`TASK-131`)
+  13. `approval_behavior` (policy, MCP `allow` enforcer, and a session-wide
+      `denied_interactions_count`; `TASK-124`, `TASK-126`, `TASK-133`,
+      `TASK-134`)
+  14. `non_persistent_history` (`TASK-124`, `TASK-133`, `TASK-134`)
+  15. `driver_binary` (`path`, `sha256`, `version`, and `qualified` boolean
+      matching the driver's published qualified version list; `path` and
+      `sha256` computed in `dolgorae-driver-runtime` starting `TASK-124`,
+      inherited by Agy in `TASK-112` and Claude in `TASK-115`).
+
+### 13.2 Subscription-Only Authentication
+
+*Implementing Tasks: `TASK-109` / `TASK-112` / `TASK-115` (API-key environment
+scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
+(Claude).*
+
+- Authentication mode values are `subscription`, `usage_billed`,
+  `login_required`, and `unknown`.
+- Dolgorae supports **`subscription`** only.
+- On **every** provider process spawn (including unconstrained sessions and
+  session-less probes), drivers strip provider API-key environment variables
+  (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+  `CLAUDE_API_KEY`, and any driver-specific billing key override) plus
+  `DOLGORAE_ACTOR_TOKEN` from the child process environment while preserving
+  OS/`HOME`/`PATH`/keychain variables needed for OAuth logins.
+- **Pre-creation check vs post-creation detection**:
+  - Drivers determine `auth_mode` before session creation returns (`codex` via
+    `account/read`, `claude` via `claude auth status --json`, `agy` via
+    `session/new` `_meta.antigravity.tier`) and **fail session creation** before
+    returning whenever the provider explicitly reports `usage_billed`.
+  - On Claude (`TASK-134`), `system/init` arrives only after the first turn is
+    submitted. The driver re-checks `apiKeySource` on `system/init`: if
+    `usage_billed` is detected after session creation has already returned (for
+    example, due to an external auth change between creation and the first
+    turn), the driver and core MUST immediately fail the active turn with a
+    classified `auth` error, update `auth_mode` to `usage_billed` in the
+    snapshot, close the session, and refuse further turns.
+  - `unknown` is used only where the provider gives no way to distinguish modes
+    (for example, ambiguous or missing Agy `_meta.antigravity.tier` in
+    `TASK-133`).
+
+### 13.3 Write Scope, Temporary Directories, Tool Surface, and Web Search
+
+*Implementing Tasks: `TASK-124` (temp-dir exclusions on Codex), `TASK-125`
+(tool surface and web search on Codex), `TASK-133` (Agy), `TASK-134` (Claude).*
+
+- **`workspace_only` excludes temporary directories**: Requesting
+  `workspace_only` write scope excludes `/tmp` and `$TMPDIR` unless inside the
+  workspace (on Codex via `sandbox_workspace_write.exclude_slash_tmp = true`
+  and `exclude_tmpdir_env_var = true`; on Claude via `--restricted`, which
+  confines file tools to the workspace and `--add-dir` directories; on Agy via
+  driver path-check denial on ACP edit prompts targeting outside paths, while
+  OS-level `/tmp` and `$TMPDIR` boundaries across Agy modes remain `unobserved`
+  in `docs/protocol/drivers-v2.md` row 15 and follow the `required` /
+  `"evidence": "unverified"` rule).
+- **Tool surface judged by effect**: Native tools outside the requested surface
+  are either removed or contained so they cannot write outside the write scope,
+  run commands, or use the network.
+  - On Claude, `--restricted` removes shell/code-running tools and `WebFetch`
+    by default unless `--tools` re-adds them (and leaves `WebSearch` and
+    sub-agents unless `--tools` omits them); satisfaction is evaluated against
+    the effective final tool list.
+  - On Agy, permission-prompt denial applies only to requests reaching ACP
+    (without `--gemini-dir` isolation, user permission settings may pre-allow
+    edits; `search_web` and `invoke_subagent` ran without prompts in
+    `TASK-105`; `--sandbox` OS confinement stays `unobserved` until
+    `TASK-114`).
+  - Whenever remaining native tools, prompt-bypass paths, or unobserved
+    boundaries (including Codex `functions.exec` with attached host/MCP tools)
+    prevent guaranteeing the requested effect, the constraint is treated as
+    unenforced (`required: true` fails creation; `required: false` reports
+    `"evidence": "unverified"`).
+- **Web search option**: Web search is a separate per-session option that a
+  restricted tool surface leaves off unless explicitly requested. A provider
+  that cannot remove it (`agy-acp` `search_web`) reports it as present and
+  fails creation when `web_search: { value: false, required: true }`.
+
+### 13.4 Read Roots (`read_roots`) and Workspace Editing Contract
+
+*Implementing Tasks: `TASK-135` (SPI/core/API/Codex `read_roots`), `TASK-124` /
+`TASK-125` (Codex workspace-editing constraints), `TASK-133` (Agy constraints),
+`TASK-134` (Claude constraints), `TASK-127` / `TASK-114` / `TASK-117` (live
+workspace-editing verification).*
+
+- **`read_roots`**: Extra directories attached read-only at session creation.
+  Each directory must exist (a missing directory fails creation), and the
+  effective `read_scope` is reported with its actual evidence level (or
+  `"value": null` with `"evidence": "unverified"` when no bounded read scope
+  can be enforced or observed).
+  - **Path attachment vs write blocking**: On Claude and Agy, `--add-dir <dir>`
+    expands file access to `<dir>` for both reads and writes
+    (`docs/protocol/drivers-v2.md` row 19); read-only enforcement depends on
+    driver-side denial of observed write approval requests targeting `<dir>`
+    (`TASK-134`, `TASK-133`). On Agy specifically, without `--gemini-dir`
+    isolation user permission settings may pre-allow edits before ACP prompts,
+    and OS-level confinement (`--sandbox`) remains `unobserved` until
+    `TASK-114`.
+  - Wherever a provider or driver cannot reliably block writes to attached
+    `read_roots` (including `codex-app` `0.172.0`, which exposes no native
+    read-only root attachment parameter on `thread/start`, or any unisolated
+    bypass path), the constraint follows the `required` rule (`required: true`
+    fails creation; `required: false` proceeds with `"evidence": "unverified"`).
+- **Workspace editing contract**: Applies to an unattended session explicitly
+  configured for workspace editing with the combined constraint set required to
+  enforce its boundaries: `access = workspace_write`,
+  `write_scope = workspace_only` (excluding `/tmp` and `$TMPDIR`), a restricted
+  tool surface with the shell off (`web_search = false` unless requested),
+  configuration isolation where needed to close user-level approval bypasses,
+  `output_schema`, and scoped/automatic approval (`auto_approve_scoped` or
+  provider workspace-edit approval so in-workspace edits run without a caller
+  round trip). Sessions requesting `interactive` or `auto_deny` without
+  workspace-editing configuration keep their normal prompting or denial
+  behavior, and sessions omitting opt-in constraints (such as `write_scope =
+  workspace_only`) retain provider defaults (for example, Codex allowing `/tmp`
+  writes by default). Where the combined constraint set cannot guarantee that
+  the active provider stays inside the workspace with the shell off (such as
+  unprompted Agy tools or unisolated user settings), session creation still
+  follows each individual constraint's `required` flag (Section 13.1), while
+  the unattended workspace-editing guarantee holds only when every constraint
+  in the workspace-editing set above (`write_scope = workspace_only`,
+  restricted tool surface with the shell off, configuration isolation where
+  needed, scoped/automatic approval, and `output_schema`) is actually enforced
+  (`provider_reported` or `dolgorae_enforced`), regardless of whether the
+  request passed `required: true` or `required: false`. If any constraint in
+  that set reports `"evidence": "unverified"`, the unattended workspace-editing
+  guarantee is not met (even if session creation succeeded via
+  `required: false`). When every constraint in the workspace-editing set is
+  enforced, the session creates and modifies files inside the workspace without
+  a caller round trip, touches nothing outside the workspace (keeping enforced
+  `read_roots` read-only), runs with the shell off, and returns a structured
+  final output (native schema on Codex and Claude; appended instructions plus
+  core validation on Agy). Native file deletion is not required and is reported
+  separately in the per-driver feature list. Codex applies the configuration in
+  `TASK-124` and `TASK-125`, Agy in `TASK-133`, Claude in `TASK-134`, and live
+  end-to-end verification runs in `TASK-127`, `TASK-114`, and `TASK-117`.
+
+### 13.5 Non-Persistent Provider History
+
+*Implementing Tasks: `TASK-124` (SPI/core/API/Codex), `TASK-133` (Agy),
+`TASK-134` (Claude).*
+
+- Optional per-session constraint requesting that the provider persist no
+  native conversation rollout on disk.
+- Enforced natively on Codex (`ephemeral: true`, noting sub-agent startup fails
+  on ephemeral threads) and Claude (`--no-session-persistence`), and absent on
+  Agy (following the `required` / `"evidence": "unverified"` rule).
+
+### 13.6 Caller-Supplied MCP Servers, `allow` Rule, and Secret Protection
+
+*Implementing Tasks: `TASK-126` (SPI/core/API/MCP/Codex), `TASK-133` (Agy),
+`TASK-134` (Claude).*
+
+- Callers may declare stdio `mcp_servers` at session creation.
+- **Attachment failure**: If any caller-declared MCP server fails to attach,
+  session creation fails before a turn runs. Attached servers and their tool
+  counts are reported in effective settings.
+- **`allow` rule**: Allows tool calls to caller-declared MCP servers and
+  Dolgorae's own mailbox tools to execute under any approval policy without
+  surfacing an interaction, reporting who enforces it (`provider` on Claude via
+  `--allowedTools`, `dolgorae` on Codex and Agy). Because caller-supplied MCP
+  servers execute outside the provider sandbox on all three providers
+  (`docs/protocol/drivers-v2.md` row 16), `allow` governs approval bypass only
+  and does not claim provider sandbox enforcement over external MCP side
+  effects; any constraint covering MCP side effects requires an explicit
+  enforcement mechanism or follows the `required` / `"evidence": "unverified"`
+  rule.
+- **Secret protection**: MCP `env` values MUST NEVER appear in CLI `argv`,
+  durable or ephemeral events, logs, or session snapshots (injected via stdin
+  JSON-RPC on Codex/Agy and via `0600` files inside `0700` private temporary
+  directories on Claude).
+
+### 13.7 Extended Tool Activity Record
+
+*Implementing Tasks: `TASK-136` (SPI/core/API/Codex, including Codex
+`webSearch`), `TASK-133` (Agy), `TASK-134` (Claude).*
+
+Additive extension to `NormalizedEvent::ToolActivity` and durable
+`tool_activity` events (preserving all existing fields):
+
+- Records `mcp_server` (for MCP calls), `tool_name`, `outcome`, and timestamp
+  for every call.
+- Separates `paths_read` and `paths_written` for native file tools.
+- Records `query` and returned addresses/URLs for web search where the provider
+  exposes them (Codex `webSearch` `search` exposes `query` and result URLs;
+  Claude `WebSearch` exposes `input.query` and returned link titles/URLs; Agy
+  `search_web` exposes `query` only and no returned URLs).
+- Records what was requested for a denied request.
+
+## 14. Unattended Session Records, Purge, Exit Proof, Inline Instructions, and Reinforced Mailbox
+
+### 14.1 Turn Records and Denial-Ended Turns
+
+*Implementing Task: `TASK-128` (core, API, MCP, CLI).*
+
+- Expose turn records in single and list form through the API, MCP, and CLI.
+- Each turn record carries stored terminal status, timestamps, error details,
+  `denied_interactions_count`, and delivered mailbox message IDs (Section
+  14.4).
+- **Denial-ended turn derivation**: Core marks a turn with a distinct
+  denial-ended status or error code (`completed_after_denial` /
+  `DENIED_INTERACTION`) **only when the provider reported `TurnCompleted`
+  (`completed`)** together with one or more denied interactions on that turn
+  and the absence of a final assistant answer. Explicit `interrupted` or
+  `failed` terminal statuses always take precedence and are never overwritten.
+
+### 14.2 Session Purge and Exit Proof
+
+*Implementing Tasks: `TASK-109` / `TASK-112` / `TASK-115` (shared runtime
+records leader exit and empty PGID), `TASK-110` (`close` SPI return),
+`TASK-129` (purge operation and exit proof API/MCP/CLI).*
+
+- **Exit proof**: Closing a session returns separate fields for the leader
+  process exit status and whether the driver's process group (`PGID`) is empty.
+  Escaped descendants (such as `setsid` grandchildren, `DF-V2-001`) and
+  sessions recovered after a daemon restart report `unknown`.
+- **Session purge**: Permanently deletes a closed session's database records,
+  durable events, mailbox messages, and unshared artifacts while preserving
+  artifacts referenced by any other session. Purging a non-closed session is
+  rejected (`409 SNAPSHOT_CONFLICT`).
+
+### 14.3 Inline Instructions
+
+*Implementing Task: `TASK-130` (core, API, MCP, CLI).*
+
+- Session creation may supply inline instruction text together with a `name` in
+  place of looking up a `.dolgorae/roles/<name>.md` file.
+- The session snapshot returns the instruction name and its SHA-256 digest.
+- Supplying both a role name and inline instructions in the same request is
+  rejected (`400 BAD_REQUEST`). Role files continue working unchanged.
+
+### 14.4 Reinforced Mailbox for Notes
+
+*Implementing Task: `TASK-131` (core, API, MCP, CLI), using the `allow` rule
+from `TASK-126`.*
+
+Extends Section 3.2 additively for unattended sessions:
+
+- **Message `kind` and sender attribution**: Every mailbox message carries a
+  `kind` and sender attribution that separates host-posted messages from the
+  session's own messages.
+- **First-turn delivery guarantee**: Messages pending when the first turn is
+  submitted are delivered together with that turn's input, framed by `kind`,
+  and the delivered message IDs are recorded on that turn's record.
+- **Opt-in mailbox tool profile**: A root session that disallows delegation may
+  opt into no mailbox tools or self-mailbox-only tools (`mailbox_output_available`
+  reported in effective settings). Delegated child sessions and root sessions
+  that allow delegation retain their existing scoped tools on start and resume;
+  requesting delegation together with no mailbox tools is rejected
+  (`400 BAD_REQUEST`).
+- **Limits and approval bypass**: Message count and size limits are enforced
+  with a structured tool error; mailbox tools run under any approval policy via
+  the `allow` rule (`TASK-126`).
