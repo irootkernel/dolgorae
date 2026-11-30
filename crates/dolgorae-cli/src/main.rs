@@ -172,6 +172,8 @@ enum SessionCmd {
         max_delegation_depth: Option<u8>,
         #[arg(long)]
         allow_actor_collaboration: Option<bool>,
+        #[arg(long = "context-ref")]
+        context_refs: Vec<String>,
     },
     List {
         #[arg(long)]
@@ -180,6 +182,10 @@ enum SessionCmd {
         root: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long = "context-ref")]
+        context_ref: Option<String>,
     },
     Get {
         session_id: String,
@@ -376,6 +382,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 allow_delegation,
                 max_delegation_depth,
                 allow_actor_collaboration,
+                context_refs,
             } => {
                 commands::run_session_start(
                     cli.json,
@@ -392,6 +399,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                     allow_delegation,
                     max_delegation_depth,
                     allow_actor_collaboration,
+                    context_refs,
                 )
                 .await
             }
@@ -399,7 +407,20 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 parent,
                 root,
                 status,
-            } => commands::run_session_list(cli.json, &client, parent, root, status).await,
+                workspace,
+                context_ref,
+            } => {
+                commands::run_session_list(
+                    cli.json,
+                    &client,
+                    parent,
+                    root,
+                    status,
+                    workspace,
+                    context_ref,
+                )
+                .await
+            }
             SessionCmd::Get { session_id } => {
                 commands::run_session_get(cli.json, &client, &session_id).await
             }

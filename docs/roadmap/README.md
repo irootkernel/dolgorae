@@ -197,7 +197,7 @@ owner documents. Master accepted these rules:
 - Dolgorae reserves two of the sixteen slots for the session's own references in the exported context only, never on the record. The export therefore carries at most fourteen other references. Any beyond the fourteenth stay on the record, are left out of the export, and produce one diagnostic (D10).
 - Dolgorae sets or removes the variable each time it starts a provider process (D13). A value inherited from the daemon's environment never reaches a provider.
 - `DOLGORAE_ACTOR_TOKEN` never enters a provider's environment, and Dolgorae adds no `DOLGORAE_*` variable there.
-- Only the short-lived `dolgorae session start` command reads the variable from its own environment. `dolgorae serve` and `dolgorae mcp` never read it. Work started through an MCP server carries references only when the caller passes `context_refs` (D13).
+- Only the short-lived `dolgorae session start` command reads the variable from its own environment. `dolgorae serve` and `dolgorae mcp` never read it. A root session started through an MCP server carries references only when the caller passes explicit `context_refs` (D13), while a delegated child session may also inherit stored non-Dolgorae references from its parent record in SQLite (`ADR-003`).
 - When explicit and ambient references meet, the explicit ones come first, the ambient ones follow, and duplicates are removed (D10). A malformed explicit reference, or more than sixteen explicit references, fails the request.
 - An ambient value that cannot be parsed, or whose `v` is not `1`, is ignored as a whole. Otherwise each invalid ambient reference is dropped on its own, and so is each one beyond the bound. In every such case the command proceeds and reports one diagnostic (D25).
 - References are attribution hints and grant nothing. Dolgorae checks the grammar and the bounds and does not resolve a reference. A reference never enters a digest, an idempotency key, or a prompt (D11).
@@ -227,33 +227,23 @@ and `R3-19`).
 
 ### TASK-138: Record Context References and Add the Session List Filters
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-137`.
 
-Accept `context_refs` at session creation through the API, the External Host
-MCP `dolgorae_session_start` tool, and `dolgorae session start --context-ref`.
-Validate the grammar and the bounds, store the references, and return them in
-the session snapshot. Report the field in `GET /v2/capabilities`, so that a
-caller can tell this daemon from an older one that ignores it. Make
-`dolgorae session start` merge the references in its own `AQUARIUM_CONTEXT`
-after the explicit ones. Add the `workspace` and `context_ref` filters to
-`GET /v2/sessions` and to `dolgorae session list`, with the indexes they need.
-The workspace filter matches the canonical path exactly. Synchronize
-`docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`, and
-`skills/use-dolgorae/SKILL.md`.
-
-Verification: core, API, MCP, and CLI tests cover a session with references, a
-malformed reference, each bound, sixteen explicit references accepted and a
-seventeenth refused, and both filters alone and combined with the existing
-ones; CLI tests cover the merge with a valid ambient value, an
-unparseable one, one whose `v` is not `1`, one invalid reference among valid
-ones, and an overflow, each with its single diagnostic; a session created
-without references reports an empty list, and so does a session stored before
-this change; existing responses keep every current field; `make test` passes.
-
-Review items for this Task:
-
-- Review R1-26: sixteen references of 256 bytes exceed 4,096 bytes before any JSON syntax, and the interface text does not say what happens when valid references overflow the byte bound. Define how the bytes are measured, how whole references are kept in merge order, and how a parseable value whose `refs` has the wrong shape is treated. Add vectors at 4,095, 4,096, and 4,097 bytes. `TASK-139` applies the same rule to the export.
+Implemented `context_refs` grammar and bounds validation (`16` refs, `256` bytes
+per ref, `4,096` raw UTF-8 bytes for ambient `AQUARIUM_CONTEXT` and
+`Aquarium-Context` headers), HTTP body-plus-header pre-deduplication count
+checks and merge (`R1-28`, `R3-18`), SQLite `SCHEMA_VERSION = 2` in-place
+migration (`session_context_refs`, `idx_session_context_refs_ref`,
+`idx_sessions_workspace`), delegated child inheritance of non-Dolgorae parent
+references, `GET /v2/capabilities` discovery (`context_refs`), exact canonical
+and deleted-workspace plus `context_ref` filters on `GET /v2/sessions` and
+`dolgorae session list`, CLI-only `dolgorae session start` ambient
+`AQUARIUM_CONTEXT` merge with single stderr diagnostics (`R1-26`, `D25`),
+External Host MCP `dolgorae_session_start` input and strict D11 omission of
+`context_refs` from all model-facing MCP `SessionSnapshot` results (`R3-17`),
+and synchronized `docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`,
+`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`.
 
 ### TASK-139: Export the Context to Provider Processes
 
@@ -930,8 +920,7 @@ Depends on: `EPIC-030` and `EPIC-035`.
 Haeryong runs wiki-manager sessions on Codex, Claude, and Agy. It starts its
 own `dolgorae serve` with a dedicated home and socket and uses the UDS HTTP
 API, not the MCP server. For orphan-session discovery after a crash or lost
-create response, it uses `EPIC-036` (`TASK-138`, currently `PLANNED` and
-scheduled as a prerequisite before `EPIC-028` starts) `context_refs` on
+create response, it uses `EPIC-036` (`TASK-138`) `context_refs` on
 `POST /v2/sessions` and indexed `GET /v2/sessions?context_ref=...` filtering.
 It integrates once, after all three drivers are
 verified under the contract, and it builds that integration in its own

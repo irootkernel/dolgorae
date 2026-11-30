@@ -312,6 +312,7 @@ impl CoreEngine {
         Ok(CapabilitiesSnapshot {
             api_version: "v2".to_owned(),
             bounds: SizeBounds::default(),
+            context_refs: Some(crate::types::ContextRefsCapabilities::default()),
             drivers: driver_caps,
         })
     }
@@ -357,6 +358,7 @@ impl CoreEngine {
         caller: &CallerContext,
         req: CreateSessionRequest,
     ) -> Result<SessionSnapshot, CoreError> {
+        let explicit_refs = crate::context::validate_explicit_context_refs(&req.context_refs)?;
         let canon_ws = canonicalize_workspace(&req.workspace)?;
         let canon_ws_str = path_to_string(&canon_ws)?;
 
@@ -569,6 +571,14 @@ impl CoreEngine {
         let driver_session = driver.start_session(spec).await?;
         let provider_session_id = driver_session.provider_session_id().to_owned();
 
+        let stored_context_refs = match parent_record.as_ref() {
+            Some(parent) => crate::context::merge_inherited_context_refs(
+                explicit_refs,
+                &parent.snapshot.context_refs,
+            ),
+            None => explicit_refs,
+        };
+
         let (snapshot, created_ev) = match self
             .inner
             .store
@@ -591,6 +601,7 @@ impl CoreEngine {
                 approval_policy,
                 output_schema,
                 actor_token_hash,
+                context_refs: stored_context_refs,
             })
             .await
         {
@@ -639,6 +650,12 @@ impl CoreEngine {
                 ));
             }
             filter.root_session_id = Some(scope.root_session_id.clone());
+        }
+        if let Some(ref raw_ws) = filter.workspace {
+            filter.workspace = Some(crate::context::normalize_workspace_filter(raw_ws)?);
+        }
+        if let Some(ref ctx_ref) = filter.context_ref {
+            crate::context::validate_context_ref(ctx_ref)?;
         }
         self.inner.store.list_sessions(filter).await
     }

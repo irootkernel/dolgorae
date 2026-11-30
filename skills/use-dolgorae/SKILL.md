@@ -24,8 +24,12 @@ migration (`EPIC-026`: `TASK-104`) are completed across all 8 crates.
 [--scoped]` (External Host 15-tool mode and Scoped Actor 7-tool mode), and
 human-readable or `--json` CLI subcommands (`version`, `driver list|doctor`
 with top-level `drivers` alias for `driver list`, `role list|show`,
-`session ...`, `workspace lease|transfer|release`, `artifact read`) are
-implemented.
+`session ...` including `--context-ref` creation refs and `--workspace` /
+`--context-ref` list filters, `workspace lease|transfer|release`, `artifact
+read`) are implemented. Only `dolgorae session start` reads ambient
+`AQUARIUM_CONTEXT` (merging explicit `--context-ref` values first);
+`dolgorae serve` and `dolgorae mcp` never read it, and model-facing MCP tool
+results omit `context_refs` under `ADR-003` (`D11`).
 
 Current driver verification depth (`docs/protocol/drivers-v2.md`):
 

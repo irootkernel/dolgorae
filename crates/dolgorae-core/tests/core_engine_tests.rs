@@ -405,6 +405,7 @@ fn base_create_req(workspace: &Path, driver: &str) -> CreateSessionRequest {
         output_schema: None,
         allow_delegation: false,
         policy: None,
+        context_refs: Vec::new(),
     }
 }
 
@@ -2828,4 +2829,359 @@ async fn writer_lease_containment_readonly_target_and_hardening_guards() {
         .await
         .expect("scoped actor can read host-attached mailbox artifact");
     assert_eq!(attached_bytes, b"attached-by-host");
+}
+
+#[tokio::test]
+async fn context_refs_storage_inheritance_filters_and_v1_migration() {
+    use dolgorae_core::{CapabilitiesSnapshot, SessionFilter};
+
+    let home = TempDir::new("ctx-home");
+    let ws_a = TempDir::new("ctx-ws-a");
+    let ws_b = TempDir::new("ctx-ws-b");
+    let drv = MockDriver::new("mock-a", true, true);
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![drv.clone()],
+    )
+    .await
+    .unwrap();
+
+    // 1. /v2/capabilities reports context_refs discovery metadata, and legacy JSON omitting
+    //    context_refs preserves absence instead of fabricating supported: true (H1-F2).
+    let caps: CapabilitiesSnapshot = engine.capabilities().await.expect("caps");
+    let ctx_caps = caps
+        .context_refs
+        .as_ref()
+        .expect("context_refs capability advertised");
+    assert!(ctx_caps.supported);
+    assert_eq!(ctx_caps.max_refs, 16);
+    assert_eq!(ctx_caps.max_ref_bytes, 256);
+    assert_eq!(ctx_caps.max_env_bytes, 4096);
+    assert_eq!(ctx_caps.max_exported_external_refs, 14);
+    assert_eq!(ctx_caps.env_var, "AQUARIUM_CONTEXT");
+    assert_eq!(ctx_caps.header, "Aquarium-Context");
+
+    let legacy_caps: CapabilitiesSnapshot = serde_json::from_value(serde_json::json!({
+        "api_version": "v2",
+        "bounds": {
+            "max_inline_bytes": 262144,
+            "max_artifact_bytes": 67108864,
+            "max_page_bytes": 4194304,
+            "max_receive_bytes": 8388608
+        },
+        "drivers": []
+    }))
+    .expect("deserialize legacy capabilities");
+    assert!(legacy_caps.context_refs.is_none());
+    let legacy_reencoded = serde_json::to_value(&legacy_caps).unwrap();
+    assert!(legacy_reencoded.get("context_refs").is_none());
+
+    // 2. 17 explicit refs rejected; malformed ref rejected.
+    let mut bad_req = base_create_req(ws_a.path(), "mock-a");
+    bad_req.context_refs = (0..17).map(|i| format!("aq:podway:task:t-{i}")).collect();
+    assert_eq!(
+        engine
+            .create_session(&CallerContext::ExternalHost, bad_req)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BadRequest
+    );
+    let mut malformed = base_create_req(ws_a.path(), "mock-a");
+    malformed.context_refs = vec!["not-a-valid-ref".to_owned()];
+    assert_eq!(
+        engine
+            .create_session(&CallerContext::ExternalHost, malformed)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BadRequest
+    );
+
+    // 3. 16 valid refs accepted (including a stored Dolgorae ref), immutable across resume.
+    let mut parent_req = base_create_req(ws_a.path(), "mock-a");
+    parent_req.allow_delegation = true;
+    let mut parent_refs = vec![
+        "aq:dolgorae:session:sess-launcher-01".to_owned(),
+        "aq:podway:task:t-138".to_owned(),
+    ];
+    for i in 0..14 {
+        parent_refs.push(format!("aq:gul:item:ext-{i}"));
+    }
+    parent_req.context_refs = parent_refs.clone();
+    let parent = engine
+        .create_session(&CallerContext::ExternalHost, parent_req)
+        .await
+        .expect("parent with 16 refs");
+    assert_eq!(parent.context_refs, parent_refs);
+
+    // 4. Delegated child inherits parent non-Dolgorae refs after explicit child refs,
+    // dropping parent aq:dolgorae:* and overflow beyond slot 16 without failing.
+    let mut child_req = base_create_req(ws_a.path(), "mock-a");
+    child_req.parent_session_id = Some(parent.session_id.clone());
+    child_req.context_refs = vec![
+        "aq:gaori:run:child-1".to_owned(),
+        "aq:podway:task:t-138".to_owned(),
+    ];
+    let child = engine
+        .create_session(&CallerContext::ExternalHost, child_req)
+        .await
+        .expect("child");
+    assert_eq!(child.context_refs.len(), 16);
+    assert_eq!(child.context_refs[0], "aq:gaori:run:child-1");
+    assert_eq!(child.context_refs[1], "aq:podway:task:t-138");
+    assert!(
+        child
+            .context_refs
+            .iter()
+            .all(|r| !r.starts_with("aq:dolgorae:"))
+    );
+    assert_eq!(child.context_refs[15], "aq:gul:item:ext-13");
+
+    // 5. Second session in ws_b with its own ref, then delete ws_b on disk and filter!
+    let mut b_req = base_create_req(ws_b.path(), "mock-a");
+    b_req.context_refs = vec!["aq:podway:task:t-other".to_owned()];
+    let sess_b = engine
+        .create_session(&CallerContext::ExternalHost, b_req)
+        .await
+        .expect("sess_b");
+    let ws_b_path = ws_b.path().to_path_buf();
+    drop(ws_b);
+    assert!(!ws_b_path.exists());
+
+    // Exact workspace filter matches deleted workspace path cleanly without error.
+    let by_deleted_ws = engine
+        .list_sessions(
+            &CallerContext::ExternalHost,
+            SessionFilter {
+                workspace: Some(ws_b_path.to_str().unwrap().to_owned()),
+                ..SessionFilter::default()
+            },
+        )
+        .await
+        .expect("deleted workspace filter");
+    assert_eq!(by_deleted_ws.len(), 1);
+    assert_eq!(by_deleted_ws[0].session_id, sess_b.session_id);
+
+    // Exact context_ref filter matches parent & child, combined with parent_session_id narrows to child.
+    let by_ref = engine
+        .list_sessions(
+            &CallerContext::ExternalHost,
+            SessionFilter {
+                context_ref: Some("aq:podway:task:t-138".to_owned()),
+                ..SessionFilter::default()
+            },
+        )
+        .await
+        .expect("by_ref");
+    assert_eq!(by_ref.len(), 2);
+
+    let combined = engine
+        .list_sessions(
+            &CallerContext::ExternalHost,
+            SessionFilter {
+                parent_session_id: Some(parent.session_id.clone()),
+                root_session_id: Some(parent.session_id.clone()),
+                status: Some(SessionStatus::Active),
+                workspace: Some(ws_a.path().to_str().unwrap().to_owned()),
+                context_ref: Some("aq:gaori:run:child-1".to_owned()),
+            },
+        )
+        .await
+        .expect("combined filter");
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].session_id, child.session_id);
+
+    // Regression (H1-F3): context_ref query plan drives from idx_session_context_refs_ref.
+    {
+        let conn = rusqlite::Connection::open(home.path().join("state.db")).expect("open db");
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN \
+                 SELECT s.session_id FROM sessions s \
+                 INNER JOIN session_context_refs r ON r.session_id = s.session_id \
+                 WHERE r.context_ref = ?1 \
+                 ORDER BY s.created_at ASC, s.session_id ASC",
+            )
+            .expect("prepare explain");
+        let details: Vec<String> = stmt
+            .query_map(["aq:podway:task:t-138"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("idx_session_context_refs_ref")),
+            "expected idx_session_context_refs_ref in query plan, got: {details:?}"
+        );
+    }
+
+    // Empty workspace filter and malformed context_ref filter fail closed with 400 BAD_REQUEST.
+    assert_eq!(
+        engine
+            .list_sessions(
+                &CallerContext::ExternalHost,
+                SessionFilter {
+                    workspace: Some(String::new()),
+                    ..SessionFilter::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        engine
+            .list_sessions(
+                &CallerContext::ExternalHost,
+                SessionFilter {
+                    context_ref: Some("bad-ref".to_owned()),
+                    ..SessionFilter::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BadRequest
+    );
+
+    // 6. Restart & resume preserve stored context_refs unchanged.
+    drop(engine);
+    let engine2 = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![drv.clone()],
+    )
+    .await
+    .unwrap();
+    let recovered = engine2
+        .get_session(&CallerContext::ExternalHost, &parent.session_id)
+        .await
+        .expect("recovered");
+    assert_eq!(recovered.context_refs, parent_refs);
+    let resumed = engine2
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &parent.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resumed");
+    assert_eq!(resumed.context_refs, parent_refs);
+
+    // 7. In-place v1 -> v2 SQLite migration: existing v1 session reports context_refs: [].
+    let v1_home = TempDir::new("ctx-v1-migrate");
+    let v1_db = v1_home.path().join("state.db");
+    {
+        let conn = rusqlite::Connection::open(&v1_db).expect("open v1 db");
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                root_session_id TEXT NOT NULL,
+                parent_session_id TEXT,
+                depth INTEGER NOT NULL,
+                max_delegation_depth INTEGER NOT NULL,
+                allow_actor_collaboration INTEGER NOT NULL,
+                allow_delegation INTEGER NOT NULL DEFAULT 0,
+                role TEXT,
+                role_snapshot_sha256 TEXT,
+                role_instructions TEXT,
+                driver TEXT NOT NULL,
+                provider_session_id TEXT NOT NULL,
+                model TEXT,
+                effort TEXT,
+                workspace TEXT NOT NULL,
+                status TEXT NOT NULL,
+                access TEXT NOT NULL,
+                approval_policy TEXT NOT NULL,
+                output_schema_json TEXT,
+                session_generation INTEGER NOT NULL,
+                revision INTEGER NOT NULL,
+                interaction_revision INTEGER NOT NULL,
+                earliest_retained_cursor INTEGER NOT NULL,
+                active_turn_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE TABLE session_events (
+                session_id TEXT NOT NULL,
+                cursor INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                turn_id TEXT,
+                inline_text TEXT,
+                payload_json TEXT NOT NULL,
+                artifact_json TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, cursor)
+             );
+             CREATE TABLE interactions (
+                interaction_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                session_generation INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                response_json TEXT,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+             );
+             CREATE TABLE mailbox_messages (
+                message_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                cursor INTEGER NOT NULL,
+                from_session_id TEXT,
+                subject TEXT,
+                inline_body TEXT,
+                body_artifact_json TEXT,
+                artifact_ids_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+             );
+             CREATE TABLE actor_tokens (
+                token_hash TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                root_session_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT
+             );
+             CREATE TABLE writer_leases (
+                workspace TEXT PRIMARY KEY,
+                holder_session_id TEXT NOT NULL,
+                acquired_at TEXT NOT NULL
+             );
+             CREATE TABLE artifacts (
+                artifact_id TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                byte_len INTEGER NOT NULL,
+                root_session_id TEXT,
+                created_at TEXT NOT NULL
+             );
+             INSERT INTO sessions VALUES (
+                'sess-v1-legacy', 'sess-v1-legacy', NULL, 0,
+                3, 1, 0,
+                NULL, NULL, NULL,
+                'mock-a', 'prov-v1', NULL, NULL, '/tmp/v1-ws',
+                'idle', 'read_only', 'interactive', NULL,
+                1, 1, 0,
+                1, NULL, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z'
+             );",
+        )
+        .expect("seed v1 db");
+    }
+    let migrated_engine = CoreEngine::new(CoreConfig::new(v1_home.path().to_path_buf()), vec![drv])
+        .await
+        .unwrap();
+    let legacy = migrated_engine
+        .get_session(&CallerContext::ExternalHost, "sess-v1-legacy")
+        .await
+        .expect("load migrated v1 session");
+    assert!(legacy.context_refs.is_empty());
+    let ver: i32 = rusqlite::Connection::open(&v1_db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 2);
 }

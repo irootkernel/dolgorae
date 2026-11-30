@@ -800,3 +800,291 @@ fn cli_artifact_read_raw_and_json_pagination_are_lossless() {
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
     assert!(!sock.exists());
 }
+
+#[test]
+fn cli_session_start_ambient_merge_diagnostics_and_list_filters() {
+    let home = TempDir::new("ctx-cli-home");
+    let ws1 = TempDir::new("ctx-cli-ws1");
+    let ws2 = TempDir::new("ctx-cli-ws2");
+    let fake_bin = TempDir::new("ctx-cli-bin");
+
+    let codex_wrap = make_python_wrapper(
+        fake_bin.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let claude_wrap = make_python_wrapper(
+        fake_bin.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let agy_wrap = make_python_wrapper(
+        fake_bin.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    // Seed AQUARIUM_CONTEXT on `dolgorae serve` itself to prove the daemon NEVER reads it (D13).
+    let daemon = ChildGuard::new(
+        Command::new(dolgorae_bin())
+            .env("HOME", home.path())
+            .env("DOLGORAE_HOME", home.path())
+            .env("DOLGORAE_SOCKET", &sock)
+            .env("DOLGORAE_CODEX_BIN", &codex_wrap)
+            .env("DOLGORAE_CLAUDE_BIN", &claude_wrap)
+            .env("DOLGORAE_AGY_BIN", &agy_wrap)
+            .env(
+                "AQUARIUM_CONTEXT",
+                r#"{"v":1,"refs":["aq:daemon:poison:should-never-be-read"]}"#,
+            )
+            .arg("--home")
+            .arg(home.path())
+            .arg("--socket")
+            .arg(&sock)
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn dolgorae serve"),
+    );
+
+    // Wait for socket to be ready.
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "daemon socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let client = dolgorae_api::UdsClient::new(sock.clone());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if rt.block_on(client.get_json::<Value>("/v2/health")).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon health timeout");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let run_start_with_env =
+        |ambient: Option<&str>, extra_args: &[&str]| -> (bool, String, String) {
+            let mut cmd = Command::new(dolgorae_bin());
+            cmd.env("HOME", home.path())
+                .env("DOLGORAE_HOME", home.path())
+                .env("DOLGORAE_SOCKET", &sock)
+                .env_remove("AQUARIUM_CONTEXT")
+                .arg("--home")
+                .arg(home.path())
+                .arg("--socket")
+                .arg(&sock)
+                .arg("--json")
+                .arg("session")
+                .arg("start");
+            if let Some(val) = ambient {
+                cmd.env("AQUARIUM_CONTEXT", val);
+            }
+            cmd.args(extra_args);
+            let out = cmd.output().expect("run dolgorae session start");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    // 1. No CLI ambient & no explicit ref -> context_refs == [] (proves daemon ignored its own AQUARIUM_CONTEXT).
+    let (ok, stdout, stderr) = run_start_with_env(
+        None,
+        &[
+            "--workspace",
+            ws1.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+        ],
+    );
+    assert!(ok, "plain start failed: {stderr}");
+    let s_plain: Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(s_plain["context_refs"], json!([]));
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+
+    // 2. Valid ambient + explicit --context-ref: explicit first, ambient second, deduped, zero stderr warning.
+    let (ok, stdout, stderr) = run_start_with_env(
+        Some(r#"{"v":1,"refs":["aq:gul:tab:dup-1","aq:podway:task:amb-2"]}"#),
+        &[
+            "--workspace",
+            ws1.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--context-ref",
+            "aq:gaori:run:exp-1",
+            "--context-ref",
+            "aq:gul:tab:dup-1",
+        ],
+    );
+    assert!(ok, "valid merge failed: {stderr}");
+    let s_merged: Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(
+        s_merged["context_refs"],
+        json!([
+            "aq:gaori:run:exp-1",
+            "aq:gul:tab:dup-1",
+            "aq:podway:task:amb-2"
+        ])
+    );
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+
+    // 3. Unparseable ambient -> succeeds with exactly 1 stderr diagnostic and valid JSON stdout.
+    let (ok, stdout, stderr) = run_start_with_env(
+        Some("{not json"),
+        &[
+            "--workspace",
+            ws1.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--context-ref",
+            "aq:gaori:run:exp-only",
+        ],
+    );
+    assert!(ok);
+    let s_unparse: Value = serde_json::from_str(&stdout).expect("valid json stdout");
+    assert_eq!(s_unparse["context_refs"], json!(["aq:gaori:run:exp-only"]));
+    assert_eq!(stderr.lines().count(), 1, "expected 1 diagnostic: {stderr}");
+
+    // 4. v != 1 -> succeeds with 1 stderr diagnostic.
+    let (ok, stdout, stderr) = run_start_with_env(
+        Some(r#"{"v":2,"refs":["aq:podway:task:ignored"]}"#),
+        &[
+            "--workspace",
+            ws1.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+        ],
+    );
+    assert!(ok);
+    let s_v2: Value = serde_json::from_str(&stdout).expect("valid json stdout");
+    assert_eq!(s_v2["context_refs"], json!([]));
+    assert_eq!(stderr.lines().count(), 1, "expected 1 diagnostic: {stderr}");
+
+    // 5. Mixed invalid + valid ambient refs -> keeps valid, drops invalid, 1 stderr diagnostic.
+    let (ok, stdout, stderr) = run_start_with_env(
+        Some(r#"{"v":1,"refs":["bad-ref","aq:podway:task:good-1",42]}"#),
+        &[
+            "--workspace",
+            ws1.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+        ],
+    );
+    assert!(ok);
+    let s_mixed: Value = serde_json::from_str(&stdout).expect("valid json stdout");
+    assert_eq!(s_mixed["context_refs"], json!(["aq:podway:task:good-1"]));
+    assert_eq!(stderr.lines().count(), 1, "expected 1 diagnostic: {stderr}");
+
+    // 6. Overflow beyond 16 refs -> keeps 16, drops overflow, 1 stderr diagnostic.
+    let amb_refs: Vec<String> = (0..17).map(|i| format!("aq:podway:task:ovf-{i}")).collect();
+    let amb_ovf = json!({ "v": 1, "refs": amb_refs }).to_string();
+    let (ok, stdout, stderr) = run_start_with_env(
+        Some(&amb_ovf),
+        &[
+            "--workspace",
+            ws2.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--context-ref",
+            "aq:gaori:run:slot-0",
+        ],
+    );
+    assert!(ok);
+    let s_ovf: Value = serde_json::from_str(&stdout).expect("valid json stdout");
+    let ovf_arr = s_ovf["context_refs"].as_array().unwrap();
+    assert_eq!(ovf_arr.len(), 16);
+    assert_eq!(ovf_arr[0], "aq:gaori:run:slot-0");
+    assert_eq!(ovf_arr[15], "aq:podway:task:ovf-14");
+    assert_eq!(stderr.lines().count(), 1, "expected 1 diagnostic: {stderr}");
+
+    // 7. Malformed explicit --context-ref fails closed before calling daemon.
+    let (ok, _stdout, _stderr) = run_start_with_env(
+        None,
+        &[
+            "--workspace",
+            ws1.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--context-ref",
+            "not-a-valid-ref",
+        ],
+    );
+    assert!(!ok, "malformed explicit --context-ref must fail closed");
+
+    // 8. Delete ws2 and verify `dolgorae session list --workspace <deleted> --context-ref <ref>`.
+    let ws2_path_str = ws2.path().to_str().unwrap().to_owned();
+    drop(ws2);
+    let listed = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "list",
+            "--workspace",
+            &ws2_path_str,
+            "--context-ref",
+            "aq:gaori:run:slot-0",
+        ],
+    );
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["session_id"], s_ovf["session_id"]);
+
+    // 9. Regression (H1-F4): human-readable CLI session get & list include context_refs.
+    let human_get = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "get", s_merged["session_id"].as_str().unwrap()])
+        .output()
+        .expect("human session get");
+    assert!(human_get.status.success());
+    let human_get_out = String::from_utf8_lossy(&human_get.stdout);
+    assert!(
+        human_get_out
+            .contains("context_refs=[aq:gaori:run:exp-1,aq:gul:tab:dup-1,aq:podway:task:amb-2]"),
+        "human session get missing context_refs: {human_get_out}"
+    );
+
+    let human_list = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "list", "--context-ref", "aq:gaori:run:exp-1"])
+        .output()
+        .expect("human session list");
+    assert!(human_list.status.success());
+    let human_list_out = String::from_utf8_lossy(&human_list.stdout);
+    assert!(
+        human_list_out
+            .contains("context_refs=[aq:gaori:run:exp-1,aq:gul:tab:dup-1,aq:podway:task:amb-2]"),
+        "human session list missing context_refs: {human_list_out}"
+    );
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

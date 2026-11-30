@@ -273,7 +273,15 @@ pub async fn run_session_start(
     allow_delegation: bool,
     max_depth: Option<u8>,
     allow_collaboration: Option<bool>,
+    explicit_context_refs: Vec<String>,
 ) -> Result<(), String> {
+    let ambient = std::env::var_os(dolgorae_core::AQUARIUM_CONTEXT_ENV);
+    let (context_refs, ambient_diag) =
+        dolgorae_core::merge_cli_context_refs(&explicit_context_refs, ambient.as_deref())
+            .map_err(|e| e.to_string())?;
+    if let Some(diag) = ambient_diag {
+        eprintln!("{diag}");
+    }
     let parsed_schema = match output_schema {
         Some(raw) => Some(
             serde_json::from_str::<Value>(&raw)
@@ -306,6 +314,7 @@ pub async fn run_session_start(
         output_schema: parsed_schema,
         allow_delegation,
         policy,
+        context_refs,
     };
     let snap: SessionSnapshot = client
         .post_json("/v2/sessions", &req)
@@ -321,6 +330,8 @@ pub async fn run_session_list(
     parent: Option<String>,
     root: Option<String>,
     status: Option<String>,
+    workspace: Option<String>,
+    context_ref: Option<String>,
 ) -> Result<(), String> {
     let mut path = "/v2/sessions".to_owned();
     let mut qs = Vec::new();
@@ -333,6 +344,12 @@ pub async fn run_session_list(
     if let Some(s) = status {
         qs.push(format!("status={}", url_encode(&s)));
     }
+    if let Some(ws) = workspace {
+        qs.push(format!("workspace={}", url_encode(&ws)));
+    }
+    if let Some(cr) = context_ref {
+        qs.push(format!("context_ref={}", url_encode(&cr)));
+    }
     if !qs.is_empty() {
         path.push('?');
         path.push_str(&qs.join("&"));
@@ -344,12 +361,23 @@ pub async fn run_session_list(
             .map(|arr| {
                 arr.iter()
                     .map(|s| {
+                        let refs = s["context_refs"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
                         format!(
-                            "{}\t{}\t{}\trev={}",
+                            "{}\t{}\t{}\trev={}\tcontext_refs=[{}]",
                             s["session_id"].as_str().unwrap_or("-"),
                             s["driver"].as_str().unwrap_or("-"),
                             s["status"].as_str().unwrap_or("-"),
-                            s["revision"].as_u64().unwrap_or(0)
+                            s["revision"].as_u64().unwrap_or(0),
+                            refs
                         )
                     })
                     .collect::<Vec<_>>()
@@ -431,11 +459,15 @@ pub async fn run_session_wait(
         .await
         .map_err(|e| e.to_string())?;
     print_value(json_mode, &resp, || {
-        format!(
+        let mut lines = vec![format!(
             "timed_out={} completed=[{}]",
             resp.timed_out,
             resp.completed_session_ids.join(", ")
-        )
+        )];
+        for snap in &resp.sessions {
+            lines.push(format_session_human(snap));
+        }
+        lines.join("\n")
     });
     Ok(())
 }
@@ -866,13 +898,14 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn format_session_human(snap: &SessionSnapshot) -> String {
     format!(
-        "session={} driver={} status={:?} gen={} rev={} head={} active_turn={}",
+        "session={} driver={} status={:?} gen={} rev={} head={} active_turn={} context_refs=[{}]",
         snap.session_id,
         snap.driver,
         snap.status,
         snap.session_generation,
         snap.revision,
         snap.head_cursor,
-        snap.active_turn_id.as_deref().unwrap_or("-")
+        snap.active_turn_id.as_deref().unwrap_or("-"),
+        snap.context_refs.join(",")
     )
 }

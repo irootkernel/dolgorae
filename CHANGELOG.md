@@ -7,6 +7,20 @@ development commits.
 
 ## v0.2.1 - Unreleased
 
+### Added
+
+- Record Aquarium correlation context references (`context_refs`, I5 grammar and
+  16-ref / 256-byte / 4,096-byte bounds) on session creation via HTTP JSON body,
+  the `Aquarium-Context` HTTP header, External Host MCP `dolgorae_session_start`,
+  and `dolgorae session start --context-ref` (with CLI-only ambient
+  `AQUARIUM_CONTEXT` merging and server-side delegated child inheritance),
+  persisted in indexed SQLite storage (`SCHEMA_VERSION = 2`) and advertised on
+  `GET /v2/capabilities`.
+- Add indexed `workspace` and `context_ref` filters to `GET /v2/sessions` and
+  `dolgorae session list` (`--workspace`, `--context-ref`), supporting deleted
+  workspace paths via longest-existing-ancestor canonicalization, while omitting
+  `context_refs` from model-facing MCP tool results under D11.
+
 ## v0.2.0 - 2026-11-28
 
 ### Added

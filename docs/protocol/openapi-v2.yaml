@@ -41,10 +41,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [api_version, bounds, drivers]
+                required: [api_version, bounds, context_refs, drivers]
                 properties:
                   api_version: { type: string, const: v2 }
                   bounds: { $ref: "#/components/schemas/SizeBounds" }
+                  context_refs: { $ref: "#/components/schemas/ContextRefsCapabilities" }
                   drivers:
                     type: array
                     items: { $ref: "#/components/schemas/DriverCapabilities" }
@@ -110,6 +111,19 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [active, idle, closed, failed] }
+        - name: workspace
+          in: query
+          required: false
+          description: Exact canonical workspace path filter (existing paths canonicalized; deleted paths canonicalize longest existing ancestor; empty fails with 400 BAD_REQUEST).
+          schema: { type: string, minLength: 1 }
+        - name: context_ref
+          in: query
+          required: false
+          description: Exact correlation reference filter matching stored session_context_refs (malformed values fail with 400 BAD_REQUEST).
+          schema:
+            type: string
+            maxLength: 256
+            pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
       responses:
         "200":
           description: Session list
@@ -122,6 +136,8 @@ paths:
                   sessions:
                     type: array
                     items: { $ref: "#/components/schemas/SessionSnapshot" }
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
     post:
       operationId: createSession
       summary: Start a new root session or delegated child actor
@@ -130,6 +146,16 @@ paths:
         `max_delegation_depth = 3`, hard cap `8`; `allow_actor_collaboration = true`).
         Delegated children compute `depth = parent.depth + 1` along `parent_session_id`
         and fail with `409 Conflict` on `DELEGATION_DEPTH_EXCEEDED` or `DELEGATION_CYCLE`.
+        Explicit correlation references may be passed in JSON `context_refs` and/or
+        at most one `Aquarium-Context` header (combined raw count <= 16 before deduplication;
+        body order precedes header order). Delegated children inherit non-Dolgorae parent
+        references from SQLite after explicit child references, capped at 16.
+      parameters:
+        - name: Aquarium-Context
+          in: header
+          required: false
+          description: Optional single explicit correlation header (<= 4,096 raw UTF-8 bytes, visible ASCII references separated by commas with optional single space after each comma, <= 16 refs).
+          schema: { type: string, maxLength: 4096 }
       requestBody:
         required: true
         content:
@@ -669,6 +695,25 @@ components:
         max_page_bytes: { type: integer, const: 4194304 }
         max_receive_bytes: { type: integer, const: 8388608 }
 
+    ContextRefsCapabilities:
+      type: object
+      required:
+        - supported
+        - max_refs
+        - max_ref_bytes
+        - max_env_bytes
+        - max_exported_external_refs
+        - env_var
+        - header
+      properties:
+        supported: { type: boolean, const: true }
+        max_refs: { type: integer, const: 16 }
+        max_ref_bytes: { type: integer, const: 256 }
+        max_env_bytes: { type: integer, const: 4096 }
+        max_exported_external_refs: { type: integer, const: 14 }
+        env_var: { type: string, const: AQUARIUM_CONTEXT }
+        header: { type: string, const: Aquarium-Context }
+
     ArtifactRef:
       type: object
       required: [artifact_id, sha256, media_type, byte_len]
@@ -750,6 +795,14 @@ components:
           oneOf:
             - $ref: "#/components/schemas/SessionPolicy"
             - type: "null"
+        context_refs:
+          type: array
+          maxItems: 16
+          default: []
+          items:
+            type: string
+            maxLength: 256
+            pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
 
     SessionSnapshot:
       type: object
@@ -767,6 +820,7 @@ components:
         - revision
         - head_cursor
         - interaction_revision
+        - context_refs
       properties:
         session_id: { type: string }
         root_session_id: { type: string }
@@ -787,6 +841,13 @@ components:
         interaction_revision: { type: integer, minimum: 0 }
         active_turn_id: { type: [string, "null"] }
         pending_interaction_count: { type: integer, minimum: 0 }
+        context_refs:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 256
+            pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
 
     SubmitTurnRequest:
       type: object

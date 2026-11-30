@@ -303,6 +303,7 @@ fn create_req(ws: &Path) -> CreateSessionRequest {
         output_schema: None,
         allow_delegation: false,
         policy: None,
+        context_refs: Vec::new(),
     }
 }
 
@@ -991,4 +992,123 @@ async fn sse_broadcast_lag_recovers_without_silent_gap() {
         "stalled SSE with broadcast(4) + retention(5) over 1.28 MiB burst MUST trigger RecvError::Lagged -> refresh_required (prev_cursor={prev_cursor})"
     );
     srv2.stop().await;
+}
+
+#[tokio::test]
+async fn http_context_refs_header_merge_and_list_filters() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    async fn raw_http(sock: &Path, req: &str) -> (u16, Value) {
+        let mut stream = UnixStream::connect(sock).await.expect("connect uds");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        let text = String::from_utf8(buf).expect("utf8");
+        let (head, body) = text.split_once("\r\n\r\n").expect("http split");
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let val: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
+        (status, val)
+    }
+
+    let home = TempDir::new("api-ctx-home");
+    let ws = TempDir::new("api-ctx-ws");
+    let drv = MockDriver::new();
+    let srv = RunningServer::start(home.path(), drv, 64, 100, Duration::from_secs(30)).await;
+    let client = UdsClient::new(srv.socket_path.clone());
+
+    // 1. Capabilities exposes context_refs discovery metadata.
+    let caps: CapabilitiesSnapshot = client.get_json("/v2/capabilities").await.expect("caps");
+    let ctx_caps = caps
+        .context_refs
+        .as_ref()
+        .expect("context_refs capability advertised");
+    assert!(ctx_caps.supported);
+    assert_eq!(ctx_caps.max_refs, 16);
+
+    // 2. POST /v2/sessions merges body first, then Aquarium-Context header, dedup keeping first.
+    let body_json = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "context_refs": ["aq:podway:task:t-body", "aq:gul:tab:dup-1"]
+    }))
+    .unwrap();
+    let req = format!(
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAquarium-Context: aq:gul:tab:dup-1, aq:gaori:run:r-hdr\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_json.len(),
+        body_json
+    );
+    let (status, created) = raw_http(&srv.socket_path, &req).await;
+    assert_eq!(status, 201, "expected 201, got {created}");
+    assert_eq!(
+        created["context_refs"],
+        json!([
+            "aq:podway:task:t-body",
+            "aq:gul:tab:dup-1",
+            "aq:gaori:run:r-hdr"
+        ])
+    );
+
+    // 3. Combined raw explicit count > 16 (16 in body + 1 dup in header = 17) fails closed with 400!
+    let refs_16: Vec<String> = (0..16).map(|i| format!("aq:podway:task:t-{i}")).collect();
+    let over_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "context_refs": refs_16
+    }))
+    .unwrap();
+    let over_req = format!(
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAquarium-Context: aq:podway:task:t-0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        over_body.len(),
+        over_body
+    );
+    let (status, err) = raw_http(&srv.socket_path, &over_req).await;
+    assert_eq!(
+        status, 400,
+        "expected 400 for 16+1 raw explicit refs: {err}"
+    );
+    assert_eq!(err["error"]["code"], "BAD_REQUEST");
+
+    // 4. Duplicate Aquarium-Context headers fail with 400 BAD_REQUEST.
+    let dup_hdr_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv"
+    }))
+    .unwrap();
+    let dup_hdr_req = format!(
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAquarium-Context: aq:podway:task:t-1\r\nAquarium-Context: aq:podway:task:t-2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        dup_hdr_body.len(),
+        dup_hdr_body
+    );
+    let (status, err) = raw_http(&srv.socket_path, &dup_hdr_req).await;
+    assert_eq!(status, 400, "expected 400 for repeated header: {err}");
+    assert_eq!(err["error"]["code"], "BAD_REQUEST");
+
+    // 5. GET /v2/sessions filters by workspace and context_ref (including malformed -> 400).
+    let list_url = format!(
+        "/v2/sessions?workspace={}&context_ref={}",
+        dolgorae_api::url_encode(ws.path().to_str().unwrap()),
+        dolgorae_api::url_encode("aq:gaori:run:r-hdr")
+    );
+    let listed: Value = client.get_json(&list_url).await.expect("filtered list");
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["session_id"], created["session_id"]);
+
+    let (status, err) = raw_http(
+        &srv.socket_path,
+        "GET /v2/sessions?context_ref=not-valid HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(err["error"]["code"], "BAD_REQUEST");
+
+    srv.stop().await;
 }

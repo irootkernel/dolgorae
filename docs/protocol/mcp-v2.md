@@ -14,7 +14,7 @@ local account. Authenticated to `dolgorae serve` via same-user `LOCAL_PEERCRED`.
 | --- | --- | --- |
 | `dolgorae_capabilities` | _(none)_ | Probe registered drivers, models, and normative size bounds. |
 | `dolgorae_role_list` | `workspace?` | List resolved Role / Persona definitions. |
-| `dolgorae_session_start` | `workspace`, `driver?`, `role?`, `parent_session_id?`, `model?`, `effort?`, `access?`, `approval_policy?`, `output_schema?`, `allow_delegation?`, `policy?` | Start a root session (`depth = 0`, or delegated child when `parent_session_id` is set) with optional `SessionPolicy { max_delegation_depth (default 3, max 8), allow_actor_collaboration (default true) }`; `driver` defaults from `role` when omitted. |
+| `dolgorae_session_start` | `workspace`, `driver?`, `role?`, `parent_session_id?`, `model?`, `effort?`, `access?`, `approval_policy?`, `output_schema?`, `allow_delegation?`, `policy?`, `context_refs?` | Start a root session (`depth = 0`, or delegated child when `parent_session_id` is set) with optional `SessionPolicy { max_delegation_depth (default 3, max 8), allow_actor_collaboration (default true) }` and up to `16` explicit I5 `context_refs`; `driver` defaults from `role` when omitted. |
 | `dolgorae_session_get` | `session_id` | Return current session snapshot including `depth`, `policy`, `revision`, `head_cursor`, and `interaction_revision`. |
 | `dolgorae_session_wait` | `session_ids`, `mode?`, `timeout_ms?`, `waiter_session_id?` | Wait for `any` or `all` target sessions to finish a turn, transition status, or deliver mailbox output (rejects cyclic wait graphs with `DELEGATION_CYCLE`). |
 | `dolgorae_session_close` | `session_id` | Gracefully close a session and terminate its driver. |
@@ -68,7 +68,24 @@ Injected automatically into child/delegating driver sessions via
 | `actor_mailbox_read` | `after?`, `limit?` | Reads only `self`'s own durable mailbox. |
 | `actor_artifact_read` | `artifact_id`, `offset?`, `max_bytes?` | Reads only artifacts accessible to `self.root_session_id` (else `FORBIDDEN_SCOPE`; default & max `65,536` bytes per page, returning `{artifact_id, offset, bytes_read, next_offset, eof, encoding, content}`). |
 
-## 3. Canonical Error Code Mapping
+## 3. Correlation Context Boundary (`ADR-003`)
+
+- **No ambient `AQUARIUM_CONTEXT` reading (D13)**: `dolgorae mcp` never reads
+  `AQUARIUM_CONTEXT` from its launch or process environment. Root sessions
+  started through `dolgorae_session_start` carry references only when the caller
+  passes explicit `context_refs`. Delegated children started through
+  `dolgorae_session_start` with `parent_session_id` or through Scoped Actor
+  `actor_delegate` inherit their parent's stored non-Dolgorae `context_refs`
+  server-side from SQLite.
+- **Omission from model-facing tool results (D11 / R3-17)**: Because MCP tool
+  results are returned to models, both External Host and Scoped Actor MCP tools
+  (`dolgorae_session_start`, `dolgorae_session_get`, `dolgorae_session_wait`,
+  `dolgorae_session_close`, `actor_delegate`, `actor_child_status`,
+  `actor_child_wait`, and `actor_child_cancel`) omit `context_refs` from
+  returned `SessionSnapshot` objects. HTTP `/v2/sessions*` and CLI
+  `dolgorae session *` return full `context_refs`.
+
+## 4. Canonical Error Code Mapping
 
 MCP tool errors mirror the HTTP status and `error.code` contract from
 `docs/specs/README.md` and `docs/protocol/openapi-v2.yaml` verbatim:

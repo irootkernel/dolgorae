@@ -34,7 +34,7 @@ use crate::types::{
 };
 use crate::{MAX_INLINE_BYTES, MAX_PAGE_BYTES};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const DB_CHANNEL_CAPACITY: usize = 1024;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -71,6 +71,7 @@ pub(crate) struct NewSessionRow {
     pub approval_policy: ApprovalPolicy,
     pub output_schema: Option<Value>,
     pub actor_token_hash: Option<String>,
+    pub context_refs: Vec<String>,
 }
 
 /// Input bundle for updating a resumed session row.
@@ -415,6 +416,15 @@ impl Store {
                 .map_err(db_err)?;
             }
 
+            for (pos, ctx_ref) in row.context_refs.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO session_context_refs (session_id, position, context_ref)
+                     VALUES (?1, ?2, ?3)",
+                    params![row.session_id, pos as i64, ctx_ref],
+                )
+                .map_err(db_err)?;
+            }
+
             let (ev, _, _) = append_event_tx(
                 &tx,
                 max_ret,
@@ -462,21 +472,36 @@ impl Store {
     ) -> Result<Vec<SessionSnapshot>, CoreError> {
         self.call(move |conn| {
             let tx = conn.transaction().map_err(db_err)?;
-            let mut sql = String::from("SELECT session_id FROM sessions WHERE 1=1");
+            let mut sql = if filter.context_ref.is_some() {
+                String::from(
+                    "SELECT s.session_id FROM sessions s \
+                     INNER JOIN session_context_refs r ON r.session_id = s.session_id \
+                     WHERE r.context_ref = ?",
+                )
+            } else {
+                String::from("SELECT s.session_id FROM sessions s WHERE 1=1")
+            };
             let mut args: Vec<String> = Vec::new();
+            if let Some(context_ref) = filter.context_ref {
+                args.push(context_ref);
+            }
             if let Some(parent) = filter.parent_session_id {
-                sql.push_str(" AND parent_session_id = ?");
+                sql.push_str(" AND s.parent_session_id = ?");
                 args.push(parent);
             }
             if let Some(root) = filter.root_session_id {
-                sql.push_str(" AND root_session_id = ?");
+                sql.push_str(" AND s.root_session_id = ?");
                 args.push(root);
             }
             if let Some(status) = filter.status {
-                sql.push_str(" AND status = ?");
+                sql.push_str(" AND s.status = ?");
                 args.push(status.as_str().to_owned());
             }
-            sql.push_str(" ORDER BY created_at ASC, session_id ASC");
+            if let Some(workspace) = filter.workspace {
+                sql.push_str(" AND s.workspace = ?");
+                args.push(workspace);
+            }
+            sql.push_str(" ORDER BY s.created_at ASC, s.session_id ASC");
 
             let ids: Vec<String> = {
                 let mut stmt = tx.prepare(&sql).map_err(db_err)?;
@@ -2434,6 +2459,10 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
         conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(db_err)?;
+    } else if version == 1 {
+        conn.execute_batch(MIGRATION_V1_TO_V2_SQL).map_err(db_err)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(db_err)?;
     } else if version > SCHEMA_VERSION {
         return Err(CoreError::internal(format!(
             "unsupported state.db schema version {version} (max supported {SCHEMA_VERSION})"
@@ -2773,6 +2802,20 @@ fn load_session_record_tx(
         )
         .map_err(db_err)?;
 
+    let context_refs: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT context_ref FROM session_context_refs
+                 WHERE session_id = ?1
+                 ORDER BY position ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![r.session_id], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+    };
+
     let output_schema = r
         .output_schema_json
         .map(|s| serde_json::from_str(&s).map_err(de_err))
@@ -2803,6 +2846,7 @@ fn load_session_record_tx(
             interaction_revision: r.interaction_revision as u64,
             active_turn_id: r.active_turn_id,
             pending_interaction_count: pending_count as u64,
+            context_refs,
         },
         allow_delegation: r.allow_delegation != 0,
         provider_session_id: r.provider_session_id,
@@ -2895,6 +2939,20 @@ fn de_err(err: serde_json::Error) -> CoreError {
     CoreError::internal(format!("json deserialization error: {err}"))
 }
 
+const MIGRATION_V1_TO_V2_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace);
+CREATE TABLE IF NOT EXISTS session_context_refs (
+    session_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    context_ref TEXT NOT NULL,
+    PRIMARY KEY (session_id, position),
+    UNIQUE (session_id, context_ref),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_context_refs_ref
+    ON session_context_refs(context_ref, session_id);
+";
+
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -2926,6 +2984,18 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace);
+
+CREATE TABLE IF NOT EXISTS session_context_refs (
+    session_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    context_ref TEXT NOT NULL,
+    PRIMARY KEY (session_id, position),
+    UNIQUE (session_id, context_ref),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_context_refs_ref
+    ON session_context_refs(context_ref, session_id);
 
 CREATE TABLE IF NOT EXISTS session_events (
     session_id TEXT NOT NULL,

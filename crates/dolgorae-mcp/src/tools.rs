@@ -68,7 +68,12 @@ fn external_host_tools() -> Vec<Value> {
                     "approval_policy": { "type": "string", "enum": ["interactive", "auto_deny", "auto_approve_scoped"] },
                     "output_schema": { "type": "object" },
                     "allow_delegation": { "type": "boolean" },
-                    "policy": { "type": "object" }
+                    "policy": { "type": "object" },
+                    "context_refs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 16
+                    }
                 }
             }),
         ),
@@ -381,16 +386,17 @@ async fn dispatch_external_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 policy: opt_deser::<SessionPolicy>(&args, "policy")?,
+                context_refs: opt_deser::<Vec<String>>(&args, "context_refs")?.unwrap_or_default(),
             };
             let snap: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
-            to_val(snap)
+            snapshot_to_mcp_val(snap)
         }
         "dolgorae_session_get" => {
             let sid = req_str(&args, "session_id")?;
             let snap: SessionSnapshot = client
                 .get_json(&format!("/v2/sessions/{}", url_encode(sid)))
                 .await?;
-            to_val(snap)
+            snapshot_to_mcp_val(snap)
         }
         "dolgorae_session_wait" => {
             let session_ids = req_str_vec(&args, "session_ids")?;
@@ -403,14 +409,14 @@ async fn dispatch_external_tool(
                 timeout_ms,
             };
             let resp: WaitSessionsResponse = client.post_json("/v2/sessions/wait", &req).await?;
-            to_val(resp)
+            wait_response_to_mcp_val(resp)
         }
         "dolgorae_session_close" => {
             let sid = req_str(&args, "session_id")?;
             let snap: SessionSnapshot = client
                 .delete_json(&format!("/v2/sessions/{}", url_encode(sid)))
                 .await?;
-            to_val(snap)
+            snapshot_to_mcp_val(snap)
         }
         "dolgorae_writer_lease" => {
             let workspace = req_str(&args, "workspace")?;
@@ -581,6 +587,7 @@ async fn dispatch_scoped_tool(
                 output_schema: args.get("output_schema").cloned().filter(|v| !v.is_null()),
                 allow_delegation: false,
                 policy: None,
+                context_refs: Vec::new(),
             };
             let child: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
             let turn_req = SubmitTurnRequest {
@@ -596,7 +603,7 @@ async fn dispatch_scoped_tool(
                 )
                 .await?;
             Ok(json!({
-                "session": child,
+                "session": snapshot_to_mcp_val(child)?,
                 "turn": turn,
             }))
         }
@@ -618,7 +625,7 @@ async fn dispatch_scoped_tool(
                 ))
                 .await?;
             Ok(json!({
-                "session": snap,
+                "session": snapshot_to_mcp_val(snap)?,
                 "pending_interactions": interactions.interactions.len(),
             }))
         }
@@ -633,14 +640,14 @@ async fn dispatch_scoped_tool(
                 timeout_ms,
             };
             let resp: WaitSessionsResponse = client.post_json("/v2/sessions/wait", &req).await?;
-            to_val(resp)
+            wait_response_to_mcp_val(resp)
         }
         "actor_child_cancel" => {
             let child_id = req_str(&args, "child_session_id")?;
             let snap: SessionSnapshot = client
                 .delete_json(&format!("/v2/sessions/{}", url_encode(child_id)))
                 .await?;
-            to_val(snap)
+            snapshot_to_mcp_val(snap)
         }
         "actor_mailbox_send" => {
             let target_id = req_str(&args, "target_session_id")?;
@@ -833,4 +840,28 @@ fn opt_deser<T: serde::de::DeserializeOwned>(
 fn to_val<T: serde::Serialize>(val: T) -> Result<Value, CoreError> {
     serde_json::to_value(val)
         .map_err(|e| CoreError::internal(format!("serialize tool output failed: {e}")))
+}
+
+/// Serializes a `SessionSnapshot` for model-facing MCP tool results, omitting
+/// `context_refs` under strict D11 (ADR-003 / R3-17 / Open Item 17).
+fn snapshot_to_mcp_val(snap: SessionSnapshot) -> Result<Value, CoreError> {
+    let mut val = to_val(snap)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("context_refs");
+    }
+    Ok(val)
+}
+
+/// Serializes a `WaitSessionsResponse` for model-facing MCP tool results, omitting
+/// `context_refs` from every embedded `SessionSnapshot` under strict D11 (R3-17).
+fn wait_response_to_mcp_val(resp: WaitSessionsResponse) -> Result<Value, CoreError> {
+    let mut val = to_val(resp)?;
+    if let Some(sessions) = val.get_mut("sessions").and_then(Value::as_array_mut) {
+        for item in sessions {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("context_refs");
+            }
+        }
+    }
+    Ok(val)
 }

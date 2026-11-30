@@ -428,6 +428,8 @@ struct ListSessionsQuery {
     parent_session_id: Option<String>,
     root_session_id: Option<String>,
     status: Option<String>,
+    workspace: Option<String>,
+    context_ref: Option<String>,
 }
 
 async fn list_sessions(
@@ -454,6 +456,8 @@ async fn list_sessions(
         parent_session_id: q.parent_session_id,
         root_session_id: q.root_session_id,
         status,
+        workspace: q.workspace,
+        context_ref: q.context_ref,
     };
     match state.engine.list_sessions(&caller, filter).await {
         Ok(sessions) => Json(json!({ "sessions": sessions })).into_response(),
@@ -466,10 +470,33 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap, body:
         Ok(c) => c,
         Err(err) => return error_response(err),
     };
-    let req: CreateSessionRequest = match read_json_body(body).await {
+    let mut req: CreateSessionRequest = match read_json_body(body).await {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
+    let header_vals: Vec<_> = headers
+        .get_all(dolgorae_core::AQUARIUM_CONTEXT_HEADER)
+        .iter()
+        .collect();
+    if header_vals.len() > 1 {
+        return error_response(CoreError::bad_request(
+            "Aquarium-Context header may appear at most once",
+        ));
+    }
+    if let Some(raw_header) = header_vals.first() {
+        let header_refs = match dolgorae_core::parse_aquarium_context_header(raw_header.as_bytes())
+        {
+            Ok(refs) => refs,
+            Err(err) => return error_response(err),
+        };
+        req.context_refs = match dolgorae_core::merge_body_and_header_context_refs(
+            &req.context_refs,
+            &header_refs,
+        ) {
+            Ok(merged) => merged,
+            Err(err) => return error_response(err),
+        };
+    }
     match state.engine.create_session(&caller, req).await {
         Ok(snap) => (StatusCode::CREATED, Json(snap)).into_response(),
         Err(err) => error_response(err),

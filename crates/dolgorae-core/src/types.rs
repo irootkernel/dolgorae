@@ -93,11 +93,39 @@ impl Default for SizeBounds {
     }
 }
 
+/// Normative correlation-context capabilities reported by `/v2/capabilities` (ADR-003).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRefsCapabilities {
+    pub supported: bool,
+    pub max_refs: usize,
+    pub max_ref_bytes: usize,
+    pub max_env_bytes: usize,
+    pub max_exported_external_refs: usize,
+    pub env_var: String,
+    pub header: String,
+}
+
+impl Default for ContextRefsCapabilities {
+    fn default() -> Self {
+        Self {
+            supported: true,
+            max_refs: crate::context::MAX_CONTEXT_REFS,
+            max_ref_bytes: crate::context::MAX_CONTEXT_REF_BYTES,
+            max_env_bytes: crate::context::MAX_AQUARIUM_CONTEXT_BYTES,
+            max_exported_external_refs: crate::context::MAX_EXPORTED_EXTERNAL_REFS,
+            env_var: crate::context::AQUARIUM_CONTEXT_ENV.to_owned(),
+            header: crate::context::AQUARIUM_CONTEXT_HEADER.to_owned(),
+        }
+    }
+}
+
 /// Daemon capability probe snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitiesSnapshot {
     pub api_version: String,
     pub bounds: SizeBounds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_refs: Option<ContextRefsCapabilities>,
     pub drivers: Vec<DriverCapabilities>,
 }
 
@@ -238,6 +266,8 @@ pub struct CreateSessionRequest {
     pub allow_delegation: bool,
     #[serde(default)]
     pub policy: Option<SessionPolicy>,
+    #[serde(default)]
+    pub context_refs: Vec<String>,
 }
 
 /// Request to resume an idle/detached session.
@@ -280,6 +310,8 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub active_turn_id: Option<String>,
     pub pending_interaction_count: u64,
+    #[serde(default)]
+    pub context_refs: Vec<String>,
 }
 
 /// Filter for listing sessions.
@@ -288,6 +320,8 @@ pub struct SessionFilter {
     pub parent_session_id: Option<String>,
     pub root_session_id: Option<String>,
     pub status: Option<SessionStatus>,
+    pub workspace: Option<String>,
+    pub context_ref: Option<String>,
 }
 
 /// Request to submit a turn to an active session.

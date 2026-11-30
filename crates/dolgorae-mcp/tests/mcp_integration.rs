@@ -666,6 +666,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
                     max_delegation_depth: 1,
                     allow_actor_collaboration: false,
                 }),
+                context_refs: Vec::new(),
             },
         )
         .await
@@ -864,6 +865,166 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
         )
         .await;
     assert!(!is_err && canceled["status"] == "closed");
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
+    let home = TempDir::new("mcp-ctx-home");
+    let ws = TempDir::new("mcp-ctx-ws");
+    let drv = MockDriver::new();
+    let (sock, engine, stop_tx, srv_handle) = start_daemon(home.path(), drv).await;
+
+    // External Host MCP accepts context_refs input on dolgorae_session_start,
+    // stores them in SQLite (visible on HTTP), and omits context_refs from all
+    // model-facing MCP SessionSnapshot tool results (R3-17 strict D11).
+    let mut ext = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ExternalHost,
+            socket_path: sock.clone(),
+            actor_token: None,
+            self_session_id: None,
+        })
+        .unwrap(),
+    );
+
+    let (is_err, started) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "allow_delegation": true,
+                "context_refs": [
+                    "aq:dolgorae:session:sess-launcher-9",
+                    "aq:podway:task:t-138"
+                ]
+            }),
+        )
+        .await;
+    assert!(!is_err, "start failed: {started}");
+    assert!(
+        started.get("context_refs").is_none(),
+        "R3-17 strict D11: dolgorae_session_start MCP result must omit context_refs: {started}"
+    );
+    let root_id = started["session_id"].as_str().unwrap().to_owned();
+
+    // HTTP / core snapshot STILL exposes full stored context_refs.
+    let http_root = engine
+        .get_session(&CallerContext::ExternalHost, &root_id)
+        .await
+        .expect("http get root");
+    assert_eq!(
+        http_root.context_refs,
+        vec![
+            "aq:dolgorae:session:sess-launcher-9",
+            "aq:podway:task:t-138"
+        ]
+    );
+
+    // dolgorae_session_get omits context_refs.
+    let (is_err, got) = ext
+        .call_tool("dolgorae_session_get", json!({ "session_id": root_id }))
+        .await;
+    assert!(!is_err);
+    assert!(got.get("context_refs").is_none());
+
+    // Scoped Actor MCP actor_delegate inherits non-Dolgorae parent refs in SQLite
+    // and omits context_refs from actor_delegate, actor_child_status, actor_child_wait, actor_child_cancel.
+    let root_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &root_id)
+        .await
+        .unwrap();
+    let mut scoped = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ScopedActor,
+            socket_path: sock.clone(),
+            actor_token: Some(root_tok),
+            self_session_id: Some(root_id.clone()),
+        })
+        .unwrap(),
+    );
+    let (is_err, delegated) = scoped
+        .call_tool("actor_delegate", json!({ "prompt": "check inheritance" }))
+        .await;
+    assert!(!is_err, "delegate failed: {delegated}");
+    assert!(
+        delegated["session"].get("context_refs").is_none(),
+        "actor_delegate MCP result must omit context_refs"
+    );
+    let child_id = delegated["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let http_child = engine
+        .get_session(&CallerContext::ExternalHost, &child_id)
+        .await
+        .expect("http get child");
+    assert_eq!(http_child.context_refs, vec!["aq:podway:task:t-138"]);
+
+    let (is_err, child_st) = scoped
+        .call_tool(
+            "actor_child_status",
+            json!({ "child_session_id": child_id }),
+        )
+        .await;
+    assert!(!is_err);
+    assert!(child_st["session"].get("context_refs").is_none());
+
+    let (is_err, waited) = ext
+        .call_tool(
+            "dolgorae_session_wait",
+            json!({ "session_ids": [child_id], "timeout_ms": 200 }),
+        )
+        .await;
+    assert!(!is_err);
+    for s in waited["sessions"].as_array().unwrap() {
+        assert!(s.get("context_refs").is_none());
+    }
+
+    let (is_err, scoped_waited) = scoped
+        .call_tool(
+            "actor_child_wait",
+            json!({ "child_session_ids": [child_id], "timeout_ms": 200 }),
+        )
+        .await;
+    assert!(!is_err);
+    for s in scoped_waited["sessions"].as_array().unwrap() {
+        assert!(s.get("context_refs").is_none());
+    }
+
+    let (is_err, canceled) = scoped
+        .call_tool(
+            "actor_child_cancel",
+            json!({ "child_session_id": child_id }),
+        )
+        .await;
+    assert!(!is_err);
+    assert!(canceled.get("context_refs").is_none());
+
+    let (is_err, closed) = ext
+        .call_tool("dolgorae_session_close", json!({ "session_id": root_id }))
+        .await;
+    assert!(!is_err);
+    assert!(closed.get("context_refs").is_none());
+
+    // D13 static check: dolgorae-mcp production source never reads AQUARIUM_CONTEXT.
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in fs::read_dir(&src_dir).expect("read mcp src") {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let content = fs::read_to_string(&p).unwrap();
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            assert!(
+                !prod.contains("AQUARIUM_CONTEXT"),
+                "dolgorae-mcp must never read AQUARIUM_CONTEXT ({})",
+                p.display()
+            );
+        }
+    }
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
