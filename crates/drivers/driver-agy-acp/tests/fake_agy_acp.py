@@ -53,6 +53,20 @@ def wait_for_response(expected_id: int | str, log_path: str | None) -> tuple[dic
 
 
 def main() -> int:
+    env_dump = os.environ.get("FAKE_AGY_ENV_DUMP")
+    if env_dump:
+        with open(env_dump, "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "args": sys.argv[1:],
+                        "AQUARIUM_CONTEXT": os.environ.get("AQUARIUM_CONTEXT"),
+                        "DOLGORAE_ACTOR_TOKEN": os.environ.get("DOLGORAE_ACTOR_TOKEN"),
+                        "DOLGORAE_LEAK": os.environ.get("DOLGORAE_LEAK"),
+                    }
+                )
+                + "\n"
+            )
     if len(sys.argv) >= 2 and sys.argv[1] == "--version":
         if os.environ.get("FAKE_AGY_PROBE_FAIL") == "1":
             sys.stderr.write("broken agy binary\n")

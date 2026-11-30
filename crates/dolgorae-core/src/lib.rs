@@ -22,11 +22,12 @@ pub use dolgorae_spi::{
 
 pub use artifacts::ArtifactStore;
 pub use context::{
-    AQUARIUM_CONTEXT_ENV, AQUARIUM_CONTEXT_HEADER, DOLGORAE_REF_PREFIX, MAX_AQUARIUM_CONTEXT_BYTES,
-    MAX_CONTEXT_REF_BYTES, MAX_CONTEXT_REFS, MAX_EXPORTED_EXTERNAL_REFS, is_dolgorae_ref,
-    merge_body_and_header_context_refs, merge_cli_context_refs, merge_inherited_context_refs,
-    normalize_workspace_filter, parse_aquarium_context_header, root_session_ref, session_ref,
-    validate_context_ref, validate_explicit_context_refs,
+    AQUARIUM_CONTEXT_ENV, AQUARIUM_CONTEXT_HEADER, ComposedAquariumContext, DOLGORAE_REF_PREFIX,
+    MAX_AQUARIUM_CONTEXT_BYTES, MAX_CONTEXT_REF_BYTES, MAX_CONTEXT_REFS,
+    MAX_EXPORTED_EXTERNAL_REFS, compose_aquarium_context, compose_aquarium_context_with_limits,
+    is_dolgorae_ref, merge_body_and_header_context_refs, merge_cli_context_refs,
+    merge_inherited_context_refs, normalize_workspace_filter, parse_aquarium_context_header,
+    root_session_ref, session_ref, validate_context_ref, validate_explicit_context_refs,
 };
 pub use engine::CoreEngine;
 pub use error::{CoreError, ErrorBody, ErrorCode, ErrorEnvelope};

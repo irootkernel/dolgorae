@@ -20,6 +20,12 @@ development commits.
   `dolgorae session list` (`--workspace`, `--context-ref`), supporting deleted
   workspace paths via longest-existing-ancestor canonicalization, while omitting
   `context_refs` from model-facing MCP tool results under D11.
+- Export composed `AQUARIUM_CONTEXT` (session and root-session references plus
+  a contiguous prefix of up to 14 stored non-Dolgorae references within 4,096
+  UTF-8 bytes) to provider subprocesses and injected MCP server entries on
+  session start and resume, while scrubbing inherited `AQUARIUM_CONTEXT` and
+  `DOLGORAE_ACTOR_TOKEN` on every driver spawn (including probes) and never
+  adding `DOLGORAE_*` variables to provider environments.
 
 ## v0.2.0 - 2026-11-28
 

@@ -535,6 +535,26 @@ impl CoreEngine {
             .as_ref()
             .map(|r| r.summary.snapshot_sha256.clone());
 
+        let stored_context_refs = match parent_record.as_ref() {
+            Some(parent) => crate::context::merge_inherited_context_refs(
+                explicit_refs,
+                &parent.snapshot.context_refs,
+            ),
+            None => explicit_refs,
+        };
+        let composed_ctx = crate::context::compose_aquarium_context(
+            &session_id,
+            &root_session_id,
+            &stored_context_refs,
+        );
+        if let Some(ref diag) = composed_ctx.diagnostic {
+            tracing::warn!(
+                session_id = %session_id,
+                omitted = composed_ctx.omitted_count,
+                "{diag}"
+            );
+        }
+
         let mut actor_token_hash = None;
         let mut mcp_servers = Vec::new();
         if req.allow_delegation || parent_id.is_some() {
@@ -552,6 +572,18 @@ impl CoreEngine {
                 ));
             }
         }
+        for entry in &mut mcp_servers {
+            entry.env.insert(
+                crate::context::AQUARIUM_CONTEXT_ENV.to_owned(),
+                composed_ctx.value.clone(),
+            );
+        }
+
+        let mut spec_env = BTreeMap::new();
+        spec_env.insert(
+            crate::context::AQUARIUM_CONTEXT_ENV.to_owned(),
+            composed_ctx.value,
+        );
 
         let spec = SessionSpec {
             workspace: canon_ws.clone(),
@@ -566,18 +598,11 @@ impl CoreEngine {
                 None
             },
             mcp_servers,
+            env: spec_env,
         };
 
         let driver_session = driver.start_session(spec).await?;
         let provider_session_id = driver_session.provider_session_id().to_owned();
-
-        let stored_context_refs = match parent_record.as_ref() {
-            Some(parent) => crate::context::merge_inherited_context_refs(
-                explicit_refs,
-                &parent.snapshot.context_refs,
-            ),
-            None => explicit_refs,
-        };
 
         let (snapshot, created_ev) = match self
             .inner
@@ -723,6 +748,19 @@ impl CoreEngine {
             let _ = old_live.driver_session.close().await;
         }
 
+        let composed_ctx = crate::context::compose_aquarium_context(
+            session_id,
+            &rec.snapshot.root_session_id,
+            &rec.snapshot.context_refs,
+        );
+        if let Some(ref diag) = composed_ctx.diagnostic {
+            tracing::warn!(
+                session_id = %session_id,
+                omitted = composed_ctx.omitted_count,
+                "{diag}"
+            );
+        }
+
         let mut new_actor_token_hash = None;
         let mut mcp_servers = Vec::new();
         if rec.allow_delegation || rec.snapshot.parent_session_id.is_some() {
@@ -740,6 +778,18 @@ impl CoreEngine {
                 ));
             }
         }
+        for entry in &mut mcp_servers {
+            entry.env.insert(
+                crate::context::AQUARIUM_CONTEXT_ENV.to_owned(),
+                composed_ctx.value.clone(),
+            );
+        }
+
+        let mut spec_env = BTreeMap::new();
+        spec_env.insert(
+            crate::context::AQUARIUM_CONTEXT_ENV.to_owned(),
+            composed_ctx.value,
+        );
 
         let spec = ResumeSpec {
             provider_session_id: rec.provider_session_id.clone(),
@@ -755,6 +805,7 @@ impl CoreEngine {
                 None
             },
             mcp_servers,
+            env: spec_env,
         };
 
         let driver_session = driver.resume_session(spec).await?;

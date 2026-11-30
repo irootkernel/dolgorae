@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_spi::{
-    AccessMode, ApprovalPolicy, AutoDecision, DriverError, DriverSession, EventReceiver,
-    EventSender, InteractionAnswer, NormalizedEvent, TurnAck, TurnInput, evaluate_interaction,
-    event_channel,
+    ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, ApprovalPolicy, AutoDecision, DriverError,
+    DriverSession, EventReceiver, EventSender, InteractionAnswer, NormalizedEvent, TurnAck,
+    TurnInput, evaluate_interaction, event_channel, sanitized_provider_env,
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -143,6 +143,9 @@ impl ClaudeSession {
         let mut cmd = Command::new(binary);
         cmd.args(&args)
             .current_dir(&opts.workspace)
+            .env_remove(AQUARIUM_CONTEXT_ENV)
+            .env_remove(ACTOR_TOKEN_ENV)
+            .envs(sanitized_provider_env(&opts.env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

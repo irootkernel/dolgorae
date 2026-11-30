@@ -83,6 +83,7 @@ fn base_spec(ws: &Path, access: AccessMode, approval_policy: ApprovalPolicy) -> 
             "required": ["ok"]
         })),
         mcp_servers: Vec::new(),
+        env: BTreeMap::new(),
     }
 }
 
@@ -837,6 +838,7 @@ async fn interrupt_turn_resume_session_and_unexpected_crash_emit_expected_events
             approval_policy: ApprovalPolicy::Interactive,
             output_schema: None,
             mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
         })
         .await
         .expect("resume session");
@@ -1001,6 +1003,106 @@ async fn unknown_control_request_replies_with_error_response_and_emits_unknown()
     );
 
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn provider_env_hygiene_probe_start_and_resume() {
+    if std::env::var("DG_CLAUDE_SEEDED_ENV").as_deref() != Ok("1") {
+        let ws = TempWorkspace::new("claude-env-dump");
+        let dump_file = ws.path().join("env_dump.jsonl");
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .env("DG_CLAUDE_SEEDED_ENV", "1")
+            .env("FAKE_CLAUDE_ENV_DUMP", &dump_file)
+            .env(
+                "AQUARIUM_CONTEXT",
+                r#"{"v":1,"refs":["aq:daemon:poison:should-not-leak"]}"#,
+            )
+            .env("DOLGORAE_ACTOR_TOKEN", "poisoned-actor-token")
+            .args([
+                "--exact",
+                "provider_env_hygiene_probe_start_and_resume",
+                "--nocapture",
+            ])
+            .status()
+            .expect("spawn seeded child test");
+        assert!(status.success(), "seeded child test failed");
+        return;
+    }
+
+    assert!(std::env::var("AQUARIUM_CONTEXT").is_ok());
+    assert!(std::env::var("DOLGORAE_ACTOR_TOKEN").is_ok());
+    let dump_file = PathBuf::from(std::env::var("FAKE_CLAUDE_ENV_DUMP").unwrap());
+    let ws = TempWorkspace::new("claude-env-ws");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+
+    // 1. probe() removes inherited AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN (R3-19).
+    let caps = driver.probe().await.expect("probe");
+    assert!(caps.available);
+
+    // 2. start_session() replaces AQUARIUM_CONTEXT and drops DOLGORAE_*.
+    let expected_start = r#"{"v":1,"refs":["aq:dolgorae:session:sess-1","aq:dolgorae:root-session:sess-1","aq:podway:task:t-139"]}"#;
+    let mut start_spec = base_spec(ws.path(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    start_spec
+        .env
+        .insert("AQUARIUM_CONTEXT".to_owned(), expected_start.to_owned());
+    start_spec
+        .env
+        .insert("DOLGORAE_ACTOR_TOKEN".to_owned(), "forged".to_owned());
+    start_spec
+        .env
+        .insert("DOLGORAE_LEAK".to_owned(), "nope".to_owned());
+    let s1 = driver.start_session(start_spec).await.expect("start s1");
+    let sid = s1.provider_session_id().to_owned();
+    s1.close().await.expect("close s1");
+
+    // 3. start_session() with empty env removes inherited AQUARIUM_CONTEXT.
+    let empty_spec = base_spec(ws.path(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    let s2 = driver.start_session(empty_spec).await.expect("start s2");
+    s2.close().await.expect("close s2");
+
+    // 4. resume_session() replaces AQUARIUM_CONTEXT and drops DOLGORAE_*.
+    let expected_resume = r#"{"v":1,"refs":["aq:dolgorae:session:sess-1","aq:dolgorae:root-session:sess-1","aq:gul:tab:r-2"]}"#;
+    let mut resume_env = BTreeMap::new();
+    resume_env.insert("AQUARIUM_CONTEXT".to_owned(), expected_resume.to_owned());
+    resume_env.insert("DOLGORAE_LEAK".to_owned(), "nope".to_owned());
+    let s3 = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid,
+            workspace: ws.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: resume_env,
+        })
+        .await
+        .expect("resume s3");
+    s3.close().await.expect("close s3");
+
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&dump_file)
+        .expect("read dump")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected probe + start + empty-start + resume: {lines:?}"
+    );
+    assert!(lines[0]["AQUARIUM_CONTEXT"].is_null());
+    assert!(lines[0]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert_eq!(lines[1]["AQUARIUM_CONTEXT"], expected_start);
+    assert!(lines[1]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert!(lines[1]["DOLGORAE_LEAK"].is_null());
+    assert!(lines[2]["AQUARIUM_CONTEXT"].is_null());
+    assert!(lines[2]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert_eq!(lines[3]["AQUARIUM_CONTEXT"], expected_resume);
+    assert!(lines[3]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert!(lines[3]["DOLGORAE_LEAK"].is_null());
 }
 
 #[tokio::test]

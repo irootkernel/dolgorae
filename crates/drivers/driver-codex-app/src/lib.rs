@@ -22,10 +22,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, AutoDecision, DriverCapabilities, DriverError,
-    DriverSession, EventReceiver, EventSender, FileChangeEntry, InteractionAnswer, InteractionKind,
-    NormalizedEvent, ResumeSpec, SessionSpec, TurnAck, TurnInput, evaluate_interaction,
-    event_channel,
+    ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy, AutoDecision,
+    DriverCapabilities, DriverError, DriverSession, EventReceiver, EventSender, FileChangeEntry,
+    InteractionAnswer, InteractionKind, NormalizedEvent, ResumeSpec, SessionSpec, TurnAck,
+    TurnInput, evaluate_interaction, event_channel, sanitized_provider_env,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -81,6 +81,9 @@ impl CodexAppDriver {
     ) -> Result<Box<dyn DriverSession>, DriverError> {
         let mut child = Command::new(&self.binary)
             .args(["app-server", "--stdio"])
+            .env_remove(AQUARIUM_CONTEXT_ENV)
+            .env_remove(ACTOR_TOKEN_ENV)
+            .envs(sanitized_provider_env(&spec.env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -190,6 +193,8 @@ impl AgentDriver for CodexAppDriver {
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let mut cmd = Command::new(&self.binary);
         cmd.arg("--version")
+            .env_remove(AQUARIUM_CONTEXT_ENV)
+            .env_remove(ACTOR_TOKEN_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -252,6 +257,7 @@ impl AgentDriver for CodexAppDriver {
             approval_policy: r.approval_policy,
             output_schema: r.output_schema,
             mcp_servers: r.mcp_servers,
+            env: r.env,
         };
         self.launch(Some(r.provider_session_id), spec).await
     }

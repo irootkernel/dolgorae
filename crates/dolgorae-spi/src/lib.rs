@@ -52,6 +52,20 @@ pub struct McpServerInjection {
     pub env: BTreeMap<String, String>,
 }
 
+/// Canonical environment variable carrying Aquarium correlation context (I5 / D13).
+pub const AQUARIUM_CONTEXT_ENV: &str = "AQUARIUM_CONTEXT";
+
+/// Environment variable carrying the scoped actor bearer token (never passed to providers).
+pub const ACTOR_TOKEN_ENV: &str = "DOLGORAE_ACTOR_TOKEN";
+
+/// Filters a provider process environment map so no `DOLGORAE_*` variable is ever added.
+pub fn sanitized_provider_env(env: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
+    env.iter()
+        .filter(|(k, _)| !k.starts_with("DOLGORAE_"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
 /// Configuration for starting a new provider session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSpec {
@@ -68,6 +82,8 @@ pub struct SessionSpec {
     pub output_schema: Option<Value>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerInjection>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// Configuration for resuming an existing provider session.
@@ -87,6 +103,8 @@ pub struct ResumeSpec {
     pub output_schema: Option<Value>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerInjection>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// File attachment referenced by a turn input.
@@ -940,6 +958,13 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("DOLGORAE_ACTOR_TOKEN".to_owned(), "tok-123".to_owned());
 
+        let mut proc_env = BTreeMap::new();
+        proc_env.insert(
+            AQUARIUM_CONTEXT_ENV.to_owned(),
+            r#"{"v":1,"refs":["aq:dolgorae:session:sess-1","aq:dolgorae:root-session:sess-1"]}"#
+                .to_owned(),
+        );
+
         let spec = SessionSpec {
             workspace: PathBuf::from("/tmp/work"),
             role_instructions: Some("Review carefully.".to_owned()),
@@ -956,11 +981,38 @@ mod tests {
                 args: vec!["mcp".to_owned(), "--scoped".to_owned()],
                 env,
             }],
+            env: proc_env.clone(),
         };
 
         let encoded = serde_json::to_string(&spec).expect("serialize SessionSpec");
         let decoded: SessionSpec = serde_json::from_str(&encoded).expect("deserialize SessionSpec");
         assert_eq!(decoded, spec);
+
+        // Tolerant reader: legacy SessionSpec/ResumeSpec JSON without `env` defaults to empty map.
+        let legacy_spec: SessionSpec = serde_json::from_value(json!({
+            "workspace": "/tmp/work",
+            "access": "read_only",
+            "approval_policy": "interactive"
+        }))
+        .expect("legacy SessionSpec without env");
+        assert!(legacy_spec.env.is_empty());
+
+        let legacy_resume: ResumeSpec = serde_json::from_value(json!({
+            "provider_session_id": "sess-old",
+            "workspace": "/tmp/work",
+            "access": "read_only",
+            "approval_policy": "interactive"
+        }))
+        .expect("legacy ResumeSpec without env");
+        assert!(legacy_resume.env.is_empty());
+
+        // Sanitizer strips any DOLGORAE_* key while keeping AQUARIUM_CONTEXT.
+        let mut dirty = proc_env.clone();
+        dirty.insert(ACTOR_TOKEN_ENV.to_owned(), "secret".to_owned());
+        dirty.insert("DOLGORAE_SESSION_ID".to_owned(), "sess-1".to_owned());
+        let cleaned = sanitized_provider_env(&dirty);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].0, AQUARIUM_CONTEXT_ENV);
 
         let resume = ResumeSpec {
             provider_session_id: "sess-opaque-42".to_owned(),
@@ -972,6 +1024,7 @@ mod tests {
             approval_policy: ApprovalPolicy::AutoApproveScoped,
             output_schema: None,
             mcp_servers: spec.mcp_servers.clone(),
+            env: proc_env,
         };
         let encoded_resume = serde_json::to_string(&resume).expect("serialize ResumeSpec");
         let decoded_resume: ResumeSpec =

@@ -25,6 +25,7 @@
 mod session;
 mod wire;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,8 +38,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use async_trait::async_trait;
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, DriverCapabilities, DriverError, DriverSession,
-    McpServerInjection, ResumeSpec, SessionSpec,
+    ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy,
+    DriverCapabilities, DriverError, DriverSession, McpServerInjection, ResumeSpec, SessionSpec,
 };
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
@@ -114,6 +115,8 @@ impl AgentDriver for ClaudeWireDriver {
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let mut cmd = Command::new(&self.binary);
         cmd.arg("--version")
+            .env_remove(AQUARIUM_CONTEXT_ENV)
+            .env_remove(ACTOR_TOKEN_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -159,6 +162,7 @@ impl AgentDriver for ClaudeWireDriver {
             approval_policy: s.approval_policy,
             output_schema: s.output_schema,
             mcp_servers: s.mcp_servers,
+            env: s.env,
             session_mode: SessionMode::Start(Uuid::now_v7().to_string()),
         };
         Ok(Box::new(ClaudeSession::spawn(&self.binary, opts).await?))
@@ -174,6 +178,7 @@ impl AgentDriver for ClaudeWireDriver {
             approval_policy: s.approval_policy,
             output_schema: s.output_schema,
             mcp_servers: s.mcp_servers,
+            env: s.env,
             session_mode: SessionMode::Resume(s.provider_session_id),
         };
         Ok(Box::new(ClaudeSession::spawn(&self.binary, opts).await?))
@@ -202,6 +207,7 @@ pub(crate) struct LaunchOptions {
     pub approval_policy: ApprovalPolicy,
     pub output_schema: Option<Value>,
     pub mcp_servers: Vec<McpServerInjection>,
+    pub env: BTreeMap<String, String>,
     pub session_mode: SessionMode,
 }
 
@@ -363,6 +369,7 @@ mod tests {
             approval_policy: ApprovalPolicy::Interactive,
             output_schema: Some(json!({"type": "object"})),
             mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
             session_mode: SessionMode::Resume("sess-42".to_owned()),
         };
         let args = build_launch_args(&opts, Path::new("/tmp/p/mcp.json")).expect("args");

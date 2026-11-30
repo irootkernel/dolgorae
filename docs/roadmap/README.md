@@ -247,36 +247,23 @@ and synchronized `docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`,
 
 ### TASK-139: Export the Context to Provider Processes
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-138`.
 
-Add a provider-neutral environment map to the session and resume
-specifications in the SPI, with a default. Compose `AQUARIUM_CONTEXT` in core
-from the session's own two references and at most fourteen of its stored
-references that are not Dolgorae's, in stored order. Apply the map in
-`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` on start and on
-resume, and remove an inherited value when the map carries none. Set the same value in the `env` of each MCP entry
-that Dolgorae injects, so that what such a server's process holds does not
-depend on what the provider passes on. `dolgorae serve` and `dolgorae mcp` do
-not read the variable. Each driver has fewer than 80 lines of budget left, so
-the change in a driver stays minimal. Synchronize
-`docs/protocol/drivers-v2.md`.
-
-Verification: core tests cover the composition, including a stored Dolgorae
-reference that is not exported, a root session, records that store fourteen,
-fifteen, and sixteen references of other tools, and a nested launch whose
-record holds two Dolgorae references and fourteen others, all of which are
-exported; tests against each driver's
-fake confirm the value at start and at resume, that a value set in the
-daemon's environment is replaced, and that neither the actor token nor a
-`DOLGORAE_*` variable is added; a test confirms the value in an injected MCP
-entry; the guard reports every crate within budget; `make test` passes.
-
-Review items for this Task:
-
-- Review R1-15: "provider" means two things here. The local provider process receives the variable (D13), while a request to the provider's model API and a prompt never carry a reference (D11). State both boundaries in the driver protocol document.
-- Review R1-26: apply the compact-JSON export byte rule from `TASK-137`/`TASK-138` to the exported value; test both the real `2 + 14` maximum (`3,775` bytes `<= 4,096`) and synthetic 4,095-, 4,096-, and 4,097-byte cap boundary vectors against the export byte-cap logic (ambient input verifies real 4,095-, 4,096-, and 4,097-byte raw UTF-8 vectors in `TASK-138`).
-- Review R3-19, with R5-20 on the consuming side: each driver also starts a provider for a version probe, outside start and resume, and every spawn inherits the daemon's environment. Set or remove the variable at every provider spawn, including a probe that has no session, and remove an inherited `DOLGORAE_ACTOR_TOKEN`. Seed both variables in the daemon's environment and check the child's actual environment for probe, start, and resume, apart from the scoped MCP entry.
+Added `#[serde(default)] env: BTreeMap<String, String>` to SPI `SessionSpec`
+and `ResumeSpec` alongside `AQUARIUM_CONTEXT_ENV`, `ACTOR_TOKEN_ENV`, and
+`sanitized_provider_env` in `dolgorae-spi`; implemented `compose_aquarium_context`
+in `dolgorae-core` (own 2 references plus contiguous prefix of up to 14 stored
+non-Dolgorae references within 4,096 UTF-8 bytes, with one `tracing::warn!`
+diagnostic on omission) and wired it into `spec.env` and every
+`McpServerInjection.env` on both session start and resume; applied minimal
+set-or-remove spawn hygiene on `probe()`, `start_session()`, and
+`resume_session()` across `driver-codex-app`, `driver-claude-wire`, and
+`driver-agy-acp` within their 1,500-line production budgets; added core and
+seeded-env per-driver tests (including real 3,775-byte `2 + 14` max and
+synthetic 4,095/4,096/4,097-byte export-cap boundary vectors); and synchronized
+`docs/protocol/drivers-v2.md` (including the R1-15 local-process vs model-API
+boundary) and `CHANGELOG.md`.
 
 ### TASK-140: Verify Context Propagation
 

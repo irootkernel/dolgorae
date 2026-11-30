@@ -38,6 +38,7 @@ fn base_spec(
         approval_policy,
         output_schema: None,
         mcp_servers: Vec::new(),
+        env: BTreeMap::new(),
     }
 }
 
@@ -769,6 +770,7 @@ async fn interrupt_turn_resume_session_and_crash_emits_session_closed() {
             approval_policy: ApprovalPolicy::AutoDeny,
             output_schema: None,
             mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
         })
         .await
         .expect("resume_session");
@@ -886,6 +888,113 @@ async fn pgid_teardown_reaps_grandchild_sleeper_process() {
 }
 
 #[tokio::test]
+async fn provider_env_hygiene_probe_start_and_resume() {
+    if std::env::var("DG_CODEX_SEEDED_ENV").as_deref() != Ok("1") {
+        let dir = temp_dir("codex-env-dump");
+        let dump_file = dir.join("env_dump.jsonl");
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = StdCommand::new(exe)
+            .env("DG_CODEX_SEEDED_ENV", "1")
+            .env("FAKE_CODEX_ENV_DUMP", &dump_file)
+            .env(
+                "AQUARIUM_CONTEXT",
+                r#"{"v":1,"refs":["aq:daemon:poison:should-not-leak"]}"#,
+            )
+            .env("DOLGORAE_ACTOR_TOKEN", "poisoned-actor-token")
+            .args([
+                "--exact",
+                "provider_env_hygiene_probe_start_and_resume",
+                "--nocapture",
+            ])
+            .status()
+            .expect("spawn seeded child test");
+        assert!(status.success(), "seeded child test failed");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    assert!(std::env::var("AQUARIUM_CONTEXT").is_ok());
+    assert!(std::env::var("DOLGORAE_ACTOR_TOKEN").is_ok());
+    let dump_file = PathBuf::from(std::env::var("FAKE_CODEX_ENV_DUMP").unwrap());
+    let dir = temp_dir("codex-env-ws");
+    let driver = CodexDriver::with_binary(fake_codex_bin());
+
+    // 1. probe() removes inherited AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN (R3-19).
+    let caps = driver.probe().await.expect("probe");
+    assert!(caps.available);
+
+    // 2. start_session() with explicit AQUARIUM_CONTEXT + forbidden DOLGORAE_* keys.
+    let expected_start = r#"{"v":1,"refs":["aq:dolgorae:session:sess-1","aq:dolgorae:root-session:sess-1","aq:podway:task:t-139"]}"#;
+    let mut start_spec = base_spec(dir.clone(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    start_spec
+        .env
+        .insert("AQUARIUM_CONTEXT".to_owned(), expected_start.to_owned());
+    start_spec
+        .env
+        .insert("DOLGORAE_ACTOR_TOKEN".to_owned(), "forged".to_owned());
+    start_spec
+        .env
+        .insert("DOLGORAE_LEAK".to_owned(), "nope".to_owned());
+    let s1 = driver.start_session(start_spec).await.expect("start s1");
+    s1.close().await.expect("close s1");
+
+    // 3. start_session() with empty env removes inherited AQUARIUM_CONTEXT (set-or-remove).
+    let empty_spec = base_spec(dir.clone(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    let s2 = driver.start_session(empty_spec).await.expect("start s2");
+    s2.close().await.expect("close s2");
+
+    // 4. resume_session() replaces inherited AQUARIUM_CONTEXT and drops DOLGORAE_*.
+    let expected_resume = r#"{"v":1,"refs":["aq:dolgorae:session:sess-1","aq:dolgorae:root-session:sess-1","aq:gul:tab:r-2"]}"#;
+    let mut resume_env = BTreeMap::new();
+    resume_env.insert("AQUARIUM_CONTEXT".to_owned(), expected_resume.to_owned());
+    resume_env.insert("DOLGORAE_LEAK".to_owned(), "nope".to_owned());
+    let s3 = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: "thr-resumed-env".to_owned(),
+            workspace: dir.clone(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: resume_env,
+        })
+        .await
+        .expect("resume s3");
+    s3.close().await.expect("close s3");
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&dump_file)
+        .expect("read dump")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected probe + start + empty-start + resume: {lines:?}"
+    );
+
+    // probe: both stripped
+    assert!(lines[0]["AQUARIUM_CONTEXT"].is_null());
+    assert!(lines[0]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    // start with env: exact replacement, no DOLGORAE_*
+    assert_eq!(lines[1]["AQUARIUM_CONTEXT"], expected_start);
+    assert!(lines[1]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert!(lines[1]["DOLGORAE_LEAK"].is_null());
+    // start without env: removed
+    assert!(lines[2]["AQUARIUM_CONTEXT"].is_null());
+    assert!(lines[2]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    // resume with env: exact replacement, no DOLGORAE_*
+    assert_eq!(lines[3]["AQUARIUM_CONTEXT"], expected_resume);
+    assert!(lines[3]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert!(lines[3]["DOLGORAE_LEAK"].is_null());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 #[ignore = "opt-in live smoke test gated by DOLGORAE_LIVE_SMOKE=1"]
 async fn live_codex_smoke_opt_in() {
     if std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() != Ok("1") {
@@ -910,6 +1019,7 @@ async fn live_codex_smoke_opt_in() {
             approval_policy: ApprovalPolicy::AutoDeny,
             output_schema: None,
             mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
         })
         .await
         .expect("start live session");

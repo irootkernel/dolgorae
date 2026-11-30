@@ -3185,3 +3185,83 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
         .unwrap();
     assert_eq!(ver, 2);
 }
+
+#[tokio::test]
+async fn engine_exports_composed_aquarium_context_on_start_resume_and_mcp_injection() {
+    let home = TempDir::new("ctx-export-home");
+    let ws = TempDir::new("ctx-export-ws");
+    let drv = MockDriver::new("mock-a", true, true);
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    cfg.socket_path = Some(home.path().join("run").join("dolgorae.sock"));
+    let engine = CoreEngine::new(cfg, vec![drv.clone()]).await.unwrap();
+
+    // Start a delegating root session storing 1 launcher Dolgorae ref + 15 external refs (16 total).
+    // Export must omit the launcher Dolgorae ref and keep own 2 + first 14 external refs.
+    let mut refs = vec!["aq:dolgorae:session:sess-outer-99".to_owned()];
+    for i in 0..15 {
+        refs.push(format!("aq:podway:task:ext-{i}"));
+    }
+    let mut req = base_create_req(ws.path(), "mock-a");
+    req.allow_delegation = true;
+    req.context_refs = refs;
+    let snap = engine
+        .create_session(&CallerContext::ExternalHost, req)
+        .await
+        .expect("start delegating session");
+
+    let start_specs = drv.start_specs();
+    assert_eq!(start_specs.len(), 1);
+    let start_spec = &start_specs[0];
+    let exported = start_spec
+        .env
+        .get("AQUARIUM_CONTEXT")
+        .expect("AQUARIUM_CONTEXT in SessionSpec.env");
+    assert!(
+        start_spec.env.keys().all(|k| !k.starts_with("DOLGORAE_")),
+        "SessionSpec.env must never add DOLGORAE_* keys"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(exported).unwrap();
+    let arr = parsed["refs"].as_array().unwrap();
+    assert_eq!(arr.len(), 16);
+    assert_eq!(arr[0], format!("aq:dolgorae:session:{}", snap.session_id));
+    assert_eq!(
+        arr[1],
+        format!("aq:dolgorae:root-session:{}", snap.root_session_id)
+    );
+    assert_eq!(arr[2], "aq:podway:task:ext-0");
+    assert_eq!(arr[15], "aq:podway:task:ext-13");
+    assert!(!exported.contains("sess-outer-99"));
+    assert!(!exported.contains("ext-14"));
+
+    // Injected MCP server entry carries the exact same AQUARIUM_CONTEXT alongside actor token.
+    assert_eq!(start_spec.mcp_servers.len(), 1);
+    assert_eq!(
+        start_spec.mcp_servers[0].env.get("AQUARIUM_CONTEXT"),
+        Some(exported)
+    );
+
+    // Resume preserves exact exported AQUARIUM_CONTEXT on ResumeSpec.env and injected MCP entry.
+    let _resumed = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resume");
+    let resume_specs = drv.resume_specs();
+    assert_eq!(resume_specs.len(), 1);
+    assert_eq!(resume_specs[0].env.get("AQUARIUM_CONTEXT"), Some(exported));
+    assert!(
+        resume_specs[0]
+            .env
+            .keys()
+            .all(|k| !k.starts_with("DOLGORAE_"))
+    );
+    assert_eq!(resume_specs[0].mcp_servers.len(), 1);
+    assert_eq!(
+        resume_specs[0].mcp_servers[0].env.get("AQUARIUM_CONTEXT"),
+        Some(exported)
+    );
+}

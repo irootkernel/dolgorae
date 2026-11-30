@@ -32,6 +32,20 @@ def find_flag_value(argv: list[str], flag: str) -> str | None:
 
 def main() -> int:
     argv = sys.argv[1:]
+    env_dump = os.environ.get("FAKE_CLAUDE_ENV_DUMP")
+    if env_dump:
+        with open(env_dump, "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "args": argv,
+                        "AQUARIUM_CONTEXT": os.environ.get("AQUARIUM_CONTEXT"),
+                        "DOLGORAE_ACTOR_TOKEN": os.environ.get("DOLGORAE_ACTOR_TOKEN"),
+                        "DOLGORAE_LEAK": os.environ.get("DOLGORAE_LEAK"),
+                    }
+                )
+                + "\n"
+            )
     if "--version" in argv:
         if os.environ.get("FAKE_CLAUDE_FAIL_VERSION") == "1":
             sys.stderr.write("version check failed\n")

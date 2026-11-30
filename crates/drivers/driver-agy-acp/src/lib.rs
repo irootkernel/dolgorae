@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_spi::{
-    AgentDriver, DriverCapabilities, DriverError, DriverSession, ResumeSpec, SessionSpec,
+    ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AgentDriver, DriverCapabilities, DriverError,
+    DriverSession, ResumeSpec, SessionSpec,
 };
 use tokio::process::Command;
 
@@ -76,6 +77,8 @@ impl AgentDriver for AgyAcpDriver {
         let bin = self.binary.display();
         let fut = Command::new(&self.binary)
             .arg("--version")
+            .env_remove(AQUARIUM_CONTEXT_ENV)
+            .env_remove(ACTOR_TOKEN_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -145,6 +148,7 @@ impl AgentDriver for AgyAcpDriver {
             approval_policy: spec.approval_policy,
             output_schema: spec.output_schema,
             mcp_servers: spec.mcp_servers,
+            env: spec.env,
         };
         let sess = AgySession::start(&self.binary, session_spec, Some(resume_id)).await?;
         Ok(Box::new(sess))

@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_spi::{
-    AccessMode, ApprovalPolicy, AutoDecision, DriverError, DriverSession, EventReceiver,
-    EventSender, InteractionAnswer, InteractionRequest, NormalizedEvent, SessionSpec, TurnAck,
-    TurnInput, TurnTerminalStatus, evaluate_interaction, event_channel,
+    ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, ApprovalPolicy, AutoDecision, DriverError,
+    DriverSession, EventReceiver, EventSender, InteractionAnswer, InteractionRequest,
+    NormalizedEvent, SessionSpec, TurnAck, TurnInput, TurnTerminalStatus, evaluate_interaction,
+    event_channel, sanitized_provider_env,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -184,6 +185,9 @@ impl AgySession {
     ) -> Result<Self, DriverError> {
         let mut cmd = Command::new(binary);
         cmd.args(["acp", "--stdio", "--process-per-session"])
+            .env_remove(AQUARIUM_CONTEXT_ENV)
+            .env_remove(ACTOR_TOKEN_ENV)
+            .envs(sanitized_provider_env(&spec.env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

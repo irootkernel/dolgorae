@@ -333,6 +333,96 @@ pub fn merge_cli_context_refs(
     Ok((merged, diagnostic))
 }
 
+/// Result of composing exported `AQUARIUM_CONTEXT` for a provider process (ADR-003 §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposedAquariumContext {
+    pub value: String,
+    pub omitted_count: usize,
+    pub diagnostic: Option<String>,
+}
+
+/// Composes compact JSON `{"v":1,"refs":[...]}` for a session's provider process and
+/// injected MCP entries: own session ref, own root-session ref, and a contiguous prefix
+/// of up to 14 stored non-Dolgorae references fitting within 4,096 UTF-8 bytes.
+/// Stored `aq:dolgorae:*` references are excluded from export without triggering a warning.
+pub fn compose_aquarium_context(
+    session_id: &str,
+    root_session_id: &str,
+    stored_refs: &[String],
+) -> ComposedAquariumContext {
+    compose_aquarium_context_with_limits(
+        session_id,
+        root_session_id,
+        stored_refs,
+        MAX_EXPORTED_EXTERNAL_REFS,
+        MAX_AQUARIUM_CONTEXT_BYTES,
+    )
+}
+
+/// Parameterized core helper for `compose_aquarium_context` (also allows testing exact
+/// 4,095 / 4,096 / 4,097-byte export-cap boundaries per R1-26).
+pub fn compose_aquarium_context_with_limits(
+    session_id: &str,
+    root_session_id: &str,
+    stored_refs: &[String],
+    max_external_refs: usize,
+    max_bytes: usize,
+) -> ComposedAquariumContext {
+    let mut exported = vec![session_ref(session_id), root_session_ref(root_session_id)];
+    let external: Vec<&str> = stored_refs
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !is_dolgorae_ref(r))
+        .collect();
+
+    let mut current_json = serialize_compact_aquarium_context(&exported);
+    let mut kept_external = 0usize;
+
+    for ext in &external {
+        if kept_external >= max_external_refs {
+            break;
+        }
+        exported.push((*ext).to_owned());
+        let candidate = serialize_compact_aquarium_context(&exported);
+        if candidate.len() > max_bytes {
+            exported.pop();
+            break;
+        }
+        current_json = candidate;
+        kept_external += 1;
+    }
+
+    let omitted_count = external.len().saturating_sub(kept_external);
+    let diagnostic = if omitted_count > 0 {
+        Some(format!(
+            "omitted {omitted_count} stored non-Dolgorae context_refs from exported {AQUARIUM_CONTEXT_ENV} for session '{session_id}' (cap: {max_external_refs} external refs, {max_bytes} UTF-8 bytes)"
+        ))
+    } else {
+        None
+    };
+
+    ComposedAquariumContext {
+        value: current_json,
+        omitted_count,
+        diagnostic,
+    }
+}
+
+fn serialize_compact_aquarium_context(refs: &[String]) -> String {
+    // Deterministic compact JSON with no extra whitespace; valid I5 refs are unescaped ASCII.
+    let mut out = String::from("{\"v\":1,\"refs\":[");
+    for (idx, r) in refs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(r);
+        out.push('"');
+    }
+    out.push_str("]}");
+    out
+}
+
 /// Normalizes a `workspace` query filter for exact matching against stored canonical
 /// workspace paths. Empty strings fail closed with `400 BAD_REQUEST`. Existing paths
 /// use `fs::canonicalize`; deleted paths canonicalize the longest existing ancestor and
@@ -647,5 +737,141 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn compose_aquarium_context_covers_root_nested_14_15_16_and_byte_caps() {
+        let sid = "sess-0196f8e0-1111-7000-8000-000000000001";
+        let root_sid = "sess-0196f8e0-1111-7000-8000-000000000000";
+
+        // 1. Root session carries both session and root-session with the same ID.
+        let root_c = compose_aquarium_context(root_sid, root_sid, &[]);
+        assert_eq!(root_c.omitted_count, 0);
+        assert!(root_c.diagnostic.is_none());
+        assert_eq!(
+            root_c.value,
+            format!(
+                r#"{{"v":1,"refs":["aq:dolgorae:session:{root_sid}","aq:dolgorae:root-session:{root_sid}"]}}"#
+            )
+        );
+
+        // 2. Stored Dolgorae reference is omitted from export without warning.
+        let stored_with_dg = vec![
+            "aq:dolgorae:session:sess-launcher".to_owned(),
+            "aq:podway:task:t-139".to_owned(),
+        ];
+        let c_dg = compose_aquarium_context(sid, root_sid, &stored_with_dg);
+        assert_eq!(c_dg.omitted_count, 0);
+        assert!(c_dg.diagnostic.is_none());
+        let parsed: Value = serde_json::from_str(&c_dg.value).unwrap();
+        assert_eq!(
+            parsed["refs"],
+            serde_json::json!([
+                format!("aq:dolgorae:session:{sid}"),
+                format!("aq:dolgorae:root-session:{root_sid}"),
+                "aq:podway:task:t-139"
+            ])
+        );
+
+        // 3. 14, 15, and 16 external references.
+        let ext14: Vec<String> = (0..14).map(|i| format!("aq:podway:task:e-{i}")).collect();
+        let c14 = compose_aquarium_context(sid, root_sid, &ext14);
+        assert_eq!(c14.omitted_count, 0);
+        assert!(c14.diagnostic.is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(&c14.value).unwrap()["refs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+
+        let ext15: Vec<String> = (0..15).map(|i| format!("aq:podway:task:e-{i}")).collect();
+        let c15 = compose_aquarium_context(sid, root_sid, &ext15);
+        assert_eq!(c15.omitted_count, 1);
+        assert!(c15.diagnostic.is_some());
+        assert!(!c15.value.contains("e-14"));
+
+        let ext16: Vec<String> = (0..16).map(|i| format!("aq:podway:task:e-{i}")).collect();
+        let c16 = compose_aquarium_context(sid, root_sid, &ext16);
+        assert_eq!(c16.omitted_count, 2);
+        assert!(c16.diagnostic.is_some());
+        assert!(!c16.value.contains("e-14"));
+        assert!(!c16.value.contains("e-15"));
+
+        // 4. Nested launch holding 2 Dolgorae refs + 14 external refs: all 14 exported, 0 omitted.
+        let mut nested = vec![
+            "aq:dolgorae:session:sess-outer".to_owned(),
+            "aq:dolgorae:root-session:sess-outer-root".to_owned(),
+        ];
+        nested.extend(ext14.clone());
+        assert_eq!(nested.len(), 16);
+        let c_nested = compose_aquarium_context(sid, root_sid, &nested);
+        assert_eq!(c_nested.omitted_count, 0);
+        assert!(c_nested.diagnostic.is_none());
+        let nested_refs = serde_json::from_str::<Value>(&c_nested.value).unwrap()["refs"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(nested_refs.len(), 16);
+        assert_eq!(nested_refs[2], "aq:podway:task:e-0");
+        assert_eq!(nested_refs[15], "aq:podway:task:e-13");
+
+        // 5. Real 2 + 14 maximum (2 own sess-<uuidv7> refs + 14 max-256-byte external refs = 3,775 bytes <= 4,096).
+        let tool32 = "a".repeat(32);
+        let kind32 = "b".repeat(32);
+        let max_ext14: Vec<String> = (0..14)
+            .map(|i| {
+                let p = format!("aq:{tool32}:{kind32}:m{i:02}");
+                format!("{p}{}", "z".repeat(256 - p.len()))
+            })
+            .collect();
+        let c_max = compose_aquarium_context(sid, root_sid, &max_ext14);
+        assert_eq!(c_max.omitted_count, 0);
+        assert!(c_max.diagnostic.is_none());
+        assert_eq!(c_max.value.len(), 3_775);
+        assert!(c_max.value.len() <= MAX_AQUARIUM_CONTEXT_BYTES);
+
+        // 6. R1-26 exact 4,095 / 4,096 / 4,097-byte export byte-cap boundary vectors
+        //    (using max_external_refs = 20 with production max_bytes = 4,096 to reach exact 4,096 boundary).
+        let base_refs: Vec<String> = (0..15)
+            .map(|i| {
+                let p = format!("aq:{tool32}:{kind32}:b{i:02}");
+                format!("{p}{}", "x".repeat(256 - p.len()))
+            })
+            .collect();
+        let prefix_15 = compose_aquarium_context_with_limits(sid, root_sid, &base_refs, 20, 4_096);
+        assert_eq!(prefix_15.omitted_count, 0);
+        let base_len = prefix_15.value.len(); // 3,775 + 259 = 4,034 bytes
+        // Adding one more ref of length L adds `,"<L>"` = L + 3 bytes.
+        let make_last_ref = |target_total: usize| -> String {
+            let need_ref_len = target_total - base_len - 3;
+            let p = "aq:t:k:last";
+            format!("{p}{}", "y".repeat(need_ref_len - p.len()))
+        };
+
+        let mut v4095 = base_refs.clone();
+        v4095.push(make_last_ref(4_095));
+        let r4095 = compose_aquarium_context_with_limits(sid, root_sid, &v4095, 20, 4_096);
+        assert_eq!(r4095.value.len(), 4_095);
+        assert_eq!(r4095.omitted_count, 0);
+        assert!(r4095.diagnostic.is_none());
+
+        let mut v4096 = base_refs.clone();
+        v4096.push(make_last_ref(4_096));
+        let r4096 = compose_aquarium_context_with_limits(sid, root_sid, &v4096, 20, 4_096);
+        assert_eq!(r4096.value.len(), 4_096);
+        assert_eq!(r4096.omitted_count, 0);
+        assert!(r4096.diagnostic.is_none());
+
+        // 4,097 bytes drops the overflowing ref AND any smaller subsequent ref (contiguous prefix!) + 1 diagnostic.
+        let mut v4097 = base_refs.clone();
+        v4097.push(make_last_ref(4_097));
+        v4097.push("aq:t:k:short".to_owned());
+        let r4097 = compose_aquarium_context_with_limits(sid, root_sid, &v4097, 20, 4_096);
+        assert_eq!(r4097.value.len(), base_len);
+        assert_eq!(r4097.omitted_count, 2);
+        assert!(r4097.diagnostic.is_some());
+        assert!(!r4097.value.contains("aq:t:k:short"));
     }
 }

@@ -42,6 +42,20 @@ def read_reply_for(expected_id: int) -> dict:
 
 def main() -> int:
     args = sys.argv[1:]
+    env_dump = os.environ.get("FAKE_CODEX_ENV_DUMP")
+    if env_dump:
+        with open(env_dump, "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "args": args,
+                        "AQUARIUM_CONTEXT": os.environ.get("AQUARIUM_CONTEXT"),
+                        "DOLGORAE_ACTOR_TOKEN": os.environ.get("DOLGORAE_ACTOR_TOKEN"),
+                        "DOLGORAE_LEAK": os.environ.get("DOLGORAE_LEAK"),
+                    }
+                )
+                + "\n"
+            )
     if args == ["--version"]:
         sys.stdout.write("codex-cli 0.172.0-fake\n")
         sys.stdout.flush()

@@ -481,3 +481,37 @@ for protocol drift.
    (mode-escalation hard deny), `scoped_allow_always_only` (policy refusal when
    only `allow_always` is offered), `unknown_and_crash` (exit 42), and
    `ignore_term` (SIGKILL fallback reaper verification).
+
+## 6. Correlation Context Environment Hygiene (`ADR-003`, `TASK-139`)
+
+Every Tier-1 driver (`driver-codex-app`, `driver-claude-wire`, and
+`driver-agy-acp`) enforces the following process-environment contract on every
+subprocess spawn:
+
+- **Two "provider" boundaries (D11, R1-15)**:
+  - **Local provider CLI process**: receives `AQUARIUM_CONTEXT` in its OS
+    process environment (`SessionSpec.env` / `ResumeSpec.env`, D13) composed by
+    `dolgorae-core` as compact JSON `{"v":1,"refs":[...]}` holding the
+    session's own `aq:dolgorae:session:<session_id>` and
+    `aq:dolgorae:root-session:<root_session_id>` references followed by a
+    contiguous prefix of at most `14` stored non-Dolgorae references fitting
+    within `4,096` UTF-8 bytes.
+  - **Model provider API and prompts**: prompts, role instructions, tool
+    schemas, digests, idempotency keys, and requests sent to a remote model
+    provider API never carry correlation references (D11).
+- **Set-or-remove on every spawn (D13, R3-19)**:
+  - On `probe()`, `start_session()`, and `resume_session()`, each driver removes
+    any inherited `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN` from the child
+    environment before spawning.
+  - On `start_session()` and `resume_session()`, each driver applies
+    `dolgorae_spi::sanitized_provider_env(&spec.env)`, which drops any
+    `DOLGORAE_*` key so no `DOLGORAE_*` variable is ever added to the provider
+    process environment. When `spec.env` supplies no `AQUARIUM_CONTEXT`, the
+    variable stays unset in the child process.
+- **Injected MCP entries**: `dolgorae-core` places the same composed
+  `AQUARIUM_CONTEXT` value into `env` of every `McpServerInjection` it creates
+  on both session start and resume so injected MCP servers receive the context
+  regardless of whether a provider forwards process environment variables.
+- **Live provider forwarding observations (`TASK-140`)**: Per-provider live
+  observations of whether `AQUARIUM_CONTEXT` reaches provider-run commands and
+  provider-started MCP servers are recorded in `TASK-140`.
