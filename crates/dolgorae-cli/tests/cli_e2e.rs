@@ -1088,3 +1088,299 @@ fn cli_session_start_ambient_merge_diagnostics_and_list_filters() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 }
+
+#[test]
+fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
+    let home = TempDir::new("ctx-e2e-home");
+    let ws = TempDir::new("ctx-e2e-ws");
+    let fake_bin = TempDir::new("ctx-e2e-bin");
+
+    let codex_wrap = make_python_wrapper(
+        fake_bin.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let claude_wrap = make_python_wrapper(
+        fake_bin.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let agy_wrap = make_python_wrapper(
+        fake_bin.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+    let codex_log = home.path().join("fake_codex.jsonl");
+    let codex_env_dump = home.path().join("codex_env.jsonl");
+    let claude_env_dump = home.path().join("claude_env.jsonl");
+    let agy_env_dump = home.path().join("agy_env.jsonl");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    // Seed poisoned AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN on `dolgorae serve` itself (R3-19).
+    let daemon = ChildGuard::new(
+        Command::new(dolgorae_bin())
+            .env("HOME", home.path())
+            .env("DOLGORAE_HOME", home.path())
+            .env("DOLGORAE_SOCKET", &sock)
+            .env("DOLGORAE_CODEX_BIN", &codex_wrap)
+            .env("DOLGORAE_CLAUDE_BIN", &claude_wrap)
+            .env("DOLGORAE_AGY_BIN", &agy_wrap)
+            .env("FAKE_CODEX_LOG", &codex_log)
+            .env("FAKE_CODEX_ENV_DUMP", &codex_env_dump)
+            .env("FAKE_CLAUDE_ENV_DUMP", &claude_env_dump)
+            .env("FAKE_AGY_ENV_DUMP", &agy_env_dump)
+            .env(
+                "AQUARIUM_CONTEXT",
+                r#"{"v":1,"refs":["aq:daemon:poison:must-never-leak"]}"#,
+            )
+            .env("DOLGORAE_ACTOR_TOKEN", "poisoned-daemon-actor-token")
+            .arg("--home")
+            .arg(home.path())
+            .arg("--socket")
+            .arg(&sock)
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn dolgorae serve"),
+    );
+
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "socket timeout");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let client = dolgorae_api::UdsClient::new(sock.clone());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if rt.block_on(client.get_json::<Value>("/v2/health")).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "health timeout");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. `dolgorae driver list` triggers probe() across all 3 drivers; every probe must scrub
+    //    inherited AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN (R3-19).
+    let drv_list = run_cli_json(home.path(), &sock, &[], &["driver", "list"]);
+    assert_eq!(drv_list.as_array().unwrap().len(), 3);
+    for (label, dump_path) in [
+        ("codex", &codex_env_dump),
+        ("claude", &claude_env_dump),
+        ("agy", &agy_env_dump),
+    ] {
+        let recs: Vec<Value> = fs::read_to_string(dump_path)
+            .unwrap_or_else(|e| panic!("read {label} probe dump: {e}"))
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(!recs.is_empty(), "{label} probe did not dump env record");
+        for r in &recs {
+            assert!(
+                r["AQUARIUM_CONTEXT"].is_null(),
+                "{label} probe leaked AQUARIUM_CONTEXT: {r}"
+            );
+            assert!(
+                r["DOLGORAE_ACTOR_TOKEN"].is_null(),
+                "{label} probe leaked DOLGORAE_ACTOR_TOKEN: {r}"
+            );
+        }
+    }
+
+    // 2. `dolgorae session start` with ambient AQUARIUM_CONTEXT + explicit --context-ref + --allow-delegation.
+    let start_out = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env(
+            "AQUARIUM_CONTEXT",
+            r#"{"v":1,"refs":["aq:podway:task:amb-140","aq:dolgorae:session:sess-outer-140"]}"#,
+        )
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--json")
+        .args([
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--allow-delegation",
+            "--context-ref",
+            "aq:gaori:run:exp-140",
+        ])
+        .output()
+        .expect("session start");
+    assert!(
+        start_out.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let snap: Value = serde_json::from_slice(&start_out.stdout).expect("start json");
+    let sid = snap["session_id"].as_str().unwrap().to_owned();
+    let root_sid = snap["root_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        snap["context_refs"],
+        json!([
+            "aq:gaori:run:exp-140",
+            "aq:podway:task:amb-140",
+            "aq:dolgorae:session:sess-outer-140"
+        ])
+    );
+
+    // 3. `dolgorae session list` matches both --workspace and --context-ref filters.
+    let filtered = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "list",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--context-ref",
+            "aq:podway:task:amb-140",
+        ],
+    );
+    assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["sessions"][0]["session_id"], sid);
+
+    // 4. Verify actual fake provider process env received composed AQUARIUM_CONTEXT
+    //    (own 2 + non-Dolgorae stored refs, excluding outer Dolgorae ref and daemon poison)
+    //    and NO DOLGORAE_ACTOR_TOKEN.
+    let expected_exported = format!(
+        r#"{{"v":1,"refs":["aq:dolgorae:session:{sid}","aq:dolgorae:root-session:{root_sid}","aq:gaori:run:exp-140","aq:podway:task:amb-140"]}}"#
+    );
+    let codex_recs: Vec<Value> = fs::read_to_string(&codex_env_dump)
+        .expect("read codex env dump")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let start_env = codex_recs
+        .iter()
+        .find(|r| r["args"] == json!(["app-server", "--stdio"]))
+        .expect("codex app-server start env record");
+    assert_eq!(start_env["AQUARIUM_CONTEXT"], expected_exported);
+    assert!(start_env["DOLGORAE_ACTOR_TOKEN"].is_null());
+
+    // 5. Verify injected scoped MCP server entry carries the exact same AQUARIUM_CONTEXT.
+    let log_text = fs::read_to_string(&codex_log).expect("read fake_codex log");
+    let injected_mcp_ctx = log_text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|entry| {
+            entry
+                .pointer("/msg/params/config/mcp_servers/dolgorae/env/AQUARIUM_CONTEXT")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .expect("injected MCP server entry must include AQUARIUM_CONTEXT");
+    assert_eq!(injected_mcp_ctx, expected_exported);
+
+    // 6. `dolgorae session resume` spawns provider again with the exact composed AQUARIUM_CONTEXT
+    //    and without DOLGORAE_ACTOR_TOKEN.
+    let resumed = run_cli_json(home.path(), &sock, &[], &["session", "resume", &sid]);
+    assert_eq!(resumed["context_refs"], snap["context_refs"]);
+
+    let codex_recs_after: Vec<Value> = fs::read_to_string(&codex_env_dump)
+        .expect("read codex env dump after resume")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let app_server_recs: Vec<&Value> = codex_recs_after
+        .iter()
+        .filter(|r| r["args"] == json!(["app-server", "--stdio"]))
+        .collect();
+    assert_eq!(
+        app_server_recs.len(),
+        2,
+        "expected start + resume provider spawns: {app_server_recs:?}"
+    );
+    assert_eq!(app_server_recs[1]["AQUARIUM_CONTEXT"], expected_exported);
+    assert!(app_server_recs[1]["DOLGORAE_ACTOR_TOKEN"].is_null());
+
+    // 7. Start two distractor sessions (same workspace + different ref; different workspace +
+    //    same ref) to prove --workspace and --context-ref actually narrow results.
+    let ws_other = TempDir::new("ws-ctx-other");
+    let snap_same_ws = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--context-ref",
+            "aq:podway:task:other-140",
+        ],
+    );
+    let sid_same_ws = snap_same_ws["session_id"].as_str().unwrap().to_owned();
+    let snap_other_ws = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws_other.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--context-ref",
+            "aq:podway:task:amb-140",
+        ],
+    );
+    let sid_other_ws = snap_other_ws["session_id"].as_str().unwrap().to_owned();
+
+    let list_ids = |args: &[&str]| -> std::collections::BTreeSet<String> {
+        run_cli_json(home.path(), &sock, &[], args)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["session_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(list_ids(&["session", "list"]).len(), 3);
+    assert_eq!(
+        list_ids(&[
+            "session",
+            "list",
+            "--workspace",
+            ws.path().to_str().unwrap()
+        ]),
+        [sid.clone(), sid_same_ws].into_iter().collect()
+    );
+    assert_eq!(
+        list_ids(&["session", "list", "--context-ref", "aq:podway:task:amb-140"]),
+        [sid.clone(), sid_other_ws].into_iter().collect()
+    );
+    assert_eq!(
+        list_ids(&[
+            "session",
+            "list",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--context-ref",
+            "aq:podway:task:amb-140",
+        ]),
+        [sid].into_iter().collect()
+    );
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

@@ -267,20 +267,23 @@ boundary) and `CHANGELOG.md`.
 
 ### TASK-140: Verify Context Propagation
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-139`.
 
-Add an end-to-end test in an isolated temporary home: `dolgorae session start`
-with an ambient value and an explicit reference, the stored references, the
-filters, and the variable a fake provider received. Then observe each provider
-once against the live CLI: whether the variable reaches a command the provider
-runs, and whether it reaches an MCP server the provider starts. Record each
-result in `docs/protocol/drivers-v2.md` with the CLI version, marked observed
-or unobserved. Each live run requires Master's authorization for that run.
-
-Verification: the end-to-end test passes; every provider row cites an
-observation or is marked unobserved; no credential, token, or raw provider
-transcript is committed; `make test` passes.
+Added the isolated end-to-end test
+`e2e_context_propagation_filters_probe_resume_and_mcp_injection` in
+`crates/dolgorae-cli/tests/cli_e2e.rs` covering `dolgorae session start` with
+ambient `AQUARIUM_CONTEXT` and explicit `--context-ref`, stored `context_refs`
+and `workspace` / `context_ref` filters, `probe()` scrubbing across all three
+drivers, fake-provider environment delivery on start and resume, and injected
+MCP environment delivery. Completed Master-authorized isolated live observations directly against the
+installed CLIs on 2026-11-30 for `codex-cli 0.172.0`, `claude 2.1.332`, and
+`agy 1.5.20`, and recorded the results in `docs/protocol/drivers-v2.md`
+Section 6 (`AQUARIUM_CONTEXT` reaches provider-run commands and stdio MCP
+servers configured with an explicit `env` entry on all three CLIs;
+`codex-cli 0.172.0` does not implicitly inherit `AQUARIUM_CONTEXT` into stdio
+MCP servers configured without an explicit `env` entry, while `claude 2.1.332`
+and `agy 1.5.20` inherit it).
 
 Epic acceptance: a caller can attach references to a session and find
 sessions by workspace or by reference; a command run by the provider sees the

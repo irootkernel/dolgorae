@@ -512,6 +512,26 @@ subprocess spawn:
   `AQUARIUM_CONTEXT` value into `env` of every `McpServerInjection` it creates
   on both session start and resume so injected MCP servers receive the context
   regardless of whether a provider forwards process environment variables.
-- **Live provider forwarding observations (`TASK-140`)**: Per-provider live
-  observations of whether `AQUARIUM_CONTEXT` reaches provider-run commands and
-  provider-started MCP servers are recorded in `TASK-140`.
+- **Live provider forwarding observations (`TASK-140`)**:
+  All three Tier-1 CLIs were observed once directly (not through the Dolgorae
+  daemon or drivers) on 2026-11-30 with Master's per-provider authorization,
+  each inside an isolated temporary workspace with `AQUARIUM_CONTEXT` set in
+  the provider process environment and two local stdio MCP echo servers
+  registered: one without an explicit `AQUARIUM_CONTEXT` entry (to test
+  implicit process-environment inheritance) and one with an explicit
+  `AQUARIUM_CONTEXT` entry in the provider's native MCP server config (matching
+  the format `dolgorae-core` emits for `McpServerInjection.env`).
+
+  | Provider / Driver | CLI Version | Status | Reaches Provider-Run Command | Reaches Provider-Started MCP Server (Inherited Env) | Reaches Provider-Started MCP Server (Explicit MCP Config `env`) |
+  | --- | --- | --- | --- | --- | --- |
+  | Codex (`driver-codex-app`) | `codex-cli 0.172.0` | `observed` | Yes (exact match) | No (not forwarded without explicit `env`) | Yes (exact match) |
+  | Claude Code (`driver-claude-wire`) | `2.1.332 (Claude Code)` | `observed` | Yes (exact match) | Yes (exact match) | Yes (exact match) |
+  | Agy (`driver-agy-acp`) | `1.5.20` | `observed` | Yes (exact match) | Yes (exact match) | Yes (exact match) |
+
+  Note: `codex-cli 0.172.0` forwards `AQUARIUM_CONTEXT` to shell commands it
+  runs, but does not implicitly pass `AQUARIUM_CONTEXT` from its own process
+  environment to stdio MCP servers configured without an explicit `env` entry.
+  Passing `AQUARIUM_CONTEXT` explicitly in `config.mcp_servers.<name>.env`
+  delivers the value cleanly on Codex as well as via the native explicit `env`
+  config paths on Claude Code (`--mcp-config`) and Agy (`session/new`
+  `mcpServers[].env`).
