@@ -272,17 +272,28 @@ classes:
     commands prompted (only for requests reaching ACP; without `--gemini-dir`
     isolation user permission settings may pre-allow edits, and `--sandbox`
     OS-level confinement remains `unobserved` until `TASK-114`).
-  - Whenever a remaining native tool, a possible prompt bypass (such as
-    unisolated Agy user permission settings), or an unobserved boundary (such
-    as `functions.exec` with attached tools or Agy's unprompted `search_web` /
-    `invoke_subagent` or `--sandbox`) prevents guaranteeing the requested
-    effect, the constraint is treated as unenforced: session creation fails
-    when `required: true`, and proceeds with `"evidence": "unverified"` when
-    `required: false`.
+  - Whenever a remaining native tool outside the requested surface, a possible
+    prompt bypass (such as unisolated Agy user permission settings), or an
+    unobserved provider boundary (such as whether Codex `functions.exec` itself
+    can bypass provider-side tool or sandbox constraints beyond calling
+    caller-declared MCP tools, to be verified in `TASK-127`; Agy's unprompted
+    `invoke_subagent`; or Agy `--sandbox` until `TASK-114`) prevents
+    guaranteeing the requested effect on provider built-in tools, the
+    constraint is treated as unenforced: session creation fails when
+    `required: true`, and proceeds with `"evidence": "unverified"` when
+    `required: false`. External side effects of caller-declared MCP servers are
+    reported separately on `mcp_servers` rather than downgrading `tool_surface`.
+    An unremovable provider web search tool (`agy` `search_web`) is evaluated
+    separately under `web_search` below and does not by itself mark
+    `tool_surface` or `network_access` as violated or `"unverified"` when
+    `web_search: { value: false, required: false }` is requested.
 - **Provider configuration isolation (two groups)**:
   Both groups are reported independently in effective settings with their own
   applied result and evidence level (`provider_reported`, `dolgorae_enforced`,
-  or `unverified`):
+  or `unverified`). Requesting `config_isolation: { value: true, required: true }`
+  enforces **Group 1 only**; Group 2 is best-effort removed where the provider
+  allows and reported independently so accepted Group 2 partial isolation
+  (such as Codex's `~/.codex/AGENTS.md` and skills) does not fail creation:
   - **Group 1 (must remove when isolation is requested)**: user hooks, plugin
     and connector tools, and user-level MCP servers.
   - **Group 2 (remove where provider allows, report where it does not)**:
@@ -309,23 +320,29 @@ classes:
       remain `unobserved` and are verified when wired in `TASK-133`).
 - **Web search option**: Web search is a separate per-session option that a
   restricted tool surface leaves off unless requested. A provider that cannot
-  remove it (`agy` `search_web`) reports it as present (`evidence` and
-  remaining native tools) and fails creation when `web_search: { value: false, required: true }`.
-- **Caller-supplied MCP `allow` rule**: An `allow` rule governs **approval
-  bypass only**, letting tool calls to a declared MCP server run under any
-  approval policy without surfacing an interaction. Restricting `allow`
-  strictly to caller-declared servers and Dolgorae's own mailbox tools prevents
-  ambient user-configured MCP servers from bypassing approval policies while
-  letting unattended callers invoke their declared tools and mailbox endpoints
-  without interactive round trips. Claude enforces it provider-side via
-  `--allowedTools`; Codex and Agy enforce it driver-side by answering matching
-  approval requests without emitting a user interaction. Because `TASK-105`
-  verified across all three providers that caller-supplied MCP servers execute
-  outside the provider sandbox, an `allow` rule does not imply that the
-  provider sandbox enforces session write, command, or network constraints on
-  external MCP server side effects; any constraint covering MCP side effects is
-  reported as enforced only when an explicit enforcement mechanism exists, and
-  otherwise follows the `required` / `"evidence": "unverified"` rule.
+  remove it (`agy` `search_web`) reports it as present (`web_search` effective
+  setting and remaining native tools) and fails creation when
+  `web_search: { value: false, required: true }`. When
+  `web_search: { value: false, required: false }` is requested, that
+  unremovable web search tool is reported via `web_search` and does not by
+  itself mark `tool_surface` or `network_access` as violated or `"unverified"`.
+- **Caller-supplied MCP `allow` rule and sandbox boundary**: An `allow` rule
+  governs **approval bypass only**, letting tool calls to a declared MCP server
+  run under any approval policy without surfacing an interaction. Restricting
+  `allow` strictly to caller-declared servers and Dolgorae's own mailbox tools
+  prevents ambient user-configured MCP servers from bypassing approval policies
+  while letting unattended callers invoke their declared tools and mailbox
+  endpoints without interactive round trips. Claude enforces it provider-side
+  via `--allowedTools`; Codex and Agy enforce it driver-side by answering
+  matching approval requests without emitting a user interaction. `write_scope`,
+  `network_access`, and `tool_surface` evaluate the provider's built-in tools
+  and sandbox boundaries, so attaching a caller-declared MCP server does not
+  downgrade those effective settings to `"evidence": "unverified"` or fail
+  `required: true`. Because `TASK-105` verified across all three providers that
+  caller-supplied MCP servers execute outside the provider sandbox, `mcp_servers`
+  carries separate factual metadata noting that external MCP servers run
+  outside the provider sandbox, and `allow` makes no claim of provider sandbox
+  enforcement over external MCP server side effects.
 
 #### 6. Subscription-Only Auth, Child Environment Hygiene, and Qualified Versions
 

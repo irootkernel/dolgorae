@@ -504,7 +504,10 @@ Depends on: `TASK-124`.
 Add the tool surface request (the native tool group and the allowed MCP
 servers), the configuration isolation option, and the web search option, each
 with its report in the effective settings. Report isolation per group with an
-evidence level. In `driver-codex-app`, apply the per-thread isolation settings,
+evidence level; `config_isolation` `required: true` enforces Group 1 only while
+Group 2 is best-effort removed and reported, and an unremovable `web_search`
+tool is decoupled from `tool_surface` and `network_access` when
+`web_search: { value: false, required: false }`. In `driver-codex-app`, apply the per-thread isolation settings,
 remove the shell, web, and sub-agent tools as requested, and report the form
 (removed or contained), the enforcer, the remaining native tools, and the
 instruction files the provider loaded. Codex isolation stays partial: the
@@ -581,7 +584,12 @@ against the live CLI and compare each value in the effective settings report
 with what the provider did: writes outside the workspace and in temporary
 directories, reads outside the workspace and inside a read root, network
 access, the tool list, the loaded configuration, an allowed MCP tool call, the
-tool activity record, and the authentication mode. Run one workspace-editing
+tool activity record, and the authentication mode. Verify whether
+`functions.exec` itself can bypass provider-side tool or sandbox constraints
+when a caller MCP server is attached (setting `tool_surface` evidence strictly
+according to the observed live result, while keeping external MCP server side
+effects on `mcp_servers`) and truthfully observe and report Codex's
+`read_scope`. Run one workspace-editing
 session that creates and modifies files without a caller round trip, with the
 shell off, and returns a structured final output. Resolve the Codex rows that
 `TASK-105` left unobserved, or state them as residual risk. Enter the verified
@@ -652,11 +660,13 @@ missing `_meta.antigravity.tier` response), and report that to Master. Keep the 
 workspace-writing session: under `auto_approve_scoped` the driver already
 approves edits inside the workspace itself, with its path check, so there is
 no caller round trip and no mode change. Report the tool surface containment and remaining unprompted native tools
-truthfully (treating constraints as unenforced under the `required` /
-`unverified` rule wherever unprompted tools such as `search_web` or
-`invoke_subagent`, or unisolated user settings, prevent guaranteeing the
-requested effect), and report web search as present because Agy cannot remove
-it. Answer an allowed MCP tool call without an interaction. Attach read roots, fill the tool activity record,
+truthfully: decoupling unremovable `search_web` applies to `web_search` only
+when `web_search: { value: false, required: false }`, whereas unprompted
+`invoke_subagent`, unisolated user settings, or unverified `/tmp` and `$TMPDIR`
+write boundaries continue to follow the `required` / `unverified` rule. Verify
+whether `invoke_subagent` can bypass write, shell, or network boundaries and
+whether `--sandbox` or path checks confine `/tmp` and `$TMPDIR`, and report web
+search as present because Agy cannot remove it. Answer an allowed MCP tool call without an interaction. Attach read roots, fill the tool activity record,
 and report non-persistent history, each by the mechanism `TASK-105` observed or
 as unverified where there is none.
 
@@ -672,12 +682,14 @@ Depends on: `TASK-133`.
 Extend the opt-in live test from `probe()` to a turn, an approval, an
 interrupt, and a resume. Report how `read_only` is enforced. Resolve
 `DF-V2-002`: confirm that configuration isolation closes the path by which
-user-level permission settings pre-allow edits, evaluate `--sandbox`, and state
-the residual risk for a session that does not request isolation. Compare the
-effective settings report with what the provider did and run the
+user-level permission settings pre-allow edits, evaluate `--sandbox` (including
+whether `--sandbox` and path checks confine `/tmp` and `$TMPDIR` writes), and
+state the residual risk for a session that does not request isolation. Compare
+the effective settings report with what the provider did and run the
 workspace-editing session, as `TASK-127` does for Codex. The structured final
 output matters most here, because Agy has no native output schema. Check
-whether the sub-agent tools ask for permission. Correct the fake wherever the
+whether the sub-agent tools (`invoke_subagent`) ask for permission or can
+bypass write, shell, or network boundaries. Correct the fake wherever the
 live run shows a difference that `TASK-113` and `TASK-133` did not cover.
 Enter the verified Agy CLI version in the driver's qualified version list.
 
@@ -742,10 +754,18 @@ and report that enforcement as provider-enforced. Determine the authentication
 mode before session creation returns, by the mechanism `TASK-105` confirmed,
 failing creation when pre-session auth reports usage-billed authentication.
 Because the session start event (`system/init`) arrives only after the first
-turn is submitted, re-check `apiKeySource` on that event and immediately fail
-the active turn with a classified `auth` error, update snapshot `auth_mode` to
-`usage_billed`, close the session, and refuse further turns if usage-billed
-authentication is detected after creation. Attach read roots, fill the whole tool activity
+turn is submitted, populate pre-turn effective settings from sources verified
+before turn 1 (`claude auth status --json`, `mcp_status` for attached server
+list and connection status, and launch CLI flags `--tools`, `--restricted`,
+`--setting-sources ""`, `--strict-mcp-config`), report any sub-field that
+cannot be confirmed before turn 1 (such as `system/init` MCP tool names or
+unobserved hosted-connector/auto-memory isolation under `--setting-sources ""`)
+as `"evidence": "unverified"` and fail creation before returning whenever a
+`required: true` constraint cannot be established pre-turn, then re-check
+`system/init` as soon as it arrives after the first turn is submitted
+(updating/surfacing any discrepancy and immediately failing the active turn
+with a classified `auth` error, updating snapshot `auth_mode` to `usage_billed`, closing the session, and refusing further turns
+if `usage_billed` is detected post-creation). Attach read roots, fill the whole tool activity
 record from `TASK-136`, including the paths a completed call touched, and
 request non-persistent history, each by the mechanism `TASK-105` observed or
 as unverified where there is none.
@@ -791,15 +811,26 @@ Task here changes a driver crate, so this Epic may run alongside `EPIC-029` and
 Status: `PLANNED`
 Depends on: `EPIC-034`.
 
-Expose turn records through the API, MCP, and CLI in single and list form. A
-record carries the stored status, timestamps, and error, and adds the count of
-interactions denied during the turn. Derive in core the status that `TASK-107`
-specifies for a turn that ended because a request was denied. Synchronize
-`docs/protocol/openapi-v2.yaml` and `docs/protocol/mcp-v2.md`.
+Expose status-only turn records through the API, MCP, and CLI in single and
+list form (omitting assistant output bodies). A record carries the stored
+status, timestamps, and error, and adds the count of interactions denied during
+the turn. Derive in core the status that `TASK-107` specifies for a turn that
+ended because a request was denied, ensuring denial-ended derivation
+(`completed_after_denial` / `DENIED_INTERACTION`) takes precedence over
+missing-output core `output_schema` validation failure only when no final
+assistant answer was produced; whenever a completed turn produces a final
+assistant answer (including after an earlier denied interaction), core runs
+schema validation and records `OUTPUT_SCHEMA_MISMATCH` on the turn record on
+failure (while reporting `output_schema` `"evidence": "dolgorae_enforced"` and
+`native_enforcement: false` on the session snapshot's effective settings).
+Synchronize `docs/protocol/openapi-v2.yaml` and `docs/protocol/mcp-v2.md`.
 
-Verification: core, API, MCP, and CLI tests cover both forms, the denied
-count, and a turn that ends without output after a denial; existing responses
-keep every current field.
+Verification: core, API, MCP, and CLI tests cover both forms (omitting
+assistant bodies), the denied count, a no-output denial-ended turn under core
+`output_schema` validation, a post-denial turn that returns a non-matching
+final answer failing with `OUTPUT_SCHEMA_MISMATCH`, and the snapshot effective
+settings `output_schema` evidence fields; existing responses keep every current
+field.
 
 ### TASK-129: Add Session Purge and Report Exit Proof
 
@@ -807,14 +838,18 @@ Status: `PLANNED`
 Depends on: `EPIC-034`.
 
 Add a purge operation that removes a closed session's records, events, mailbox
-messages, and unshared artifacts. Expose the exit proof that `close` returns:
-the leader's exit and an empty process group as separate values, and `unknown`
-for escaped descendants and for sessions recovered after a daemon restart.
+messages, and unshared artifacts, returning an explicit purge confirmation
+payload (and `404 NOT_FOUND` if already purged). Persist `exit_proof` on the
+closed `SessionSnapshot` (`GET /v2/sessions/{id}`) until purge as well as
+returning it from `close`: the leader's exit and an empty process group as
+separate values, and `unknown` for escaped descendants and for sessions
+recovered after a daemon restart.
 Synchronize `docs/protocol/openapi-v2.yaml` and `docs/protocol/mcp-v2.md`.
 
 Verification: a test confirms that nothing belonging to a purged session
-remains and that a shared artifact survives; tests cover each exit proof
-value, including a recovered session.
+remains, that purge returns the confirmation payload (`404` on repeat), and
+that a shared artifact survives; tests cover persisted `exit_proof` on the
+closed snapshot for each exit proof value, including a recovered session.
 
 ### TASK-130: Accept Inline Instructions
 
@@ -919,7 +954,11 @@ Depends on: `EPIC-030` and `EPIC-035`.
 
 Haeryong runs wiki-manager sessions on Codex, Claude, and Agy. It starts its
 own `dolgorae serve` with a dedicated home and socket and uses the UDS HTTP
-API, not the MCP server. It integrates once, after all three drivers are
+API, not the MCP server. For orphan-session discovery after a crash or lost
+create response, it uses `EPIC-036` (`TASK-138`, currently `PLANNED` and
+scheduled as a prerequisite before `EPIC-028` starts) `context_refs` on
+`POST /v2/sessions` and indexed `GET /v2/sessions?context_ref=...` filtering.
+It integrates once, after all three drivers are
 verified under the contract, and it builds that integration in its own
 repository. It counts a driver as verified when the settings are applied
 through the Dolgorae driver and reported in the effective settings.

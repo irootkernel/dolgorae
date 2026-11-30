@@ -229,9 +229,22 @@ Artifacts are immutable, SHA-256 content-addressed, and readable in bounded byte
     `output_schema_override` on `claude-wire` when the session launched without
     a session-level `output_schema`), Dolgorae appends the effective schema
     instructions to the role or turn prompt, validates the final assistant
-    output against that schema in `dolgorae-core`, and records non-native
-    validation status truthfully rather than claiming native enforcement.
-    Because `claude-wire` binds `--json-schema` at process launch, supplying a
+    output against that schema in `dolgorae-core`, reports
+    `"evidence": "dolgorae_enforced"` with `native_enforcement: false` in the
+    session snapshot's effective settings (never claiming
+    `"provider_reported"`), and records validation failures on the turn record
+    with error code `OUTPUT_SCHEMA_MISMATCH` (`TASK-128`).
+    - When a turn finishes with `TurnCompleted` (`completed`), one or more
+      denied interactions, and **no final assistant answer**, denial-ended
+      derivation (`completed_after_denial` / `DENIED_INTERACTION`, Section
+      14.1) takes precedence over missing-output `output_schema` validation
+      failure.
+    - Whenever a completed turn **does** produce a final assistant answer
+      (regardless of whether an earlier interaction on that turn was denied),
+      core validates that final answer against the effective schema and marks
+      the turn failed with `OUTPUT_SCHEMA_MISMATCH` if it is invalid JSON or
+      does not satisfy the schema.
+  - Because `claude-wire` binds `--json-schema` at process launch, supplying a
     different per-turn `output_schema_override` on a `claude-wire` session that
     already has a session-level `output_schema` cannot replace the active
     `--json-schema`; `dolgorae-core` and `driver-claude-wire` MUST reject that
@@ -488,22 +501,30 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
   whenever the provider cannot distinguish authentication modes (Section 13.2).
 - **Reported effective settings fields**:
   1. `working_directory` (`TASK-124`, `TASK-133`, `TASK-134`)
-  2. `write_scope` (including temporary directory exclusion; `TASK-124`,
+  2. `write_scope` (`"none"` for read-only / Judgment / Manager sessions, or
+     `"workspace_only"` including temporary directory exclusion; evaluated
+     against the provider's built-in tools and sandbox boundaries; `TASK-124`,
      `TASK-133`, `TASK-134`)
   3. `read_scope` (effective read scope reported with its actual evidence level,
      or `"value": null` with `"evidence": "unverified"` when the provider
      cannot enforce or observe a bounded read scope; `TASK-124`, `TASK-135`,
      `TASK-133`, `TASK-134`)
-  4. `network_access` (`TASK-124`, `TASK-133`, `TASK-134`)
+  4. `network_access` (evaluated against the provider's built-in tools and
+     sandbox boundaries; `TASK-124`, `TASK-133`, `TASK-134`)
   5. `model` (`TASK-124`, `TASK-133`, `TASK-134`)
   6. `effort` (`TASK-124`, `TASK-133`, `TASK-134`)
   7. `auth_mode` (`TASK-124`, `TASK-133`, `TASK-134`)
   8. `tool_surface` (form `removed` vs `contained`, enforcer, and remaining
-     native tools; `TASK-125`, `TASK-133`, `TASK-134`)
+     native tools, evaluated against the provider's built-in tools and sandbox
+     boundaries; `TASK-125`, `TASK-133`, `TASK-134`)
   9. `web_search` (`TASK-125`, `TASK-133`, `TASK-134`)
   10. `config_isolation` reported independently in two groups, each with its
       own applied result and evidence level (`TASK-125`, `TASK-133`,
-      `TASK-134`):
+      `TASK-134`). Requesting `config_isolation: { value: true, required: true }`
+      enforces **Group 1 only**; Group 2 is best-effort removed where the
+      provider allows and reported independently so accepted Group 2 partial
+      isolation (such as Codex's `~/.codex/AGENTS.md` and skills) does not fail
+      creation:
       - **Group 1 (must remove when requested)**: user hooks, plugin/connector
         tools, and user-level MCP servers.
       - **Group 2 (remove where provider allows, report where it does not)**:
@@ -511,8 +532,9 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
         and skill lists (`TASK-125` on Codex applies per-thread config
         overrides that remove Group 1 and memory while leaving global
         instructions and skills present and reported in Group 2).
-  11. `mcp_servers` (attached servers and tool counts; `TASK-126`, `TASK-133`,
-      `TASK-134`)
+  11. `mcp_servers` (attached servers, tool counts, and separate factual
+      metadata noting that external caller-declared MCP servers execute outside
+      the provider sandbox; `TASK-126`, `TASK-133`, `TASK-134`)
   12. `mailbox_output_available` (`TASK-131`)
   13. `approval_behavior` (policy, MCP `allow` enforcer, and a session-wide
       `denied_interactions_count`; `TASK-124`, `TASK-126`, `TASK-133`,
@@ -521,7 +543,11 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
   15. `driver_binary` (`path`, `sha256`, `version`, and `qualified` boolean
       matching the driver's published qualified version list; `path` and
       `sha256` computed in `dolgorae-driver-runtime` starting `TASK-124`,
-      inherited by Agy in `TASK-112` and Claude in `TASK-115`).
+      inherited by Agy in `TASK-112` and Claude in `TASK-115`)
+  16. `output_schema` enforcement (`evidence` — `provider_reported` for native
+      driver enforcement or `dolgorae_enforced` for core prompt+validation —
+      and `native_enforcement: bool`, as specified in Section 9; `TASK-124`,
+      `TASK-128`, `TASK-133`, `TASK-134`).
 
 ### 13.2 Subscription-Only Authentication
 
@@ -560,18 +586,25 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
 *Implementing Tasks: `TASK-124` (temp-dir exclusions on Codex), `TASK-125`
 (tool surface and web search on Codex), `TASK-133` (Agy), `TASK-134` (Claude).*
 
-- **`workspace_only` excludes temporary directories**: Requesting
-  `workspace_only` write scope excludes `/tmp` and `$TMPDIR` unless inside the
-  workspace (on Codex via `sandbox_workspace_write.exclude_slash_tmp = true`
-  and `exclude_tmpdir_env_var = true`; on Claude via `--restricted`, which
-  confines file tools to the workspace and `--add-dir` directories; on Agy via
-  driver path-check denial on ACP edit prompts targeting outside paths, while
-  OS-level `/tmp` and `$TMPDIR` boundaries across Agy modes remain `unobserved`
-  in `docs/protocol/drivers-v2.md` row 15 and follow the `required` /
-  `"evidence": "unverified"` rule).
+- **`write_scope` values (`"none"` and `"workspace_only"`) and temporary
+  directories**: `write_scope` supports `"none"` (blocks writes via provider
+  built-in tools, including `/tmp` and `$TMPDIR`, for read-only / Judgment /
+  Manager sessions) and `"workspace_only"` (confines built-in writes to the
+  workspace and excludes `/tmp` and `$TMPDIR` unless inside the workspace).
+  On Codex, `workspace_only` sets
+  `sandbox_workspace_write.exclude_slash_tmp = true` and
+  `exclude_tmpdir_env_var = true`; on Claude, `--restricted` confines file
+  tools to the workspace and `--add-dir` directories; on Agy, driver path-check
+  denial covers ACP edit prompts targeting outside paths, while OS-level
+  `/tmp` and `$TMPDIR` boundaries across Agy modes remain `unobserved` in
+  `docs/protocol/drivers-v2.md` row 15 and follow the `required` /
+  `"evidence": "unverified"` rule until verified in `TASK-133`/`TASK-114`.
 - **Tool surface judged by effect**: Native tools outside the requested surface
   are either removed or contained so they cannot write outside the write scope,
-  run commands, or use the network.
+  run commands, or use the network. `tool_surface`, `write_scope`, and
+  `network_access` evaluate the provider's built-in tools and sandbox
+  boundaries; attaching a caller-declared MCP server does not downgrade them
+  (Section 13.6).
   - On Claude, `--restricted` removes shell/code-running tools and `WebFetch`
     by default unless `--tools` re-adds them (and leaves `WebSearch` and
     sub-agents unless `--tools` omits them); satisfaction is evaluated against
@@ -581,15 +614,26 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
     edits; `search_web` and `invoke_subagent` ran without prompts in
     `TASK-105`; `--sandbox` OS confinement stays `unobserved` until
     `TASK-114`).
-  - Whenever remaining native tools, prompt-bypass paths, or unobserved
-    boundaries (including Codex `functions.exec` with attached host/MCP tools)
-    prevent guaranteeing the requested effect, the constraint is treated as
-    unenforced (`required: true` fails creation; `required: false` reports
-    `"evidence": "unverified"`).
-- **Web search option**: Web search is a separate per-session option that a
-  restricted tool surface leaves off unless explicitly requested. A provider
-  that cannot remove it (`agy-acp` `search_web`) reports it as present and
-  fails creation when `web_search: { value: false, required: true }`.
+  - Whenever remaining native tools outside the requested surface,
+    prompt-bypass paths, or unobserved provider boundaries (including whether
+    Codex `functions.exec` itself can bypass provider-side tool or sandbox
+    constraints beyond calling caller-declared MCP tools, to be verified in
+    `TASK-127`; Agy's unprompted `invoke_subagent`; or Agy `--sandbox` until
+    `TASK-114`) prevent guaranteeing the requested effect on provider built-in
+    tools, the constraint is treated as unenforced (`required: true` fails
+    creation; `required: false` reports `"evidence": "unverified"`). External
+    side effects of caller-declared MCP servers are reported separately on
+    `mcp_servers` (Section 13.6) rather than downgrading `tool_surface`.
+- **Web search option (decoupled from `tool_surface` and `network_access`)**:
+  Web search is a separate per-session option that a restricted tool surface
+  leaves off unless explicitly requested. A provider that cannot remove it
+  (`agy-acp` `search_web`) reports it as present via `web_search` (and lists it
+  in remaining native tools), failing creation when
+  `web_search: { value: false, required: true }`. When
+  `web_search: { value: false, required: false }` is requested, an unremovable
+  provider web search tool (`agy-acp` `search_web`) is reported via
+  `web_search` and does **not** by itself mark `tool_surface` or
+  `network_access` as violated or `"unverified"`.
 
 ### 13.4 Read Roots (`read_roots`) and Workspace Editing Contract
 
@@ -646,15 +690,18 @@ workspace-editing verification).*
   (with attached `read_roots` kept read-only only where write blocking is
   enforced), run with the shell off, and return a structured final output
   (native schema on Codex and Claude; appended instructions plus core
-  validation on Agy). Caller-supplied external MCP servers execute outside the
-  provider sandbox on all three providers (Section 13.6), so this guarantee
-  applies to the provider's enforced tool and filesystem boundaries and does
-  not cover unisolated external MCP server side effects; wherever external MCP
-  side effects or attached `read_roots` writes lack an explicit enforcement
-  mechanism (including Claude `--restricted` with `--add-dir` unless
-  driver-side write denial covers all write paths), those boundaries follow the
-  `required` / `"evidence": "unverified"` rule and are not guaranteed when
-  `"evidence": "unverified"`. Native file deletion is not required and is reported
+  validation on Agy). Because `write_scope`, `network_access`, and
+  `tool_surface` evaluate the provider's built-in tools and sandbox boundaries,
+  attaching a caller-declared MCP server does **not** downgrade those effective
+  settings to `"evidence": "unverified"`, fail `required: true`, or invalidate
+  this built-in-tool workspace-editing guarantee; the fact that external MCP
+  servers execute outside the provider sandbox on all three providers is
+  reported separately as factual metadata on `mcp_servers` (Section 13.6).
+  Wherever attached `read_roots` writes lack an explicit enforcement mechanism
+  (including Claude `--restricted` with `--add-dir` unless driver-side write
+  denial covers all write paths), `read_roots` follows the `required` /
+  `"evidence": "unverified"` rule and is not guaranteed when `"evidence":
+  "unverified"`. Native file deletion is not required and is reported
   separately in the per-driver feature list. Codex applies the configuration in
   `TASK-124` and `TASK-125`, Agy in `TASK-133`, Claude in `TASK-134`, and live
   end-to-end verification runs in `TASK-127`, `TASK-114`, and `TASK-117`.
@@ -676,19 +723,24 @@ workspace-editing verification).*
 `TASK-134` (Claude).*
 
 - Callers may declare stdio `mcp_servers` at session creation.
-- **Attachment failure**: If any caller-declared MCP server fails to attach,
-  session creation fails before a turn runs. Attached servers and their tool
-  counts are reported in effective settings.
+- **Attachment failure and sandbox metadata**: If any caller-declared MCP
+  server fails to attach, session creation fails before a turn runs. Attached
+  servers, their tool counts, and separate factual metadata recording that
+  caller-declared external MCP servers execute outside the provider sandbox are
+  reported in effective settings (`mcp_servers`).
+- **Provider-boundary constraint independence**: `write_scope`,
+  `network_access`, and `tool_surface` evaluate the provider's built-in tools
+  and sandbox boundaries. Attaching a caller-declared MCP server does **not**
+  downgrade those effective settings to `"evidence": "unverified"` or fail
+  `required: true`.
 - **`allow` rule**: Allows tool calls to caller-declared MCP servers and
   Dolgorae's own mailbox tools to execute under any approval policy without
   surfacing an interaction, reporting who enforces it (`provider` on Claude via
   `--allowedTools`, `dolgorae` on Codex and Agy). Because caller-supplied MCP
   servers execute outside the provider sandbox on all three providers
   (`docs/protocol/drivers-v2.md` row 16), `allow` governs approval bypass only
-  and does not claim provider sandbox enforcement over external MCP side
-  effects; any constraint covering MCP side effects requires an explicit
-  enforcement mechanism or follows the `required` / `"evidence": "unverified"`
-  rule.
+  and makes no claim of provider sandbox enforcement over external MCP server
+  side effects.
 - **Secret protection**: MCP `env` values MUST NEVER appear in CLI `argv`,
   durable or ephemeral events, logs, or session snapshots (injected via stdin
   JSON-RPC on Codex/Agy and via `0600` files inside `0700` private temporary
@@ -717,31 +769,62 @@ Additive extension to `NormalizedEvent::ToolActivity` and durable
 
 *Implementing Task: `TASK-128` (core, API, MCP, CLI).*
 
-- Expose turn records in single and list form through the API, MCP, and CLI.
+- Expose status-only turn records in single and list form through the API, MCP,
+  and CLI. Both single and list turn records **omit assistant output bodies**
+  so callers can reconcile turn status without loading assistant payloads
+  (consumers read assistant text or structured payloads from timeline events or
+  artifacts when needed).
 - Each turn record carries stored terminal status, timestamps, error details,
   `denied_interactions_count`, and delivered mailbox message IDs (Section
   14.4).
-- **Denial-ended turn derivation**: Core marks a turn with a distinct
-  denial-ended status or error code (`completed_after_denial` /
+- **Denial-ended turn derivation and precedence**: Core marks a turn with a
+  distinct denial-ended status or error code (`completed_after_denial` /
   `DENIED_INTERACTION`) **only when the provider reported `TurnCompleted`
   (`completed`)** together with one or more denied interactions on that turn
-  and the absence of a final assistant answer. Explicit `interrupted` or
-  `failed` terminal statuses always take precedence and are never overwritten.
+  and the absence of a final assistant answer.
+  - Explicit `interrupted` or `failed` terminal statuses from the provider
+    always take precedence and are never overwritten.
+  - When a session uses non-native core `output_schema` validation (Section 9,
+    reported in the session snapshot's effective settings with
+    `"evidence": "dolgorae_enforced"` and `native_enforcement: false`),
+    denial-ended derivation (`completed_after_denial` / `DENIED_INTERACTION`)
+    **takes precedence** over missing-output `output_schema` validation
+    failure only when **no final assistant answer** was produced. Whenever a
+    completed turn **does** produce a final assistant answer (even after an
+    earlier denied interaction on that turn), core validates that answer
+    against the effective schema and marks the turn record failed with
+    `OUTPUT_SCHEMA_MISMATCH` if validation fails.
 
-### 14.2 Session Purge and Exit Proof
+### 14.2 Session Purge, Exit Proof, and Orphan-Session Discovery
 
 *Implementing Tasks: `TASK-109` / `TASK-112` / `TASK-115` (shared runtime
 records leader exit and empty PGID), `TASK-110` (`close` SPI return),
-`TASK-129` (purge operation and exit proof API/MCP/CLI).*
+`TASK-129` (purge operation and persisted exit proof API/MCP/CLI), `TASK-138`
+(`EPIC-036` `context_refs` and session list filtering, scheduled as a
+prerequisite before `EPIC-028` starts).*
 
-- **Exit proof**: Closing a session returns separate fields for the leader
-  process exit status and whether the driver's process group (`PGID`) is empty.
-  Escaped descendants (such as `setsid` grandchildren, `DF-V2-001`) and
-  sessions recovered after a daemon restart report `unknown`.
+- **Persisted exit proof**: Closing a session returns separate fields for the
+  leader process exit status and whether the driver's process group (`PGID`) is
+  empty, and **persists `exit_proof` on the closed `SessionSnapshot`**
+  (`GET /v2/sessions/{id}`) until the session is purged (not only transiently
+  in the `DELETE /v2/sessions/{id}` response). Escaped descendants (such as
+  `setsid` grandchildren, `DF-V2-001`) and sessions recovered after a daemon
+  restart report `unknown`.
 - **Session purge**: Permanently deletes a closed session's database records,
   durable events, mailbox messages, and unshared artifacts while preserving
-  artifacts referenced by any other session. Purging a non-closed session is
-  rejected (`409 SNAPSHOT_CONFLICT`).
+  artifacts referenced by any other session, returning an **explicit purge
+  confirmation payload** (session ID and purge confirmation details). Purging a
+  non-closed session is rejected (`409 SNAPSHOT_CONFLICT`); purging a session
+  that was already purged (or does not exist) returns `404 NOT_FOUND`.
+- **Orphan-session discovery (`EPIC-036` `TASK-138`)**: Callers that need to
+  discover orphaned sessions after a crash or lost `POST /v2/sessions` response
+  pass a caller-owned typed correlation reference in `context_refs` at session
+  creation (for example, `aq:haeryong:attempt:<attempt-id>`) and query
+  `GET /v2/sessions?context_ref=<ref>` (optionally combined with `workspace`).
+  `EPIC-036` (`TASK-138`, currently `PLANNED`) is scheduled to complete as a
+  prerequisite before `EPIC-028` starts, so `context_refs` and indexed
+  `context_ref` filtering will be in place for unattended API consumers without
+  introducing a separate free-form label beside `context_refs`.
 
 ### 14.3 Inline Instructions
 
