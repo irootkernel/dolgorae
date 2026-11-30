@@ -146,6 +146,7 @@ an optional single-writer lease keyed by canonicalized `workspace` path
 - Every incoming UDS connection is authenticated via OS peer credentials (`LOCAL_PEERCRED` / `tokio::net::UnixStream::peer_cred()`); connections whose effective UID does not match the daemon UID are rejected before request dispatch.
 - Scoped Actor MCP bridges authenticate actor-scoped daemon requests with the single-actor token issued at session launch.
 - **Threat Model & Child Discovery**: Any process running as the same OS user passes `LOCAL_PEERCRED` and is treated as `ExternalHost` when no bearer token is sent. Scoped actor tokens constrain the MCP tool path (preventing accidental privilege escalation, cross-tree reads, or self-approval via MCP tools), while OS-level sandboxing remains the hard security boundary against malicious same-UID code. External hosts discover delegated child sessions via `GET /v2/sessions?root_session_id=<id>` and subscribe to each child's SSE stream to observe and answer child approvals.
+- **Session IDs Are Not Secrets**: A `session_id` (and any `aq:dolgorae:session:*` or `aq:dolgorae:root-session:*` correlation reference carrying it) is a public local identifier, not a credential. An agent running without an OS sandbox as the same OS user can already inspect, message, submit turns to, or close its own session directly over the local Unix domain socket via `LOCAL_PEERCRED` regardless of whether `AQUARIUM_CONTEXT` exposes its `session_id`; `DOLGORAE_ACTOR_TOKEN` never enters a provider's environment.
 
 ## 5. Cursor, Revision, and Pagination Semantics
 
@@ -816,15 +817,14 @@ prerequisite before `EPIC-028` starts).*
   confirmation payload** (session ID and purge confirmation details). Purging a
   non-closed session is rejected (`409 SNAPSHOT_CONFLICT`); purging a session
   that was already purged (or does not exist) returns `404 NOT_FOUND`.
-- **Orphan-session discovery (`EPIC-036` `TASK-138`)**: Callers that need to
+- **Orphan-session discovery (`EPIC-036` `TASK-138`, Section 15)**: Callers that need to
   discover orphaned sessions after a crash or lost `POST /v2/sessions` response
   pass a caller-owned typed correlation reference in `context_refs` at session
   creation (for example, `aq:haeryong:attempt:<attempt-id>`) and query
   `GET /v2/sessions?context_ref=<ref>` (optionally combined with `workspace`).
-  `EPIC-036` (`TASK-138`, currently `PLANNED`) is scheduled to complete as a
-  prerequisite before `EPIC-028` starts, so `context_refs` and indexed
-  `context_ref` filtering will be in place for unattended API consumers without
-  introducing a separate free-form label beside `context_refs`.
+  `EPIC-036` (`TASK-138`) completes before `EPIC-028` starts, so `context_refs`
+  and indexed `context_ref` filtering are in place for unattended API consumers
+  without a separate free-form label beside `context_refs`.
 
 ### 14.3 Inline Instructions
 
@@ -858,3 +858,189 @@ Extends Section 3.2 additively for unattended sessions:
 - **Limits and approval bypass**: Message count and size limits are enforced
   with a structured tool error; mailbox tools run under any approval policy via
   the `allow` rule (`TASK-126`).
+
+## 15. Aquarium Correlation Context (I5)
+
+This section specifies Dolgorae's externally observable correlation-context
+behavior settled in `ADR-003` and aligned with the Gul repository
+(`irootkernel/gul`), `docs/aquarium-interfaces/README.md`, "Aquarium interface
+set v1" (revision `1.0.0`), commit `a53dd0f35e14e687559f7a7f0cc8e32e719ea712`
+(I2 §4, I5 §7, §12 Open Item 17, and Appendix A decisions D10 through D14, D25,
+D31, and D35).
+
+*Implementing and protocol-synchronization Tasks:*
+
+- *`TASK-138`*: `context_refs` grammar and bounds validation, `Aquarium-Context`
+  header merge, SQLite `session_context_refs` storage and `SCHEMA_VERSION = 2`
+  migration, delegated child inheritance, `SessionSnapshot.context_refs`,
+  `GET /v2/capabilities` discovery field, `GET /v2/sessions` and CLI
+  `workspace` / `context_ref` filters, `dolgorae session start` ambient
+  `AQUARIUM_CONTEXT` merge, MCP `dolgorae_session_start` input and R3-17 output
+  omission, plus synchronization of `docs/protocol/openapi-v2.yaml`,
+  `docs/protocol/mcp-v2.md`, and `skills/use-dolgorae/SKILL.md`.
+- *`TASK-139`*: SPI `env` map on `SessionSpec` and `ResumeSpec`, core
+  `AQUARIUM_CONTEXT` composition and injected MCP `env` propagation, provider
+  spawn environment hygiene (`probe`, `start_session`, `resume_session`) in
+  `driver-codex-app`, `driver-claude-wire`, and `driver-agy-acp`, plus
+  synchronization of `docs/protocol/drivers-v2.md`.
+- *`TASK-140`*: Isolated black-box CLI E2E propagation test and authorized live
+  CLI propagation observations recorded in `docs/protocol/drivers-v2.md`.
+
+### 15.1 Reference Kinds, Grammar, and Fixed Bounds
+
+- **Dolgorae reference kinds**:
+  - `aq:dolgorae:session:<session_id>` (native ID form `sess-<uuidv7>`)
+  - `aq:dolgorae:root-session:<session_id>` (native ID form `sess-<uuidv7>`)
+- `root-session` names a session and indicates membership in that session's
+  delegation tree. A root session carries both references with the same
+  `session_id`. Exported context omits any parent reference because
+  `SessionSnapshot` already returns `parent_session_id`, `root_session_id`, and
+  `depth`.
+- **Grammar**: Every reference matches
+  `^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$`
+  and is at most `256` UTF-8 bytes.
+- **Fixed bounds**:
+  - At most `16` references stored per session record (`context_refs`).
+  - At most `256` UTF-8 bytes per individual reference.
+  - At most `4,096` UTF-8 bytes for a serialized `AQUARIUM_CONTEXT` JSON value
+    or an `Aquarium-Context` HTTP header value.
+- **Attribution-only semantics**: References grant no permission or scope.
+  Dolgorae validates grammar and bounds only, never resolves foreign references,
+  never computes Git references (D12; `aq:git:*` references from callers are
+  accepted like any other reference), and never includes references in digests,
+  idempotency keys, prompts, or model API requests (D11). References do not
+  identify a daemon instance; a reference to a session on another Dolgorae
+  instance stays unresolved (D14).
+
+### 15.2 Session Creation, Header Merge, Child Inheritance, and Snapshots (`TASK-138`)
+
+- **Creation inputs**: Callers supply explicit references via:
+  - `POST /v2/sessions` JSON body field `context_refs: string[]`,
+  - `POST /v2/sessions` HTTP header `Aquarium-Context` (R1-28, R3-18),
+  - External Host MCP `dolgorae_session_start` parameter `context_refs`, and
+  - CLI `dolgorae session start --context-ref <ref>` (repeatable).
+- **Explicit validation**: Any malformed explicit reference or more than `16`
+  explicit references fails closed with `400 BAD_REQUEST` (or CLI usage error
+  before calling the daemon).
+- **`Aquarium-Context` HTTP header rule (R1-28, R3-18)**: On `POST /v2/sessions`,
+  the header may appear at most once, must contain visible ASCII (`0x21..=0x7E`,
+  plus an optional single space `0x20` after each comma) within `4,096` raw
+  UTF-8 bytes, and holds up to `16` valid references separated by commas (empty
+  tokens or invalid references fail with `400 BAD_REQUEST`). When both JSON body
+  `context_refs` and the `Aquarium-Context` header appear on the same request,
+  the combined raw explicit reference count (body count plus header count) is
+  checked against `16` before deduplication (failing with `400 BAD_REQUEST` if
+  greater than `16`); body references then come first in given order, header
+  references follow in given order, and duplicates keep the first occurrence. On
+  non-creation routes, a valid `Aquarium-Context` header is advisory audit
+  metadata and never alters stored `context_refs`.
+- **Delegated child inheritance**: A child session created under an existing
+  `parent_session_id` (via `POST /v2/sessions`, External Host
+  `dolgorae_session_start` with `parent_session_id`, or Scoped Actor
+  `actor_delegate`) inherits its parent's stored non-Dolgorae `context_refs`
+  from SQLite, appended after any explicit child `context_refs`, deduplicated
+  keeping first occurrence and capped at `16` stored slots (inherited entries
+  beyond slot `16` are dropped without failing creation). Server-side
+  inheritance reads only the parent session's stored record and never reads
+  ambient process environment variables, preserving D13. Parent `aq:dolgorae:*`
+  entries are excluded from inheritance because parent-child lineage is carried
+  by `parent_session_id` and `root_session_id`.
+- **Immutability and snapshots**: Stored `context_refs` never change after
+  creation and survive `resume` and daemon restart. HTTP `SessionSnapshot`
+  responses and CLI `dolgorae session` outputs always include `context_refs`
+  (returning `[]` when none were supplied or for sessions created before
+  `SCHEMA_VERSION = 2`). All existing response fields remain unchanged.
+- **Model-facing MCP tool results (R3-17 / Open Item 17)**: Under D11, tool
+  results returned to a model count as forwarding data to a model provider.
+  External Host and Scoped Actor MCP tools therefore omit `context_refs` from
+  returned `SessionSnapshot` JSON objects. `dolgorae_session_start` still
+  accepts `context_refs` as an input argument.
+- **Capability discovery**: `GET /v2/capabilities` includes an additive
+  `context_refs` object (`supported: true`, `max_refs: 16`,
+  `max_ref_bytes: 256`, `max_env_bytes: 4096`, `max_exported_external_refs: 14`,
+  `env_var: "AQUARIUM_CONTEXT"`, `header: "Aquarium-Context"`) so callers can
+  detect support before sending `context_refs`.
+
+### 15.3 Ambient Reading and Merge Rule (`TASK-138`)
+
+- Only the short-lived `dolgorae session start` command reads
+  `AQUARIUM_CONTEXT` from its process environment. `dolgorae serve` and
+  `dolgorae mcp` never read `AQUARIUM_CONTEXT` from their launch or process
+  environment (D13); a root session started via MCP carries references only when
+  supplied explicitly in `context_refs`, whereas a delegated child created via
+  `parent_session_id` or `actor_delegate` may additionally inherit stored
+  non-Dolgorae references from its parent record in SQLite.
+- Merge order is explicit `--context-ref` values first (in given order), then
+  ambient `AQUARIUM_CONTEXT` references (in given order), deduplicated keeping
+  the first occurrence up to `16` stored references (D10).
+- **Byte bound and invalid ambient handling (D25, R1-26)**:
+  - Incoming ambient `AQUARIUM_CONTEXT` enforces the `4,096`-byte cap on the raw
+    received UTF-8 byte length before JSON parsing (and `Aquarium-Context` HTTP
+    headers enforce `4,096` raw UTF-8 bytes before splitting). Exported
+    `AQUARIUM_CONTEXT` enforces the `4,096`-byte cap on the generated compact
+    JSON UTF-8 byte length `{"v":1,"refs":[...]}` with no extra whitespace.
+  - If ambient `AQUARIUM_CONTEXT` is non-UTF-8, exceeds `4,096` UTF-8 bytes,
+    cannot be parsed as JSON, is not a JSON object, has `v` missing or not the
+    exact integer `1`, or has `refs` missing or not a JSON array, the ambient
+    variable is ignored as a whole and the CLI emits one diagnostic on stderr.
+    Unknown top-level keys alongside `v` and `refs` are ignored.
+  - When `refs` is a JSON array, each element that is not a JSON string, fails
+    grammar or the `256`-byte limit, or exceeds slot `16` after merging with
+    explicit references is dropped individually while valid entries are kept.
+  - In every degraded ambient case, `dolgorae session start` proceeds and emits
+    exactly one diagnostic on stderr while keeping `--json` stdout valid JSON.
+
+### 15.4 Exported Provider Context and Environment Hygiene (`TASK-139`, `TASK-140`)
+
+- **Composition**: On every session start and resume, `dolgorae-core` builds
+  `AQUARIUM_CONTEXT` as compact JSON `{"v":1,"refs":[...]}` containing:
+  1. `aq:dolgorae:session:<session_id>`,
+  2. `aq:dolgorae:root-session:<root_session_id>`, and
+  3. a contiguous prefix of the session's stored non-Dolgorae references, in
+     stored order, capped at `14` external references and at `4,096` UTF-8
+     bytes for the generated compact JSON value (D10, R1-26). With two fixed
+     Dolgorae references and `14` maximum-length (`256`-byte) external
+     references, the real compact export maximum is `3,775` UTF-8 bytes
+     (`<= 4,096`); `TASK-139` verifies both that real `2 + 14` maximum and
+     synthetic `4,095`/`4,096`/`4,097`-byte cap boundary vectors against the
+     export byte-cap logic.
+- Stored `aq:dolgorae:*` references (such as a launching session recorded at
+  creation) remain on the session record and are never exported, so downstream
+  readers always observe one session and one root session.
+- Any stored non-Dolgorae reference omitted by the `14`-slot cap or the
+  `4,096`-byte cap stays on the record and produces one structured warning
+  diagnostic in `dolgorae serve`'s log per start or resume.
+- **Set-or-remove on every provider spawn (D13, R3-19)**: Every provider
+  subprocess spawn in `driver-codex-app`, `driver-claude-wire`, and
+  `driver-agy-acp` (session start, session resume, and session-less version
+  probes) removes any inherited `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN`,
+  never adds any `DOLGORAE_*` variable to the provider process environment, and
+  sets `AQUARIUM_CONTEXT` only when the session or resume specification
+  provides it.
+- **Injected MCP entries**: Every `McpServerInjection` created by Dolgorae
+  carries the same composed `AQUARIUM_CONTEXT` in its `env` map so injected
+  MCP servers receive the context regardless of provider environment
+  inheritance.
+- **Local process vs. model API boundary (D11, R1-15)**: The local provider CLI
+  process receives `AQUARIUM_CONTEXT` in its OS environment, whereas prompts,
+  role instructions, and requests to the provider's model API never carry
+  correlation references.
+- **Live propagation verification (`TASK-140`)**: Observed per-provider
+  forwarding of `AQUARIUM_CONTEXT` to provider-run commands and provider-started
+  MCP servers is recorded by CLI version in `docs/protocol/drivers-v2.md`.
+
+### 15.5 Session List Filters (`TASK-138`)
+
+`GET /v2/sessions` and `dolgorae session list` support two additive filters,
+combinable with `parent_session_id`, `root_session_id`, and `status`:
+
+- `workspace` (`--workspace`): Exact match against the session's stored
+  canonical workspace path, backed by `idx_sessions_workspace`. Empty values
+  fail with `400 BAD_REQUEST`. If the queried path exists, Dolgorae
+  canonicalizes it via `fs::canonicalize`; if the path no longer exists on
+  disk, Dolgorae canonicalizes the longest existing ancestor directory and
+  appends the lexically normalized remaining segments without a trailing slash,
+  returning matching historical sessions or an empty list without error.
+- `context_ref` (`--context-ref`): Exact match against `session_context_refs`,
+  backed by `idx_session_context_refs_ref`. Malformed `context_ref` query
+  values fail with `400 BAD_REQUEST`.

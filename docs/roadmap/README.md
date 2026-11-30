@@ -210,45 +210,20 @@ to Master when it is found.
 
 ### TASK-137: Specify the Correlation Context and Record ADR-003
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: none.
 
-Record `ADR-003` in `docs/architecture-decision-records/README.md` with the
-rules above and their rationale. Record these rejected alternatives: an opaque
-external label beside `context_refs`; a parent reference; exporting
-`DOLGORAE_SESSION_ID` and `DOLGORAE_ROOT_SESSION_ID` to providers; an MCP
-server that reads the variable from its launch environment; and a Dolgorae
-surface that relays another tool's observations.
-
-Update `docs/specs/README.md`, the owner of externally observable behavior,
-with a correlation context section: the two reference kinds and their native
-ID form, `context_refs` at session creation and in the snapshot, the bounds,
-the merge rule, the exported variable and its composition, the set-or-remove
-rule, which commands read the variable, and the two list filters. Add to
-section 4 that a session ID is not a secret and what an agent without an OS
-sandbox can already do with its own session. Update
-`docs/architecture/README.md`: the provider environment in section 4 and a
-non-goal row for aggregating other tools in section 5. Cite the shared
-interface text by repository, path, version, and commit.
-
-Decide the remaining details: whether a delegated child inherits the
-references stored on its parent; whether an `Aquarium-Context` header on
-session creation adds to the stored references or is only recorded for audit;
-how the store holds the references so that the reference filter stays exact
-and indexed; the filter's behavior for a workspace path that no longer
-exists; and where the export reports the diagnostic for references it leaves
-out. Name the implementing Task for each requirement, and the Task that
-synchronizes each protocol document.
-
-Review items for this Task. It also writes the rule for each item listed
-under `TASK-138` and `TASK-139`.
-
-- Review R1-28 and R3-18: the interface text names `Aquarium-Context` as an explicit carrier of references on a service call, so the header decision above must agree with it and cannot leave a caller's references unrecorded without saying so. If the header's references are stored, state their order and the duplicate rule when one request carries both the header and `context_refs`.
-- Review R3-17: the External Host and Scoped Actor MCP tools return whole session snapshots to the model as tool results, so `context_refs` in the snapshot would reach the model. Open question for Master, open item 17 of the interface text: does a model-facing MCP tool result count as forwarding references to a model provider under D11, so that these tools leave the references out, or does D11 cover prompts only? `TASK-138` implements the answer.
-
-Verification: `ADR-003` does not contradict `ADR-001`; the specification
-agrees with `ADR-003` and with the cited interface text; `make format-check`
-passes.
+Recorded `ADR-003` in `docs/architecture-decision-records/README.md`, updated
+`docs/specs/README.md` (Section 4 session-ID non-secret/threat note and new
+Section 15 Correlation Context with implementing and protocol-sync Task
+mappings), and updated `docs/architecture/README.md` (Section 4 provider
+environment and storage ownership, Section 5 cross-tool aggregation non-goal),
+citing `irootkernel/gul`, `docs/aquarium-interfaces/README.md`, "Aquarium
+interface set v1" (rev `1.0.0`), commit
+`a53dd0f35e14e687559f7a7f0cc8e32e719ea712`. Settled all five open details and
+review items (`R1-15`, `R1-26`, `R1-28`, `R3-17` with Master's strict D11
+decision omitting `context_refs` from model-facing MCP tool results, `R3-18`,
+and `R3-19`).
 
 ### TASK-138: Record Context References and Add the Session List Filters
 
@@ -310,7 +285,7 @@ entry; the guard reports every crate within budget; `make test` passes.
 Review items for this Task:
 
 - Review R1-15: "provider" means two things here. The local provider process receives the variable (D13), while a request to the provider's model API and a prompt never carry a reference (D11). State both boundaries in the driver protocol document.
-- Review R1-26: apply the byte rule from `TASK-138` to the exported value, and test it at 4,095, 4,096, and 4,097 bytes.
+- Review R1-26: apply the compact-JSON export byte rule from `TASK-137`/`TASK-138` to the exported value; test both the real `2 + 14` maximum (`3,775` bytes `<= 4,096`) and synthetic 4,095-, 4,096-, and 4,097-byte cap boundary vectors against the export byte-cap logic (ambient input verifies real 4,095-, 4,096-, and 4,097-byte raw UTF-8 vectors in `TASK-138`).
 - Review R3-19, with R5-20 on the consuming side: each driver also starts a provider for a version probe, outside start and resume, and every spawn inherits the daemon's environment. Set or remove the variable at every provider spawn, including a probe that has no session, and remove an inherited `DOLGORAE_ACTOR_TOKEN`. Seed both variables in the daemon's environment and check the child's actual environment for probe, start, and resume, apart from the scoped MCP entry.
 
 ### TASK-140: Verify Context Propagation

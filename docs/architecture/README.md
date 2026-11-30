@@ -76,7 +76,8 @@ dolgorae serve (standalone same-user daemon; default `~/.dolgorae` or explicit `
 ```
 
 - The default per-user home is fixed at `~/.dolgorae`. A consumer that needs an isolated lifecycle or state (such as Haeryong) may run a separate same-user daemon instance by passing explicit `--home` (`DOLGORAE_HOME`) and `--socket` (`DOLGORAE_SOCKET`) paths (`ADR-002` Amendment 3).
-- SQLite (`rusqlite` bundled, WAL mode) under `<home>/state.db` (default `~/.dolgorae/state.db`) is the single durable authority for sessions, actors, revisions, event logs, pending interactions, mailbox messages, and artifact metadata.
+- SQLite (`rusqlite` bundled, WAL mode) under `<home>/state.db` (default `~/.dolgorae/state.db`) is the single durable authority for sessions, actors, revisions, event logs, pending interactions, mailbox messages, artifact metadata, and indexed session correlation references (`session_context_refs`, `ADR-003`).
+- **Provider process environment (`ADR-003`)**: On every provider subprocess spawn (session start, session resume, and session-less version probes), each driver strips inherited `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN`, never adds any `DOLGORAE_*` variable, and sets `AQUARIUM_CONTEXT` only from the session specification composed by `dolgorae-core` (following Gul repository `irootkernel/gul`, `docs/aquarium-interfaces/README.md`, "Aquarium interface set v1" rev `1.0.0`, commit `a53dd0f35e14e687559f7a7f0cc8e32e719ea712`). Every `McpServerInjection` that Dolgorae builds also receives the composed `AQUARIUM_CONTEXT` in its `env`, while `dolgorae serve` and `dolgorae mcp` never read `AQUARIUM_CONTEXT` from their own environment.
 - Artifact blobs live under `<home>/artifacts/<sha256[0..2]>/<sha256>` (default `~/.dolgorae/artifacts/<sha256[0..2]>/<sha256>`).
 - No gRPC (`tonic`/`prost`/`buf`), no `unsafe` Rust (`tokio::net::UnixStream::peer_cred()` handles macOS `LOCAL_PEERCRED` safely), and no `libproc` FFI.
 
@@ -87,5 +88,6 @@ dolgorae serve (standalone same-user daemon; default `~/.dolgorae` or explicit `
 | Conversation history & LLM turns | Provider CLIs (`codex`, `claude`, `agy`) | Dolgorae does not re-implement LLM clients or raw HTTP provider APIs |
 | Multi-provider actor sessions, delegation, mailbox, approvals, artifacts | **Dolgorae v2** | No PTY scraping or screen-buffer parsing (Tier-1 structured protocols only) |
 | Desktop UI, mobile push, terminal tabs, user profile/carrier vocabulary | Consumers (e.g., Gul) | Gul vocabulary (`ControllerKind`, `Carrier`, `Profile`) never enters Dolgorae v2 API/SPI |
+| Cross-tool observation aggregation & correlation graphs | Gul cockpit (`irootkernel/gul`, `Aquarium interface set v1` @ `a53dd0f`) | Dolgorae does not aggregate, proxy, or relay another Aquarium tool's observations or resolve foreign `aq:*` references |
 | Workflow state machines, git commits, release gates | Aquarium / Podway | Dolgorae does not embed Podway procedures or Aquarium workflow policy |
 | Legacy v0.1.4 Codex gRPC protocol | `legacy/v0.1.4` branch | No v0.1.4 protobuf or migration compatibility shim in v2 |
