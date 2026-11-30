@@ -158,7 +158,7 @@ is resolved; and Master accepts the result as the basis for `EPIC-028`.
 
 ## EPIC-036: Aquarium Correlation Context
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: none.
 
 Goal: Let other Aquarium tools record which Dolgorae session produced their
