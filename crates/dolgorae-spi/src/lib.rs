@@ -769,6 +769,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
 }
 
 /// Factory and capability probe implemented by each runtime driver crate.
+#[allow(clippy::double_must_use)] // async_trait 0.1.89 emits #[must_use] on Pin<Box<dyn Future>> (Clippy 1.99+)
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
     /// Stable identifier for this driver (for example, `"provider-a"`).
@@ -921,6 +922,7 @@ fn is_lexically_within(workspace: &Path, candidate: &Path) -> bool {
 }
 
 /// Active driver-managed runtime session.
+#[allow(clippy::double_must_use)] // async_trait 0.1.89 emits #[must_use] on Pin<Box<dyn Future>> (Clippy 1.99+)
 #[async_trait]
 pub trait DriverSession: Send + Sync {
     /// Returns the opaque provider-native session identifier for resume.
