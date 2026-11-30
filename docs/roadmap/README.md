@@ -30,7 +30,7 @@ trailers:
 
 ## Delivery Order
 
-1. `EPIC-025` and `EPIC-026` are `COMPLETED`.
+1. `EPIC-025`, `EPIC-026`, and `EPIC-027` are `COMPLETED`.
 2. `EPIC-027`, `EPIC-028`, `EPIC-034`, `EPIC-029`, and `EPIC-030` run in that order. Together they turn the three shipped drivers into one verified provider-neutral interface. Each new part of the contract is built on Codex first, then Agy, then Claude.
 3. `EPIC-035` follows `EPIC-034`. It changes only core, the API, the MCP server, and the CLI, so it may run alongside `EPIC-029` and `EPIC-030`.
 4. `EPIC-031` follows `EPIC-030`.
@@ -88,7 +88,7 @@ Status: `COMPLETED`
 
 ## EPIC-027: Provider Characterization and Unified Driver Contract
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: none.
 
 Goal: Base the provider-neutral driver contract on the observed behavior of all
