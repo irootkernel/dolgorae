@@ -4,12 +4,18 @@
 Enforces three mechanical invariants using Python 3 stdlib only:
 1. Workspace dependency boundaries over the full transitive closure of
    `cargo metadata --no-deps --format-version 1 --offline` across normal,
-   dev, and build dependencies.
-2. Evasion-proof physical production line budgets (core+spi+api+mcp+cli <= 15,000,
-   each driver-* <= 1,500), rejecting any non-test item placed after a
+   dev, and build dependencies (including exact 9-crate membership and a ban
+   on enabling `test-support` on non-dev workspace dependencies).
+2. Evasion-proof physical production line budgets (core+spi+api+mcp+cli <= 22,000,
+   dolgorae-driver-runtime <= 1,500, each driver-* <= 1,500), excluding
+   brace-matched `#[cfg(test)]` and `#[cfg(feature = "test-support")]` items
+   while rejecting any non-test production item placed after a
    `#[cfg(test)] mod` block.
-3. Scoped banned-term isolation on non-test production code in
-   `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp`.
+3. Scoped banned-term isolation on non-`#[cfg(test)]` source (including
+   `#[cfg(feature = "test-support")]`) in `dolgorae-spi`, `dolgorae-core`,
+   `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` (with an exact
+   case-sensitive `CLAUDE_API_KEY` env-denylist exemption limited to
+   `dolgorae-driver-runtime`).
 """
 
 from __future__ import annotations
@@ -23,8 +29,11 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-CORE_GROUP_BUDGET = 15_000
+CORE_GROUP_BUDGET = 22_000
+DRIVER_RUNTIME_CRATE = "dolgorae-driver-runtime"
+DRIVER_RUNTIME_BUDGET = 1_500
 DRIVER_BUDGET = 1_500
+TEST_SUPPORT_FEATURE = "test-support"
 
 CORE_GROUP_CRATES = frozenset(
     {
@@ -44,7 +53,9 @@ EXPECTED_DRIVER_CRATES = frozenset(
     }
 )
 
-EXPECTED_WORKSPACE_CRATES = CORE_GROUP_CRATES | EXPECTED_DRIVER_CRATES
+EXPECTED_WORKSPACE_CRATES = (
+    CORE_GROUP_CRATES | {DRIVER_RUNTIME_CRATE} | EXPECTED_DRIVER_CRATES
+)
 
 ISOLATED_FROM_DRIVERS = frozenset(
     {
@@ -54,6 +65,10 @@ ISOLATED_FROM_DRIVERS = frozenset(
         "dolgorae-mcp",
     }
 )
+
+DRIVER_ALLOWED_WS_DEPS = frozenset({"dolgorae-spi", DRIVER_RUNTIME_CRATE})
+BANNED_TERM_SCANNED_CRATES = ISOLATED_FROM_DRIVERS | {DRIVER_RUNTIME_CRATE}
+DRIVER_RUNTIME_EXEMPT_PATTERN = re.compile(r"\bCLAUDE_API_KEY\b")
 
 SPI_FORBIDDEN_EXTERNAL_DEPS = frozenset(
     {
@@ -96,6 +111,7 @@ class FileScanResult:
     total_lines: int
     prod_lines: int
     prod_text_by_line: list[tuple[int, str]]
+    non_test_text_by_line: list[tuple[int, str]]
     errors: list[str]
 
 
@@ -103,6 +119,7 @@ class FileScanResult:
 class GuardReport:
     crate_prod_lines: dict[str, int]
     core_group_lines: int
+    driver_runtime_lines: int
     driver_lines: dict[str, int]
     violations: list[str]
 
@@ -292,22 +309,128 @@ def _match_delim(tokens: list[Token], idx: int, open_ch: str, close_ch: str) -> 
     return len(tokens) - 1
 
 
-def _is_cfg_test_attribute(tokens: list[Token], hash_idx: int) -> tuple[bool, int]:
-    """Check if tokens[hash_idx..] is an outer `#[cfg(test)]` attribute.
+def _eval_cfg_predicate(
+    tokens: list[Token],
+    pos: int,
+    *,
+    test_is_false: bool,
+    test_support_is_false: bool,
+) -> tuple[str, int]:
+    """Evaluate a Rust `cfg(...)` predicate under production assumptions.
 
-    Returns (is_cfg_test, end_bracket_idx).
+    Returns `(value, next_pos)` where `value` is `"true"`, `"false"`, or `"unknown"`.
+    """
+    n = len(tokens)
+    if pos >= n or tokens[pos].kind != "ident":
+        return ("unknown", n)
+    name = tokens[pos].text
+    pos += 1
+
+    # Combinators: all(...), any(...), not(...)
+    if pos < n and tokens[pos].kind == "punct" and tokens[pos].text == "(":
+        close_idx = _match_delim(tokens, pos, "(", ")")
+        if close_idx >= n or tokens[close_idx].text != ")":
+            return ("unknown", n)
+        inner = tokens[pos + 1 : close_idx]
+        args: list[str] = []
+        cur = 0
+        while cur < len(inner):
+            val, next_cur = _eval_cfg_predicate(
+                inner,
+                cur,
+                test_is_false=test_is_false,
+                test_support_is_false=test_support_is_false,
+            )
+            args.append(val)
+            cur = next_cur
+            if cur < len(inner):
+                if inner[cur].kind == "punct" and inner[cur].text == ",":
+                    cur += 1
+                else:
+                    return ("unknown", close_idx + 1)
+        if name == "not":
+            if len(args) != 1:
+                return ("unknown", close_idx + 1)
+            if args[0] == "false":
+                return ("true", close_idx + 1)
+            if args[0] == "true":
+                return ("false", close_idx + 1)
+            return ("unknown", close_idx + 1)
+        if name == "all":
+            if "false" in args:
+                return ("false", close_idx + 1)
+            if all(a == "true" for a in args):
+                return ("true", close_idx + 1)
+            return ("unknown", close_idx + 1)
+        if name == "any":
+            if "true" in args:
+                return ("true", close_idx + 1)
+            if args and all(a == "false" for a in args):
+                return ("false", close_idx + 1)
+            return ("unknown", close_idx + 1)
+        return ("unknown", close_idx + 1)
+
+    # Key-value predicate: feature = "test-support", target_os = "macos", etc.
+    if pos + 1 < n and tokens[pos].kind == "punct" and tokens[pos].text == "=":
+        val_tok = tokens[pos + 1]
+        if (
+            val_tok.kind == "str"
+            and name == "feature"
+            and val_tok.text == f'"{TEST_SUPPORT_FEATURE}"'
+            and test_support_is_false
+        ):
+            return ("false", pos + 2)
+        return ("unknown", pos + 2)
+
+    # Bare identifier predicate: test, unix, windows, etc.
+    if name == "test" and test_is_false:
+        return ("false", pos)
+    return ("unknown", pos)
+
+
+def _classify_cfg_tokens(inner: list[Token]) -> tuple[bool, bool]:
+    """Classify the tokens inside `[...]` as `(is_excluded_from_prod, is_cfg_test)`."""
+    if (
+        len(inner) < 4
+        or inner[0].kind != "ident"
+        or inner[0].text != "cfg"
+        or inner[1].kind != "punct"
+        or inner[1].text != "("
+        or inner[-1].kind != "punct"
+        or inner[-1].text != ")"
+    ):
+        return (False, False)
+    if _match_delim(inner, 1, "(", ")") != len(inner) - 1:
+        return (False, False)
+    pred_tokens = inner[2:-1]
+    if not pred_tokens:
+        return (False, False)
+    excl_val, end1 = _eval_cfg_predicate(
+        pred_tokens, 0, test_is_false=True, test_support_is_false=True
+    )
+    if end1 != len(pred_tokens):
+        return (False, False)
+    test_val, end2 = _eval_cfg_predicate(
+        pred_tokens, 0, test_is_false=True, test_support_is_false=False
+    )
+    if end2 != len(pred_tokens):
+        return (False, False)
+    return (excl_val == "false", test_val == "false")
+
+
+def _classify_outer_cfg_attribute(tokens: list[Token], hash_idx: int) -> tuple[bool, bool, int]:
+    """Check if tokens[hash_idx..] is an outer `#[cfg(...)]` excluding prod lines.
+
+    Returns `(is_excluded_from_prod, is_cfg_test, end_bracket_idx)`.
     """
     n = len(tokens)
     if hash_idx + 1 >= n or tokens[hash_idx].text != "#":
-        return (False, hash_idx)
+        return (False, False, hash_idx)
     if tokens[hash_idx + 1].text != "[":
-        return (False, hash_idx)
+        return (False, False, hash_idx)
     end_idx = _match_delim(tokens, hash_idx + 1, "[", "]")
-    inner = [t.text for t in tokens[hash_idx + 2 : end_idx]]
-    # Exact `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` (simple forms)
-    if inner == ["cfg", "(", "test", ")"]:
-        return (True, end_idx)
-    return (False, end_idx)
+    is_excluded, is_cfg_test = _classify_cfg_tokens(tokens[hash_idx + 2 : end_idx])
+    return (is_excluded, is_cfg_test, end_idx)
 
 
 def _skip_outer_attributes(tokens: list[Token], idx: int) -> int:
@@ -326,7 +449,7 @@ def _skip_item(tokens: list[Token], idx: int) -> tuple[bool, int]:
     is_mod = False
     i = idx
 
-    # Optional visibility / qualifiers (`pub`, `pub(...)`, `unsafe`, `async`, `const`, `extern "..."`)
+    # Optional visibility / qualifiers (`pub`, `pub(...)`, `unsafe`, `async`, `const fn`, `extern "..."`)
     while i < n:
         tok = tokens[i]
         if tok.kind == "ident" and tok.text == "pub":
@@ -334,7 +457,16 @@ def _skip_item(tokens: list[Token], idx: int) -> tuple[bool, int]:
             if i < n and tokens[i].text == "(":
                 i = _match_delim(tokens, i, "(", ")") + 1
             continue
-        if tok.kind == "ident" and tok.text in ("unsafe", "async", "const", "default"):
+        if tok.kind == "ident" and tok.text == "const":
+            if (
+                i + 1 < n
+                and tokens[i + 1].kind == "ident"
+                and tokens[i + 1].text in ("fn", "unsafe", "extern")
+            ):
+                i += 1
+                continue
+            break
+        if tok.kind == "ident" and tok.text in ("unsafe", "async", "default"):
             i += 1
             continue
         if tok.kind == "ident" and tok.text == "extern":
@@ -344,8 +476,10 @@ def _skip_item(tokens: list[Token], idx: int) -> tuple[bool, int]:
             continue
         break
 
-    if i < n and tokens[i].kind == "ident" and tokens[i].text == "mod":
+    item_kw = tokens[i].text if i < n and tokens[i].kind == "ident" else ""
+    if item_kw == "mod":
         is_mod = True
+    semicolon_terminated = item_kw in ("use", "const", "static", "type")
 
     # Walk until the top-level `;` or `{ ... }` block completing this item.
     paren_depth = 0
@@ -366,23 +500,33 @@ def _skip_item(tokens: list[Token], idx: int) -> tuple[bool, int]:
                     return (is_mod, i)
                 if tok.text == "{":
                     end_brace = _match_delim(tokens, i, "{", "}")
+                    if semicolon_terminated:
+                        i = end_brace + 1
+                        continue
                     return (is_mod, end_brace)
         i += 1
     return (is_mod, max(idx, n - 1))
 
 
 def scan_rust_file(path: Path) -> FileScanResult:
-    """Count physical production lines, exclude brace-matched #[cfg(test)] items,
-    and fail if any non-test item appears after a top-level `#[cfg(test)] mod`."""
+    """Count physical production lines, exclude brace-matched #[cfg(test)] and
+    #[cfg(feature = "test-support")] items (plus top-level #![cfg(feature = "test-support")]
+    module files) from prod line counts, exclude only #[cfg(test)] items from
+    non-test banned-term text, and fail if any non-test production item appears
+    after a top-level `#[cfg(test)] mod`."""
     source = path.read_text(encoding="utf-8")
     raw_lines = source.splitlines()
     total_lines = len(raw_lines)
     tokens = tokenize_rust(source)
 
     excluded_lines: set[int] = set()
+    cfg_test_lines: set[int] = set()
     errors: list[str] = []
 
     brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    seen_any_item = False
     seen_cfg_test_mod = False
     first_cfg_test_mod_line = 0
     i = 0
@@ -391,17 +535,27 @@ def scan_rust_file(path: Path) -> FileScanResult:
     while i < n:
         tok = tokens[i]
 
-        # Track nested braces for non-test top-level items
-        if brace_depth > 0:
+        # Track nested delimiters for non-test top-level items (including function
+        # signatures, tuples, arrays, and expressions) so nested attributes are
+        # never misclassified as top-level item attributes.
+        if brace_depth > 0 or paren_depth > 0 or bracket_depth > 0:
             if tok.kind == "punct":
                 if tok.text == "{":
                     brace_depth += 1
                 elif tok.text == "}":
-                    brace_depth -= 1
+                    brace_depth = max(0, brace_depth - 1)
+                elif tok.text == "(":
+                    paren_depth += 1
+                elif tok.text == ")":
+                    paren_depth = max(0, paren_depth - 1)
+                elif tok.text == "[":
+                    bracket_depth += 1
+                elif tok.text == "]":
+                    bracket_depth = max(0, bracket_depth - 1)
             i += 1
             continue
 
-        # Top-level (`brace_depth == 0`)
+        # Top-level (`brace_depth == 0 and paren_depth == 0 and bracket_depth == 0`)
         # Inner attribute `#![...]`
         if tok.text == "#" and i + 1 < n and tokens[i + 1].text == "!":
             if seen_cfg_test_mod:
@@ -410,29 +564,43 @@ def scan_rust_file(path: Path) -> FileScanResult:
                     f"(started at line {first_cfg_test_mod_line})"
                 )
             if i + 2 < n and tokens[i + 2].text == "[":
-                i = _match_delim(tokens, i + 2, "[", "]") + 1
+                end_attr = _match_delim(tokens, i + 2, "[", "]")
+                if not seen_any_item:
+                    is_excl, is_test_attr = _classify_cfg_tokens(tokens[i + 3 : end_attr])
+                    if is_excl:
+                        excluded_lines.update(range(1, total_lines + 1))
+                    if is_test_attr:
+                        cfg_test_lines.update(range(1, total_lines + 1))
+                        break
+                i = end_attr + 1
             else:
                 i += 1
             continue
 
         # Outer attribute block(s)
         if tok.text == "#" and i + 1 < n and tokens[i + 1].text == "[":
+            seen_any_item = True
             attr_start_idx = i
+            has_cfg_excluded = False
             has_cfg_test = False
             j = i
             while j + 1 < n and tokens[j].text == "#" and tokens[j + 1].text == "[":
-                is_test_attr, end_attr = _is_cfg_test_attribute(tokens, j)
+                is_excl, is_test_attr, end_attr = _classify_outer_cfg_attribute(tokens, j)
+                if is_excl:
+                    has_cfg_excluded = True
                 if is_test_attr:
                     has_cfg_test = True
                 j = end_attr + 1
 
-            if has_cfg_test:
+            if has_cfg_excluded:
                 item_start_line = tokens[attr_start_idx].start_line
                 is_mod, item_end_idx = _skip_item(tokens, j)
                 item_end_line = tokens[item_end_idx].end_line
                 for ln in range(item_start_line, item_end_line + 1):
                     excluded_lines.add(ln)
-                if is_mod:
+                    if has_cfg_test:
+                        cfg_test_lines.add(ln)
+                if is_mod and has_cfg_test:
                     if not seen_cfg_test_mod:
                         first_cfg_test_mod_line = item_start_line
                     seen_cfg_test_mod = True
@@ -444,10 +612,14 @@ def scan_rust_file(path: Path) -> FileScanResult:
                     f"{path}:{tok.start_line}: non-test item appears after #[cfg(test)] mod "
                     f"(started at line {first_cfg_test_mod_line})"
                 )
+                _, end_idx = _skip_item(tokens, j)
+                i = end_idx + 1
+                continue
             i = j
             continue
 
         # Non-attribute top-level token
+        seen_any_item = True
         if seen_cfg_test_mod:
             errors.append(
                 f"{path}:{tok.start_line}: non-test item appears after #[cfg(test)] mod "
@@ -458,8 +630,13 @@ def scan_rust_file(path: Path) -> FileScanResult:
             i = end_idx + 1
             continue
 
-        if tok.kind == "punct" and tok.text == "{":
-            brace_depth += 1
+        if tok.kind == "punct":
+            if tok.text == "{":
+                brace_depth += 1
+            elif tok.text == "(":
+                paren_depth += 1
+            elif tok.text == "[":
+                bracket_depth += 1
         i += 1
 
     prod_text_by_line = [
@@ -467,11 +644,17 @@ def scan_rust_file(path: Path) -> FileScanResult:
         for idx, text in enumerate(raw_lines)
         if (idx + 1) not in excluded_lines
     ]
+    non_test_text_by_line = [
+        (idx + 1, text)
+        for idx, text in enumerate(raw_lines)
+        if (idx + 1) not in cfg_test_lines
+    ]
     return FileScanResult(
         path=path,
         total_lines=total_lines,
         prod_lines=len(prod_text_by_line),
         prod_text_by_line=prod_text_by_line,
+        non_test_text_by_line=non_test_text_by_line,
         errors=errors,
     )
 
@@ -532,6 +715,7 @@ def check_workspace_guards(
     *,
     offline: bool = True,
     core_budget: int = CORE_GROUP_BUDGET,
+    driver_runtime_budget: int = DRIVER_RUNTIME_BUDGET,
     driver_budget: int = DRIVER_BUDGET,
 ) -> GuardReport:
     metadata = load_cargo_metadata(manifest_path, offline=offline)
@@ -548,7 +732,7 @@ def check_workspace_guards(
 
     violations: list[str] = []
 
-    # 0. Enforce exact 8-crate workspace membership (prevents unbudgeted/unscanned extra crates)
+    # 0. Enforce exact 9-crate workspace membership (prevents unbudgeted/unscanned extra crates)
     actual_crates = set(by_name.keys())
     extra_crates = sorted(actual_crates - EXPECTED_WORKSPACE_CRATES)
     missing_crates = sorted(EXPECTED_WORKSPACE_CRATES - actual_crates)
@@ -565,7 +749,8 @@ def check_workspace_guards(
     ws_graph: dict[str, set[str]] = {name: set() for name in by_name}
     direct_all_deps: dict[str, set[str]] = {name: set() for name in by_name}
 
-    for name, pkg in by_name.items():
+    for name, pkg in sorted(by_name.items()):
+        ws_dep_aliases: set[str] = set()
         for dep in pkg.get("dependencies", []):
             dep_name = dep["name"]
             direct_all_deps[name].add(dep_name)
@@ -579,6 +764,35 @@ def check_workspace_guards(
                 target_ws_name = dep_name
             if target_ws_name is not None:
                 ws_graph[name].add(target_ws_name)
+                dep_alias = dep.get("rename") or dep_name
+                ws_dep_aliases.add(dep_alias)
+                dep_kind = dep.get("kind")
+                dep_features = dep.get("features") or []
+                if dep_kind != "dev" and TEST_SUPPORT_FEATURE in dep_features:
+                    dep_kind_label = dep_kind or "normal"
+                    violations.append(
+                        f"dependency boundary: {name} enables forbidden '{TEST_SUPPORT_FEATURE}' "
+                        f"feature on non-dev ({dep_kind_label}) workspace dependency {target_ws_name}"
+                    )
+
+        # Prevent enabling `test-support` via `default` or any non-`test-support` feature
+        for feat_name, feat_items in sorted(pkg.get("features", {}).items()):
+            if feat_name == TEST_SUPPORT_FEATURE:
+                continue
+            for item in feat_items:
+                if item == TEST_SUPPORT_FEATURE:
+                    violations.append(
+                        f"dependency boundary: {name} feature '{feat_name}' enables forbidden "
+                        f"'{TEST_SUPPORT_FEATURE}' feature"
+                    )
+                elif "/" in item:
+                    dep_ref, sub_feat = item.split("/", 1)
+                    dep_ref_clean = dep_ref.rstrip("?")
+                    if sub_feat == TEST_SUPPORT_FEATURE and dep_ref_clean in ws_dep_aliases:
+                        violations.append(
+                            f"dependency boundary: {name} feature '{feat_name}' enables forbidden "
+                            f"'{TEST_SUPPORT_FEATURE}' feature on workspace dependency '{dep_ref_clean}'"
+                        )
 
     # Rule 1a: dolgorae-spi has zero workspace sibling deps and zero forbidden heavy deps
     if "dolgorae-spi" in by_name:
@@ -593,28 +807,55 @@ def check_workspace_guards(
                 f"dependency boundary: dolgorae-spi has forbidden heavy deps {spi_forbidden}"
             )
 
-    # Rule 1b: spi/core/api/mcp cannot reach any driver-* crate transitively
+    # Rule 1b: dolgorae-driver-runtime depends within workspace ONLY on dolgorae-spi
+    # and obeys SPI_FORBIDDEN_EXTERNAL_DEPS
+    if DRIVER_RUNTIME_CRATE in by_name:
+        rt_reachable = compute_transitive_closure(ws_graph, DRIVER_RUNTIME_CRATE)
+        rt_illegal = sorted(target for target in rt_reachable if target != "dolgorae-spi")
+        if rt_illegal:
+            chains = [f"{t} ({' -> '.join(rt_reachable[t])})" for t in rt_illegal]
+            violations.append(
+                f"dependency boundary: {DRIVER_RUNTIME_CRATE} may depend only on dolgorae-spi "
+                f"among workspace crates, found {', '.join(chains)}"
+            )
+        rt_forbidden = sorted(
+            direct_all_deps[DRIVER_RUNTIME_CRATE] & SPI_FORBIDDEN_EXTERNAL_DEPS
+        )
+        if rt_forbidden:
+            violations.append(
+                f"dependency boundary: {DRIVER_RUNTIME_CRATE} has forbidden heavy deps {rt_forbidden}"
+            )
+
+    # Rule 1c: spi/core/api/mcp cannot reach any driver-* crate or dolgorae-driver-runtime transitively
     driver_crates = sorted(name for name in by_name if name.startswith("driver-"))
+    isolated_targets = sorted(
+        ([DRIVER_RUNTIME_CRATE] if DRIVER_RUNTIME_CRATE in by_name else []) + driver_crates
+    )
     for crate in sorted(ISOLATED_FROM_DRIVERS):
         if crate not in by_name:
             continue
         reachable = compute_transitive_closure(ws_graph, crate)
-        for drv in driver_crates:
-            if drv in reachable:
-                chain = " -> ".join(reachable[drv])
+        for target in isolated_targets:
+            if target in reachable:
+                chain = " -> ".join(reachable[target])
+                label = (
+                    "shared driver runtime crate"
+                    if target == DRIVER_RUNTIME_CRATE
+                    else "driver crate"
+                )
                 violations.append(
-                    f"dependency boundary: {crate} must not reach driver crate {drv} (path: {chain})"
+                    f"dependency boundary: {crate} must not reach {label} {target} (path: {chain})"
                 )
 
-    # Rule 1c: driver-* crates can depend ONLY on dolgorae-spi among workspace crates
+    # Rule 1d: driver-* crates can depend ONLY on dolgorae-spi and dolgorae-driver-runtime among workspace crates
     for drv in driver_crates:
         reachable = compute_transitive_closure(ws_graph, drv)
-        illegal = sorted(target for target in reachable if target != "dolgorae-spi")
+        illegal = sorted(target for target in reachable if target not in DRIVER_ALLOWED_WS_DEPS)
         if illegal:
             chains = [f"{t} ({' -> '.join(reachable[t])})" for t in illegal]
             violations.append(
-                f"dependency boundary: {drv} may depend only on dolgorae-spi among workspace crates, "
-                f"found {', '.join(chains)}"
+                f"dependency boundary: {drv} may depend only on dolgorae-spi and "
+                f"{DRIVER_RUNTIME_CRATE} among workspace crates, found {', '.join(chains)}"
             )
 
     # 2. Evasion-proof physical production line counting + scoped banned-term checks
@@ -627,10 +868,15 @@ def check_workspace_guards(
             prod_total += scan.prod_lines
             violations.extend(scan.errors)
 
-            if name in ISOLATED_FROM_DRIVERS:
-                for line_no, line_text in scan.prod_text_by_line:
+            if name in BANNED_TERM_SCANNED_CRATES:
+                for line_no, line_text in scan.non_test_text_by_line:
+                    scan_text = (
+                        DRIVER_RUNTIME_EXEMPT_PATTERN.sub(" ", line_text)
+                        if name == DRIVER_RUNTIME_CRATE
+                        else line_text
+                    )
                     for term, pattern in BANNED_TERM_PATTERNS:
-                        if pattern.search(line_text):
+                        if pattern.search(scan_text):
                             violations.append(
                                 f"banned term '{term}' in {name} non-test code at "
                                 f"{rs_file}:{line_no}: {line_text.strip()}"
@@ -645,6 +891,13 @@ def check_workspace_guards(
             f"line budget exceeded: core/spi/api/mcp/cli = {core_group_lines} > {core_budget} prod lines"
         )
 
+    driver_runtime_lines = crate_prod_lines.get(DRIVER_RUNTIME_CRATE, 0)
+    if driver_runtime_lines > driver_runtime_budget:
+        violations.append(
+            f"line budget exceeded: {DRIVER_RUNTIME_CRATE} = "
+            f"{driver_runtime_lines} > {driver_runtime_budget} prod lines"
+        )
+
     driver_lines = {drv: crate_prod_lines.get(drv, 0) for drv in driver_crates}
     for drv, count in sorted(driver_lines.items()):
         if count > driver_budget:
@@ -655,6 +908,7 @@ def check_workspace_guards(
     return GuardReport(
         crate_prod_lines=crate_prod_lines,
         core_group_lines=core_group_lines,
+        driver_runtime_lines=driver_runtime_lines,
         driver_lines=driver_lines,
         violations=violations,
     )
@@ -686,12 +940,16 @@ def main(argv: list[str] | None = None) -> int:
 
     print("Dolgorae v2 production line counts:")
     for crate, count in sorted(report.crate_prod_lines.items()):
-        print(f"  {crate:22s} {count:6d}")
+        print(f"  {crate:34s} {count:6d}")
     print(
-        f"  {'CORE GROUP TOTAL':22s} {report.core_group_lines:6d} / {CORE_GROUP_BUDGET}"
+        f"  {'CORE GROUP TOTAL':34s} {report.core_group_lines:6d} / {CORE_GROUP_BUDGET}"
+    )
+    print(
+        f"  {DRIVER_RUNTIME_CRATE + ' (budget)':34s} "
+        f"{report.driver_runtime_lines:6d} / {DRIVER_RUNTIME_BUDGET}"
     )
     for drv, count in sorted(report.driver_lines.items()):
-        print(f"  {drv + ' (budget)':22s} {count:6d} / {DRIVER_BUDGET}")
+        print(f"  {drv + ' (budget)':34s} {count:6d} / {DRIVER_BUDGET}")
 
     if report.violations:
         print("\nGuard violations:", file=sys.stderr)

@@ -81,7 +81,7 @@ This file is the canonical local agent guidance for the Dolgorae repository.
 
 ### Repository Index and Authorities
 
-- Dolgorae v2 is a local, multi-provider, durable agent actor control layer organized as an 8-crate Rust 2024 workspace (`dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, `dolgorae-cli`, `driver-codex-app`, `driver-claude-wire`, `driver-agy-acp`). Native LLM conversation storage stays with the Tier-1 structured CLI runtimes while Dolgorae owns Roles, unified Session/Actor/Delegation/Mailbox state, monotonic cursors/revisions, approvals, and bounded artifacts.
+- Dolgorae v2 is a local, multi-provider, durable agent actor control layer organized as a 9-crate Rust 2024 workspace (`dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, `dolgorae-cli`, `dolgorae-driver-runtime`, `driver-codex-app`, `driver-claude-wire`, `driver-agy-acp`). Native LLM conversation storage stays with the Tier-1 structured CLI runtimes while Dolgorae owns Roles, unified Session/Actor/Delegation/Mailbox state, monotonic cursors/revisions, approvals, and bounded artifacts.
 - `docs/specs/README.md` owns externally observable behavior and semantic requirements.
 - `docs/architecture/README.md` owns component boundaries, state ownership, process topology, line budgets, and technical invariants.
 - `docs/architecture-decision-records/README.md` records accepted decisions, rationale, and rejected alternatives.

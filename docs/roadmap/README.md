@@ -303,17 +303,24 @@ runtime patterns, so no driver had room to close its gaps.
 
 ### TASK-108: Add the Shared Driver Crate and Amend the Guards
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-027` and `EPIC-036`.
 
-Update `docs/architecture/README.md` sections 1 through 3 first. Then align
-`tools/check_v2_guards.py` and its tests (expected crates, dependency rules, a
-line budget for the shared crate, and the provider-vocabulary scan over it),
-the workspace manifest, and the crate descriptions in `AGENTS.md`, the root
-`README.md`, and `skills/use-dolgorae/SKILL.md`. Add the shared crate as an
-empty skeleton.
-
-Verification: the guard's own tests pass and `make test-prepare` passes.
+Updated `docs/architecture/README.md` Sections 1 through 3 for the 9-crate
+workspace (`dolgorae-driver-runtime` at `crates/drivers/dolgorae-driver-runtime/`,
+omitting the `driver-` prefix), mechanical dependency and `test-support`
+containment rules, and `ADR-002` Amendment 1 production line budgets (`<= 22,000`
+Core group, `<= 1,500` `dolgorae-driver-runtime`, `<= 1,500` per `driver-*`).
+Amended `tools/check_v2_guards.py` and `tools/test_check_v2_guards.py` to
+enforce exact 9-crate membership, `dolgorae-driver-runtime` isolation and
+`SPI_FORBIDDEN_EXTERNAL_DEPS`, `BANNED_TERM_PATTERNS` over
+`dolgorae-driver-runtime` (and `test-support` code) with the exact
+case-sensitive `CLAUDE_API_KEY` env-denylist exemption, non-dev `test-support`
+feature bans, and `#[cfg(feature = "test-support")]` line-budget exclusion
+while preserving the trailing `#[cfg(test)] mod` anti-evasion check. Added the
+empty `dolgorae-driver-runtime` skeleton crate, registered it in the workspace
+`Cargo.toml`, and aligned workspace descriptions in `AGENTS.md`, `README.md`,
+and `skills/use-dolgorae/SKILL.md`.
 
 ### TASK-109: Extract the Shared Driver Runtime and Port Codex
 

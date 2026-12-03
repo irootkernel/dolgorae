@@ -3,7 +3,7 @@
 This document owns the workspace topology, crate dependency boundaries, line
 budgets, state ownership, and explicit non-goals of Dolgorae v2.
 
-## 1. Eight-Crate Cargo Workspace
+## 1. Nine-Crate Cargo Workspace
 
 Dolgorae v2 is organized as a Rust 2024 workspace (`rust-version = "1.97.1"`,
 `resolver = "3"`) with workspace-wide `unsafe_code = "deny"` and
@@ -11,15 +11,16 @@ Dolgorae v2 is organized as a Rust 2024 workspace (`rust-version = "1.97.1"`,
 
 ```text
 crates/
-  dolgorae-spi/          Pure driver-only SPI traits, events, and tolerant serde types
-  dolgorae-core/         Roles, unified Session/Actor/Mailbox engine, SQLite event log, artifacts
-  dolgorae-api/          UDS HTTP/1.1 JSON + SSE server (Axum/Hyper) and peer-cred auth
-  dolgorae-mcp/          Stdio MCP adapter (External Host Mode + Scoped Actor Mode)
-  dolgorae-cli/          Binary `dolgorae` — sole composition root wiring drivers into core/API/MCP
+  dolgorae-spi/               Pure driver-only SPI traits, events, and tolerant serde types
+  dolgorae-core/              Roles, unified Session/Actor/Mailbox engine, SQLite event log, artifacts
+  dolgorae-api/               UDS HTTP/1.1 JSON + SSE server (Axum/Hyper) and peer-cred auth
+  dolgorae-mcp/               Stdio MCP adapter (External Host Mode + Scoped Actor Mode)
+  dolgorae-cli/               Binary `dolgorae` — sole composition root wiring drivers into core/API/MCP
   drivers/
-    driver-codex-app/    Tier-1 structured driver for `codex app-server --stdio`
-    driver-claude-wire/  Tier-1 structured driver for `claude -p --verbose ... stream-json`
-    driver-agy-acp/      Tier-1 structured driver for `agy acp --stdio --process-per-session`
+    dolgorae-driver-runtime/  Shared provider-neutral driver runtime (framing, RPC correlation, PGID supervision/reaper, binary probing, child env hygiene; omits `driver-` prefix)
+    driver-codex-app/         Tier-1 structured driver for `codex app-server --stdio`
+    driver-claude-wire/       Tier-1 structured driver for `claude -p --verbose ... stream-json`
+    driver-agy-acp/           Tier-1 structured driver for `agy acp --stdio --process-per-session`
 ```
 
 ## 2. Mechanical Dependency Rules
@@ -33,27 +34,35 @@ across all dependency kinds (`normal`, `dev`, and `build`):
    - Zero forbidden heavy dependencies (`rusqlite`, `axum`, `hyper`, `clap`, `tonic`, `prost`).
    - Owns only driver traits, specs, capabilities, interaction types, normalized events, and `DriverError`. Must never contain cursors, revisions, SSE framing, HTTP 409 conflicts, or 256 KiB/64 MiB payload bounds.
 2. **Core / API / MCP isolation**:
-   - `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` MUST NOT reach any `driver-*` crate transitively.
-   - Non-test production source in `spi`/`core`/`api`/`mcp` MUST NOT leak provider-specific wire vocabulary or legacy v0.1/consumer vocabulary (`codex`, `claude`, `agy`, `acp`, `app-server`, `thread/`, `session/prompt`, `Carrier`, `ControllerKind`, `zcode`, `herdr_core`, `libproc`).
-3. **Driver isolation**:
-   - Each `driver-*` crate may depend ONLY on `dolgorae-spi` among workspace crates (never `core`, `api`, `mcp`, `cli`, or another `driver-*` crate).
+   - `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` MUST NOT reach any `driver-*` crate or `dolgorae-driver-runtime` transitively across `normal`, `dev`, and `build` dependencies.
+   - Non-test source (excluding `#[cfg(test)]`; `#[cfg(feature = "test-support")]` modules remain scanned) in `spi`/`core`/`api`/`mcp` MUST NOT leak provider-specific wire vocabulary or legacy v0.1/consumer vocabulary (`codex`, `claude`, `agy`, `acp`, `app-server`, `thread/`, `session/prompt`, `Carrier`, `ControllerKind`, `zcode`, `herdr_core`, `libproc`).
+3. **Shared driver runtime (`dolgorae-driver-runtime`)**:
+   - Intentionally omits the `driver-` prefix so `driver-*` remains reserved for provider adapters.
+   - May depend within the workspace ONLY on `dolgorae-spi` (never on any `driver-*`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, or `dolgorae-cli`).
+   - Subject to `SPI_FORBIDDEN_EXTERNAL_DEPS` (`rusqlite`, `axum`, `hyper`, `clap`, `tonic`, `prost`).
+   - Non-test source (excluding `#[cfg(test)]`; `#[cfg(feature = "test-support")]` modules remain scanned) is scanned by `BANNED_TERM_PATTERNS`; because `ADR-002` §6 and `docs/specs/README.md` §13.2 require stripping `CLAUDE_API_KEY` from child environments, `dolgorae-driver-runtime` exempts the exact case-sensitive token `CLAUDE_API_KEY` during banned-term scanning.
+4. **Driver isolation**:
+   - Each `driver-*` crate may depend within the workspace ONLY on `dolgorae-spi` and `dolgorae-driver-runtime` (never `core`, `api`, `mcp`, `cli`, or another `driver-*` crate).
    - Each driver owns its native request ID mapping and native permission grant mapping privately, exposing only opaque `String` IDs across `dolgorae-spi`.
-4. **Single composition root**:
+5. **Single composition root**:
    - `dolgorae-cli` is the ONLY crate permitted to depend on `driver-*` crates alongside `core`, `api`, and `mcp`.
+6. **`test-support` feature containment**:
+   - No non-dev (`normal` or `build`) workspace dependency may enable the `test-support` feature (and no workspace crate may activate `test-support` via `default` or any non-`test-support` feature), so test harnesses and mocks are never compiled into production binaries.
 
 ## 3. Production Line Budgets
 
-Enforced mechanically by `tools/check_v2_guards.py`:
+Enforced mechanically by `tools/check_v2_guards.py` (`ADR-002` Amendment 1):
 
 | Scope | Budget (physical production lines) |
 | --- | --- |
-| `dolgorae-spi + dolgorae-core + dolgorae-api + dolgorae-mcp + dolgorae-cli` | `<= 15,000` lines |
+| `dolgorae-spi + dolgorae-core + dolgorae-api + dolgorae-mcp + dolgorae-cli` | `<= 22,000` lines |
+| `dolgorae-driver-runtime` | `<= 1,500` lines |
 | Each individual `driver-*` crate | `<= 1,500` lines |
 
 Counting rules:
 - Scans `src/**/*.rs`, `build.rs`, `examples/**/*.rs`, and `benches/**/*.rs` for each workspace crate.
-- Excludes crate `tests/` directories (integration tests) and brace-matched `#[cfg(test)]` items.
-- **Anti-evasion rule**: Any non-test item placed after a `#[cfg(test)] mod` block in the same source file fails the guard immediately. All unit test modules must appear at the end of their source file.
+- Excludes crate `tests/` directories (integration tests), brace-matched `#[cfg(test)]` items, and brace-matched `#[cfg(feature = "test-support")]` (including `#[cfg(all(..., feature = "test-support", ...))]`) items and `#![cfg(feature = "test-support")]` module files from physical production line counts. Banned-term scanning excludes only `#[cfg(test)]` items, so `#[cfg(feature = "test-support")]` code remains subject to `BANNED_TERM_PATTERNS`.
+- **Anti-evasion rule**: Any regular production item placed after a `#[cfg(test)] mod` block in the same source file fails the guard immediately. All unit test modules must appear at the end of their source file; dedicated `#[cfg(feature = "test-support")]` modules are excluded from production line counts without triggering the trailing `#[cfg(test)] mod` rule.
 
 ## 4. State Ownership and Process Topology
 

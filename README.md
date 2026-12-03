@@ -15,15 +15,16 @@ for external hosts and scoped child actors.
 
 ```text
 crates/
-  dolgorae-spi/          Pure driver-only SPI traits, events, and tolerant serde types
-  dolgorae-core/         Roles, unified Session/Actor/Mailbox engine, SQLite event log, artifacts
-  dolgorae-api/          UDS HTTP/1.1 JSON + SSE gateway with LOCAL_PEERCRED auth
-  dolgorae-mcp/          Stdio MCP server (External Host Mode + Scoped Actor Mode)
-  dolgorae-cli/          `dolgorae` binary — sole composition root wiring drivers into core/API/MCP
+  dolgorae-spi/               Pure driver-only SPI traits, events, and tolerant serde types
+  dolgorae-core/              Roles, unified Session/Actor/Mailbox engine, SQLite event log, artifacts
+  dolgorae-api/               UDS HTTP/1.1 JSON + SSE gateway with LOCAL_PEERCRED auth
+  dolgorae-mcp/               Stdio MCP server (External Host Mode + Scoped Actor Mode)
+  dolgorae-cli/               `dolgorae` binary — sole composition root wiring drivers into core/API/MCP
   drivers/
-    driver-codex-app/    Tier-1 structured driver for `codex app-server --stdio`
-    driver-claude-wire/  Tier-1 structured driver for `claude -p --verbose ... stream-json`
-    driver-agy-acp/      Tier-1 structured driver for `agy acp --stdio --process-per-session`
+    dolgorae-driver-runtime/  Shared provider-neutral driver runtime skeleton (populated from TASK-109)
+    driver-codex-app/         Tier-1 structured driver for `codex app-server --stdio`
+    driver-claude-wire/       Tier-1 structured driver for `claude -p --verbose ... stream-json`
+    driver-agy-acp/           Tier-1 structured driver for `agy acp --stdio --process-per-session`
 ```
 
 ## Toolchain and Verification

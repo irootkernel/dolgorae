@@ -6,6 +6,7 @@ members = [
     "crates/dolgorae-api",
     "crates/dolgorae-mcp",
     "crates/dolgorae-cli",
+    "crates/drivers/dolgorae-driver-runtime",
     "crates/drivers/driver-codex-app",
     "crates/drivers/driver-claude-wire",
     "crates/drivers/driver-agy-acp",
@@ -54,6 +55,7 @@ dolgorae-spi = { path = "crates/dolgorae-spi" }
 dolgorae-core = { path = "crates/dolgorae-core" }
 dolgorae-api = { path = "crates/dolgorae-api" }
 dolgorae-mcp = { path = "crates/dolgorae-mcp" }
+dolgorae-driver-runtime = { path = "crates/drivers/dolgorae-driver-runtime" }
 driver-codex-app = { path = "crates/drivers/driver-codex-app" }
 driver-claude-wire = { path = "crates/drivers/driver-claude-wire" }
 driver-agy-acp = { path = "crates/drivers/driver-agy-acp" }

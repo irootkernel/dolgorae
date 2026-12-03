@@ -313,6 +313,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dolgorae-driver-runtime"
+version = "0.2.0"
+dependencies = [
+ "dolgorae-spi",
+]
+
+[[package]]
 name = "dolgorae-mcp"
 version = "0.2.0"
 dependencies = [

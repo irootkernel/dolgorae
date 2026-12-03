@@ -17,7 +17,9 @@ supporting Tier-1 structured CLI drivers (`codex-app`, `claude-wire`,
 ## Current Stage Status
 
 Dolgorae v2 Stage 1 (`EPIC-025`: `TASK-099` through `TASK-103`) and Stage 2 Gul
-migration (`EPIC-026`: `TASK-104`) are completed across all 8 crates.
+migration (`EPIC-026`: `TASK-104`) completed across the original 8 crates; the
+workspace expanded to 9 crates in `TASK-108` by adding the shared
+`dolgorae-driver-runtime` crate for `EPIC-028` and later driver work.
 `dolgorae serve` (independent UDS HTTP/1.1 JSON+SSE daemon with
 `LOCAL_PEERCRED` auth; fixed `~/.dolgorae` default home, with explicit
 `--home`/`--socket` selecting a separate same-user instance), `dolgorae mcp
