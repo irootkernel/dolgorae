@@ -3,6 +3,7 @@
 //! `413 PAYLOAD_TOO_LARGE` bounds, SSE `id:`/`Last-Event-ID`/`heartbeat`/`refresh_required`,
 //! and real `RecvError::Lagged` no-silent-gap recovery.
 
+#![allow(deprecated)]
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
@@ -20,11 +21,12 @@ use dolgorae_api::{
 use dolgorae_core::{
     AccessMode, AgentDriver, AnswerInteractionRequest, ApprovalPolicy, CallerContext,
     CapabilitiesSnapshot, CoreConfig, CoreEngine, CreateSessionRequest, Cursor, DecisionKind,
-    DecisionOption, DriverCapabilities, DriverError, DriverSession, ErrorCode, InteractionAnswer,
-    InteractionKind, InteractionList, InteractionRequest, MAX_ARTIFACT_BYTES, MAX_RECEIVE_BYTES,
-    MailboxMessage, MailboxPage, NormalizedEvent, PostMailboxRequest, ResumeSpec, RoleDetail,
-    SessionSpec, SessionStatus, SubmitTurnRequest, TimelinePage, TurnAck, TurnInput,
-    TurnTerminalStatus, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    DecisionOption, DriverCapabilities, DriverError, DriverSession, ErrorCode, ExitProof,
+    InteractionAnswer, InteractionKind, InteractionList, InteractionRequest, MAX_ARTIFACT_BYTES,
+    MAX_RECEIVE_BYTES, MailboxMessage, MailboxPage, NormalizedEvent, PostMailboxRequest,
+    ResumeSpec, RoleDetail, SessionSpec, SessionStatus, SubmitTurnRequest, TimelinePage, TurnAck,
+    TurnInput, TurnTerminalStatus, WaitMode, WaitSessionsRequest, WaitSessionsResponse,
+    WriterLease,
 };
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
 use hyper::body::Frame;
@@ -93,9 +95,7 @@ impl DriverSession for MockSession {
     {
         Box::pin(async move {
             let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            Ok(TurnAck {
-                turn_id: format!("turn-{n}"),
-            })
+            Ok(TurnAck::new(format!("turn-{n}")))
         })
     }
 
@@ -124,17 +124,18 @@ impl DriverSession for MockSession {
 
     fn close<'life0, 'async_trait>(
         &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(ExitProof::unknown()) })
     }
 }
 
 struct MockDriver {
     seq: AtomicU64,
+    supports_resume: std::sync::atomic::AtomicBool,
     ctrls: Mutex<HashMap<u64, Arc<MockCtrl>>>,
 }
 
@@ -142,6 +143,7 @@ impl MockDriver {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             seq: AtomicU64::new(0),
+            supports_resume: std::sync::atomic::AtomicBool::new(true),
             ctrls: Mutex::new(HashMap::new()),
         })
     }
@@ -164,18 +166,20 @@ impl AgentDriver for MockDriver {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async {
+        let supports_resume = self.supports_resume.load(Ordering::Relaxed);
+        Box::pin(async move {
             Ok(DriverCapabilities {
                 driver_id: "mock-drv".to_owned(),
                 cli_version: Some("1.0.0".to_owned()),
                 available: true,
                 unavailable_reason: None,
                 models: Vec::new(),
+                features: Default::default(),
                 supports_effort: true,
                 supports_interactive_approval: true,
                 native_output_schema: true,
                 supports_mcp_injection: true,
-                supports_resume: true,
+                supports_resume,
             })
         })
     }
@@ -1109,6 +1113,76 @@ async fn http_context_refs_header_merge_and_list_filters() {
     .await;
     assert_eq!(status, 400);
     assert_eq!(err["error"]["code"], "BAD_REQUEST");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn capabilities_and_turn_responses_preserve_legacy_fields_with_additive_contract() {
+    let home = TempDir::new("compat-home");
+    let ws = TempDir::new("compat-ws");
+    let drv = MockDriver::new();
+    let drv_ref = Arc::clone(&drv);
+    let srv = RunningServer::start(home.path(), drv, 64, 100, Duration::from_secs(30)).await;
+    let client = UdsClient::new(srv.socket_path.clone());
+
+    let caps: Value = client.get_json("/v2/capabilities").await.expect("caps");
+    let drv = &caps["drivers"][0];
+    // Existing legacy fields remain intact alongside additive `features`.
+    for field in [
+        "driver_id",
+        "available",
+        "supports_effort",
+        "supports_interactive_approval",
+        "native_output_schema",
+        "supports_mcp_injection",
+        "supports_resume",
+        "features",
+    ] {
+        assert!(
+            drv.get(field).is_some(),
+            "missing capability field '{field}': {drv}"
+        );
+    }
+
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv"
+            }),
+        )
+        .await
+        .expect("create session");
+    let sid = created["session_id"].as_str().expect("session_id");
+
+    let turn_val: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({"text": "hello"}),
+        )
+        .await
+        .expect("submit turn");
+    for field in ["session_id", "turn_id", "revision", "head_cursor"] {
+        assert!(
+            turn_val.get(field).is_some(),
+            "missing turn field '{field}': {turn_val}"
+        );
+    }
+    assert!(
+        turn_val.get("effort_applied").is_none(),
+        "effort_applied must stay omitted when caller omits per-turn effort"
+    );
+
+    // HTTP-level 501 DRIVER_UNSUPPORTED on POST /v2/sessions/{id}/resume when driver lacks resume.
+    drv_ref.supports_resume.store(false, Ordering::Relaxed);
+    let resume_err = client
+        .post_empty::<Value>(&format!("/v2/sessions/{sid}/resume"))
+        .await
+        .expect_err("resume must fail with 501 DRIVER_UNSUPPORTED");
+    assert_eq!(resume_err.code, ErrorCode::DriverUnsupported);
+    assert_eq!(resume_err.code.http_status(), 501);
 
     srv.stop().await;
 }

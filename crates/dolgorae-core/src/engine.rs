@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, DriverSession, EventReceiver, InteractionAnswer,
-    McpServerInjection, NormalizedEvent, ResumeSpec, SessionSpec, ToolActivityStatus, TurnInput,
+    AccessMode, AgentDriver, ApprovalPolicy, DriverFeatures, DriverSession, EventReceiver,
+    InteractionAnswer, McpServerInjection, NormalizedEvent, ResumeSpec, SessionSpec, SettingScope,
+    ToolActivityStatus, TurnInput,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -42,11 +43,22 @@ use crate::types::{
 const MIN_BROADCAST_CAPACITY: usize = 4;
 
 type LiveAnswerHandle = (Arc<Box<dyn DriverSession>>, Arc<tokio::sync::Mutex<()>>);
+type PendingEffortSlot = Arc<Mutex<Option<(Option<String>, Option<bool>)>>>;
+type LiveTurnHandle = (Arc<Box<dyn DriverSession>>, SettingScope, PendingEffortSlot);
+
+struct PendingEffortGuard(PendingEffortSlot);
+impl Drop for PendingEffortGuard {
+    fn drop(&mut self) {
+        let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
 
 struct LiveSession {
     driver_session: Arc<Box<dyn DriverSession>>,
     answer_lock: Arc<tokio::sync::Mutex<()>>,
     generation: u64,
+    effort_scope: SettingScope,
+    pending_effort: PendingEffortSlot,
     drain_handle: JoinHandle<()>,
 }
 
@@ -186,6 +198,17 @@ impl EngineInner {
             .map(|l| (Arc::clone(&l.driver_session), l.generation))
     }
 
+    fn get_live_turn_handle(&self, session_id: &str) -> Option<LiveTurnHandle> {
+        let guard = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(session_id).map(|l| {
+            (
+                Arc::clone(&l.driver_session),
+                l.effort_scope,
+                Arc::clone(&l.pending_effort),
+            )
+        })
+    }
+
     fn get_live_answer_handle(&self, session_id: &str) -> Option<LiveAnswerHandle> {
         let guard = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -199,14 +222,17 @@ impl EngineInner {
         generation: u64,
         root_session_id: String,
         native_output_schema: bool,
+        effort_scope: SettingScope,
         mut driver_session: Box<dyn DriverSession>,
     ) {
         let event_rx = driver_session.take_events();
         let driver_arc = Arc::new(driver_session);
+        let pending_effort: PendingEffortSlot = Arc::new(Mutex::new(None));
         let _ = self.broadcast_sender(&session_id);
 
         let weak = Arc::downgrade(self);
         let sid_clone = session_id.clone();
+        let pending_for_drain = Arc::clone(&pending_effort);
         let drain_handle = tokio::spawn(async move {
             if let Some(rx) = event_rx {
                 drain_driver_events(
@@ -215,6 +241,7 @@ impl EngineInner {
                     root_session_id,
                     generation,
                     native_output_schema,
+                    pending_for_drain,
                     rx,
                 )
                 .await;
@@ -228,6 +255,8 @@ impl EngineInner {
                 driver_session: driver_arc,
                 answer_lock: Arc::new(tokio::sync::Mutex::new(())),
                 generation,
+                effort_scope,
+                pending_effort,
                 drain_handle,
             },
         ) {
@@ -287,6 +316,7 @@ impl CoreEngine {
     }
 
     /// Probes all registered drivers and returns daemon capabilities and bounds.
+    #[allow(deprecated)]
     pub async fn capabilities(&self) -> Result<CapabilitiesSnapshot, CoreError> {
         let mut driver_caps = Vec::with_capacity(self.inner.drivers.len());
         let mut ids: Vec<&String> = self.inner.drivers.keys().collect();
@@ -301,6 +331,7 @@ impl CoreEngine {
                     available: false,
                     unavailable_reason: Some(err.to_string()),
                     models: Vec::new(),
+                    features: DriverFeatures::default(),
                     supports_effort: false,
                     supports_interactive_approval: false,
                     native_output_schema: false,
@@ -560,7 +591,7 @@ impl CoreEngine {
         if req.allow_delegation || parent_id.is_some() {
             let (raw_token, hash) = generate_actor_token()?;
             actor_token_hash = Some(hash);
-            if caps.supports_mcp_injection
+            if caps.mcp_injection_supported()
                 && let Some(ref bin_path) = self.inner.config.mcp_bin_path
             {
                 mcp_servers.push(build_scoped_mcp_injection(
@@ -585,6 +616,7 @@ impl CoreEngine {
             composed_ctx.value,
         );
 
+        let native_output_schema = caps.native_session_output_schema();
         let spec = SessionSpec {
             workspace: canon_ws.clone(),
             role_instructions: role_instructions.clone(),
@@ -592,7 +624,7 @@ impl CoreEngine {
             effort: effort.clone(),
             access,
             approval_policy,
-            output_schema: if caps.native_output_schema {
+            output_schema: if native_output_schema {
                 output_schema.clone()
             } else {
                 None
@@ -603,6 +635,12 @@ impl CoreEngine {
 
         let driver_session = driver.start_session(spec).await?;
         let provider_session_id = driver_session.provider_session_id().to_owned();
+        let session_caps = driver_session.session_capabilities();
+        let effort_scope = if session_caps.effort_scope != SettingScope::Unknown {
+            session_caps.effort_scope
+        } else {
+            caps.effort_scope()
+        };
 
         let (snapshot, created_ev) = match self
             .inner
@@ -632,7 +670,18 @@ impl CoreEngine {
         {
             Ok(pair) => pair,
             Err(err) => {
-                let _ = driver_session.close().await;
+                match driver_session.close().await {
+                    Ok(proof) => tracing::debug!(
+                        session_id = %session_id,
+                        ?proof,
+                        "closed driver session after insert failure"
+                    ),
+                    Err(close_err) => tracing::warn!(
+                        session_id = %session_id,
+                        error = %close_err,
+                        "failed closing driver session after insert failure"
+                    ),
+                }
                 return Err(err);
             }
         };
@@ -641,7 +690,8 @@ impl CoreEngine {
             session_id.clone(),
             snapshot.session_generation,
             root_session_id,
-            caps.native_output_schema,
+            native_output_schema,
+            effort_scope,
             driver_session,
         );
         self.inner.emit_live(&session_id, created_ev);
@@ -718,6 +768,16 @@ impl CoreEngine {
                     .unwrap_or_else(|| format!("driver '{}' is unavailable", rec.snapshot.driver)),
             ));
         }
+        let live_resume_unsupported = self
+            .inner
+            .get_live_driver(session_id)
+            .is_some_and(|(drv, _)| drv.session_capabilities().resume == Some(false));
+        if !caps.resume_supported() || live_resume_unsupported {
+            return Err(CoreError::driver_unsupported(format!(
+                "driver '{}' does not support session resume",
+                rec.snapshot.driver
+            )));
+        }
 
         let access = req.access.unwrap_or(rec.snapshot.access);
         if let CallerContext::ScopedActor(scope) = caller
@@ -745,7 +805,18 @@ impl CoreEngine {
         // If the session is currently live, cleanly close the old driver handle before resuming.
         if let Some(old_live) = self.inner.take_live_session(session_id) {
             old_live.drain_handle.abort();
-            let _ = old_live.driver_session.close().await;
+            match old_live.driver_session.close().await {
+                Ok(proof) => tracing::debug!(
+                    session_id = %session_id,
+                    ?proof,
+                    "closed previous live driver session before resume"
+                ),
+                Err(err) => tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "failed closing previous live driver session before resume"
+                ),
+            }
         }
 
         let composed_ctx = crate::context::compose_aquarium_context(
@@ -766,7 +837,7 @@ impl CoreEngine {
         if rec.allow_delegation || rec.snapshot.parent_session_id.is_some() {
             let (raw_token, hash) = generate_actor_token()?;
             new_actor_token_hash = Some(hash);
-            if caps.supports_mcp_injection
+            if caps.mcp_injection_supported()
                 && let Some(ref bin_path) = self.inner.config.mcp_bin_path
             {
                 mcp_servers.push(build_scoped_mcp_injection(
@@ -791,6 +862,7 @@ impl CoreEngine {
             composed_ctx.value,
         );
 
+        let native_output_schema = caps.native_session_output_schema();
         let spec = ResumeSpec {
             provider_session_id: rec.provider_session_id.clone(),
             workspace: PathBuf::from(&rec.snapshot.workspace),
@@ -799,7 +871,7 @@ impl CoreEngine {
             effort: effort.clone(),
             access,
             approval_policy,
-            output_schema: if caps.native_output_schema {
+            output_schema: if native_output_schema {
                 rec.output_schema.clone()
             } else {
                 None
@@ -810,6 +882,12 @@ impl CoreEngine {
 
         let driver_session = driver.resume_session(spec).await?;
         let new_provider_sid = driver_session.provider_session_id().to_owned();
+        let session_caps = driver_session.session_capabilities();
+        let effort_scope = if session_caps.effort_scope != SettingScope::Unknown {
+            session_caps.effort_scope
+        } else {
+            caps.effort_scope()
+        };
 
         let (snapshot, resumed_evs) = self
             .inner
@@ -829,7 +907,8 @@ impl CoreEngine {
             session_id.to_owned(),
             snapshot.session_generation,
             snapshot.root_session_id.clone(),
-            caps.native_output_schema,
+            native_output_schema,
+            effort_scope,
             driver_session,
         );
         for ev in resumed_evs {
@@ -850,7 +929,18 @@ impl CoreEngine {
 
         if let Some(live) = self.inner.take_live_session(session_id) {
             live.drain_handle.abort();
-            let _ = live.driver_session.close().await;
+            match live.driver_session.close().await {
+                Ok(proof) => tracing::debug!(
+                    session_id = %session_id,
+                    ?proof,
+                    "closed driver session"
+                ),
+                Err(err) => tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "driver session close returned error"
+                ),
+            }
         }
 
         let (snap, evs) = self
@@ -882,7 +972,18 @@ impl CoreEngine {
 
         for (sid, live) in drained {
             live.drain_handle.abort();
-            let _ = live.driver_session.close().await;
+            match live.driver_session.close().await {
+                Ok(proof) => tracing::debug!(
+                    session_id = %sid,
+                    ?proof,
+                    "closed driver session on daemon shutdown"
+                ),
+                Err(err) => tracing::warn!(
+                    session_id = %sid,
+                    error = %err,
+                    "driver session close returned error on daemon shutdown"
+                ),
+            }
             let _ = self.inner.store.detach_session_on_shutdown(&sid).await;
         }
         self.inner.wait_notify.notify_waiters();
@@ -899,9 +1000,10 @@ impl CoreEngine {
         let rec = self.inner.store.get_session_record(session_id).await?;
         authorize_direct_child(caller, &rec.snapshot, "submit_turn")?;
 
-        let (driver_session, _) = self.inner.get_live_driver(session_id).ok_or_else(|| {
-            CoreError::snapshot_conflict("session is not attached to a live driver")
-        })?;
+        let (driver_session, effort_scope, pending_effort) =
+            self.inner.get_live_turn_handle(session_id).ok_or_else(|| {
+                CoreError::snapshot_conflict("session is not attached to a live driver")
+            })?;
 
         let (inline_text, input_artifact) =
             match self.inner.artifacts.spill_inline_text(req.text.clone())? {
@@ -927,6 +1029,22 @@ impl CoreEngine {
             )
             .await?;
 
+        let requested_effort = req.effort.clone();
+        let predicted_effort_applied = if requested_effort.is_some() {
+            match effort_scope {
+                SettingScope::PerTurn => Some(true),
+                SettingScope::Session | SettingScope::Unsupported => Some(false),
+                SettingScope::Unknown => None,
+            }
+        } else {
+            None
+        };
+        if requested_effort.is_some() {
+            *pending_effort.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((requested_effort.clone(), predicted_effort_applied));
+        }
+        let _effort_guard = PendingEffortGuard(Arc::clone(&pending_effort));
+
         let ack = match driver_session
             .send_turn(TurnInput {
                 text: req.text,
@@ -947,6 +1065,16 @@ impl CoreEngine {
             }
         };
 
+        let effort_applied = if requested_effort.is_some() {
+            ack.effort_applied.or(predicted_effort_applied)
+        } else {
+            None
+        };
+        if requested_effort.is_some() {
+            *pending_effort.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((requested_effort.clone(), effort_applied));
+        }
+
         let (revision, head_cursor, maybe_ev) = self
             .inner
             .store
@@ -957,8 +1085,11 @@ impl CoreEngine {
                 inline_text,
                 input_artifact,
                 req.output_schema_override,
+                requested_effort,
+                effort_applied,
             )
             .await?;
+        drop(_effort_guard);
 
         if let Some(ev) = maybe_ev {
             self.inner.emit_live(session_id, ev);
@@ -968,6 +1099,7 @@ impl CoreEngine {
             turn_id: ack.turn_id,
             revision,
             head_cursor,
+            effort_applied,
         })
     }
 
@@ -1474,6 +1606,7 @@ async fn drain_driver_events(
     root_session_id: String,
     generation: u64,
     native_output_schema: bool,
+    pending_effort: PendingEffortSlot,
     mut rx: EventReceiver,
 ) {
     let mut explicitly_closed = false;
@@ -1488,9 +1621,23 @@ async fn drain_driver_events(
 
         match event {
             NormalizedEvent::TurnStarted { turn_id } => {
+                let (req_eff, eff_applied) = pending_effort
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or((None, None));
                 match inner
                     .store
-                    .finalize_turn_start(&session_id, &turn_id, None, None, None, None)
+                    .finalize_turn_start(
+                        &session_id,
+                        &turn_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        req_eff,
+                        eff_applied,
+                    )
                     .await
                 {
                     Ok((_, _, maybe_ev)) => {
@@ -1789,6 +1936,8 @@ async fn drain_driver_events(
                 turn_id,
                 message,
                 will_retry,
+                error_kind,
+                native_code,
             } => {
                 match inner
                     .store
@@ -1800,6 +1949,8 @@ async fn drain_driver_events(
                         payload: json!({
                             "message": message,
                             "will_retry": will_retry,
+                            "error_kind": error_kind,
+                            "native_code": native_code,
                         }),
                         artifact: None,
                         bump_interaction_revision: false,

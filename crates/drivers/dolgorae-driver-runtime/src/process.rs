@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use dolgorae_spi::DriverError;
+pub use dolgorae_spi::{ExitProof, LeaderExitStatus, PgidEmptyStatus};
 use tokio::io::AsyncRead;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::OnceCell;
@@ -23,40 +24,17 @@ const PGID_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 const PGID_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const REAPER_TICK: Duration = Duration::from_millis(25);
 
-/// Observed exit outcome of the supervised process-group leader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaderExitStatus {
-    Code(i32),
-    Signal(i32),
-    Unknown,
-}
-
-impl LeaderExitStatus {
-    pub fn from_exit_status(status: ExitStatus) -> Self {
-        if let Some(code) = status.code() {
-            Self::Code(code)
-        } else if let Some(sig) = status.signal() {
-            Self::Signal(sig)
-        } else {
-            Self::Unknown
-        }
-    }
-}
-
-/// Observed state of the supervised process group (`PGID`) after teardown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PgidEmptyStatus {
-    Empty,
-    NotEmpty,
-    Unknown,
-}
-
 /// Recorded teardown proof for the supervised process group (spec §14.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecordedExitProof {
-    pub pgid: Option<u32>,
-    pub leader_exit: LeaderExitStatus,
-    pub pgid_empty: PgidEmptyStatus,
+pub type RecordedExitProof = ExitProof;
+
+fn leader_exit_from_status(status: ExitStatus) -> LeaderExitStatus {
+    if let Some(code) = status.code() {
+        LeaderExitStatus::Code { code }
+    } else if let Some(signal) = status.signal() {
+        LeaderExitStatus::Signal { signal }
+    } else {
+        LeaderExitStatus::Unknown
+    }
 }
 
 /// Captured standard I/O pipes of a spawned process-group child.
@@ -301,7 +279,7 @@ async fn terminate_pgid_async(
         match tokio::time::timeout(grace, proc.wait()).await {
             Ok(Ok(status)) => {
                 guard.child = None;
-                LeaderExitStatus::from_exit_status(status)
+                leader_exit_from_status(status)
             }
             Ok(Err(_)) => {
                 guard.child = None;
@@ -316,7 +294,7 @@ async fn terminate_pgid_async(
                 match tokio::time::timeout(KILL_WAIT_TIMEOUT, proc.wait()).await {
                     Ok(Ok(status)) => {
                         guard.child = None;
-                        LeaderExitStatus::from_exit_status(status)
+                        leader_exit_from_status(status)
                     }
                     _ => LeaderExitStatus::Unknown,
                 }
@@ -493,7 +471,7 @@ mod tests {
         assert_eq!(ready.trim(), "ready");
 
         let proof = proc.shutdown(Duration::from_millis(150)).await;
-        assert_eq!(proof.leader_exit, LeaderExitStatus::Signal(9));
+        assert_eq!(proof.leader_exit, LeaderExitStatus::Signal { signal: 9 });
         assert_eq!(proof.pgid_empty, PgidEmptyStatus::Empty);
     }
 
@@ -514,7 +492,7 @@ mod tests {
             proc.shutdown(Duration::from_millis(150)),
         );
         assert_eq!(p1, p2);
-        assert_eq!(p1.leader_exit, LeaderExitStatus::Signal(9));
+        assert_eq!(p1.leader_exit, LeaderExitStatus::Signal { signal: 9 });
         assert_eq!(p1.pgid_empty, PgidEmptyStatus::Empty);
         assert_eq!(proc.exit_proof(), Some(p1));
     }

@@ -451,6 +451,7 @@ fn decode_error_response(status: StatusCode, bytes: &[u8]) -> CoreError {
         404 => ErrorCode::NotFound,
         409 => ErrorCode::SnapshotConflict,
         413 => ErrorCode::PayloadTooLarge,
+        501 => ErrorCode::DriverUnsupported,
         503 => ErrorCode::DriverUnavailable,
         _ => ErrorCode::InternalError,
     };

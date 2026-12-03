@@ -19,8 +19,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dolgorae_spi::{
     ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, ApprovalPolicy, AutoDecision, DriverError,
-    DriverSession, EventReceiver, EventSender, InteractionAnswer, NormalizedEvent, TurnAck,
-    TurnInput, evaluate_interaction, event_channel, sanitized_provider_env,
+    DriverSession, EventReceiver, EventSender, ExitProof, InteractionAnswer, NormalizedEvent,
+    TurnAck, TurnInput, evaluate_interaction, event_channel, sanitized_provider_env,
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -290,7 +290,7 @@ impl DriverSession for ClaudeSession {
             }
             return Err(err);
         }
-        Ok(TurnAck { turn_id })
+        Ok(TurnAck::new(turn_id))
     }
 
     async fn interrupt_turn(&self, turn_id: &str) -> Result<(), DriverError> {
@@ -339,12 +339,12 @@ impl DriverSession for ClaudeSession {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), DriverError> {
+    async fn close(&self) -> Result<ExitProof, DriverError> {
         if !self.shared.closed.swap(true, Ordering::SeqCst) {
             self.shared.teardown(GRACE_TIMEOUT).await;
         }
         self.mcp_config.cleanup();
-        Ok(())
+        Ok(ExitProof::unknown())
     }
 }
 

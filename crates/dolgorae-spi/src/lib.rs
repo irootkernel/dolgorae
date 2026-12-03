@@ -131,6 +131,101 @@ pub struct TurnInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnAck {
     pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_applied: Option<bool>,
+}
+
+impl TurnAck {
+    /// Creates an acknowledgement without observing per-turn effort application.
+    pub fn new(turn_id: impl Into<String>) -> Self {
+        Self {
+            turn_id: turn_id.into(),
+            effort_applied: None,
+        }
+    }
+}
+
+/// Scope at which a driver applies model or reasoning effort settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingScope {
+    PerTurn,
+    Session,
+    Unsupported,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Level of native JSON Schema output enforcement supported by a driver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputSchemaSupport {
+    NativePerTurn,
+    NativeSessionOnly,
+    PromptValidated,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Web tool capability advertised by a driver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebToolMode {
+    SearchOnly,
+    SearchAndFetch,
+    None,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Structured per-driver feature declarations replacing stage-1 flat booleans.
+///
+/// Unobserved fields default to `Unknown` / `None` so unported drivers report
+/// unknown rather than overstating support.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverFeatures {
+    #[serde(default)]
+    pub output_schema: OutputSchemaSupport,
+    #[serde(default)]
+    pub model_scope: SettingScope,
+    #[serde(default)]
+    pub effort_scope: SettingScope,
+    #[serde(default)]
+    pub interactive_approval: Option<bool>,
+    #[serde(default)]
+    pub mcp_injection: Option<bool>,
+    #[serde(default)]
+    pub resume: Option<bool>,
+    #[serde(default)]
+    pub non_persistent_history: Option<bool>,
+    #[serde(default)]
+    pub read_roots: Option<bool>,
+    #[serde(default)]
+    pub web_tool_mode: WebToolMode,
+    #[serde(default)]
+    pub workspace_file_deletion: Option<bool>,
+}
+
+/// Session-level capabilities observed dynamically during handshake, start, or resume.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCapabilities {
+    #[serde(default)]
+    pub resume: Option<bool>,
+    #[serde(default)]
+    pub model_scope: SettingScope,
+    #[serde(default)]
+    pub effort_scope: SettingScope,
+    #[serde(default)]
+    pub output_schema: OutputSchemaSupport,
+    #[serde(default)]
+    pub models: Vec<ModelDescriptor>,
+    #[serde(default)]
+    pub modes: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
 }
 
 /// Model advertised by a runtime driver.
@@ -143,6 +238,7 @@ pub struct ModelDescriptor {
 }
 
 /// Runtime availability and feature flags reported by a driver probe.
+#[allow(deprecated)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverCapabilities {
     pub driver_id: String,
@@ -153,11 +249,74 @@ pub struct DriverCapabilities {
     pub unavailable_reason: Option<String>,
     #[serde(default)]
     pub models: Vec<ModelDescriptor>,
+    #[serde(default)]
+    pub features: DriverFeatures,
+    #[serde(default)]
+    #[deprecated(
+        since = "0.2.1",
+        note = "Use `features.effort_scope` instead. Removal condition: after a released Gul version reads `features` (EPIC-033 / TASK-123)."
+    )]
     pub supports_effort: bool,
+    #[serde(default)]
+    #[deprecated(
+        since = "0.2.1",
+        note = "Use `features.interactive_approval` instead. Removal condition: after a released Gul version reads `features` (EPIC-033 / TASK-123)."
+    )]
     pub supports_interactive_approval: bool,
+    #[serde(default)]
+    #[deprecated(
+        since = "0.2.1",
+        note = "Use `features.output_schema` instead. Removal condition: after a released Gul version reads `features` (EPIC-033 / TASK-123)."
+    )]
     pub native_output_schema: bool,
+    #[serde(default)]
+    #[deprecated(
+        since = "0.2.1",
+        note = "Use `features.mcp_injection` instead. Removal condition: after a released Gul version reads `features` (EPIC-033 / TASK-123)."
+    )]
     pub supports_mcp_injection: bool,
+    #[serde(default)]
+    #[deprecated(
+        since = "0.2.1",
+        note = "Use `features.resume` instead. Removal condition: after a released Gul version reads `features` (EPIC-033 / TASK-123)."
+    )]
     pub supports_resume: bool,
+}
+
+#[allow(deprecated)]
+impl DriverCapabilities {
+    /// Returns whether the driver advertises session resume support,
+    /// consulting structured `features.resume` before the deprecated boolean.
+    pub fn resume_supported(&self) -> bool {
+        self.features.resume.unwrap_or(self.supports_resume)
+    }
+
+    /// Returns whether the driver advertises MCP server injection support,
+    /// consulting structured `features.mcp_injection` before the deprecated boolean.
+    pub fn mcp_injection_supported(&self) -> bool {
+        self.features
+            .mcp_injection
+            .unwrap_or(self.supports_mcp_injection)
+    }
+
+    /// Returns whether the driver natively enforces session-level output schemas,
+    /// consulting structured `features.output_schema` before the deprecated boolean.
+    pub fn native_session_output_schema(&self) -> bool {
+        match self.features.output_schema {
+            OutputSchemaSupport::NativePerTurn | OutputSchemaSupport::NativeSessionOnly => true,
+            OutputSchemaSupport::PromptValidated => false,
+            OutputSchemaSupport::Unknown => self.native_output_schema,
+        }
+    }
+
+    /// Returns the effective effort scope, treating deprecated `supports_effort = false`
+    /// as `SettingScope::Unsupported` when structured `features.effort_scope` is unknown.
+    pub fn effort_scope(&self) -> SettingScope {
+        match self.features.effort_scope {
+            SettingScope::Unknown if !self.supports_effort => SettingScope::Unsupported,
+            other => other,
+        }
+    }
 }
 
 /// Semantic category of an interactive decision option.
@@ -449,6 +608,97 @@ pub struct UsageMetrics {
     pub total_cost_usd: Option<f64>,
 }
 
+/// Normalized provider and runtime error classification (`specs` §11.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverErrorKind {
+    Auth,
+    Quota,
+    RateLimit,
+    InvalidConfig,
+    Protocol,
+    Timeout,
+    ProcessExit,
+    #[default]
+    #[serde(other)]
+    ProviderErrorUnknown,
+}
+
+/// Observed exit outcome of a driver process-group leader (`specs` §14.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeaderExitStatus {
+    Code {
+        code: i32,
+    },
+    Signal {
+        signal: i32,
+    },
+    #[default]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum KnownLeaderExitStatus {
+    Code { code: i32 },
+    Signal { signal: i32 },
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for LeaderExitStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let tag = value
+            .as_object()
+            .and_then(|map| map.get("kind"))
+            .and_then(Value::as_str);
+        if matches!(tag, Some("code" | "signal" | "unknown")) {
+            let known: KnownLeaderExitStatus =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(match known {
+                KnownLeaderExitStatus::Code { code } => Self::Code { code },
+                KnownLeaderExitStatus::Signal { signal } => Self::Signal { signal },
+                KnownLeaderExitStatus::Unknown => Self::Unknown,
+            })
+        } else {
+            Ok(Self::Unknown)
+        }
+    }
+}
+
+/// Observed state of a driver process group (`PGID`) after teardown (`specs` §14.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PgidEmptyStatus {
+    Empty,
+    NotEmpty,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Teardown proof returned by [`DriverSession::close`] (`specs` §14.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitProof {
+    #[serde(default)]
+    pub pgid: Option<u32>,
+    #[serde(default)]
+    pub leader_exit: LeaderExitStatus,
+    #[serde(default)]
+    pub pgid_empty: PgidEmptyStatus,
+}
+
+impl ExitProof {
+    /// Returns an unverified exit proof when leader exit or PGID state is unobserved.
+    pub fn unknown() -> Self {
+        Self::default()
+    }
+}
+
 /// Terminal outcome of a completed turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -525,6 +775,10 @@ pub enum NormalizedEvent {
         message: String,
         #[serde(default)]
         will_retry: bool,
+        #[serde(default)]
+        error_kind: DriverErrorKind,
+        #[serde(default)]
+        native_code: Option<String>,
     },
     SessionClosed {
         #[serde(default)]
@@ -597,6 +851,10 @@ enum KnownNormalizedEvent {
         message: String,
         #[serde(default)]
         will_retry: bool,
+        #[serde(default)]
+        error_kind: DriverErrorKind,
+        #[serde(default)]
+        native_code: Option<String>,
     },
     SessionClosed {
         #[serde(default)]
@@ -678,10 +936,14 @@ impl From<KnownNormalizedEvent> for NormalizedEvent {
                 turn_id,
                 message,
                 will_retry,
+                error_kind,
+                native_code,
             } => Self::Error {
                 turn_id,
                 message,
                 will_retry,
+                error_kind,
+                native_code,
             },
             KnownNormalizedEvent::SessionClosed { reason } => Self::SessionClosed { reason },
             KnownNormalizedEvent::Unknown {
@@ -755,6 +1017,49 @@ pub enum DriverError {
     Timeout(String),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+    #[error("{kind:?} error: {message}")]
+    Classified {
+        kind: DriverErrorKind,
+        message: String,
+        native_code: Option<String>,
+    },
+}
+
+impl DriverError {
+    /// Constructs a classified driver error preserving any provider `native_code`.
+    pub fn classified(
+        kind: DriverErrorKind,
+        message: impl Into<String>,
+        native_code: Option<String>,
+    ) -> Self {
+        Self::Classified {
+            kind,
+            message: message.into(),
+            native_code,
+        }
+    }
+
+    /// Returns the normalized error classification category for this error.
+    pub fn kind(&self) -> DriverErrorKind {
+        match self {
+            Self::InvalidConfig(_) | Self::Unsupported(_) => DriverErrorKind::InvalidConfig,
+            Self::Protocol(_) => DriverErrorKind::Protocol,
+            Self::Timeout(_) => DriverErrorKind::Timeout,
+            Self::ProcessExited(_) => DriverErrorKind::ProcessExit,
+            Self::Unavailable(_) | Self::Io(_) | Self::Cancelled => {
+                DriverErrorKind::ProviderErrorUnknown
+            }
+            Self::Classified { kind, .. } => *kind,
+        }
+    }
+
+    /// Returns the provider's original `native_code` when preserved.
+    pub fn native_code(&self) -> Option<&str> {
+        match self {
+            Self::Classified { native_code, .. } => native_code.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Bounded sender side of a driver's normalized event stream.
@@ -928,6 +1233,11 @@ pub trait DriverSession: Send + Sync {
     /// Returns the opaque provider-native session identifier for resume.
     fn provider_session_id(&self) -> &str;
 
+    /// Returns session-level capabilities observed during handshake, start, or resume.
+    fn session_capabilities(&self) -> SessionCapabilities {
+        SessionCapabilities::default()
+    }
+
     /// Takes ownership of the normalized event stream for this session.
     ///
     /// Callers MUST drain this receiver concurrently while issuing RPC methods
@@ -946,8 +1256,8 @@ pub trait DriverSession: Send + Sync {
     /// Delivers a caller decision for a pending interaction request.
     async fn answer_interaction(&self, answer: InteractionAnswer) -> Result<(), DriverError>;
 
-    /// Gracefully terminates the underlying driver session.
-    async fn close(&self) -> Result<(), DriverError>;
+    /// Gracefully terminates the underlying driver session and returns its exit proof.
+    async fn close(&self) -> Result<ExitProof, DriverError>;
 }
 
 #[cfg(test)]
@@ -1156,6 +1466,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn capabilities_and_normalized_events_round_trip() {
         let caps = DriverCapabilities {
             driver_id: "driver-mock".to_owned(),
@@ -1167,6 +1478,18 @@ mod tests {
                 display_name: "Model One".to_owned(),
                 efforts: vec!["low".to_owned(), "high".to_owned()],
             }],
+            features: DriverFeatures {
+                output_schema: OutputSchemaSupport::PromptValidated,
+                model_scope: SettingScope::Session,
+                effort_scope: SettingScope::PerTurn,
+                interactive_approval: Some(true),
+                mcp_injection: Some(true),
+                resume: Some(true),
+                non_persistent_history: Some(false),
+                read_roots: Some(true),
+                web_tool_mode: WebToolMode::SearchOnly,
+                workspace_file_deletion: Some(false),
+            },
             supports_effort: true,
             supports_interactive_approval: true,
             native_output_schema: false,
@@ -1227,6 +1550,8 @@ mod tests {
                 turn_id: Some("t1".to_owned()),
                 message: "transient upstream timeout".to_owned(),
                 will_retry: true,
+                error_kind: DriverErrorKind::Timeout,
+                native_code: Some("UPSTREAM_TIMEOUT".to_owned()),
             },
             NormalizedEvent::SessionClosed {
                 reason: Some("process exited cleanly".to_owned()),
@@ -1352,6 +1677,153 @@ mod tests {
             malformed_known_event.is_err(),
             "known NormalizedEvent tag missing required fields must fail"
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn revised_contract_types_tolerant_reader_and_defaults() {
+        // Legacy DriverCapabilities JSON without `features` defaults cleanly and falls back to legacy booleans.
+        let legacy_caps: DriverCapabilities = serde_json::from_value(json!({
+            "driver_id": "legacy-driver",
+            "available": true,
+            "supports_effort": false,
+            "supports_interactive_approval": true,
+            "native_output_schema": true,
+            "supports_mcp_injection": true,
+            "supports_resume": false
+        }))
+        .expect("legacy DriverCapabilities without features");
+        assert_eq!(legacy_caps.features, DriverFeatures::default());
+        assert!(!legacy_caps.resume_supported());
+        assert!(legacy_caps.mcp_injection_supported());
+        assert!(legacy_caps.native_session_output_schema());
+        assert_eq!(legacy_caps.effort_scope(), SettingScope::Unsupported);
+
+        // Forward-compatible DriverCapabilities JSON carrying only `features` (omitting deprecated booleans).
+        let modern_caps: DriverCapabilities = serde_json::from_value(json!({
+            "driver_id": "modern-driver",
+            "available": true,
+            "features": {
+                "output_schema": "native_per_turn",
+                "effort_scope": "per_turn",
+                "mcp_injection": true,
+                "resume": true,
+                "workspace_file_deletion": true
+            }
+        }))
+        .expect("DriverCapabilities without deprecated booleans");
+        assert!(modern_caps.resume_supported());
+        assert!(modern_caps.mcp_injection_supported());
+        assert!(modern_caps.native_session_output_schema());
+        assert_eq!(modern_caps.effort_scope(), SettingScope::PerTurn);
+        assert!(!modern_caps.supports_resume);
+
+        // Structured features take precedence over deprecated booleans when populated.
+        let features: DriverFeatures = serde_json::from_value(json!({
+            "output_schema": "future_schema_mode",
+            "model_scope": "future_scope",
+            "effort_scope": "session",
+            "web_tool_mode": "future_web_mode",
+            "workspace_file_deletion": true,
+            "unknown_extra": 123
+        }))
+        .expect("tolerant DriverFeatures");
+        assert_eq!(features.output_schema, OutputSchemaSupport::Unknown);
+        assert_eq!(features.model_scope, SettingScope::Unknown);
+        assert_eq!(features.effort_scope, SettingScope::Session);
+        assert_eq!(features.web_tool_mode, WebToolMode::Unknown);
+        assert_eq!(features.workspace_file_deletion, Some(true));
+        assert_eq!(features.resume, None);
+
+        // SessionCapabilities round-trip and tolerant unknown fields/variants.
+        let sess_caps: SessionCapabilities = serde_json::from_value(json!({
+            "resume": false,
+            "model_scope": "per_turn",
+            "effort_scope": "unsupported",
+            "output_schema": "native_per_turn",
+            "modes": ["default"],
+            "default_effort": "medium",
+            "extra_session_field": true
+        }))
+        .expect("tolerant SessionCapabilities");
+        assert_eq!(sess_caps.resume, Some(false));
+        assert_eq!(sess_caps.effort_scope, SettingScope::Unsupported);
+        assert_eq!(sess_caps.default_effort.as_deref(), Some("medium"));
+        let sess_back: SessionCapabilities =
+            serde_json::from_str(&serde_json::to_string(&sess_caps).unwrap()).unwrap();
+        assert_eq!(sess_back, sess_caps);
+
+        // DriverErrorKind tolerant reader and DriverError::classified metadata preservation.
+        let unknown_kind: DriverErrorKind =
+            serde_json::from_value(json!("unobserved_vendor_category"))
+                .expect("unknown DriverErrorKind");
+        assert_eq!(unknown_kind, DriverErrorKind::ProviderErrorUnknown);
+        let err = DriverError::classified(
+            DriverErrorKind::RateLimit,
+            "rate limit hit",
+            Some("rateLimitExceeded".to_owned()),
+        );
+        assert_eq!(err.kind(), DriverErrorKind::RateLimit);
+        assert_eq!(err.native_code(), Some("rateLimitExceeded"));
+
+        // Legacy NormalizedEvent::Error without error_kind/native_code defaults to ProviderErrorUnknown / None.
+        let legacy_err_ev: NormalizedEvent = serde_json::from_value(json!({
+            "type": "error",
+            "message": "legacy fault"
+        }))
+        .expect("legacy error event");
+        assert_eq!(
+            legacy_err_ev,
+            NormalizedEvent::Error {
+                turn_id: None,
+                message: "legacy fault".to_owned(),
+                will_retry: false,
+                error_kind: DriverErrorKind::ProviderErrorUnknown,
+                native_code: None,
+            }
+        );
+
+        // ExitProof round-trip, default unknown, strict known tags, and tolerant unknown tags.
+        assert_eq!(
+            ExitProof::unknown(),
+            ExitProof {
+                pgid: None,
+                leader_exit: LeaderExitStatus::Unknown,
+                pgid_empty: PgidEmptyStatus::Unknown,
+            }
+        );
+        let proof = ExitProof {
+            pgid: Some(4242),
+            leader_exit: LeaderExitStatus::Signal { signal: 9 },
+            pgid_empty: PgidEmptyStatus::Empty,
+        };
+        let proof_back: ExitProof =
+            serde_json::from_str(&serde_json::to_string(&proof).unwrap()).unwrap();
+        assert_eq!(proof_back, proof);
+        let tolerant_proof: ExitProof = serde_json::from_value(json!({
+            "pgid": 77,
+            "leader_exit": {"kind": "future_exit", "detail": 1},
+            "pgid_empty": "future_pgid_state",
+            "extra": "ignored"
+        }))
+        .expect("tolerant ExitProof");
+        assert_eq!(tolerant_proof.leader_exit, LeaderExitStatus::Unknown);
+        assert_eq!(tolerant_proof.pgid_empty, PgidEmptyStatus::Unknown);
+        assert!(
+            serde_json::from_value::<LeaderExitStatus>(json!({"kind": "code"})).is_err(),
+            "known LeaderExitStatus::Code missing `code` must fail"
+        );
+
+        // TurnAck tolerant reader and effort_applied.
+        let legacy_ack: TurnAck = serde_json::from_value(json!({"turn_id": "t-1"})).unwrap();
+        assert_eq!(legacy_ack, TurnAck::new("t-1"));
+        let ack_applied = TurnAck {
+            turn_id: "t-2".to_owned(),
+            effort_applied: Some(false),
+        };
+        let ack_back: TurnAck =
+            serde_json::from_str(&serde_json::to_string(&ack_applied).unwrap()).unwrap();
+        assert_eq!(ack_back, ack_applied);
     }
 
     #[test]

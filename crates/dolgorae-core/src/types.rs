@@ -343,6 +343,8 @@ pub struct TurnAccepted {
     pub turn_id: String,
     pub revision: u64,
     pub head_cursor: Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_applied: Option<bool>,
 }
 
 /// Durable timeline item.

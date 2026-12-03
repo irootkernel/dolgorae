@@ -349,30 +349,35 @@ smoke test.
 
 ### TASK-110: Implement the Revised Driver Contract in the SPI and Core
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-109`.
 
-Implement the `TASK-107` contract. Add the new capability fields, including
-the per-driver feature list with whether the provider can delete workspace
-files, and keep the existing boolean fields, marked deprecated. Add error
-classification, with the provider's `native_code` kept and a generic code for
-unobserved signals, and session-level capabilities. Make `close` return the
-exit proof that the shared runtime recorded. Make the engine act on the
-contract: check resume support before resuming, and report a per-turn effort
-that the driver cannot apply as not applied, without failing the turn and
-without dropping it silently. Synchronize `docs/protocol/openapi-v2.yaml` and
-`docs/protocol/drivers-v2.md`. Bring `driver-codex-app` into conformance,
-including closing an open turn when the process exits.
-
-`driver-agy-acp` and `driver-claude-wire` are not ported yet and have fewer
-than 80 lines of budget left. Give every SPI addition in this Task and in
-`EPIC-034` a default, so that the two drivers compile unchanged or with a
-minimal change, keep their behavior, report what they cannot yet observe as
-unknown or unverified, and stay within budget.
-
-Verification: SPI tolerant-reader tests cover the new types; core engine tests
-cover the new branches; existing API responses keep every current field;
-`make test` passes.
+Implemented the `TASK-107` SPI and Core contract additions in `dolgorae-spi`,
+`dolgorae-core`, `dolgorae-api`, `dolgorae-cli`, `dolgorae-driver-runtime`, and
+`driver-codex-app` while keeping minimal defaulted compile glue in unported
+`driver-agy-acp` and `driver-claude-wire` within their 1,500-line production
+budgets. Added `DriverFeatures` (including `workspace_file_deletion`,
+`output_schema`, `model_scope`, `effort_scope`, `resume`,
+`non_persistent_history`, `read_roots`, `web_tool_mode`,
+`interactive_approval`, and `mcp_injection`), `SessionCapabilities`,
+`DriverErrorKind` with `DriverError::Classified` and `native_code` preservation
+(falling back to `provider_error_unknown` for unobserved codes),
+`ExitProof` returned by `DriverSession::close()`, and `TurnAck.effort_applied` /
+`TurnAccepted.effort_applied`, while retaining and marking the five stage-1
+`DriverCapabilities` booleans deprecated with `deprecated_since = "0.2.1"`,
+replacement paths, and the Gul release removal condition (`EPIC-033` /
+`TASK-123`). Updated `CoreEngine` to gate `resume_session` with HTTP `501`
+(`DRIVER_UNSUPPORTED`), report unapplied per-turn `effort` as
+`effort_applied = false` on `TurnAccepted` and durable `turn_started` events
+without failing or silently dropping the request, and log teardown `ExitProof`.
+Brought `driver-codex-app` into conformance (structured capabilities, `codexErrorInfo`
+and JSON-RPC error classification, `ExitProof` on `close()` awaiting shared
+shutdown for concurrent callers, single-active-turn and failed-submission
+guards, and emitting `TurnCompleted(Failed)` before `SessionClosed` on unexpected
+EOF/exit). Synchronized `docs/specs/README.md`, `docs/protocol/openapi-v2.yaml`,
+`docs/protocol/mcp-v2.md`, `docs/protocol/drivers-v2.md`, and `CHANGELOG.md`,
+and verified with tolerant-reader SPI tests, Core engine/API tests, Codex
+conformance integration tests, and full `make test`.
 
 ### TASK-111: Build the Shared Driver Conformance Suite
 

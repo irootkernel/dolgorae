@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dolgorae_spi::{
     ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, ApprovalPolicy, AutoDecision, DriverError,
-    DriverSession, EventReceiver, EventSender, InteractionAnswer, InteractionRequest,
+    DriverSession, EventReceiver, EventSender, ExitProof, InteractionAnswer, InteractionRequest,
     NormalizedEvent, SessionSpec, TurnAck, TurnInput, TurnTerminalStatus, evaluate_interaction,
     event_channel, sanitized_provider_env,
 };
@@ -388,7 +388,7 @@ impl DriverSession for AgySession {
             }
             return Err(err);
         }
-        Ok(TurnAck { turn_id })
+        Ok(TurnAck::new(turn_id))
     }
 
     async fn interrupt_turn(&self, _turn_id: &str) -> Result<(), DriverError> {
@@ -441,9 +441,9 @@ impl DriverSession for AgySession {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), DriverError> {
+    async fn close(&self) -> Result<ExitProof, DriverError> {
         if self.shared.closed.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(ExitProof::unknown());
         }
         if self.supports_close {
             let p = json!({"sessionId": self.provider_session_id});
@@ -453,7 +453,7 @@ impl DriverSession for AgySession {
                 .await;
         }
         teardown_process(&self.shared).await;
-        Ok(())
+        Ok(ExitProof::unknown())
     }
 }
 

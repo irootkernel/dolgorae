@@ -32,6 +32,29 @@ development commits.
   `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `CLAUDE_API_KEY`, a single shared
   background `PGID` reaper thread, and `RecordedExitProof` capture), and port
   `driver-codex-app` to the five-module `ADR-002` layout.
+- Implement the revised `dolgorae-spi` and `dolgorae-core` driver contract:
+  structured `DriverFeatures` (including `workspace_file_deletion`), dynamic
+  `SessionCapabilities`, normalized `DriverErrorKind` classification preserving
+  provider `native_code` with `provider_error_unknown` fallback, `ExitProof`
+  returned by `DriverSession::close()`, Core session-resume capability gating,
+  non-failing `effort_applied` reporting for unapplied per-turn effort, and
+  `driver-codex-app` base contract conformance including closing open turns with
+  `TurnCompleted(Failed)` before `SessionClosed` on unexpected process exit.
+
+### Changed
+
+- Return HTTP `501` (`DRIVER_UNSUPPORTED`) instead of `400` (`BAD_REQUEST`) for
+  unsupported driver operations (`DriverError::Unsupported`), including
+  `POST /v2/sessions` and `POST /v2/sessions/{session_id}/resume`.
+
+### Deprecated
+
+- Deprecate the five stage-1 `DriverCapabilities` boolean fields
+  (`supports_effort`, `supports_interactive_approval`, `native_output_schema`,
+  `supports_mcp_injection`, and `supports_resume`) in favor of
+  `DriverCapabilities.features`; they remain populated and are eligible for
+  removal in `EPIC-033` (`TASK-123`) after a released Gul version reads
+  `features`.
 
 ## v0.2.0 - 2026-11-28
 

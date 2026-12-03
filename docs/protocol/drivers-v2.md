@@ -99,6 +99,10 @@ grant mappings private, and exposes only opaque `String` IDs and
     `item/tool/call`, `account/chatgptAuthTokens/refresh`,
     `attestation/generate`, and legacy `applyPatchApproval` /
     `execCommandApproval`.
+  - `error` notifications (`{error: {message, codexErrorInfo, additionalDetails}, threadId, turnId, willRetry}`) and JSON-RPC error responses are classified into `DriverErrorKind` while preserving the original `native_code`, falling back to `provider_error_unknown` for unobserved codes.
+  - Unexpected stdout EOF or child exit closes any open turn with `NormalizedEvent::TurnCompleted` (`status = failed`) before emitting `NormalizedEvent::SessionClosed`.
+  - `DriverSession::close` awaits `SupervisedProcess::shutdown` for every caller and returns `ExitProof` (leader exit status and whether the process group is empty).
+  - `send_turn` enforces the single-active-turn and failed-submission invariants and sets `TurnAck.effort_applied = Some(true)` whenever a per-turn effort is supplied.
 - **Stdio MCP injection (zero secrets in `argv`)**:
   - Actor tokens and MCP environment values must never appear in CLI flags
     (`-c`). `driver-codex-app` sends `mcp_servers` over stdin JSON-RPC inside
@@ -264,7 +268,7 @@ driver behavior.
 | 6. Structured output | `0.172.0` | `observed` | Native `outputSchema` on `turn/start` constrains the final `agentMessage.text` to schema-conformant JSON. |
 | 7. Model and effort scope | `0.172.0` | `observed` | `model` applies at `thread/start`, `thread/resume`, or `turn/start`. `effort` applies per turn via `turn/start` (`reasoningEffort` default returned on `thread/start`). |
 | 8. MCP server injection | `0.172.0` | `observed` | Per-thread `config.mcp_servers` in `thread/start`/`thread/resume` injects stdio MCP servers without putting secrets in `argv`. Launch-level `-c` overrides do not remove user-configured MCP servers. |
-| 9. Process crash and EOF | `0.172.0` | `observed (partial)` | Live-observed: closing stdin exits cleanly with code `0` and stdout EOF; tracing logs write ANSI escapes to stderr only. Unobserved live: unplanned mid-turn process crash/SIGKILL on the real binary (current offline fake crash test in `crates/drivers/driver-codex-app/tests/codex_driver_integration.rs` asserts `SessionClosed` on unexpected exit; closing an open turn before `SessionClosed` is scheduled for `TASK-110`). |
+| 9. Process crash and EOF | `0.172.0` | `observed (partial)` | Live-observed: closing stdin exits cleanly with code `0` and stdout EOF; tracing logs write ANSI escapes to stderr only. Unobserved live: unplanned mid-turn process crash/SIGKILL on the real binary (closing an open turn with `TurnCompleted(Failed)` before `SessionClosed` on unexpected exit or EOF is implemented in `driver-codex-app` and covered by offline fake tests in `TASK-110`). |
 | 10. Expired auth, quota, and rate limits | `0.172.0` | `unobserved` | Live expiry, quota exhaustion, and rate-limit faults were not provoked to avoid disturbing the account. Schema-declared codes exist in `ErrorNotification` (`unauthorized`, `usageLimitExceeded`, `rateLimitExceeded`, `sessionBudgetExceeded`, `apiKeySpendLimitExceeded`); `account/updated` and `account/rateLimits/updated` notifications (plus `account/rateLimits/read`) report auth mode, plan, usage percentage, and reset time. Isolated empty `CODEX_HOME` without `auth.json` was observed returning `account: null, requiresOpenaiAuth: true`. |
 | 11. Inherited `HC_TERMINAL_ID` | `0.172.0` | `observed` | Inheriting `HC_TERMINAL_ID` emits zero terminal escape or OSC 7501 sequences on stdout (`STDOUT_ESC = False`); stderr contains only standard ANSI log colors. |
 | 12. Provider configuration isolation | `0.172.0` | `observed (partial)` | Live-observed: per-thread `config` in `thread/start` removes hooks, memory, plugin/connector tools, and user MCP servers (by setting each server `enabled: false`), while keeping `~/.codex/AGENTS.md` and skills (2026-11-28). Using a separate `CODEX_HOME` containing only `auth.json` keeps the ChatGPT subscription login and removes `~/.codex/AGENTS.md` (`instructionSources: []`), user `config.toml`, hooks, and user MCP servers, while shared `~/.agents/skills/` still appear in `skills/list` (2026-11-30). Unobserved: whether separate `CODEX_HOME` alone suppresses cloud connectors/plugins without per-thread overrides. |
@@ -366,14 +370,17 @@ for protocol drift.
    `mcpServer/startupStatus/updated`, `turn/moderationMetadata`,
    `account/updated`, `account/rateLimits/updated`, and `turn.status: "inProgress"`
    on `turn/started`.
-6. **Missing RPCs, items, MCP approval flow, and error codes**: The fake does
-   not implement `account/read`, `account/rateLimits/read`,
+6. **Missing RPCs, items, MCP approval flow, and synthetic JSON-RPC error shape**:
+   The fake does not implement `account/read`, `account/rateLimits/read`,
    `mcpServerStatus/list`, `ephemeral: true` resume rejection (`-32600`),
    `webSearch` items (`action`, `query`, `results`),
-   `collabAgentToolCall`/`subAgentActivity`, live per-call MCP tool approval
+   `collabAgentToolCall`/`subAgentActivity`, or live per-call MCP tool approval
    prompting (its synthetic `mcpServer/elicitation/request` scenario does not
-   reproduce per-call MCP tool approval), or `CodexErrorInfo` structured error
-   codes on `error` notifications.
+   reproduce per-call MCP tool approval). `fake_codex.py` emits
+   `codexErrorInfo` codes on `error` notifications and a synthetic JSON-RPC
+   `error.data.codexErrorInfo` rejection in `reject_turn_quota`; placing
+   `codexErrorInfo` inside JSON-RPC `error.data` is a fake-only, unobserved
+   assumption.
 7. **`cancel` approval decision behavior**: The fake does not distinguish
    `decision: "cancel"` (immediate `turn/completed` with `status: "interrupted"`
    and no final answer) from `decision: "decline"` (`status: "completed"` with
@@ -381,8 +388,11 @@ for protocol drift.
 8. **Intentional synthetic test scenarios (keep)**: `vendor/futureMetric`
    (tolerant unknown notification), `vendor/unknownReverseRequest` (unknown
    reverse request JSON-RPC error), `server_resolved_race` (resolved-before-reply
-   race), `crash_now` (unplanned exit 42), and `spawn_grandchild` (PGID
-   teardown verification).
+   race), `crash_now` (unplanned exit 42), `ack_then_exit` (EOF immediately
+   after `turn/start` ack without `turn/started`), `slow_turn_ack` (overlapping
+   `send_turn` rejection), `classified_errors` and `reject_turn_quota`
+   (`codexErrorInfo` classification), and `spawn_grandchild` (PGID teardown
+   verification).
 
 ### 5.2 `crates/drivers/driver-claude-wire/tests/fake_claude.py` vs `claude 2.1.332`
 
@@ -535,3 +545,44 @@ subprocess spawn:
   delivers the value cleanly on Codex as well as via the native explicit `env`
   config paths on Claude Code (`--mcp-config`) and Agy (`session/new`
   `mcpServers[].env`).
+
+## 7. Revised SPI Contract Surface (`TASK-110`)
+
+The provider-neutral SPI contract (`crates/dolgorae-spi/src/lib.rs`) exposes the
+following structured types with tolerant-reader defaults so unported drivers keep
+their existing behavior and report unobserved signals as unknown or unverified:
+
+- **Structured driver features (`DriverCapabilities.features: DriverFeatures`)**:
+  replaces the five stage-1 boolean fields (`supports_effort`,
+  `supports_interactive_approval`, `native_output_schema`,
+  `supports_mcp_injection`, `supports_resume`). Each deprecated boolean stays
+  populated with `deprecated_since = "0.2.1"`, its canonical `features.*`
+  replacement, and `removal_condition`: after a released Gul version reads
+  `features` (`EPIC-033` / `TASK-123`). `DriverFeatures` covers `output_schema`,
+  `model_scope`, `effort_scope`, `interactive_approval`, `mcp_injection`,
+  `resume`, `non_persistent_history`, `read_roots`, `web_tool_mode`, and
+  `workspace_file_deletion`.
+- **Session-level capabilities (`DriverSession::session_capabilities() -> SessionCapabilities`)**:
+  defaults to unknown/empty for unported drivers; `driver-codex-app` populates
+  per-turn model/effort/schema scopes, `resume: Some(true)`, and `default_effort`
+  captured from `thread/start` / `thread/resume` `reasoningEffort`.
+- **Error classification (`DriverErrorKind`, `DriverError::Classified`, `NormalizedEvent::Error`)**:
+  normalizes failures into `auth`, `quota`, `rate_limit`, `invalid_config`,
+  `protocol`, `timeout`, `process_exit`, and `provider_error_unknown` while
+  preserving `native_code: Option<String>`. Unobserved provider signals map to
+  `provider_error_unknown` with `native_code` intact.
+- **Exit proof (`DriverSession::close(&self) -> Result<ExitProof, DriverError>`)**:
+  returns `ExitProof { pgid, leader_exit, pgid_empty }`. `driver-codex-app`
+  returns the proof recorded by `dolgorae-driver-runtime` (`SupervisedProcess::shutdown`);
+  unported `driver-agy-acp` and `driver-claude-wire` return `ExitProof::unknown()`
+  until ported in `TASK-112` and `TASK-115`.
+- **Per-turn effort reporting (`TurnAck.effort_applied`, `TurnAccepted.effort_applied`)**:
+  when a caller requests per-turn `effort` on a driver whose `effort_scope` is
+  `session` or `unsupported` (or whose `TurnAck.effort_applied` is `Some(false)`),
+  `dolgorae-core` accepts the turn without failing, returns
+  `effort_applied: false` on `TurnAccepted`, and records `requested_effort` and
+  `effort_applied` on the durable `turn_started` event.
+- **Resume capability gate**: `CoreEngine::resume_session` checks driver and live
+  session resume support before closing a live handle or invoking
+  `AgentDriver::resume_session`, failing with HTTP `501` (`DRIVER_UNSUPPORTED`)
+  when resume is unsupported.

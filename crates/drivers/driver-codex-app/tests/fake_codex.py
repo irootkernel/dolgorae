@@ -108,6 +108,7 @@ def main() -> int:
                     "result": {
                         "thread": {"id": thread_id},
                         "cwd": workspace,
+                        "reasoningEffort": "medium",
                         "sandbox": {"type": "workspaceWrite"},
                         "approvalPolicy": params.get("approvalPolicy", "on-request"),
                     },
@@ -144,10 +145,33 @@ def main() -> int:
             continue
 
         if method == "turn/start":
-            turn_counter += 1
-            turn_id = f"turn-{turn_counter}"
             inputs = params.get("input") or []
             prompt = inputs[0].get("text", "") if inputs else ""
+
+            if prompt == "reject_turn_quota":
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": "usage limit reached",
+                            "data": {"codexErrorInfo": "usageLimitExceeded"},
+                        },
+                    }
+                )
+                continue
+
+            turn_counter += 1
+            turn_id = f"turn-{turn_counter}"
+
+            if prompt == "ack_then_exit":
+                sys.stderr.write("fatal: exited immediately after turn/start ack\n")
+                sys.stderr.flush()
+                emit({"id": req_id, "result": {"turn": {"id": turn_id}}})
+                return 42
+
+            if prompt == "slow_turn_ack":
+                time.sleep(0.25)
 
             emit({"id": req_id, "result": {"turn": {"id": turn_id}}})
             emit(
@@ -156,6 +180,33 @@ def main() -> int:
                     "params": {"threadId": thread_id, "turn": {"id": turn_id}},
                 }
             )
+
+            if prompt == "classified_errors":
+                for code, msg in [
+                    ("unauthorized", "session expired"),
+                    ("rateLimitExceeded", "slow down"),
+                    ("vendorFutureFault", "unobserved upstream fault"),
+                ]:
+                    emit(
+                        {
+                            "method": "error",
+                            "params": {
+                                "turnId": turn_id,
+                                "error": {
+                                    "message": msg,
+                                    "codexErrorInfo": code,
+                                },
+                                "willRetry": code == "rateLimitExceeded",
+                            },
+                        }
+                    )
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
 
             if prompt == "basic_stream":
                 emit(

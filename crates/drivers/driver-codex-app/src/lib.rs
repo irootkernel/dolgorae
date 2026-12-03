@@ -14,7 +14,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dolgorae_driver_runtime::{probe_version, resolve_binary, split_resume_spec};
 use dolgorae_spi::{
-    AgentDriver, DriverCapabilities, DriverError, DriverSession, ResumeSpec, SessionSpec,
+    AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession,
+    OutputSchemaSupport, ResumeSpec, SessionSpec, SettingScope, WebToolMode,
 };
 
 pub use session::CodexSession;
@@ -49,15 +50,6 @@ impl CodexAppDriver {
     pub fn with_binary(binary: PathBuf) -> Self {
         Self { binary }
     }
-
-    /// Launches a concrete [`CodexSession`] without erasing its type.
-    pub async fn launch_codex_session(
-        &self,
-        resume_id: Option<String>,
-        spec: SessionSpec,
-    ) -> Result<CodexSession, DriverError> {
-        launch::launch_session(&self.binary, resume_id, spec).await
-    }
 }
 
 #[async_trait]
@@ -66,6 +58,7 @@ impl AgentDriver for CodexAppDriver {
         DRIVER_ID
     }
 
+    #[allow(deprecated)]
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let probed = probe_version(&self.binary, PROBE_TIMEOUT).await;
         Ok(DriverCapabilities {
@@ -74,6 +67,18 @@ impl AgentDriver for CodexAppDriver {
             available: probed.available,
             unavailable_reason: probed.unavailable_reason,
             models: Vec::new(),
+            features: DriverFeatures {
+                output_schema: OutputSchemaSupport::NativePerTurn,
+                model_scope: SettingScope::PerTurn,
+                effort_scope: SettingScope::PerTurn,
+                interactive_approval: Some(true),
+                mcp_injection: Some(true),
+                resume: Some(true),
+                non_persistent_history: Some(true),
+                read_roots: Some(false),
+                web_tool_mode: WebToolMode::Unknown,
+                workspace_file_deletion: Some(true),
+            },
             supports_effort: true,
             supports_interactive_approval: true,
             native_output_schema: true,

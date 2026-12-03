@@ -178,6 +178,8 @@ paths:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
         "413":
           $ref: "#/components/responses/ErrorResponse"
+        "501":
+          $ref: "#/components/responses/ErrorResponse"
 
   /v2/sessions/{session_id}:
     get:
@@ -234,6 +236,8 @@ paths:
           $ref: "#/components/responses/ErrorResponse"
         "409":
           $ref: "#/components/responses/ErrorResponse"
+        "501":
+          $ref: "#/components/responses/ErrorResponse"
 
   /v2/sessions/{session_id}/turns:
     post:
@@ -259,6 +263,9 @@ paths:
                   turn_id: { type: string, minLength: 1 }
                   revision: { type: integer, minimum: 0 }
                   head_cursor: { $ref: "#/components/schemas/Cursor" }
+                  effort_applied:
+                    type: boolean
+                    description: Whether a caller-requested per-turn effort was applied (`false` when the driver cannot apply per-turn effort; omitted when no per-turn effort was requested or unverified).
         "409":
           $ref: "#/components/responses/ErrorResponse"
         "413":
@@ -723,11 +730,102 @@ components:
         media_type: { type: string }
         byte_len: { type: integer, minimum: 0, maximum: 67108864 }
 
+    SettingScope:
+      type: string
+      enum: [per_turn, session, unsupported, unknown]
+
+    OutputSchemaSupport:
+      type: string
+      enum: [native_per_turn, native_session_only, prompt_validated, unknown]
+
+    WebToolMode:
+      type: string
+      enum: [search_only, search_and_fetch, none, unknown]
+
+    DriverFeatures:
+      type: object
+      properties:
+        output_schema: { $ref: "#/components/schemas/OutputSchemaSupport" }
+        model_scope: { $ref: "#/components/schemas/SettingScope" }
+        effort_scope: { $ref: "#/components/schemas/SettingScope" }
+        interactive_approval: { type: [boolean, "null"] }
+        mcp_injection: { type: [boolean, "null"] }
+        resume: { type: [boolean, "null"] }
+        non_persistent_history: { type: [boolean, "null"] }
+        read_roots: { type: [boolean, "null"] }
+        web_tool_mode: { $ref: "#/components/schemas/WebToolMode" }
+        workspace_file_deletion: { type: [boolean, "null"] }
+
+    SessionCapabilities:
+      type: object
+      properties:
+        resume: { type: [boolean, "null"] }
+        model_scope: { $ref: "#/components/schemas/SettingScope" }
+        effort_scope: { $ref: "#/components/schemas/SettingScope" }
+        output_schema: { $ref: "#/components/schemas/OutputSchemaSupport" }
+        models:
+          type: array
+          items:
+            type: object
+            required: [id, display_name, efforts]
+            properties:
+              id: { type: string }
+              display_name: { type: string }
+              efforts:
+                type: array
+                items: { type: string }
+        modes:
+          type: array
+          items: { type: string }
+        default_effort: { type: [string, "null"] }
+
+    DriverErrorKind:
+      type: string
+      enum:
+        - auth
+        - quota
+        - rate_limit
+        - invalid_config
+        - protocol
+        - timeout
+        - process_exit
+        - provider_error_unknown
+
+    LeaderExitStatus:
+      oneOf:
+        - type: object
+          required: [kind, code]
+          properties:
+            kind: { type: string, const: code }
+            code: { type: integer }
+        - type: object
+          required: [kind, signal]
+          properties:
+            kind: { type: string, const: signal }
+            signal: { type: integer }
+        - type: object
+          required: [kind]
+          properties:
+            kind: { type: string, const: unknown }
+
+    PgidEmptyStatus:
+      type: string
+      enum: [empty, not_empty, unknown]
+
+    ExitProof:
+      type: object
+      required: [leader_exit, pgid_empty]
+      properties:
+        pgid: { type: [integer, "null"], minimum: 1 }
+        leader_exit: { $ref: "#/components/schemas/LeaderExitStatus" }
+        pgid_empty: { $ref: "#/components/schemas/PgidEmptyStatus" }
+
     DriverCapabilities:
       type: object
       required:
         - driver_id
         - available
+        - features
         - supports_effort
         - supports_interactive_approval
         - native_output_schema
@@ -749,11 +847,27 @@ components:
               efforts:
                 type: array
                 items: { type: string }
-        supports_effort: { type: boolean }
-        supports_interactive_approval: { type: boolean }
-        native_output_schema: { type: boolean }
-        supports_mcp_injection: { type: boolean }
-        supports_resume: { type: boolean }
+        features: { $ref: "#/components/schemas/DriverFeatures" }
+        supports_effort:
+          type: boolean
+          deprecated: true
+          description: "Deprecated since 0.2.1. Replacement: features.effort_scope. Removal condition: after a released Gul version reads features (EPIC-033 / TASK-123)."
+        supports_interactive_approval:
+          type: boolean
+          deprecated: true
+          description: "Deprecated since 0.2.1. Replacement: features.interactive_approval. Removal condition: after a released Gul version reads features (EPIC-033 / TASK-123)."
+        native_output_schema:
+          type: boolean
+          deprecated: true
+          description: "Deprecated since 0.2.1. Replacement: features.output_schema. Removal condition: after a released Gul version reads features (EPIC-033 / TASK-123)."
+        supports_mcp_injection:
+          type: boolean
+          deprecated: true
+          description: "Deprecated since 0.2.1. Replacement: features.mcp_injection. Removal condition: after a released Gul version reads features (EPIC-033 / TASK-123)."
+        supports_resume:
+          type: boolean
+          deprecated: true
+          description: "Deprecated since 0.2.1. Replacement: features.resume. Removal condition: after a released Gul version reads features (EPIC-033 / TASK-123)."
 
     RoleSummary:
       type: object
@@ -1101,6 +1215,7 @@ components:
                 - DELEGATION_CYCLE
                 - PAYLOAD_TOO_LARGE
                 - DRIVER_UNAVAILABLE
+                - DRIVER_UNSUPPORTED
                 - INTERNAL_ERROR
             message: { type: string }
             details: { type: [object, "null"] }

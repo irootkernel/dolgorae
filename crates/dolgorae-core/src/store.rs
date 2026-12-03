@@ -922,6 +922,8 @@ impl Store {
         inline_text: Option<String>,
         input_artifact: Option<ArtifactRef>,
         output_schema_override: Option<Value>,
+        requested_effort: Option<String>,
+        effort_applied: Option<bool>,
     ) -> Result<(u64, Cursor, Option<SessionEvent>), CoreError> {
         let sid = session_id.to_owned();
         let tid = turn_id.to_owned();
@@ -931,6 +933,24 @@ impl Store {
             let tx = conn.transaction().map_err(db_err)?;
             let rec = load_session_record_tx(&tx, &sid)?;
             let now = now_rfc3339();
+            if matches!(
+                rec.snapshot.status,
+                SessionStatus::Closed | SessionStatus::Failed
+            ) {
+                if let Some(ref ph) = placeholder {
+                    tx.execute(
+                        "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+                        params![sid, ph],
+                    )
+                    .map_err(db_err)?;
+                    tx.commit().map_err(db_err)?;
+                    return Err(CoreError::snapshot_conflict(
+                        "cannot start turn on closed or failed session",
+                    ));
+                }
+                tx.commit().map_err(db_err)?;
+                return Ok((rec.snapshot.revision, rec.snapshot.head_cursor, None));
+            }
             let supplied_art_json = input_artifact
                 .as_ref()
                 .map(serde_json::to_string)
@@ -1068,8 +1088,52 @@ impl Store {
                     .map_err(db_err)?;
                 }
 
+                // Reconcile authoritative requested_effort / effort_applied on the persisted
+                // `turn_started` event when an early drain committed before `send_turn` returned.
+                if placeholder.is_some()
+                    && let Some(ref eff) = requested_effort
+                    && let Some(raw_payload) = tx
+                        .query_row(
+                            "SELECT payload_json FROM session_events
+                             WHERE session_id = ?1 AND turn_id = ?2 AND event_type = 'turn_started'
+                             ORDER BY cursor DESC LIMIT 1",
+                            params![sid, tid],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(db_err)?
+                {
+                    let mut payload_val: Value =
+                        serde_json::from_str(&raw_payload).map_err(de_err)?;
+                    if let Some(obj) = payload_val.as_object_mut() {
+                        obj.insert("requested_effort".to_owned(), json!(eff));
+                        match effort_applied {
+                            Some(applied) => {
+                                obj.insert("effort_applied".to_owned(), json!(applied));
+                            }
+                            None => {
+                                obj.remove("effort_applied");
+                            }
+                        }
+                        let updated_json = serde_json::to_string(&payload_val).map_err(ser_err)?;
+                        tx.execute(
+                            "UPDATE session_events SET payload_json = ?1
+                             WHERE session_id = ?2 AND turn_id = ?3 AND event_type = 'turn_started'",
+                            params![updated_json, sid, tid],
+                        )
+                        .map_err(db_err)?;
+                    }
+                }
+
                 tx.commit().map_err(db_err)?;
                 return Ok((rec.snapshot.revision, rec.snapshot.head_cursor, None));
+            }
+
+            if placeholder.is_some() && reserved_ph_id.is_none() {
+                tx.commit().map_err(db_err)?;
+                return Err(CoreError::snapshot_conflict(
+                    "turn reservation was revoked before start",
+                ));
             }
 
             tx.execute(
@@ -1100,6 +1164,17 @@ impl Store {
                 .map_err(db_err)?;
             }
 
+            let mut started_payload = json!({
+                "turn_id": tid,
+                "session_generation": rec.snapshot.session_generation,
+            });
+            if let Some(ref eff) = requested_effort {
+                started_payload["requested_effort"] = json!(eff);
+                if let Some(applied) = effort_applied {
+                    started_payload["effort_applied"] = json!(applied);
+                }
+            }
+
             let (ev, new_rev, _) = append_event_tx(
                 &tx,
                 max_ret,
@@ -1108,10 +1183,7 @@ impl Store {
                     event_type: "turn_started".to_owned(),
                     turn_id: Some(tid.clone()),
                     inline_text: effective_text,
-                    payload: json!({
-                        "turn_id": tid,
-                        "session_generation": rec.snapshot.session_generation,
-                    }),
+                    payload: started_payload,
                     artifact: effective_artifact,
                     bump_interaction_revision: false,
                 },

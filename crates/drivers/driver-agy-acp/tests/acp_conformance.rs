@@ -1,5 +1,7 @@
 //! Offline fake-stdio conformance and lifecycle tests for `driver-agy-acp`.
 
+#![allow(deprecated)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

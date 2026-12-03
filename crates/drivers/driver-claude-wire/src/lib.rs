@@ -86,6 +86,7 @@ impl ClaudeWireDriver {
         Self { binary }
     }
 
+    #[allow(deprecated)]
     fn caps(
         cli_version: Option<String>,
         available: bool,
@@ -97,6 +98,7 @@ impl ClaudeWireDriver {
             available,
             unavailable_reason,
             models: Vec::new(),
+            features: Default::default(),
             supports_effort: true,
             supports_interactive_approval: true,
             native_output_schema: true,
@@ -410,6 +412,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn probe_missing_binary_returns_unavailable_ok() {
         let driver = ClaudeWireDriver::with_binary(PathBuf::from("/nonexistent-dolgorae-claude"));
         let caps = driver.probe().await.expect("probe returns Ok");

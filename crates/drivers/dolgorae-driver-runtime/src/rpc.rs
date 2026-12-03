@@ -152,13 +152,13 @@ impl RpcCorrelator {
         }
     }
 
-    /// Registers a waiter, calls `send(id)`, and awaits the response up to `timeout`.
-    pub async fn call<F, Fut>(
+    /// Registers a waiter, calls `send(id)`, and returns the raw JSON-RPC result or error payload.
+    pub async fn call_raw<F, Fut>(
         &self,
         method: &str,
         timeout: Duration,
         send: F,
-    ) -> Result<Value, DriverError>
+    ) -> Result<Result<Value, Value>, DriverError>
     where
         F: FnOnce(u64) -> Fut,
         Fut: Future<Output = Result<(), DriverError>>,
@@ -175,7 +175,24 @@ impl RpcCorrelator {
             )));
         }
         send(id).await?;
-        pending.wait(method, timeout).await
+        pending.wait_raw(method, timeout).await
+    }
+
+    /// Registers a waiter, calls `send(id)`, and awaits the response up to `timeout`.
+    pub async fn call<F, Fut>(
+        &self,
+        method: &str,
+        timeout: Duration,
+        send: F,
+    ) -> Result<Value, DriverError>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: Future<Output = Result<(), DriverError>>,
+    {
+        match self.call_raw(method, timeout, send).await? {
+            Ok(val) => Ok(val),
+            Err(err) => Err(DriverError::Protocol(format!("rpc '{method}': {err}"))),
+        }
     }
 
     pub fn resolve(&self, key: &str, response: Result<Value, Value>) -> bool {
@@ -216,15 +233,15 @@ impl PendingRpc<'_> {
         &self.key
     }
 
-    pub async fn wait(mut self, method: &str, timeout: Duration) -> Result<Value, DriverError> {
+    pub async fn wait_raw(
+        mut self,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Result<Value, Value>, DriverError> {
         match tokio::time::timeout(timeout, &mut self.rx).await {
-            Ok(Ok(Ok(val))) => {
+            Ok(Ok(res)) => {
                 self.active = false;
-                Ok(val)
-            }
-            Ok(Ok(Err(err))) => {
-                self.active = false;
-                Err(DriverError::Protocol(format!("rpc '{method}': {err}")))
+                Ok(res)
             }
             Ok(Err(_)) => {
                 self.active = false;
@@ -233,6 +250,13 @@ impl PendingRpc<'_> {
                 )))
             }
             Err(_) => Err(DriverError::Timeout(format!("timeout awaiting '{method}'"))),
+        }
+    }
+
+    pub async fn wait(self, method: &str, timeout: Duration) -> Result<Value, DriverError> {
+        match self.wait_raw(method, timeout).await? {
+            Ok(val) => Ok(val),
+            Err(err) => Err(DriverError::Protocol(format!("rpc '{method}': {err}"))),
         }
     }
 }

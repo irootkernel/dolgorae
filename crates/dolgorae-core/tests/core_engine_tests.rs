@@ -3,6 +3,8 @@
 //! Uses an in-process programmable mock `AgentDriver`/`DriverSession` and
 //! isolated temporary homes (never touches the user's real `~/.dolgorae`).
 
+#![allow(deprecated)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
@@ -17,10 +19,11 @@ use std::time::Duration;
 use dolgorae_core::{
     AccessMode, AgentDriver, AnswerInteractionRequest, ApprovalPolicy, CallerContext, CoreConfig,
     CoreEngine, CreateSessionRequest, Cursor, DecisionKind, DecisionOption, DriverCapabilities,
-    DriverError, DriverSession, ErrorCode, InteractionAnswer, InteractionKind, InteractionRequest,
-    InteractionStatus, MAX_ARTIFACT_BYTES, MAX_INLINE_BYTES, NormalizedEvent, PostMailboxRequest,
-    ReplayResult, ResumeSessionRequest, ResumeSpec, RoleSource, SessionFilter, SessionPolicy,
-    SessionSpec, SessionStatus, SubmitTurnRequest, ToolActivityStatus, TurnAck, TurnInput,
+    DriverError, DriverErrorKind, DriverFeatures, DriverSession, ErrorCode, ExitProof,
+    InteractionAnswer, InteractionKind, InteractionRequest, InteractionStatus, MAX_ARTIFACT_BYTES,
+    MAX_INLINE_BYTES, NormalizedEvent, PostMailboxRequest, ReplayResult, ResumeSessionRequest,
+    ResumeSpec, RoleSource, SessionCapabilities, SessionFilter, SessionPolicy, SessionSpec,
+    SessionStatus, SettingScope, SubmitTurnRequest, ToolActivityStatus, TurnAck, TurnInput,
     TurnTerminalStatus, UsageMetrics, WaitMode, WaitSessionsRequest,
 };
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
@@ -83,12 +86,21 @@ struct MockDriverSession {
     fail_answer_with_invalid_config: Arc<AtomicBool>,
     emit_start_and_complete_before_ack: Arc<AtomicBool>,
     emit_tool_activity_during_answer: Arc<AtomicBool>,
+    pause_send_turn_before_ack: Arc<AtomicBool>,
+    send_turn_entered: Arc<tokio::sync::Notify>,
+    allow_send_turn_ack: Arc<tokio::sync::Notify>,
+    session_caps: SessionCapabilities,
+    ack_effort_applied: Option<bool>,
     turn_seq: AtomicU64,
 }
 
 impl DriverSession for MockDriverSession {
     fn provider_session_id(&self) -> &str {
         &self.provider_session_id
+    }
+
+    fn session_capabilities(&self) -> SessionCapabilities {
+        self.session_caps.clone()
     }
 
     fn take_events(&mut self) -> Option<EventReceiver> {
@@ -139,7 +151,14 @@ impl DriverSession for MockDriverSession {
                 // Yield so the drain task processes all three events BEFORE send_turn returns.
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            Ok(TurnAck { turn_id })
+            if self.pause_send_turn_before_ack.load(Ordering::Relaxed) {
+                self.send_turn_entered.notify_one();
+                self.allow_send_turn_ack.notified().await;
+            }
+            Ok(TurnAck {
+                turn_id,
+                effort_applied: self.ack_effort_applied,
+            })
         })
     }
 
@@ -198,14 +217,14 @@ impl DriverSession for MockDriverSession {
 
     fn close<'life0, 'async_trait>(
         &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
     {
         Box::pin(async move {
             self.control.closed.store(true, Ordering::Relaxed);
-            Ok(())
+            Ok(ExitProof::unknown())
         })
     }
 }
@@ -214,10 +233,17 @@ struct MockDriver {
     id: &'static str,
     available: AtomicBool,
     native_output_schema: bool,
+    supports_resume: bool,
+    features: DriverFeatures,
+    session_caps: SessionCapabilities,
+    ack_effort_applied: Option<bool>,
     fail_send_turn_with_protocol: Arc<AtomicBool>,
     fail_answer_with_invalid_config: Arc<AtomicBool>,
     emit_start_and_complete_before_ack: Arc<AtomicBool>,
     emit_tool_activity_during_answer: Arc<AtomicBool>,
+    pause_send_turn_before_ack: Arc<AtomicBool>,
+    send_turn_entered: Arc<tokio::sync::Notify>,
+    allow_send_turn_ack: Arc<tokio::sync::Notify>,
     session_seq: AtomicU64,
     controls: Mutex<HashMap<String, Arc<MockSessionControl>>>,
     start_specs: Mutex<Vec<SessionSpec>>,
@@ -226,14 +252,41 @@ struct MockDriver {
 
 impl MockDriver {
     fn new(id: &'static str, available: bool, native_output_schema: bool) -> Arc<Self> {
+        Self::with_contract(
+            id,
+            available,
+            native_output_schema,
+            true,
+            DriverFeatures::default(),
+            SessionCapabilities::default(),
+            None,
+        )
+    }
+
+    fn with_contract(
+        id: &'static str,
+        available: bool,
+        native_output_schema: bool,
+        supports_resume: bool,
+        features: DriverFeatures,
+        session_caps: SessionCapabilities,
+        ack_effort_applied: Option<bool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             id,
             available: AtomicBool::new(available),
             native_output_schema,
+            supports_resume,
+            features,
+            session_caps,
+            ack_effort_applied,
             fail_send_turn_with_protocol: Arc::new(AtomicBool::new(false)),
             fail_answer_with_invalid_config: Arc::new(AtomicBool::new(false)),
             emit_start_and_complete_before_ack: Arc::new(AtomicBool::new(false)),
             emit_tool_activity_during_answer: Arc::new(AtomicBool::new(false)),
+            pause_send_turn_before_ack: Arc::new(AtomicBool::new(false)),
+            send_turn_entered: Arc::new(tokio::sync::Notify::new()),
+            allow_send_turn_ack: Arc::new(tokio::sync::Notify::new()),
             session_seq: AtomicU64::new(0),
             controls: Mutex::new(HashMap::new()),
             start_specs: Mutex::new(Vec::new()),
@@ -295,11 +348,12 @@ impl AgentDriver for MockDriver {
                     Some("mock driver disabled".to_owned())
                 },
                 models: Vec::new(),
+                features: self.features.clone(),
                 supports_effort: true,
                 supports_interactive_approval: true,
                 native_output_schema: self.native_output_schema,
                 supports_mcp_injection: true,
-                supports_resume: true,
+                supports_resume: self.supports_resume,
             })
         })
     }
@@ -342,6 +396,11 @@ impl AgentDriver for MockDriver {
                 emit_tool_activity_during_answer: Arc::clone(
                     &self.emit_tool_activity_during_answer,
                 ),
+                pause_send_turn_before_ack: Arc::clone(&self.pause_send_turn_before_ack),
+                send_turn_entered: Arc::clone(&self.send_turn_entered),
+                allow_send_turn_ack: Arc::clone(&self.allow_send_turn_ack),
+                session_caps: self.session_caps.clone(),
+                ack_effort_applied: self.ack_effort_applied,
                 turn_seq: AtomicU64::new(0),
             }) as Box<dyn DriverSession>)
         })
@@ -386,6 +445,11 @@ impl AgentDriver for MockDriver {
                 emit_tool_activity_during_answer: Arc::clone(
                     &self.emit_tool_activity_during_answer,
                 ),
+                pause_send_turn_before_ack: Arc::clone(&self.pause_send_turn_before_ack),
+                send_turn_entered: Arc::clone(&self.send_turn_entered),
+                allow_send_turn_ack: Arc::clone(&self.allow_send_turn_ack),
+                session_caps: self.session_caps.clone(),
+                ack_effort_applied: self.ack_effort_applied,
                 turn_seq: AtomicU64::new(0),
             }) as Box<dyn DriverSession>)
         })
@@ -1857,6 +1921,7 @@ async fn all_ten_canonical_error_codes_and_driver_faults() {
         (ErrorCode::DelegationCycle, 409, "DELEGATION_CYCLE"),
         (ErrorCode::PayloadTooLarge, 413, "PAYLOAD_TOO_LARGE"),
         (ErrorCode::DriverUnavailable, 503, "DRIVER_UNAVAILABLE"),
+        (ErrorCode::DriverUnsupported, 501, "DRIVER_UNSUPPORTED"),
         (ErrorCode::InternalError, 500, "INTERNAL_ERROR"),
     ];
     for (code, status, name) in expected {
@@ -3263,5 +3328,449 @@ async fn engine_exports_composed_aquarium_context_on_start_resume_and_mcp_inject
     assert_eq!(
         resume_specs[0].mcp_servers[0].env.get("AQUARIUM_CONTEXT"),
         Some(exported)
+    );
+}
+
+#[tokio::test]
+async fn revised_driver_contract_resume_gate_unapplied_effort_and_classified_errors() {
+    let home = TempDir::new("contract-home");
+    let ws = TempDir::new("contract-ws");
+
+    // Driver 1: resume unsupported via DriverFeatures.resume = Some(false), session-only effort.
+    let no_resume_driver = MockDriver::with_contract(
+        "mock-no-resume",
+        true,
+        true,
+        false,
+        DriverFeatures {
+            effort_scope: SettingScope::Session,
+            resume: Some(false),
+            workspace_file_deletion: Some(false),
+            ..DriverFeatures::default()
+        },
+        SessionCapabilities {
+            resume: Some(false),
+            effort_scope: SettingScope::Session,
+            ..SessionCapabilities::default()
+        },
+        None,
+    );
+
+    // Driver 2: probe advertises resume=true, but live session reports resume=Some(false) and per-turn effort.
+    let per_turn_driver = MockDriver::with_contract(
+        "mock-per-turn",
+        true,
+        true,
+        true,
+        DriverFeatures {
+            effort_scope: SettingScope::PerTurn,
+            resume: Some(true),
+            workspace_file_deletion: Some(true),
+            ..DriverFeatures::default()
+        },
+        SessionCapabilities {
+            resume: Some(false),
+            effort_scope: SettingScope::PerTurn,
+            ..SessionCapabilities::default()
+        },
+        Some(true),
+    );
+
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![no_resume_driver.clone(), per_turn_driver.clone()],
+    )
+    .await
+    .unwrap();
+
+    // 1. Capabilities expose structured features alongside legacy boolean fields.
+    let caps = engine.capabilities().await.unwrap();
+    let nr_caps = caps
+        .drivers
+        .iter()
+        .find(|d| d.driver_id == "mock-no-resume")
+        .unwrap();
+    assert_eq!(nr_caps.features.resume, Some(false));
+    assert_eq!(nr_caps.features.effort_scope, SettingScope::Session);
+    assert_eq!(nr_caps.features.workspace_file_deletion, Some(false));
+    assert!(!nr_caps.supports_resume);
+
+    // 2. Resume capability gate fails with 501 DRIVER_UNSUPPORTED without closing live session or calling driver.resume_session.
+    let snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-no-resume"),
+        )
+        .await
+        .unwrap();
+    let ctrl = no_resume_driver.last_control();
+    let err = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect_err("resume must fail when driver reports resume unsupported");
+    assert_eq!(err.code, ErrorCode::DriverUnsupported);
+    assert_eq!(err.code.http_status(), 501);
+    assert!(
+        no_resume_driver.resume_specs().is_empty(),
+        "driver.resume_session must not be invoked when resume is unsupported"
+    );
+    assert!(
+        !ctrl.closed.load(Ordering::Relaxed),
+        "live driver session must remain open when resume gate rejects early"
+    );
+
+    // 3. Per-turn effort that driver cannot apply reports effort_applied=false without failing the turn or dropping it silently.
+    let turn_unapplied = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "run with unsupported per-turn effort".to_owned(),
+                effort: Some("high".to_owned()),
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("unapplied effort must not fail the turn");
+    assert_eq!(turn_unapplied.effort_applied, Some(false));
+
+    let tl = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 50)
+        .await
+        .unwrap();
+    let started_item = tl
+        .items
+        .iter()
+        .find(|i| i.kind == "turn_started" && i.turn_id.as_deref() == Some(&turn_unapplied.turn_id))
+        .expect("turn_started item persisted");
+    let started_payload = started_item.payload.as_ref().expect("turn_started payload");
+    assert_eq!(started_payload["requested_effort"], "high");
+    assert_eq!(started_payload["effort_applied"], false);
+
+    // 4. Classified NormalizedEvent::Error preserves error_kind and native_code durably.
+    ctrl.emit(NormalizedEvent::Error {
+        turn_id: Some(turn_unapplied.turn_id.clone()),
+        message: "rate limited".to_owned(),
+        will_retry: true,
+        error_kind: DriverErrorKind::RateLimit,
+        native_code: Some("rateLimitExceeded".to_owned()),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: turn_unapplied.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let tl2 = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 50)
+        .await
+        .unwrap();
+    let err_item = tl2
+        .items
+        .iter()
+        .find(|i| i.kind == "error")
+        .expect("error timeline item persisted");
+    let err_payload = err_item.payload.as_ref().expect("error payload");
+    assert_eq!(err_payload["error_kind"], "rate_limit");
+    assert_eq!(err_payload["native_code"], "rateLimitExceeded");
+
+    // 5. Omitting per-turn effort leaves effort_applied=None (omitted in JSON); per-turn driver reports Some(true).
+    let snap2 = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-per-turn"),
+        )
+        .await
+        .unwrap();
+    // Session-level resume=Some(false) also gates resume cleanly with DRIVER_UNSUPPORTED.
+    let sess_resume_err = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap2.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect_err("live session_capabilities.resume=false must fail with DriverUnsupported");
+    assert_eq!(sess_resume_err.code, ErrorCode::DriverUnsupported);
+
+    let turn_applied = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap2.session_id,
+            SubmitTurnRequest {
+                text: "apply effort".to_owned(),
+                effort: Some("xhigh".to_owned()),
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn_applied.effort_applied, Some(true));
+    let ctrl2 = per_turn_driver.last_control();
+    ctrl2
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: turn_applied.turn_id,
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let turn_no_effort = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap2.session_id,
+            SubmitTurnRequest {
+                text: "no effort".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn_no_effort.effort_applied, None);
+    let encoded_ack = serde_json::to_value(&turn_no_effort).unwrap();
+    assert!(encoded_ack.get("effort_applied").is_none());
+
+    // 6. CoreError::from(DriverError::Classified) preserves driver_error_kind and native_code in details.
+    let core_err: dolgorae_core::CoreError = DriverError::classified(
+        DriverErrorKind::ProviderErrorUnknown,
+        "unseen upstream code",
+        Some("vendorMystery42".to_owned()),
+    )
+    .into();
+    assert_eq!(core_err.code, ErrorCode::InternalError);
+    let details = core_err.details.expect("classified details");
+    assert_eq!(details["driver_error_kind"], "provider_error_unknown");
+    assert_eq!(details["native_code"], "vendorMystery42");
+}
+
+#[tokio::test]
+async fn effort_applied_survives_both_drain_after_ack_and_early_drain_reconciliation() {
+    let home = TempDir::new("effort-race-home");
+    let ws = TempDir::new("effort-race-ws");
+
+    // Driver A: effort_scope=PerTurn (predicted=true), emits TurnStarted + TurnCompleted BEFORE ack,
+    // while ack explicitly reports effort_applied=Some(false) (disagreeing with prediction!).
+    let early_mismatch_drv = MockDriver::with_contract(
+        "mock-early-mismatch",
+        true,
+        true,
+        true,
+        DriverFeatures {
+            effort_scope: SettingScope::PerTurn,
+            ..DriverFeatures::default()
+        },
+        SessionCapabilities {
+            effort_scope: SettingScope::PerTurn,
+            ..SessionCapabilities::default()
+        },
+        Some(false),
+    );
+    early_mismatch_drv
+        .emit_start_and_complete_before_ack
+        .store(true, Ordering::Relaxed);
+
+    // Driver B: effort_scope=Session (predicted=false), normal drain-after-ack ordering.
+    let drain_after_drv = MockDriver::with_contract(
+        "mock-drain-after",
+        true,
+        true,
+        true,
+        DriverFeatures {
+            effort_scope: SettingScope::Session,
+            ..DriverFeatures::default()
+        },
+        SessionCapabilities {
+            effort_scope: SettingScope::Session,
+            ..SessionCapabilities::default()
+        },
+        None,
+    );
+
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![early_mismatch_drv.clone(), drain_after_drv.clone()],
+    )
+    .await
+    .unwrap();
+
+    // 1. Early drain before ack: durable turn_started event must reconcile to ack.effort_applied (false).
+    let snap_a = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-early-mismatch"),
+        )
+        .await
+        .unwrap();
+    let acc_a = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap_a.session_id,
+            SubmitTurnRequest {
+                text: "early drain effort mismatch".to_owned(),
+                effort: Some("high".to_owned()),
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(acc_a.effort_applied, Some(false));
+    let tl_a = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap_a.session_id, None, 50)
+        .await
+        .unwrap();
+    let started_a = tl_a
+        .items
+        .iter()
+        .find(|i| i.kind == "turn_started" && i.turn_id.as_deref() == Some(&acc_a.turn_id))
+        .expect("early-drain turn_started event");
+    let completed_a = tl_a
+        .items
+        .iter()
+        .find(|i| i.kind == "turn_completed" && i.turn_id.as_deref() == Some(&acc_a.turn_id))
+        .expect("early-drain turn_completed event");
+    assert!(
+        completed_a.cursor <= acc_a.head_cursor,
+        "early drain must have committed turn_completed before submit_turn finalized"
+    );
+    let payload_a = started_a.payload.as_ref().unwrap();
+    assert_eq!(payload_a["requested_effort"], "high");
+    assert_eq!(payload_a["effort_applied"], false);
+
+    // 2. submit_turn persists effort when drain finishes later.
+    let snap_b = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-drain-after"),
+        )
+        .await
+        .unwrap();
+    let ctrl_b = drain_after_drv.last_control();
+    let acc_b = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap_b.session_id,
+            SubmitTurnRequest {
+                text: "drain after ack".to_owned(),
+                effort: Some("xhigh".to_owned()),
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(acc_b.effort_applied, Some(false));
+    ctrl_b
+        .emit(NormalizedEvent::TurnStarted {
+            turn_id: acc_b.turn_id.clone(),
+        })
+        .await;
+    ctrl_b
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: acc_b.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let tl_b = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap_b.session_id, None, 50)
+        .await
+        .unwrap();
+    let started_b = tl_b
+        .items
+        .iter()
+        .find(|i| i.kind == "turn_started" && i.turn_id.as_deref() == Some(&acc_b.turn_id))
+        .expect("turn_started event");
+    let payload_b = started_b.payload.as_ref().unwrap();
+    assert_eq!(payload_b["requested_effort"], "xhigh");
+    assert_eq!(payload_b["effort_applied"], false);
+
+    // 3. N2 / F1 store guard: SessionClosed marks session Failed while send_turn is in flight;
+    // when ack arrives late, finalize_turn_start rejects with 409 SnapshotConflict and leaves no running turn.
+    let engine = Arc::new(engine);
+    drain_after_drv
+        .pause_send_turn_before_ack
+        .store(true, Ordering::Relaxed);
+    let eng_clone = Arc::clone(&engine);
+    let sid_b = snap_b.session_id.clone();
+    let in_flight = tokio::spawn(async move {
+        eng_clone
+            .submit_turn(
+                &CallerContext::ExternalHost,
+                &sid_b,
+                SubmitTurnRequest {
+                    text: "in-flight when crash hits".to_owned(),
+                    effort: None,
+                    attachments: Vec::new(),
+                    output_schema_override: None,
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        drain_after_drv.send_turn_entered.notified(),
+    )
+    .await
+    .expect("submit_turn entered send_turn");
+
+    ctrl_b
+        .emit(NormalizedEvent::SessionClosed {
+            reason: Some("unexpected eof mid-submit".to_owned()),
+        })
+        .await;
+    let mut failed = false;
+    for _ in 0..40 {
+        let s = engine
+            .get_session(&CallerContext::ExternalHost, &snap_b.session_id)
+            .await
+            .unwrap();
+        if s.status == SessionStatus::Failed {
+            failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        failed,
+        "session must transition to Failed before releasing ack"
+    );
+
+    // Release ack now so submit_turn directly hits Store::finalize_turn_start on the Failed session.
+    drain_after_drv.allow_send_turn_ack.notify_one();
+    let late_err = in_flight
+        .await
+        .unwrap()
+        .expect_err("finalize_turn_start on Failed session must fail with 409");
+    assert_eq!(late_err.code, ErrorCode::SnapshotConflict);
+    let final_snap = engine
+        .get_session(&CallerContext::ExternalHost, &snap_b.session_id)
+        .await
+        .unwrap();
+    assert_eq!(final_snap.status, SessionStatus::Failed);
+    assert_eq!(final_snap.active_turn_id, None);
+    let tl_final = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap_b.session_id, None, 50)
+        .await
+        .unwrap();
+    assert!(
+        !tl_final
+            .items
+            .iter()
+            .any(|i| i.kind == "turn_started" && i.turn_id.as_deref() == Some("turn-2")),
+        "no turn_started event may be persisted for turn-2 on a Failed session"
     );
 }

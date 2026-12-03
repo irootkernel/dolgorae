@@ -268,6 +268,7 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 | `DELEGATION_CYCLE` | `409` | Ancestor `(role, workspace)` delegation re-entry or cyclic delegation wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB` or artifact `> 64 MiB` |
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
+| `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume) |
 | `INTERNAL_ERROR` | `500` | Unexpected local daemon or storage error |
 
 ## 11. Unified Driver Contract, Capabilities, Invariants, and Errors
@@ -293,15 +294,18 @@ flags from Stage 1:
   returns per-session `models`, `modes`, `configOptions`, and
   `_meta.antigravity.tier` in `session/new`).
 - **Per-driver feature list**: Each driver declares structured support for:
-  - `output_schema` and per-turn `output_schema_override`: native per-session
-    and per-turn `outputSchema` (`codex-app`); native launch/session-scoped
+  - `output_schema` and per-turn `output_schema_override`: reported via
+    `OutputSchemaSupport` (`native_per_turn`, `native_session_only`,
+    `prompt_validated`, or `unknown` for unobserved/unported drivers). Native
+    per-session and per-turn `outputSchema` (`codex-app`); native launch/session-scoped
     `--json-schema` only, with per-turn `output_schema_override` using prompt
     instructions plus `dolgorae-core` validation when no session-level schema
     is bound and failing closed with `BAD_REQUEST` if it conflicts with an
     already-bound session `--json-schema` as in Section 9 (`claude-wire`,
     `TASK-116`); prompt instructions plus `dolgorae-core` validation at both
     scopes (`agy-acp`).
-  - `model_scope` and `effort_scope`: `per_turn`, `session`, or `unsupported`:
+  - `model_scope` and `effort_scope`: `per_turn`, `session`, `unsupported`, or
+    `unknown` (the default for unobserved/unported drivers):
     - `codex-app`: `model_scope = per_turn` (also accepted at `thread/start`
       and `thread/resume`), `effort_scope = per_turn` (`turn/start`, with
       `reasoningEffort` default returned on `thread/start`).

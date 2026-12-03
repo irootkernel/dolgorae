@@ -6,9 +6,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use dolgorae_driver_runtime::{
-    ChildEnvPolicy, RpcCorrelator, SharedNdjsonWriter, StderrTail, json_str, spawn_process_group,
+    ChildEnvPolicy, RpcCorrelator, SharedNdjsonWriter, StderrTail, json_str, json_str_owned,
+    spawn_process_group,
 };
-use dolgorae_spi::{DriverError, SessionSpec, event_channel};
+use dolgorae_spi::{
+    DriverError, OutputSchemaSupport, SessionCapabilities, SessionSpec, SettingScope, event_channel,
+};
 use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -39,6 +42,7 @@ pub(crate) async fn launch_session(
         state: Mutex::new(SessionState::default()),
         stderr_tail: stderr_tail.clone(),
         expect_schema: AtomicBool::new(spec.output_schema.is_some()),
+        submitting: AtomicBool::new(false),
     });
 
     let mut tasks = Vec::new();
@@ -54,7 +58,7 @@ pub(crate) async fn launch_session(
     };
     tasks.push(tokio::spawn(run_stdout_reader(stdio.stdout, ctx)));
 
-    let handshake: Result<String, DriverError> = async {
+    let handshake: Result<(String, Option<String>), DriverError> = async {
         shared
             .send_rpc("initialize", build_initialize_params())
             .await?;
@@ -69,17 +73,20 @@ pub(crate) async fn launch_session(
         let res = shared
             .send_rpc(method, build_thread_params(resume_id.as_deref(), &spec))
             .await?;
-        res.get("thread")
+        let default_effort = json_str_owned(&res, &["reasoningEffort", "reasoning_effort"]);
+        let tid = res
+            .get("thread")
             .and_then(|t| json_str(t, &["id"]))
             .or_else(|| json_str(&res, &["threadId"]))
             .map(str::to_owned)
             .or(resume_id)
-            .ok_or_else(|| DriverError::Protocol("thread response missing id".into()))
+            .ok_or_else(|| DriverError::Protocol("thread response missing id".into()))?;
+        Ok((tid, default_effort))
     }
     .await;
 
-    let provider_session_id = match handshake {
-        Ok(id) => id,
+    let (provider_session_id, default_effort) = match handshake {
+        Ok(pair) => pair,
         Err(err) => {
             shared.writer.try_close();
             let _ = process.shutdown(CLOSE_GRACE).await;
@@ -90,8 +97,19 @@ pub(crate) async fn launch_session(
         }
     };
 
+    let session_caps = SessionCapabilities {
+        resume: Some(true),
+        model_scope: SettingScope::PerTurn,
+        effort_scope: SettingScope::PerTurn,
+        output_schema: OutputSchemaSupport::NativePerTurn,
+        models: Vec::new(),
+        modes: Vec::new(),
+        default_effort,
+    };
+
     Ok(CodexSession {
         provider_session_id,
+        session_caps,
         session_effort: spec.effort,
         session_schema: spec.output_schema,
         shared,
@@ -99,6 +117,7 @@ pub(crate) async fn launch_session(
         event_rx: Some(event_rx),
         process,
         closed: AtomicBool::new(false),
+        tasks_joined: AtomicBool::new(false),
         tasks: Mutex::new(tasks),
     })
 }

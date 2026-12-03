@@ -501,10 +501,14 @@ pub async fn run_session_turn(
         .await
         .map_err(|e| e.to_string())?;
     print_value(json_mode, &acc, || {
-        format!(
+        let mut line = format!(
             "turn={} session={} rev={}",
             acc.turn_id, acc.session_id, acc.revision
-        )
+        );
+        if let Some(applied) = acc.effort_applied {
+            line.push_str(&format!(" effort_applied={applied}"));
+        }
+        line
     });
     Ok(())
 }

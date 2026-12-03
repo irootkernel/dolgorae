@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
-use dolgorae_driver_runtime::{LeaderExitStatus, PgidEmptyStatus};
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, DriverSession, NormalizedEvent, ResumeSpec,
-    SessionSpec, TurnInput,
+    AccessMode, AgentDriver, ApprovalPolicy, DriverError, DriverErrorKind, LeaderExitStatus,
+    NormalizedEvent, OutputSchemaSupport, PgidEmptyStatus, ResumeSpec, SessionSpec, SettingScope,
+    TurnInput, TurnTerminalStatus, WebToolMode,
 };
 use driver_codex_app::CodexDriver;
 use serde_json::Value;
@@ -252,10 +252,9 @@ async fn close_records_leader_exit_and_empty_pgid_proof() {
     let dir = temp_dir("exit-proof");
     let driver = CodexDriver::with_binary(fake_codex_bin());
     let mut session = driver
-        .launch_codex_session(None, base_spec(dir.clone()))
+        .start_session(base_spec(dir.clone()))
         .await
-        .expect("launch concrete codex session");
-    assert!(session.last_exit_proof().is_none());
+        .expect("start codex session");
 
     let mut rx = session.take_events().expect("take events");
     session
@@ -301,17 +300,350 @@ async fn close_records_leader_exit_and_empty_pgid_proof() {
         "grandchild pid {gc_pid} must remain alive after turn completion before close()"
     );
 
-    session.close().await.expect("close");
-    let proof = session
-        .last_exit_proof()
-        .expect("exit proof recorded after close");
+    let proof = session.close().await.expect("close");
     assert!(proof.pgid.is_some());
     assert_ne!(proof.leader_exit, LeaderExitStatus::Unknown);
     assert_eq!(proof.pgid_empty, PgidEmptyStatus::Empty);
+    assert_eq!(
+        session
+            .close()
+            .await
+            .expect("second close returns same proof"),
+        proof
+    );
     assert!(
         !is_alive(gc_pid),
         "grandchild pid {gc_pid} must be terminated after close()"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn codex_conformance_features_eof_open_turn_errors_single_turn_and_failed_submission() {
+    let dir = temp_dir("conformance");
+    let driver = CodexDriver::with_binary(fake_codex_bin());
+
+    // 1. Structured DriverFeatures.
+    let caps = driver.probe().await.expect("probe");
+    assert!(caps.available);
+    assert_eq!(
+        caps.features.output_schema,
+        OutputSchemaSupport::NativePerTurn
+    );
+    assert_eq!(caps.features.model_scope, SettingScope::PerTurn);
+    assert_eq!(caps.features.effort_scope, SettingScope::PerTurn);
+    assert_eq!(caps.features.interactive_approval, Some(true));
+    assert_eq!(caps.features.mcp_injection, Some(true));
+    assert_eq!(caps.features.resume, Some(true));
+    assert_eq!(caps.features.non_persistent_history, Some(true));
+    assert_eq!(caps.features.read_roots, Some(false));
+    assert_eq!(caps.features.web_tool_mode, WebToolMode::Unknown);
+    assert_eq!(caps.features.workspace_file_deletion, Some(true));
+
+    // 2. SessionCapabilities + failed submission invariant + classified errors + single active turn.
+    let mut session = driver
+        .start_session(base_spec(dir.clone()))
+        .await
+        .expect("start session");
+    let sess_caps = session.session_capabilities();
+    assert_eq!(sess_caps.resume, Some(true));
+    assert_eq!(sess_caps.effort_scope, SettingScope::PerTurn);
+    assert_eq!(sess_caps.default_effort.as_deref(), Some("medium"));
+
+    let mut rx = session.take_events().expect("take events");
+
+    // Failed submission: synchronous JSON-RPC rejection preserves native_code, emits no TurnStarted,
+    // and releases the active-turn reservation.
+    let err = session
+        .send_turn(TurnInput {
+            text: "reject_turn_quota".to_owned(),
+            effort: Some("high".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect_err("quota rejection must fail send_turn");
+    assert_eq!(err.kind(), DriverErrorKind::Quota);
+    assert_eq!(err.native_code(), Some("usageLimitExceeded"));
+    assert!(
+        matches!(
+            err,
+            DriverError::Classified {
+                kind: DriverErrorKind::Quota,
+                ..
+            }
+        ),
+        "expected DriverError::Classified(Quota), got {err:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), rx.recv())
+            .await
+            .is_err(),
+        "failed submission must emit no TurnStarted or TurnCompleted event"
+    );
+
+    // Reservation was released: subsequent turn succeeds and reports effort_applied = Some(true).
+    let ack = session
+        .send_turn(TurnInput {
+            text: "classified_errors".to_owned(),
+            effort: Some("high".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("subsequent turn after failed submission");
+    assert_eq!(ack.effort_applied, Some(true));
+
+    let mut classified = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event stream");
+        match ev {
+            NormalizedEvent::Error {
+                error_kind,
+                native_code,
+                will_retry,
+                ..
+            } => classified.push((error_kind, native_code, will_retry)),
+            NormalizedEvent::TurnCompleted {
+                status: TurnTerminalStatus::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        classified,
+        vec![
+            (
+                DriverErrorKind::Auth,
+                Some("unauthorized".to_owned()),
+                false
+            ),
+            (
+                DriverErrorKind::RateLimit,
+                Some("rateLimitExceeded".to_owned()),
+                true
+            ),
+            (
+                DriverErrorKind::ProviderErrorUnknown,
+                Some("vendorFutureFault".to_owned()),
+                false
+            ),
+        ]
+    );
+
+    // Single active turn invariant: second turn while active fails cleanly without overwriting turn 1.
+    let active_ack = session
+        .send_turn(TurnInput {
+            text: "interrupt_me".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("start active turn");
+    assert_eq!(active_ack.effort_applied, None);
+
+    let dup_err = session
+        .send_turn(TurnInput {
+            text: "second_turn".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect_err("second concurrent turn must be rejected");
+    assert!(matches!(dup_err, DriverError::Cancelled));
+
+    session
+        .interrupt_turn(&active_ack.turn_id)
+        .await
+        .expect("interrupt first turn");
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("interrupt timeout")
+            .expect("stream");
+        if matches!(
+            ev,
+            NormalizedEvent::TurnCompleted {
+                turn_id,
+                status: TurnTerminalStatus::Interrupted,
+                ..
+            } if turn_id == active_ack.turn_id
+        ) {
+            break;
+        }
+    }
+
+    // Concurrent close() awaits shared shutdown and returns identical ExitProof.
+    let session = std::sync::Arc::new(session);
+    let (p1, p2) = tokio::join!(session.close(), session.close());
+    let p1 = p1.expect("close 1");
+    let p2 = p2.expect("close 2");
+    assert_eq!(p1, p2);
+    assert_eq!(p1.pgid_empty, PgidEmptyStatus::Empty);
+
+    // 3. Unexpected process exit / EOF closes open turn with TurnCompleted(Failed) BEFORE SessionClosed.
+    let mut crash_sess = driver
+        .start_session(base_spec(dir.clone()))
+        .await
+        .expect("start crash session");
+    let mut crash_rx = crash_sess.take_events().expect("take events");
+    let crash_ack = crash_sess
+        .send_turn(TurnInput {
+            text: "crash_now".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send crash_now");
+
+    let mut ordered = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), crash_rx.recv()).await {
+        let done = matches!(ev, NormalizedEvent::SessionClosed { .. });
+        ordered.push(ev);
+        if done {
+            break;
+        }
+    }
+    let tc_idx = ordered
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::TurnCompleted {
+                    turn_id,
+                    status: TurnTerminalStatus::Failed,
+                    ..
+                } if turn_id == &crash_ack.turn_id
+            )
+        })
+        .expect("open turn must emit TurnCompleted(Failed) on EOF/crash");
+    let sc_idx = ordered
+        .iter()
+        .position(|e| matches!(e, NormalizedEvent::SessionClosed { .. }))
+        .expect("EOF/crash must emit SessionClosed");
+    assert!(
+        tc_idx < sc_idx,
+        "TurnCompleted(Failed) at {tc_idx} must precede SessionClosed at {sc_idx}: {ordered:?}"
+    );
+    // close() after unexpected process crash still records ExitProof cleanly (L10).
+    let crash_proof = crash_sess.close().await.expect("close after crash");
+    assert_eq!(crash_proof.leader_exit, LeaderExitStatus::Code { code: 42 });
+    assert_eq!(crash_proof.pgid_empty, PgidEmptyStatus::Empty);
+
+    // 4. F1: ack_then_exit (stdout EOF immediately after turn/start response, before turn/started).
+    let mut race_sess = driver
+        .start_session(base_spec(dir.clone()))
+        .await
+        .expect("start ack_then_exit session");
+    let mut race_rx = race_sess.take_events().expect("take events");
+    let race_ack = race_sess
+        .send_turn(TurnInput {
+            text: "ack_then_exit".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("ack_then_exit must return Ok(TurnAck) once response arrives");
+    assert_eq!(race_ack.turn_id, "turn-1");
+    let mut race_events = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), race_rx.recv()).await {
+        let done = matches!(ev, NormalizedEvent::SessionClosed { .. });
+        race_events.push(ev);
+        if done {
+            break;
+        }
+    }
+    let race_tc = race_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::TurnCompleted {
+                    turn_id,
+                    status: TurnTerminalStatus::Failed,
+                    ..
+                } if turn_id == "turn-1"
+            )
+        })
+        .expect("ack_then_exit must emit TurnCompleted(Failed) before SessionClosed");
+    let race_sc = race_events
+        .iter()
+        .position(|e| matches!(e, NormalizedEvent::SessionClosed { .. }))
+        .expect("ack_then_exit must emit SessionClosed");
+    assert!(
+        race_tc < race_sc,
+        "TurnCompleted(Failed) at {race_tc} must precede SessionClosed at {race_sc}: {race_events:?}"
+    );
+    // L10: Calling send_turn after EOF/SessionClosed fails fast with ProcessExited.
+    let post_eof_err = race_sess
+        .send_turn(TurnInput {
+            text: "after_eof".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect_err("send_turn after EOF must fail with ProcessExited");
+    assert!(matches!(post_eof_err, DriverError::ProcessExited(_)));
+    let race_proof = race_sess.close().await.expect("close after ack_then_exit");
+    assert_eq!(race_proof.leader_exit, LeaderExitStatus::Code { code: 42 });
+    assert_eq!(race_proof.pgid_empty, PgidEmptyStatus::Empty);
+
+    // 5. L10: Overlapping send_turn calls hit submitting guard and reject with Cancelled (409).
+    let mut overlap_sess = driver
+        .start_session(base_spec(dir.clone()))
+        .await
+        .expect("start overlap session");
+    let mut overlap_rx = overlap_sess.take_events().expect("take events");
+    let overlap_sess = std::sync::Arc::new(overlap_sess);
+    let s1 = std::sync::Arc::clone(&overlap_sess);
+    let first = tokio::spawn(async move {
+        s1.send_turn(TurnInput {
+            text: "slow_turn_ack".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second_err = overlap_sess
+        .send_turn(TurnInput {
+            text: "overlapping".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect_err("overlapping send_turn must be rejected");
+    assert!(matches!(second_err, DriverError::Cancelled));
+    let first_ack = first.await.unwrap().expect("first slow_turn_ack succeeds");
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), overlap_rx.recv())
+            .await
+            .expect("overlap timeout")
+            .expect("stream");
+        if matches!(
+            ev,
+            NormalizedEvent::TurnCompleted {
+                turn_id,
+                status: TurnTerminalStatus::Completed,
+                ..
+            } if turn_id == first_ack.turn_id
+        ) {
+            break;
+        }
+    }
+    overlap_sess.close().await.expect("close overlap");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -101,4 +101,5 @@ MCP tool errors mirror the HTTP status and `error.code` contract from
 | `DELEGATION_CYCLE` | `409` | Ancestor delegation re-entry or cyclic wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | Request body `> 8 MiB` or artifact `> 64 MiB` |
 | `DRIVER_UNAVAILABLE` | `503` | Selected driver unavailable |
+| `DRIVER_UNSUPPORTED` | `501` | Selected driver or session does not support the requested operation |
 | `INTERNAL_ERROR` | `500` | Unexpected daemon error |

@@ -5,9 +5,9 @@ use dolgorae_driver_runtime::{
     json_bool as b, json_str as s, json_str_owned as s_own, json_u64 as u,
 };
 use dolgorae_spi::{
-    DecisionKind, DecisionOption, FileChangeEntry, InteractionKind, InteractionRequest,
-    NormalizedEvent, QuestionOption, ToolActivityStatus, TurnTerminalStatus, UsageMetrics,
-    UserQuestionItem,
+    DecisionKind, DecisionOption, DriverError, DriverErrorKind, FileChangeEntry, InteractionKind,
+    InteractionRequest, NormalizedEvent, QuestionOption, ToolActivityStatus, TurnTerminalStatus,
+    UsageMetrics, UserQuestionItem,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -325,6 +325,56 @@ fn err_str(v: &Value, fallback: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn info_code(val: &Value) -> Option<String> {
+    match val {
+        Value::String(code) if !code.is_empty() => Some(code.clone()),
+        Value::Object(map) => map
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| map.keys().next().cloned()),
+        _ => None,
+    }
+}
+
+fn extract_native_code(val: &Value) -> Option<String> {
+    let err = val.get("error").unwrap_or(val);
+    err.get("codexErrorInfo")
+        .or_else(|| err.get("data").and_then(|d| d.get("codexErrorInfo")))
+        .or_else(|| val.get("codexErrorInfo"))
+        .and_then(info_code)
+        .or_else(|| match err.get("code") {
+            Some(Value::String(code)) if !code.is_empty() => Some(code.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        })
+}
+
+pub(crate) fn classify_error_code(code: Option<&str>) -> DriverErrorKind {
+    match code {
+        Some("unauthorized") => DriverErrorKind::Auth,
+        Some("usageLimitExceeded" | "sessionBudgetExceeded" | "apiKeySpendLimitExceeded") => {
+            DriverErrorKind::Quota
+        }
+        Some("rateLimitExceeded") => DriverErrorKind::RateLimit,
+        Some("-32602") => DriverErrorKind::InvalidConfig,
+        Some("-32600" | "-32601" | "-32700") => DriverErrorKind::Protocol,
+        _ => DriverErrorKind::ProviderErrorUnknown,
+    }
+}
+
+pub(crate) fn classify_rpc_error(method: &str, err: &Value) -> DriverError {
+    let native_code = extract_native_code(err);
+    let kind = classify_error_code(native_code.as_deref());
+    let detail = err
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| s_own(err, &["message"]))
+        .unwrap_or_else(|| err.to_string());
+    DriverError::classified(kind, format!("rpc '{method}': {detail}"), native_code)
+}
+
 fn map_item(
     params: &Value,
     done: bool,
@@ -510,11 +560,18 @@ pub(crate) fn map_notification(
                 error: err_str(turn, params),
             })
         }
-        "error" => Some(NormalizedEvent::Error {
-            turn_id: opt_turn,
-            message: err_str(params, params).unwrap_or_else(|| "codex error notification".into()),
-            will_retry: b(params, &["willRetry", "will_retry"]),
-        }),
+        "error" => {
+            let native_code = extract_native_code(params);
+            let error_kind = classify_error_code(native_code.as_deref());
+            Some(NormalizedEvent::Error {
+                turn_id: opt_turn,
+                message: err_str(params, params)
+                    .unwrap_or_else(|| "codex error notification".into()),
+                will_retry: b(params, &["willRetry", "will_retry"]),
+                error_kind,
+                native_code,
+            })
+        }
         _ => Some(NormalizedEvent::Unknown {
             event_type: method.into(),
             payload: Some(params.clone()),

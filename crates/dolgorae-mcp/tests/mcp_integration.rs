@@ -1,6 +1,8 @@
 //! Dual-mode stdio MCP integration tests for `dolgorae-mcp` over a real local
 //! UDS `dolgorae-api` server (isolated TempDir homes/sockets, zero live CLIs).
 
+#![allow(deprecated)]
+
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
@@ -15,8 +17,9 @@ use dolgorae_api::{BoundUdsServer, DaemonLock, ServerConfig, UdsClient};
 use dolgorae_core::{
     AccessMode, AgentDriver, ApprovalPolicy, CallerContext, CoreConfig, CoreEngine,
     CreateSessionRequest, DecisionKind, DecisionOption, DriverCapabilities, DriverError,
-    DriverSession, InteractionAnswer, InteractionKind, InteractionRequest, NormalizedEvent,
-    ResumeSpec, SessionPolicy, SessionSpec, TurnAck, TurnInput, TurnTerminalStatus,
+    DriverSession, ExitProof, InteractionAnswer, InteractionKind, InteractionRequest,
+    NormalizedEvent, ResumeSpec, SessionPolicy, SessionSpec, TurnAck, TurnInput,
+    TurnTerminalStatus,
 };
 use dolgorae_mcp::{McpError, McpMode, McpServer, McpServerConfig};
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
@@ -88,9 +91,7 @@ impl DriverSession for MockSession {
     {
         Box::pin(async move {
             let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            Ok(TurnAck {
-                turn_id: format!("turn-{n}"),
-            })
+            Ok(TurnAck::new(format!("turn-{n}")))
         })
     }
 
@@ -122,12 +123,12 @@ impl DriverSession for MockSession {
 
     fn close<'life0, 'async_trait>(
         &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(ExitProof::unknown()) })
     }
 }
 
@@ -169,6 +170,7 @@ impl AgentDriver for MockDriver {
                 available: true,
                 unavailable_reason: None,
                 models: Vec::new(),
+                features: Default::default(),
                 supports_effort: true,
                 supports_interactive_approval: true,
                 native_output_schema: true,

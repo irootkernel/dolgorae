@@ -73,6 +73,7 @@ impl AgentDriver for AgyAcpDriver {
         DRIVER_ID
     }
 
+    #[allow(deprecated)]
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let bin = self.binary.display();
         let fut = Command::new(&self.binary)
@@ -119,6 +120,7 @@ impl AgentDriver for AgyAcpDriver {
             available,
             unavailable_reason,
             models: Vec::new(),
+            features: Default::default(),
             supports_effort: true,
             supports_interactive_approval: true,
             native_output_schema: false,
