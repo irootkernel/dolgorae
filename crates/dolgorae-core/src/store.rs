@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use dolgorae_spi::{
-    AccessMode, ApprovalPolicy, DecisionOption, InteractionKind, InteractionRequest,
-    TurnTerminalStatus,
+    AccessMode, ApprovalPolicy, DecisionOption, DriverErrorKind, InteractionKind,
+    InteractionRequest, TurnTerminalStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -665,68 +665,110 @@ impl Store {
                 return Ok((current.snapshot, Vec::new()));
             }
 
-            tx.execute(
-                "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
-                params![sid],
-            )
-            .map_err(db_err)?;
+            let events =
+                finalize_closed_or_failed_tx(&tx, max_ret, &sid, &now, target_status, reason)?;
+            let snap = load_session_record_tx(&tx, &sid)?.snapshot;
+            tx.commit().map_err(db_err)?;
+            Ok((snap, events))
+        })
+        .await
+    }
 
-            tx.execute(
-                "UPDATE turns SET status = 'interrupted', completed_at = ?1
-                 WHERE session_id = ?2 AND status = 'running'",
-                params![now, sid],
-            )
-            .map_err(db_err)?;
+    /// Atomically fails a session after a turn-submission timeout only if
+    /// `session_generation` still matches `expected_generation` and the session
+    /// has not already closed/failed. Distinguishes post-start timeouts
+    /// (`active_turn_id` is a real started turn) from ambiguous timeouts.
+    pub(crate) async fn fail_session_on_timeout(
+        &self,
+        session_id: &str,
+        expected_generation: u64,
+        error_message: &str,
+        native_code: Option<&str>,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let sid = session_id.to_owned();
+        let err_msg = error_message.to_owned();
+        let native = native_code.map(str::to_owned);
+        let max_ret = self.inner.max_retained_events;
+        self.call(move |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            let now = now_rfc3339();
+            let current = load_session_record_tx(&tx, &sid)?;
+            if current.snapshot.session_generation != expected_generation
+                || matches!(
+                    current.snapshot.status,
+                    SessionStatus::Closed | SessionStatus::Failed
+                )
+            {
+                return Ok(Vec::new());
+            }
 
-            let mut events =
-                expire_pending_interactions_tx(&tx, max_ret, &sid, &now, "session_closed")?;
+            let started_turn_id = current
+                .snapshot
+                .active_turn_id
+                .clone()
+                .filter(|tid| !tid.starts_with("pending-"));
 
-            tx.execute(
-                "UPDATE actor_tokens SET revoked_at = ?1
-                 WHERE session_id = ?2 AND revoked_at IS NULL",
-                params![now, sid],
-            )
-            .map_err(db_err)?;
-
-            tx.execute(
-                "DELETE FROM writer_leases WHERE holder_session_id = ?1",
-                params![sid],
-            )
-            .map_err(db_err)?;
-
-            tx.execute(
-                "UPDATE sessions
-                 SET status = ?1,
-                     active_turn_id = NULL,
-                     session_generation = session_generation + 1,
-                     updated_at = ?2
-                 WHERE session_id = ?3",
-                params![target_status.as_str(), now, sid],
-            )
-            .map_err(db_err)?;
-
-            let (ev, _, _) = append_event_tx(
+            let mut events = Vec::new();
+            let (err_ev, _, _) = append_event_tx(
                 &tx,
                 max_ret,
                 &NewDurableEvent {
                     session_id: sid.clone(),
-                    event_type: "session_closed".to_owned(),
-                    turn_id: None,
-                    inline_text: None,
+                    event_type: "error".to_owned(),
+                    turn_id: started_turn_id.clone(),
+                    inline_text: Some(err_msg.clone()),
                     payload: json!({
-                        "session_id": sid,
-                        "status": target_status,
-                        "reason": reason,
+                        "message": err_msg,
+                        "will_retry": false,
+                        "error_kind": DriverErrorKind::Timeout,
+                        "native_code": native,
                     }),
                     artifact: None,
                     bump_interaction_revision: false,
                 },
             )?;
-            events.push(ev);
+            events.push(err_ev);
 
-            let snap = load_session_record_tx(&tx, &sid)?.snapshot;
+            if let Some(ref tid) = started_turn_id {
+                tx.execute(
+                    "UPDATE turns SET status = 'failed', error_message = ?1, completed_at = ?2
+                     WHERE session_id = ?3 AND turn_id = ?4",
+                    params![err_msg, now, sid, tid],
+                )
+                .map_err(db_err)?;
+
+                let (tc_ev, _, _) = append_event_tx(
+                    &tx,
+                    max_ret,
+                    &NewDurableEvent {
+                        session_id: sid.clone(),
+                        event_type: "turn_completed".to_owned(),
+                        turn_id: Some(tid.clone()),
+                        inline_text: None,
+                        payload: json!({
+                            "turn_id": tid,
+                            "status": TurnTerminalStatus::Failed,
+                            "error": Some(err_msg.clone()),
+                        }),
+                        artifact: None,
+                        bump_interaction_revision: false,
+                    },
+                )?;
+                events.push(tc_ev);
+            }
+
+            let mut closed_events = finalize_closed_or_failed_tx(
+                &tx,
+                max_ret,
+                &sid,
+                &now,
+                SessionStatus::Failed,
+                Some(format!("turn submission timeout: {err_msg}")),
+            )?;
+            events.append(&mut closed_events);
+
             tx.commit().map_err(db_err)?;
-            Ok((snap, events))
+            Ok(events)
         })
         .await
     }
@@ -2549,6 +2591,75 @@ fn chmod_0600_if_exists(path: &Path) -> Result<(), CoreError> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+fn finalize_closed_or_failed_tx(
+    tx: &Transaction<'_>,
+    max_retained_events: u64,
+    session_id: &str,
+    now: &str,
+    target_status: SessionStatus,
+    reason: Option<String>,
+) -> Result<Vec<SessionEvent>, CoreError> {
+    tx.execute(
+        "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
+        params![session_id],
+    )
+    .map_err(db_err)?;
+
+    tx.execute(
+        "UPDATE turns SET status = 'interrupted', completed_at = ?1
+         WHERE session_id = ?2 AND status = 'running'",
+        params![now, session_id],
+    )
+    .map_err(db_err)?;
+
+    let mut events =
+        expire_pending_interactions_tx(tx, max_retained_events, session_id, now, "session_closed")?;
+
+    tx.execute(
+        "UPDATE actor_tokens SET revoked_at = ?1
+         WHERE session_id = ?2 AND revoked_at IS NULL",
+        params![now, session_id],
+    )
+    .map_err(db_err)?;
+
+    tx.execute(
+        "DELETE FROM writer_leases WHERE holder_session_id = ?1",
+        params![session_id],
+    )
+    .map_err(db_err)?;
+
+    tx.execute(
+        "UPDATE sessions
+         SET status = ?1,
+             active_turn_id = NULL,
+             session_generation = session_generation + 1,
+             updated_at = ?2
+         WHERE session_id = ?3",
+        params![target_status.as_str(), now, session_id],
+    )
+    .map_err(db_err)?;
+
+    let (ev, _, _) = append_event_tx(
+        tx,
+        max_retained_events,
+        &NewDurableEvent {
+            session_id: session_id.to_owned(),
+            event_type: "session_closed".to_owned(),
+            turn_id: None,
+            inline_text: None,
+            payload: json!({
+                "session_id": session_id,
+                "status": target_status,
+                "reason": reason,
+            }),
+            artifact: None,
+            bump_interaction_revision: false,
+        },
+    )?;
+    events.push(ev);
+    Ok(events)
 }
 
 fn expire_pending_interactions_tx(

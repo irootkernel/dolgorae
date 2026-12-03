@@ -36,9 +36,10 @@ results omit `context_refs` under `ADR-003` (`D11`).
 Current driver verification depth (`docs/protocol/drivers-v2.md`):
 
 - `codex-app`: offline fake-stdio tests, bounded opt-in live smoke verification
-  (`TASK-103`), and direct live CLI protocol characterization (`TASK-105`);
-  full contract conformance is scheduled in `EPIC-028` (`TASK-110`,
-  `TASK-111`), and session constraints plus live version qualification are
+  (`TASK-103`, `TASK-109`, and `EPIC-028` validation), direct live CLI
+  protocol characterization (`TASK-105`), shared runtime port, revised SPI/core/driver contract
+  conformance, and shared base conformance verification (`EPIC-028` / `TASK-108`
+  through `TASK-111`); session constraints and live version qualification remain
   scheduled in `EPIC-034` (`TASK-124` through `TASK-127`).
 - `agy-acp` and `claude-wire`: offline fake-stdio tests, opt-in live `probe()`
   tests, and direct live CLI protocol characterization (`TASK-105`); full

@@ -46,6 +46,11 @@ development commits.
 - Return HTTP `501` (`DRIVER_UNSUPPORTED`) instead of `400` (`BAD_REQUEST`) for
   unsupported driver operations (`DriverError::Unsupported`), including
   `POST /v2/sessions` and `POST /v2/sessions/{session_id}/resume`.
+- Preserve classified `timeout` metadata (`details.driver_error_kind = "timeout"`)
+  on timed-out turn submissions (`specs` §11.2 #3) and reconcile them
+  atomically per session generation (marking a started turn `failed` on
+  post-start timeout or failing the session without fabricating `turn_completed`
+  on ambiguous timeout).
 
 ### Deprecated
 

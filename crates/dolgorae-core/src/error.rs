@@ -155,9 +155,11 @@ impl From<DriverError> for CoreError {
             DriverError::Unavailable(m) => Self::driver_unavailable(m),
             DriverError::InvalidConfig(m) => Self::bad_request(m),
             DriverError::Unsupported(m) => Self::driver_unsupported(m),
-            DriverError::Protocol(m) | DriverError::ProcessExited(m) | DriverError::Timeout(m) => {
-                Self::internal(m)
-            }
+            DriverError::Timeout(m) => Self::internal(m).with_details(json!({
+                "driver_error_kind": DriverErrorKind::Timeout,
+                "native_code": Value::Null,
+            })),
+            DriverError::Protocol(m) | DriverError::ProcessExited(m) => Self::internal(m),
             DriverError::Io(e) => Self::internal(format!("driver io error: {e}")),
             DriverError::Cancelled => Self::snapshot_conflict("driver operation cancelled"),
             DriverError::Classified {

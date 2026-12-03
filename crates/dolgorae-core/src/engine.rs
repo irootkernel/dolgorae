@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, DriverFeatures, DriverSession, EventReceiver,
-    InteractionAnswer, McpServerInjection, NormalizedEvent, ResumeSpec, SessionSpec, SettingScope,
-    ToolActivityStatus, TurnInput,
+    AccessMode, AgentDriver, ApprovalPolicy, DriverErrorKind, DriverFeatures, DriverSession,
+    EventReceiver, InteractionAnswer, McpServerInjection, NormalizedEvent, ResumeSpec, SessionSpec,
+    SettingScope, ToolActivityStatus, TurnInput,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -44,7 +44,12 @@ const MIN_BROADCAST_CAPACITY: usize = 4;
 
 type LiveAnswerHandle = (Arc<Box<dyn DriverSession>>, Arc<tokio::sync::Mutex<()>>);
 type PendingEffortSlot = Arc<Mutex<Option<(Option<String>, Option<bool>)>>>;
-type LiveTurnHandle = (Arc<Box<dyn DriverSession>>, SettingScope, PendingEffortSlot);
+type LiveTurnHandle = (
+    Arc<Box<dyn DriverSession>>,
+    u64,
+    SettingScope,
+    PendingEffortSlot,
+);
 
 struct PendingEffortGuard(PendingEffortSlot);
 impl Drop for PendingEffortGuard {
@@ -203,6 +208,7 @@ impl EngineInner {
         guard.get(session_id).map(|l| {
             (
                 Arc::clone(&l.driver_session),
+                l.generation,
                 l.effort_scope,
                 Arc::clone(&l.pending_effort),
             )
@@ -271,6 +277,18 @@ impl EngineInner {
             .is_some_and(|live| live.generation == generation)
         {
             guard.remove(session_id);
+        }
+    }
+
+    fn take_live_if_generation(&self, session_id: &str, generation: u64) -> Option<LiveSession> {
+        let mut guard = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(session_id)
+            .is_some_and(|live| live.generation == generation)
+        {
+            guard.remove(session_id)
+        } else {
+            None
         }
     }
 
@@ -1000,7 +1018,7 @@ impl CoreEngine {
         let rec = self.inner.store.get_session_record(session_id).await?;
         authorize_direct_child(caller, &rec.snapshot, "submit_turn")?;
 
-        let (driver_session, effort_scope, pending_effort) =
+        let (driver_session, generation, effort_scope, pending_effort) =
             self.inner.get_live_turn_handle(session_id).ok_or_else(|| {
                 CoreError::snapshot_conflict("session is not attached to a live driver")
             })?;
@@ -1055,6 +1073,64 @@ impl CoreEngine {
             .await
         {
             Ok(ack) => ack,
+            Err(err) if err.kind() == DriverErrorKind::Timeout => {
+                // Ambiguous vs post-start submission timeout (specs §11.2 #3):
+                // only the owning live generation reconciles timeout failure, and the
+                // durable store checks `session_generation == generation` inside a single
+                // transaction so a concurrent `resume_session` cannot be clobbered.
+                if let Some(live) = self.inner.take_live_if_generation(session_id, generation) {
+                    live.drain_handle.abort();
+                    if let Err(join_err) = live.drain_handle.await
+                        && join_err.is_panic()
+                    {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %join_err,
+                            "driver event drain panicked before submission timeout abort"
+                        );
+                    }
+
+                    // Close the provider process before releasing leases or revoking tokens.
+                    match driver_session.close().await {
+                        Ok(proof) => tracing::debug!(
+                            session_id = %session_id,
+                            ?proof,
+                            "closed driver session after submission timeout"
+                        ),
+                        Err(close_err) => tracing::warn!(
+                            session_id = %session_id,
+                            error = %close_err,
+                            "driver session close failed after submission timeout"
+                        ),
+                    }
+
+                    match self
+                        .inner
+                        .store
+                        .fail_session_on_timeout(
+                            session_id,
+                            generation,
+                            &err.to_string(),
+                            err.native_code(),
+                        )
+                        .await
+                    {
+                        Ok(evs) if !evs.is_empty() => {
+                            for ev in evs {
+                                self.inner.emit_live(session_id, ev);
+                            }
+                            self.inner.wait_notify.notify_waiters();
+                        }
+                        Ok(_) => {}
+                        Err(store_err) => tracing::warn!(
+                            session_id = %session_id,
+                            error = %store_err,
+                            "store error failing session after submission timeout"
+                        ),
+                    }
+                }
+                return Err(err.into());
+            }
             Err(err) => {
                 let _ = self
                     .inner

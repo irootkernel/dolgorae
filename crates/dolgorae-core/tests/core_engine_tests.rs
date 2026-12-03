@@ -83,6 +83,11 @@ struct MockDriverSession {
     event_rx: Mutex<Option<EventReceiver>>,
     control: Arc<MockSessionControl>,
     fail_send_turn_with_protocol: Arc<AtomicBool>,
+    fail_send_turn_with_timeout_and_late_start: Arc<AtomicBool>,
+    yield_before_timeout_error: Arc<AtomicBool>,
+    pause_close: Arc<AtomicBool>,
+    close_entered: Arc<tokio::sync::Notify>,
+    allow_close_finish: Arc<tokio::sync::Notify>,
     fail_answer_with_invalid_config: Arc<AtomicBool>,
     emit_start_and_complete_before_ack: Arc<AtomicBool>,
     emit_tool_activity_during_answer: Arc<AtomicBool>,
@@ -119,6 +124,23 @@ impl DriverSession for MockDriverSession {
             if self.fail_send_turn_with_protocol.load(Ordering::Relaxed) {
                 return Err(DriverError::Protocol(
                     "simulated driver protocol failure".to_owned(),
+                ));
+            }
+            if self
+                .fail_send_turn_with_timeout_and_late_start
+                .load(Ordering::Relaxed)
+            {
+                if self.yield_before_timeout_error.load(Ordering::Relaxed) {
+                    self.control
+                        .emit(NormalizedEvent::TurnStarted {
+                            turn_id: "turn-started-before-timeout".to_owned(),
+                        })
+                        .await;
+                    // Let the drain task persist `turn_started` before `send_turn` times out.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                return Err(DriverError::Timeout(
+                    "turn/start timed out waiting for acceptance".to_owned(),
                 ));
             }
             self.control.received_turns.lock().unwrap().push(input);
@@ -223,6 +245,10 @@ impl DriverSession for MockDriverSession {
         Self: 'async_trait,
     {
         Box::pin(async move {
+            if self.pause_close.load(Ordering::Relaxed) {
+                self.close_entered.notify_one();
+                self.allow_close_finish.notified().await;
+            }
             self.control.closed.store(true, Ordering::Relaxed);
             Ok(ExitProof::unknown())
         })
@@ -238,6 +264,11 @@ struct MockDriver {
     session_caps: SessionCapabilities,
     ack_effort_applied: Option<bool>,
     fail_send_turn_with_protocol: Arc<AtomicBool>,
+    fail_send_turn_with_timeout_and_late_start: Arc<AtomicBool>,
+    yield_before_timeout_error: Arc<AtomicBool>,
+    pause_close: Arc<AtomicBool>,
+    close_entered: Arc<tokio::sync::Notify>,
+    allow_close_finish: Arc<tokio::sync::Notify>,
     fail_answer_with_invalid_config: Arc<AtomicBool>,
     emit_start_and_complete_before_ack: Arc<AtomicBool>,
     emit_tool_activity_during_answer: Arc<AtomicBool>,
@@ -281,6 +312,11 @@ impl MockDriver {
             session_caps,
             ack_effort_applied,
             fail_send_turn_with_protocol: Arc::new(AtomicBool::new(false)),
+            fail_send_turn_with_timeout_and_late_start: Arc::new(AtomicBool::new(false)),
+            yield_before_timeout_error: Arc::new(AtomicBool::new(false)),
+            pause_close: Arc::new(AtomicBool::new(false)),
+            close_entered: Arc::new(tokio::sync::Notify::new()),
+            allow_close_finish: Arc::new(tokio::sync::Notify::new()),
             fail_answer_with_invalid_config: Arc::new(AtomicBool::new(false)),
             emit_start_and_complete_before_ack: Arc::new(AtomicBool::new(false)),
             emit_tool_activity_during_answer: Arc::new(AtomicBool::new(false)),
@@ -389,6 +425,13 @@ impl AgentDriver for MockDriver {
                 event_rx: Mutex::new(Some(rx)),
                 control,
                 fail_send_turn_with_protocol: Arc::clone(&self.fail_send_turn_with_protocol),
+                fail_send_turn_with_timeout_and_late_start: Arc::clone(
+                    &self.fail_send_turn_with_timeout_and_late_start,
+                ),
+                yield_before_timeout_error: Arc::clone(&self.yield_before_timeout_error),
+                pause_close: Arc::clone(&self.pause_close),
+                close_entered: Arc::clone(&self.close_entered),
+                allow_close_finish: Arc::clone(&self.allow_close_finish),
                 fail_answer_with_invalid_config: Arc::clone(&self.fail_answer_with_invalid_config),
                 emit_start_and_complete_before_ack: Arc::clone(
                     &self.emit_start_and_complete_before_ack,
@@ -438,6 +481,13 @@ impl AgentDriver for MockDriver {
                 event_rx: Mutex::new(Some(rx)),
                 control,
                 fail_send_turn_with_protocol: Arc::clone(&self.fail_send_turn_with_protocol),
+                fail_send_turn_with_timeout_and_late_start: Arc::clone(
+                    &self.fail_send_turn_with_timeout_and_late_start,
+                ),
+                yield_before_timeout_error: Arc::clone(&self.yield_before_timeout_error),
+                pause_close: Arc::clone(&self.pause_close),
+                close_entered: Arc::clone(&self.close_entered),
+                allow_close_finish: Arc::clone(&self.allow_close_finish),
                 fail_answer_with_invalid_config: Arc::clone(&self.fail_answer_with_invalid_config),
                 emit_start_and_complete_before_ack: Arc::clone(
                     &self.emit_start_and_complete_before_ack,
@@ -3773,4 +3823,301 @@ async fn effort_applied_survives_both_drain_after_ack_and_early_drain_reconcilia
             .any(|i| i.kind == "turn_started" && i.turn_id.as_deref() == Some("turn-2")),
         "no turn_started event may be persisted for turn-2 on a Failed session"
     );
+}
+
+#[tokio::test]
+async fn ambiguous_submission_timeout_surfaces_classified_error_and_fails_session_without_turn_completed()
+ {
+    let home = TempDir::new("ambiguous-timeout-home");
+    let ws = TempDir::new("ambiguous-timeout-ws");
+    let drv = MockDriver::new("mock-timeout", true, true);
+    drv.fail_send_turn_with_timeout_and_late_start
+        .store(true, Ordering::Relaxed);
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![Arc::clone(&drv) as Arc<dyn AgentDriver>],
+    )
+    .await
+    .unwrap();
+
+    let snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-timeout"),
+        )
+        .await
+        .unwrap();
+    let ctrl = drv.last_control();
+
+    let err = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "ambiguous turn".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect_err("ambiguous submission timeout must return error");
+    assert_eq!(err.code, ErrorCode::InternalError);
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("driver_error_kind")),
+        Some(&json!("timeout"))
+    );
+    assert!(
+        ctrl.closed.load(Ordering::Relaxed),
+        "ambiguous timeout must close the live driver session"
+    );
+
+    let after = engine
+        .get_session(&CallerContext::ExternalHost, &snap.session_id)
+        .await
+        .unwrap();
+    assert_eq!(after.status, SessionStatus::Failed);
+    assert_eq!(after.active_turn_id, None);
+
+    let tl = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 50)
+        .await
+        .unwrap();
+    let err_pos = tl
+        .items
+        .iter()
+        .position(|i| {
+            i.kind == "error"
+                && i.turn_id.is_none()
+                && i.payload.as_ref().and_then(|p| p.get("error_kind")) == Some(&json!("timeout"))
+        })
+        .expect("classified timeout error event with turn_id=None must be persisted");
+    let closed_pos = tl
+        .items
+        .iter()
+        .position(|i| i.kind == "session_closed")
+        .expect("session_closed event must be persisted on failure");
+    assert!(
+        err_pos < closed_pos,
+        "error event must precede session_closed"
+    );
+    assert!(
+        !tl.items.iter().any(|i| i.kind == "turn_started"),
+        "ambiguous timeout must not persist late turn_started"
+    );
+    assert!(
+        !tl.items.iter().any(|i| i.kind == "turn_completed"),
+        "ambiguous timeout must not fabricate turn_completed"
+    );
+
+    // Submitting another turn afterwards must be rejected cleanly with SnapshotConflict.
+    let second_err = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "should fail".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect_err("submitting on failed session must fail");
+    assert_eq!(second_err.code, ErrorCode::SnapshotConflict);
+}
+
+#[tokio::test]
+async fn post_start_submission_timeout_closes_started_turn_as_failed_before_session_closed() {
+    let home = TempDir::new("post-start-timeout-home");
+    let ws = TempDir::new("post-start-timeout-ws");
+    let drv = MockDriver::new("mock-post-timeout", true, true);
+    drv.fail_send_turn_with_timeout_and_late_start
+        .store(true, Ordering::Relaxed);
+    drv.yield_before_timeout_error
+        .store(true, Ordering::Relaxed);
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![Arc::clone(&drv) as Arc<dyn AgentDriver>],
+    )
+    .await
+    .unwrap();
+
+    let snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-post-timeout"),
+        )
+        .await
+        .unwrap();
+    let ctrl = drv.last_control();
+
+    let err = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "turn accepted before rpc timeout".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect_err("post-start timeout must still return classified timeout error");
+    assert_eq!(err.code, ErrorCode::InternalError);
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("driver_error_kind")),
+        Some(&json!("timeout"))
+    );
+    assert!(
+        ctrl.closed.load(Ordering::Relaxed),
+        "driver session must be closed on post-start timeout"
+    );
+
+    let after = engine
+        .get_session(&CallerContext::ExternalHost, &snap.session_id)
+        .await
+        .unwrap();
+    assert_eq!(after.status, SessionStatus::Failed);
+    assert_eq!(after.active_turn_id, None);
+
+    let tl = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 50)
+        .await
+        .unwrap();
+    let started_pos = tl
+        .items
+        .iter()
+        .position(|i| {
+            i.kind == "turn_started" && i.turn_id.as_deref() == Some("turn-started-before-timeout")
+        })
+        .expect("turn_started persisted before timeout");
+    let error_pos = tl
+        .items
+        .iter()
+        .position(|i| {
+            i.kind == "error"
+                && i.payload.as_ref().and_then(|p| p.get("error_kind")) == Some(&json!("timeout"))
+                && i.turn_id.as_deref() == Some("turn-started-before-timeout")
+        })
+        .expect("classified timeout error event persisted with turn_id");
+    let completed_pos = tl
+        .items
+        .iter()
+        .position(|i| {
+            i.kind == "turn_completed"
+                && i.turn_id.as_deref() == Some("turn-started-before-timeout")
+                && i.payload.as_ref().and_then(|p| p.get("status")) == Some(&json!("failed"))
+        })
+        .expect("post-start timeout must close started turn as failed");
+    let closed_pos = tl
+        .items
+        .iter()
+        .position(|i| i.kind == "session_closed")
+        .expect("session_closed persisted after turn_completed");
+    assert!(started_pos < error_pos && error_pos < completed_pos && completed_pos < closed_pos);
+}
+
+#[tokio::test]
+async fn stale_generation_timeout_does_not_clobber_resumed_generation() {
+    let home = TempDir::new("stale-gen-timeout-home");
+    let ws = TempDir::new("stale-gen-timeout-ws");
+    let drv = MockDriver::new("mock-stale-gen", true, true);
+    drv.fail_send_turn_with_timeout_and_late_start
+        .store(true, Ordering::Relaxed);
+    drv.pause_close.store(true, Ordering::Relaxed);
+    let engine = Arc::new(
+        CoreEngine::new(
+            CoreConfig::new(home.path().to_path_buf()),
+            vec![Arc::clone(&drv) as Arc<dyn AgentDriver>],
+        )
+        .await
+        .unwrap(),
+    );
+
+    let snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-stale-gen"),
+        )
+        .await
+        .unwrap();
+    let gen_n = snap.session_generation;
+
+    let eng_clone = Arc::clone(&engine);
+    let sid_clone = snap.session_id.clone();
+    let submit_handle = tokio::spawn(async move {
+        eng_clone
+            .submit_turn(
+                &CallerContext::ExternalHost,
+                &sid_clone,
+                SubmitTurnRequest {
+                    text: "timeout while close pauses".to_owned(),
+                    effort: None,
+                    attachments: Vec::new(),
+                    output_schema_override: None,
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), drv.close_entered.notified())
+        .await
+        .expect("timeout handler entered driver_session.close()");
+
+    // Concurrent resume advances session_generation to gen_n + 1 while old generation N is closing.
+    drv.fail_send_turn_with_timeout_and_late_start
+        .store(false, Ordering::Relaxed);
+    drv.pause_close.store(false, Ordering::Relaxed);
+    let resumed = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("concurrent resume while old generation closes must succeed");
+    assert_eq!(resumed.session_generation, gen_n + 1);
+    assert_eq!(resumed.status, SessionStatus::Active);
+
+    // Let generation N finish close(); its timeout handler must NOT clobber resumed generation N+1.
+    drv.allow_close_finish.notify_one();
+    let err = submit_handle
+        .await
+        .unwrap()
+        .expect_err("timed-out submission still returns timeout error");
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("driver_error_kind")),
+        Some(&json!("timeout"))
+    );
+
+    let after = engine
+        .get_session(&CallerContext::ExternalHost, &snap.session_id)
+        .await
+        .unwrap();
+    assert_eq!(after.status, SessionStatus::Active);
+    assert_eq!(after.session_generation, gen_n + 1);
+
+    // New turn on resumed generation N+1 succeeds cleanly.
+    let accepted = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "healthy turn on resumed generation".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("resumed session must accept new turn");
+    assert_eq!(accepted.turn_id, "turn-1");
 }

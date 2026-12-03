@@ -21,7 +21,7 @@ crates/
   dolgorae-mcp/               Stdio MCP server (External Host Mode + Scoped Actor Mode)
   dolgorae-cli/               `dolgorae` binary — sole composition root wiring drivers into core/API/MCP
   drivers/
-    dolgorae-driver-runtime/  Shared provider-neutral driver runtime skeleton (populated from TASK-109)
+    dolgorae-driver-runtime/  Shared provider-neutral driver runtime (`env`, `framing`, `rpc`, `process`, `probe`) and `test-support` conformance harness
     driver-codex-app/         Tier-1 structured driver for `codex app-server --stdio`
     driver-claude-wire/       Tier-1 structured driver for `claude -p --verbose ... stream-json`
     driver-agy-acp/           Tier-1 structured driver for `agy acp --stdio --process-per-session`
