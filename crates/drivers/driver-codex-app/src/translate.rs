@@ -1,221 +1,18 @@
-//! Codex `app-server --stdio` wire builders, tolerant parser, and event/request mapping.
-//!
-//! Codex omits `"jsonrpc": "2.0"` on stdout responses/notifications, so frames
-//! are classified solely by `"id"` and `"method"`.
+//! Translation from Codex `app-server` notifications and server requests to
+//! provider-neutral `dolgorae-spi` events and interactive requests.
 
-use std::collections::BTreeMap;
-
-use dolgorae_spi::{
-    AccessMode, ApprovalPolicy, DecisionKind, DecisionOption, FileChangeEntry, InteractionKind,
-    InteractionRequest, NormalizedEvent, QuestionOption, SessionSpec, ToolActivityStatus,
-    TurnInput, TurnTerminalStatus, UsageMetrics, UserQuestionItem,
+use dolgorae_driver_runtime::{
+    json_bool as b, json_str as s, json_str_owned as s_own, json_u64 as u,
 };
-use serde_json::{Map, Value, json};
+use dolgorae_spi::{
+    DecisionKind, DecisionOption, FileChangeEntry, InteractionKind, InteractionRequest,
+    NormalizedEvent, QuestionOption, ToolActivityStatus, TurnTerminalStatus, UsageMetrics,
+    UserQuestionItem,
+};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Canonical string key for a JSON-RPC request/response `id` (integer or string).
-pub(crate) fn id_key(v: &Value) -> Option<String> {
-    (v.is_i64() || v.is_u64() || v.is_string()).then(|| v.to_string())
-}
-
-#[derive(Debug)]
-pub(crate) enum IncomingFrame {
-    Response(String, Result<Value, Value>),
-    ServerRequest(Value, String, String, Value),
-    Notification(String, Value),
-    Unrecognized(Value),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum NativePendingKind {
-    CommandApproval,
-    FileChangeApproval,
-    Permissions(Value),
-    UserInput,
-    McpElicitation,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingInteraction {
-    pub(crate) raw_id: Value,
-    pub(crate) key: String,
-    pub(crate) turn_id: String,
-    pub(crate) native_kind: NativePendingKind,
-    pub(crate) allowed: Vec<String>,
-}
-
-pub(crate) fn parse_incoming_line(line: &str) -> Result<IncomingFrame, serde_json::Error> {
-    let val: Value = serde_json::from_str(line)?;
-    let Some(obj) = val.as_object() else {
-        return Ok(IncomingFrame::Unrecognized(val));
-    };
-    let method = obj.get("method").and_then(Value::as_str);
-    let raw_id = obj.get("id").filter(|v| !v.is_null());
-    let params = || obj.get("params").cloned().unwrap_or(Value::Null);
-    let key_pair = raw_id.and_then(|v| id_key(v).map(|k| (v, k)));
-    Ok(match (method, key_pair) {
-        (Some(m), Some((rv, k))) => IncomingFrame::ServerRequest(rv.clone(), k, m.into(), params()),
-        (Some(m), None) => IncomingFrame::Notification(m.into(), params()),
-        (None, Some((_, id))) => {
-            let res = match obj.get("error").filter(|v| !v.is_null()) {
-                Some(err) => Err(err.clone()),
-                None => Ok(obj.get("result").cloned().unwrap_or(Value::Null)),
-            };
-            IncomingFrame::Response(id, res)
-        }
-        (None, None) => IncomingFrame::Unrecognized(val),
-    })
-}
-
-/// Strictest native approval policy mapping (never `"never"`).
-pub(crate) fn approval_policy_wire_value(p: ApprovalPolicy) -> &'static str {
-    match p {
-        ApprovalPolicy::Interactive | ApprovalPolicy::AutoDeny => "untrusted",
-        ApprovalPolicy::AutoApproveScoped => "on-request",
-    }
-}
-
-fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
-    if let Some(val) = v {
-        m.insert(k.into(), val);
-    }
-}
-
-pub(crate) fn build_thread_params(thread_id: Option<&str>, spec: &SessionSpec) -> Value {
-    let sb = if spec.access == AccessMode::ReadOnly {
-        "read-only"
-    } else {
-        "workspace-write"
-    };
-    let mut m = Map::new();
-    put(&mut m, "threadId", thread_id.map(Into::into));
-    let cwd = spec.workspace.to_string_lossy().into_owned();
-    m.insert("cwd".into(), cwd.into());
-    m.insert("sandbox".into(), sb.into());
-    m.insert(
-        "approvalPolicy".into(),
-        approval_policy_wire_value(spec.approval_policy).into(),
-    );
-    put(&mut m, "model", spec.model.as_deref().map(Into::into));
-    put(
-        &mut m,
-        "developerInstructions",
-        spec.role_instructions.as_deref().map(Into::into),
-    );
-    if !spec.mcp_servers.is_empty() {
-        let mut mcp = Map::new();
-        for srv in &spec.mcp_servers {
-            let mut e = Map::new();
-            let cmd = srv.command.to_string_lossy().into_owned();
-            e.insert("command".into(), cmd.into());
-            put(
-                &mut e,
-                "args",
-                (!srv.args.is_empty()).then(|| json!(srv.args)),
-            );
-            put(&mut e, "env", (!srv.env.is_empty()).then(|| json!(srv.env)));
-            mcp.insert(srv.name.clone(), Value::Object(e));
-        }
-        m.insert("config".into(), json!({ "mcp_servers": mcp }));
-    }
-    Value::Object(m)
-}
-
-pub(crate) fn build_turn_start_params(
-    thread_id: &str,
-    input: &TurnInput,
-    effort: Option<&str>,
-    schema: Option<&Value>,
-) -> Value {
-    let mut items = vec![json!({ "type": "text", "text": input.text })];
-    for att in &input.attachments {
-        let p = att.path.to_string_lossy().into_owned();
-        if att
-            .media_type
-            .as_deref()
-            .is_some_and(|mt| mt.starts_with("image/"))
-        {
-            items.push(json!({ "type": "localImage", "path": p }));
-        } else {
-            items.push(json!({ "type": "text", "text": format!("[attachment: {p}]") }));
-        }
-    }
-    let mut m = Map::new();
-    m.insert("threadId".into(), thread_id.into());
-    m.insert("input".into(), Value::Array(items));
-    put(&mut m, "effort", effort.map(Into::into));
-    put(&mut m, "outputSchema", schema.cloned());
-    Value::Object(m)
-}
-
-pub(crate) fn build_reply(
-    p: &PendingInteraction,
-    decision_id: &str,
-    answers: &BTreeMap<String, Vec<String>>,
-    payload: Option<&Value>,
-) -> Value {
-    let result = match &p.native_kind {
-        NativePendingKind::CommandApproval | NativePendingKind::FileChangeApproval => {
-            let d = match decision_id {
-                "allow_once" => "accept",
-                "allow_session" => "acceptForSession",
-                "cancel" => "cancel",
-                _ => "decline",
-            };
-            json!({ "decision": d })
-        }
-        NativePendingKind::Permissions(native) => match decision_id {
-            "allow_once" => json!({ "permissions": native, "scope": "turn" }),
-            "allow_session" => json!({ "permissions": native, "scope": "session" }),
-            _ => json!({ "permissions": {}, "scope": "turn" }),
-        },
-        NativePendingKind::UserInput => {
-            let mut mapped = Map::new();
-            if matches!(decision_id, "submit" | "allow_once") {
-                for (q_id, vals) in answers {
-                    mapped.insert(q_id.clone(), json!({ "answers": vals }));
-                }
-            }
-            json!({ "answers": Value::Object(mapped) })
-        }
-        NativePendingKind::McpElicitation => {
-            let action = match decision_id {
-                "allow_once" | "submit" => "accept",
-                "cancel" => "cancel",
-                _ => "decline",
-            };
-            let mut res = Map::new();
-            res.insert("action".into(), action.into());
-            put(
-                &mut res,
-                "content",
-                (action == "accept").then_some(payload).flatten().cloned(),
-            );
-            Value::Object(res)
-        }
-    };
-    json!({ "id": p.raw_id, "result": result })
-}
-
-pub(crate) fn s<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    let o = v.as_object()?;
-    keys.iter().find_map(|k| o.get(*k).and_then(Value::as_str))
-}
-
-fn s_own(v: &Value, keys: &[&str]) -> Option<String> {
-    s(v, keys).map(str::to_owned)
-}
-
-fn b(v: &Value, keys: &[&str]) -> bool {
-    v.as_object()
-        .and_then(|o| keys.iter().find_map(|k| o.get(*k).and_then(Value::as_bool)))
-        .unwrap_or(false)
-}
-
-fn u(v: &Value, keys: &[&str]) -> Option<u64> {
-    let o = v.as_object()?;
-    keys.iter().find_map(|k| o.get(*k).and_then(Value::as_u64))
-}
+use crate::protocol::{NativePendingKind, PendingInteraction};
 
 fn opts(items: &[(&str, &str, DecisionKind)]) -> Vec<DecisionOption> {
     items
@@ -249,8 +46,7 @@ fn extract_argv(params: &Value) -> Vec<String> {
 }
 
 fn file_entry(path: String, item: &Value) -> FileChangeEntry {
-    let kv = item.get("kind");
-    let (kind, nested_move) = match kv {
+    let (kind, nested_move) = match item.get("kind") {
         Some(obj) if obj.is_object() => (
             s(obj, &["type", "kind"]).unwrap_or("modify"),
             s_own(obj, &["move_path", "movePath"]),
@@ -305,7 +101,6 @@ pub(crate) fn requests_filesystem_write(perms: &Value) -> bool {
     }
 }
 
-/// Extracts human-readable labels without leaking native grant objects.
 fn summarize_permissions(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
     match val {
@@ -340,17 +135,20 @@ fn extract_questions(params: &Value) -> (Vec<UserQuestionItem>, bool) {
     for q in qs {
         let is_secret = b(q, &["isSecret", "is_secret"]);
         secret |= is_secret;
-        let mut options = Vec::new();
-        if let Some(os) = q.get("options").and_then(Value::as_array) {
-            for o in os {
-                if let Some(lbl) = o.as_str().or_else(|| s(o, &["label", "value"])) {
-                    options.push(QuestionOption {
+        let options = q
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| {
+                o.as_str()
+                    .or_else(|| s(o, &["label", "value"]))
+                    .map(|lbl| QuestionOption {
                         label: lbl.into(),
                         description: s_own(o, &["description"]),
-                    });
-                }
-            }
-        }
+                    })
+            })
+            .collect();
         items.push(UserQuestionItem {
             id: s(q, &["id"]).unwrap_or("q0").into(),
             header: s_own(q, &["header"]),
@@ -388,20 +186,19 @@ pub(crate) fn map_server_request(
     let (mut protected, mut schema) = (false, None);
     let (kind, title, decisions, native_kind) = match method {
         "item/commandExecution/requestApproval" => {
-            let cmd = extract_argv(params);
-            let t = if cmd.is_empty() {
+            let command = extract_argv(params);
+            let title = if command.is_empty() {
                 "Command execution approval".into()
             } else {
-                format!("Run command: {}", cmd.join(" "))
-            };
-            let k = InteractionKind::CommandApproval {
-                command: cmd,
-                cwd: s_own(params, &["cwd"]),
-                reason,
+                format!("Run command: {}", command.join(" "))
             };
             (
-                k,
-                t,
+                InteractionKind::CommandApproval {
+                    command,
+                    cwd: s_own(params, &["cwd"]),
+                    reason,
+                },
+                title,
                 std_opts("Allow for session"),
                 NativePendingKind::CommandApproval,
             )
@@ -427,8 +224,12 @@ pub(crate) fn map_server_request(
                     "Allow for session".into(),
                 ),
             };
-            let k = InteractionKind::FileChangeApproval { changes, reason: r };
-            (k, t, std_opts(&sess), NativePendingKind::FileChangeApproval)
+            (
+                InteractionKind::FileChangeApproval { changes, reason: r },
+                t,
+                std_opts(&sess),
+                NativePendingKind::FileChangeApproval,
+            )
         }
         "item/permissions/requestApproval" => {
             protected = true;
@@ -441,12 +242,11 @@ pub(crate) fn map_server_request(
                 ("allow_session", "Allow for session", AllowSession),
                 ("deny_once", "Deny", DenyOnce),
             ]);
-            let k = InteractionKind::PermissionRequest {
-                permissions: summarize_permissions(&native),
-                reason,
-            };
             (
-                k,
+                InteractionKind::PermissionRequest {
+                    permissions: summarize_permissions(&native),
+                    reason,
+                },
                 "Permission grant requested".into(),
                 ds,
                 NativePendingKind::Permissions(native),
@@ -459,11 +259,10 @@ pub(crate) fn map_server_request(
                 .first()
                 .and_then(|q| q.header.clone())
                 .unwrap_or_else(|| "User input requested".into());
-            let ds = opts(&[("submit", "Submit", Submit), ("cancel", "Cancel", Cancel)]);
             (
                 InteractionKind::UserQuestion { questions },
                 t,
-                ds,
+                opts(&[("submit", "Submit", Submit), ("cancel", "Cancel", Cancel)]),
                 NativePendingKind::UserInput,
             )
         }
@@ -482,13 +281,12 @@ pub(crate) fn map_server_request(
                 ("deny_once", "Decline", DenyOnce),
                 ("cancel", "Cancel", Cancel),
             ]);
-            let k = InteractionKind::McpElicitation {
-                server_name: srv.clone(),
-                message: s(params, &["message"]).unwrap_or_default().into(),
-                requested_schema: schema.clone(),
-            };
             (
-                k,
+                InteractionKind::McpElicitation {
+                    server_name: srv.clone(),
+                    message: s(params, &["message"]).unwrap_or_default().into(),
+                    requested_schema: schema.clone(),
+                },
                 format!("MCP elicitation from {srv}"),
                 ds,
                 NativePendingKind::McpElicitation,
@@ -498,19 +296,18 @@ pub(crate) fn map_server_request(
     };
 
     let allowed = decisions.iter().map(|d| d.decision_id.clone()).collect();
-    let req = InteractionRequest {
-        interaction_id: Uuid::now_v7().to_string(),
-        turn_id: turn_id.clone(),
-        kind,
-        original_kind: method.into(),
-        title,
-        decisions,
-        protected,
-        response_schema: schema,
-        max_response_bytes: None,
-    };
     Some((
-        req,
+        InteractionRequest {
+            interaction_id: Uuid::now_v7().to_string(),
+            turn_id: turn_id.clone(),
+            kind,
+            original_kind: method.into(),
+            title,
+            decisions,
+            protected,
+            response_schema: schema,
+            max_response_bytes: None,
+        },
         PendingInteraction {
             raw_id,
             key,
@@ -528,19 +325,6 @@ fn err_str(v: &Value, fallback: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn tool_ev(tid: String, id: String, tool: &str, st: ToolActivityStatus) -> NormalizedEvent {
-    NormalizedEvent::ToolActivity {
-        turn_id: tid,
-        item_id: id,
-        tool_name: tool.into(),
-        status: st,
-        summary: None,
-        command: None,
-        exit_status: None,
-        paths: Vec::new(),
-    }
-}
-
 fn map_item(
     params: &Value,
     done: bool,
@@ -548,24 +332,20 @@ fn map_item(
     schema: bool,
 ) -> Option<NormalizedEvent> {
     let item = params.get("item").unwrap_or(params);
-    let tid = s(params, &["turnId", "turn_id"])
+    let turn_id: String = s(params, &["turnId", "turn_id"])
         .or_else(|| s(item, &["turnId", "turn_id"]))
         .or(active)
         .unwrap_or("unknown")
         .into();
-    let id = s(item, &["id", "itemId", "item_id"])
+    let item_id: String = s(item, &["id", "itemId", "item_id"])
         .or_else(|| s(params, &["itemId", "item_id"]))
         .unwrap_or("item")
         .into();
     let failed = s(item, &["status"]) == Some("failed");
-    let st = |f: bool| {
-        if !done {
-            ToolActivityStatus::Started
-        } else if f {
-            ToolActivityStatus::Failed
-        } else {
-            ToolActivityStatus::Completed
-        }
+    let st = |f: bool| match (done, f) {
+        (false, _) => ToolActivityStatus::Started,
+        (true, true) => ToolActivityStatus::Failed,
+        (true, false) => ToolActivityStatus::Completed,
     };
 
     match s(item, &["type"]).unwrap_or_default() {
@@ -578,19 +358,19 @@ fn map_item(
                     .filter_map(|x| s(x, &["text"]))
                     .collect()
             });
-            let so = schema
+            let structured_output = schema
                 .then(|| serde_json::from_str::<Value>(&text).ok())
                 .flatten();
             Some(NormalizedEvent::AssistantMessage {
-                turn_id: tid,
-                item_id: Some(id),
+                turn_id,
+                item_id: Some(item_id),
                 text,
-                structured_output: so,
+                structured_output,
             })
         }
         "commandExecution" => {
             let argv = extract_argv(item);
-            let exit = item
+            let exit_status = item
                 .as_object()
                 .and_then(|o| {
                     ["exitCode", "exit_code", "exitStatus"]
@@ -598,45 +378,39 @@ fn map_item(
                         .find_map(|k| o.get(*k)?.as_i64())
                 })
                 .and_then(|i| i32::try_from(i).ok());
-            let mut ev = tool_ev(
-                tid,
-                id,
-                "command_execution",
-                st(failed || exit.is_some_and(|c| c != 0)),
-            );
-            if let NormalizedEvent::ToolActivity {
-                summary,
-                command,
+            Some(NormalizedEvent::ToolActivity {
+                turn_id,
+                item_id,
+                tool_name: "command_execution".into(),
+                status: st(failed || exit_status.is_some_and(|c| c != 0)),
+                summary: s_own(item, &["aggregatedOutput", "output", "summary"]),
+                command: (!argv.is_empty()).then(|| argv.join(" ")),
                 exit_status,
-                ..
-            } = &mut ev
-            {
-                *summary = s_own(item, &["aggregatedOutput", "output", "summary"]);
-                *command = (!argv.is_empty()).then(|| argv.join(" "));
-                *exit_status = exit;
-            }
-            Some(ev)
+                paths: Vec::new(),
+            })
         }
-        "fileChange" => {
-            let mut ev = tool_ev(tid, id, "file_change", st(failed));
-            if let NormalizedEvent::ToolActivity { summary, paths, .. } = &mut ev {
-                *summary = s_own(item, &["summary"]);
-                *paths = extract_changes(item).into_iter().map(|c| c.path).collect();
-            }
-            Some(ev)
-        }
-        "mcpToolCall" => {
-            let mut ev = tool_ev(
-                tid,
-                id,
-                s(item, &["tool", "toolName", "name"]).unwrap_or("mcp_tool"),
-                st(failed),
-            );
-            if let NormalizedEvent::ToolActivity { summary, .. } = &mut ev {
-                *summary = s_own(item, &["summary"]);
-            }
-            Some(ev)
-        }
+        "fileChange" => Some(NormalizedEvent::ToolActivity {
+            turn_id,
+            item_id,
+            tool_name: "file_change".into(),
+            status: st(failed),
+            summary: s_own(item, &["summary"]),
+            command: None,
+            exit_status: None,
+            paths: extract_changes(item).into_iter().map(|c| c.path).collect(),
+        }),
+        "mcpToolCall" => Some(NormalizedEvent::ToolActivity {
+            turn_id,
+            item_id,
+            tool_name: s(item, &["tool", "toolName", "name"])
+                .unwrap_or("mcp_tool")
+                .into(),
+            status: st(failed),
+            summary: s_own(item, &["summary"]),
+            command: None,
+            exit_status: None,
+            paths: Vec::new(),
+        }),
         _ => None,
     }
 }
@@ -669,29 +443,30 @@ pub(crate) fn map_notification(
         | "item/fileChange/outputDelta"
         | "item/fileChange/patchUpdated" => {
             let is_cmd = method.starts_with("item/command");
-            let id = s(params, &["itemId", "item_id"])
-                .unwrap_or(if is_cmd { "cmd" } else { "file_change" })
-                .into();
-            let mut ev = tool_ev(
-                tid,
-                id,
-                if is_cmd {
+            Some(NormalizedEvent::ToolActivity {
+                turn_id: tid,
+                item_id: s(params, &["itemId", "item_id"])
+                    .unwrap_or(if is_cmd { "cmd" } else { "file_change" })
+                    .into(),
+                tool_name: if is_cmd {
                     "command_execution"
                 } else {
                     "file_change"
-                },
-                ToolActivityStatus::Delta,
-            );
-            if let NormalizedEvent::ToolActivity { summary, paths, .. } = &mut ev {
-                *summary = s_own(params, &["delta", "patch"]);
-                if !is_cmd {
-                    *paths = extract_changes(params)
+                }
+                .into(),
+                status: ToolActivityStatus::Delta,
+                summary: s_own(params, &["delta", "patch"]),
+                command: None,
+                exit_status: None,
+                paths: if is_cmd {
+                    Vec::new()
+                } else {
+                    extract_changes(params)
                         .into_iter()
                         .map(|c| c.path)
-                        .collect();
-                }
-            }
-            Some(ev)
+                        .collect()
+                },
+            })
         }
         "thread/tokenUsage/updated" => {
             let ug = params

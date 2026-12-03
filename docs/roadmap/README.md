@@ -324,30 +324,28 @@ and `skills/use-dolgorae/SKILL.md`.
 
 ### TASK-109: Extract the Shared Driver Runtime and Port Codex
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-108`.
 
-Move line framing, request correlation with timeouts, process-group
-supervision with a dedicated reaper thread, and binary resolution with version
-probing into the shared crate. Restructure `driver-codex-app` into the layout
-from `ADR-002`. Observable behavior does not change, with one named exception
-that `ADR-002` requires: the shared runtime removes API key variables from the
-child environment. The exception is implemented and tested here, and the Agy
-and Claude ports inherit it. The supervision also records the leader's exit
-and whether the process group is empty, for `TASK-110` to report. This Task
-builds the shared reaper that `DF-V2-001` asked for and absorbs the Codex part
-of `DF-V2-003`.
-
-The shared runtime also takes over the session environment that `TASK-139`
-added to each driver: it sets `AQUARIUM_CONTEXT` from the session specification
-and removes an inherited value. The Agy and Claude drivers keep their own
-implementation until their ports.
-
-Verification: the existing Codex integration tests pass without modification,
-including the environment tests from `TASK-139`; a test confirms that an API
-key variable set in the daemon's environment does not reach the child; the
-guard reports every crate within budget; the opt-in Codex live smoke test
-passes.
+Populated `dolgorae-driver-runtime` (`env`, `framing`, `rpc`, `process`,
+`probe`) with denylist child-environment hygiene (stripping `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CLAUDE_API_KEY`,
+`DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT`, while applying
+sanitized session `AQUARIUM_CONTEXT` overrides), bounded NDJSON line framing,
+monotonic JSON-RPC ID allocation and correlation with timeouts and RAII
+cancellation cleanup, `PGID` process-group supervision with `RecordedExitProof`
+(leader exit status/signal and `pgid_empty`) and a single shared `OnceLock`
+background reaper thread (`DF-V2-001`), stderr tailing, and binary resolution
+with version probing. Ported `driver-codex-app` to the five-module `ADR-002`
+layout (`lib`, `launch`, `protocol`, `translate`, `session`, removing `wire.rs`)
+on top of `dolgorae-driver-runtime`, absorbing the Codex portion of `DF-V2-003`
+while leaving `driver-agy-acp`, `driver-claude-wire`, and the existing
+`codex_driver_integration.rs` suite untouched. Added unit tests in
+`dolgorae-driver-runtime` and integration tests in
+`crates/drivers/driver-codex-app/tests/codex_runtime_env.rs` covering all five
+API-key scrubs, `AQUARIUM_CONTEXT` set/remove across probe/start/resume, and
+recorded close exit proofs; verified with `make test` and the opt-in live Codex
+smoke test.
 
 ### TASK-110: Implement the Revised Driver Contract in the SPI and Core
 

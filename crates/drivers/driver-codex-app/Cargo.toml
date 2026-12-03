@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+dolgorae-driver-runtime.workspace = true
 dolgorae-spi.workspace = true
 serde.workspace = true
 serde_json.workspace = true

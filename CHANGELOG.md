@@ -26,6 +26,12 @@ development commits.
   session start and resume, while scrubbing inherited `AQUARIUM_CONTEXT` and
   `DOLGORAE_ACTOR_TOKEN` on every driver spawn (including probes) and never
   adding `DOLGORAE_*` variables to provider environments.
+- Extract shared driver runtime mechanics (`env`, `framing`, `rpc`, `process`,
+  `probe`) into `dolgorae-driver-runtime` (subscription-only API-key
+  environment scrubbing for `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+  `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `CLAUDE_API_KEY`, a single shared
+  background `PGID` reaper thread, and `RecordedExitProof` capture), and port
+  `driver-codex-app` to the five-module `ADR-002` layout.
 
 ## v0.2.0 - 2026-11-28
 

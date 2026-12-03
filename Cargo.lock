@@ -317,6 +317,9 @@ name = "dolgorae-driver-runtime"
 version = "0.2.0"
 dependencies = [
  "dolgorae-spi",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -379,6 +382,7 @@ name = "driver-codex-app"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "dolgorae-driver-runtime",
  "dolgorae-spi",
  "serde",
  "serde_json",
