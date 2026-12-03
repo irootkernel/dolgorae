@@ -381,14 +381,30 @@ conformance integration tests, and full `make test`.
 
 ### TASK-111: Build the Shared Driver Conformance Suite
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-110`.
 
-Express the contract invariants as scenarios that run unchanged against each
-driver's fake. Pass them with Codex.
-
-Verification: the suite passes against the Codex fake, and a deliberately
-violated invariant makes it fail.
+Added the provider-neutral shared driver conformance harness under
+`dolgorae-driver-runtime` (`#[cfg(feature = "test-support")] pub mod conformance;`,
+zero impact on production line budgets and zero banned terms) exposing
+`ConformanceDriverFactory`, `run_seeded_env_subtest`, `make_env_inspector_wrapper`,
+`run_all_base_scenarios`, and 10 structured `Result`-returning base scenarios
+with bounded operation and drain timeouts covering probe/feature consistency
+and unavailable binary probing, per-phase child-process environment hygiene and
+`AQUARIUM_CONTEXT` forwarding across `probe`/`start_session`/`resume_session`,
+streaming turns (`session_capabilities`, `output_schema`, `effort_applied`,
+deltas, tool activity, `structured_output`, `Usage`), interrupt and subsequent-turn
+usability, unexpected EOF/exit `TurnCompleted(Failed)`-before-`SessionClosed`
+ordering, synchronous failed-submission reservation release, single-active-turn
+enforcement, approval policies (`auto_deny`, `auto_approve_scoped`, `interactive`,
+`ReadOnly` safety floor) with §11.2 #5 denial-completed reporting, §11.3 classified
+errors and `native_code` preservation, and graceful teardown `ExitProof` with
+grandchild reaping plus concurrent and idempotent `close()`. Added negative-control
+unit tests in `dolgorae-driver-runtime` (`test-support`) covering all 10 scenarios,
+wired `dolgorae-driver-runtime` (`features = ["test-support"]`) strictly under
+`driver-codex-app` `[dev-dependencies]`, and verified `driver-codex-app/tests/conformance.rs`
+(all 10 scenarios passing against `CodexDriver` + `fake_codex.py` plus Codex-level
+sabotaged negative controls) and full `make test`.
 
 Epic acceptance: `driver-codex-app` runs on the shared runtime within budget,
 conforms to the revised contract, passes the shared suite, and passes its live

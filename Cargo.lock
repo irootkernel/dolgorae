@@ -316,6 +316,7 @@ dependencies = [
 name = "dolgorae-driver-runtime"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "dolgorae-spi",
  "serde_json",
  "tokio",

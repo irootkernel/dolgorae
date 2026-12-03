@@ -7,6 +7,8 @@
 //! - [`process`]: `PGID` process-group supervision, `RecordedExitProof`, stderr tailing, and single shared reaper thread.
 //! - [`probe`]: Binary resolution (`PATH` / env overrides) and version probing.
 
+#[cfg(feature = "test-support")]
+pub mod conformance;
 pub mod env;
 pub mod framing;
 pub mod probe;
