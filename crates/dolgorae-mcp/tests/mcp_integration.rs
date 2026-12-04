@@ -1318,6 +1318,73 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
             .contains("MCP_SECRET_NEVER_ECHOED_126")
     );
 
+    // 8. TASK-135: dolgorae_session_start advertises and forwards constraints.read_roots.
+    let rr_schema =
+        &start_tool["inputSchema"]["properties"]["constraints"]["properties"]["read_roots"];
+    assert!(
+        rr_schema.is_object(),
+        "dolgorae_session_start constraints schema must advertise read_roots"
+    );
+    assert_eq!(
+        rr_schema["properties"]["value"]["items"]["pattern"],
+        ".*\\S.*"
+    );
+    let ro_dir = TempDir::new("mcp-t135-ro");
+    let missing_ro = ws.path().join("mcp-missing-ro-135");
+    let (is_err, missing_rr) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "read_roots": { "value": [missing_ro.to_str().unwrap()], "required": false }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        is_err && missing_rr["error"]["code"] == "BAD_REQUEST",
+        "non-existent read_roots must fail BAD_REQUEST: {missing_rr}"
+    );
+    let (is_err, req_rr) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "read_roots": { "value": [ro_dir.path().to_str().unwrap()], "required": true }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        is_err && req_rr["error"]["code"] == "DRIVER_UNSUPPORTED",
+        "required read_roots on unsupported driver must fail DRIVER_UNSUPPORTED: {req_rr}"
+    );
+    let (is_err, opt_rr) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "read_roots": { "value": [ro_dir.path().to_str().unwrap()], "required": false }
+                }
+            }),
+        )
+        .await;
+    assert!(!is_err, "optional read_roots should succeed: {opt_rr}");
+    assert_eq!(
+        opt_rr["effective_settings"]["read_roots"],
+        json!({ "value": null, "evidence": "unverified" })
+    );
+    assert_eq!(
+        opt_rr["effective_settings"]["read_scope"],
+        json!({ "value": null, "evidence": "unverified" })
+    );
+
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
 }

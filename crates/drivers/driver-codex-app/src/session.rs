@@ -336,22 +336,19 @@ async fn handle_server_request(
         AutoDecision::Deny {
             reason: "workspace access is read_only".into(),
         }
-    } else if is_url_elicit {
-        evaluate_interaction(
-            &req.kind,
-            shared.access,
-            shared.policy,
-            &shared.workspace,
-            false,
-        )
     } else {
+        let allow_mcps = if is_url_elicit {
+            &[]
+        } else {
+            shared.allowed_mcp_servers.as_slice()
+        };
         evaluate_interaction_with_mcp_allow(
             &req.kind,
             shared.access,
             shared.policy,
             &shared.workspace,
             false,
-            &shared.allowed_mcp_servers,
+            allow_mcps,
         )
     };
     if matches!(decision, AutoDecision::Allow)

@@ -533,7 +533,13 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
   3. `read_scope` (request values `"workspace_only"` or `"unrestricted"`;
      reported with its actual evidence level, or `"value": null` with
      `"evidence": "unverified"` when the provider cannot enforce or observe a
-     bounded read scope; `TASK-124`, `TASK-135`, `TASK-133`, `TASK-134`)
+     bounded read scope; `TASK-124`, `TASK-135`, `TASK-133`, `TASK-134`) and
+     `read_roots` (canonicalized, deduplicated extra read-only directory paths;
+     reports `{ "value": [], "evidence": "dolgorae_enforced" }` when none are
+     requested or `[]` is passed, the enforced canonical paths when attached
+     read-only, or `{ "value": null, "evidence": "unverified" }` when requested
+     under `required: false` on a driver without read-only attachment;
+     `TASK-135`, `TASK-133`, `TASK-134`)
   4. `network_access` (evaluated against the provider's built-in tools and
      sandbox boundaries; `TASK-124`, `TASK-133`, `TASK-134`)
   5. `model` (`TASK-124`, `TASK-133`, `TASK-134`)
@@ -678,10 +684,16 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
 workspace-editing verification).*
 
 - **`read_roots`**: Extra directories attached read-only at session creation.
-  Each directory must exist (a missing directory fails creation), and the
-  effective `read_scope` is reported with its actual evidence level (or
-  `"value": null` with `"evidence": "unverified"` when no bounded read scope
-  can be enforced or observed).
+  Each entry must be a non-empty existing directory (empty/whitespace entries,
+  missing paths, and non-directories fail creation with `400 BAD_REQUEST`);
+  `dolgorae-core` canonicalizes and deduplicates the paths before driver spawn
+  (preserving first-seen order) and rejects paths escaping a `ScopedActor`'s
+  bound workspace with `403 FORBIDDEN_SCOPE`. Both `effective_settings.read_roots`
+  and `effective_settings.read_scope` are reported with their actual evidence
+  levels (`{ "value": [], "evidence": "dolgorae_enforced" }` for `read_roots`
+  when omitted or empty `[]`, or `{ "value": null, "evidence": "unverified" }`
+  when no bounded read scope or read-only root attachment can be enforced or
+  observed).
   - **Path attachment vs write blocking**: On Claude and Agy, `--add-dir <dir>`
     expands file access to `<dir>` for both reads and writes
     (`docs/protocol/drivers-v2.md` row 19); read-only enforcement depends on

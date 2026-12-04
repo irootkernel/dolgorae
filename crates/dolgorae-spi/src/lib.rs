@@ -390,6 +390,8 @@ pub struct SessionConstraints {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_scope: Option<Constraint<ReadScope>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_roots: Option<Constraint<Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_access: Option<Constraint<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_persistent_history: Option<Constraint<bool>>,
@@ -406,6 +408,7 @@ impl SessionConstraints {
     pub fn is_empty(&self) -> bool {
         self.write_scope.is_none()
             && self.read_scope.is_none()
+            && self.read_roots.is_none()
             && self.network_access.is_none()
             && self.non_persistent_history.is_none()
             && self.tool_surface.is_none()
@@ -546,6 +549,50 @@ pub fn enforce_config_isolation(
     Ok(())
 }
 
+/// Evaluates a requested `read_roots` constraint against [`EffectiveSettings`] (`specs` §13.4).
+pub fn enforce_read_roots(
+    c: &SessionConstraints,
+    e: &mut EffectiveSettings,
+) -> Result<(), DriverError> {
+    let Some(req) = c.read_roots.as_ref() else {
+        return Ok(());
+    };
+    if req.value.is_empty() {
+        if e.read_roots.value.as_deref().unwrap_or(&[]).is_empty() {
+            if e.read_roots.value.is_none() || e.read_roots.evidence == SettingEvidence::Unverified
+            {
+                e.read_roots = EffectiveSetting::dolgorae_enforced(Vec::new());
+            }
+            return Ok(());
+        }
+        if req.required {
+            return Err(DriverError::Unsupported(format!(
+                "required constraint 'read_roots' ([]) cannot be enforced (effective: {:?}, {:?})",
+                e.read_roots.value, e.read_roots.evidence
+            )));
+        }
+        e.read_roots.evidence = SettingEvidence::Unverified;
+        return Ok(());
+    }
+    let req_set: BTreeSet<&str> = req.value.iter().map(String::as_str).collect();
+    let satisfied = e.read_roots.evidence != SettingEvidence::Unverified
+        && e.read_roots.value.as_ref().is_some_and(|actual| {
+            let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+            actual_set == req_set
+        });
+    if satisfied {
+        return Ok(());
+    }
+    if req.required {
+        return Err(DriverError::Unsupported(format!(
+            "required constraint 'read_roots' ({:?}) cannot be enforced (effective: {:?}, {:?})",
+            req.value, e.read_roots.value, e.read_roots.evidence
+        )));
+    }
+    e.read_roots.evidence = SettingEvidence::Unverified;
+    Ok(())
+}
+
 /// Validates all requested [`SessionConstraints`] against [`EffectiveSettings`].
 pub fn validate_session_constraints(
     c: &SessionConstraints,
@@ -553,6 +600,7 @@ pub fn validate_session_constraints(
 ) -> Result<(), DriverError> {
     enforce_constraint("write_scope", c.write_scope.as_ref(), &mut e.write_scope)?;
     enforce_constraint("read_scope", c.read_scope.as_ref(), &mut e.read_scope)?;
+    enforce_read_roots(c, e)?;
     enforce_constraint(
         "network_access",
         c.network_access.as_ref(),
@@ -818,6 +866,8 @@ pub struct EffectiveSettings {
     pub write_scope: EffectiveSetting<WriteScope>,
     #[serde(default)]
     pub read_scope: EffectiveSetting<ReadScope>,
+    #[serde(default)]
+    pub read_roots: EffectiveSetting<Vec<String>>,
     #[serde(default)]
     pub network_access: EffectiveSetting<bool>,
     #[serde(default)]
@@ -2849,6 +2899,7 @@ mod tests {
         let constraints = SessionConstraints {
             write_scope: Some(Constraint::required(WriteScope::WorkspaceOnly)),
             read_scope: Some(Constraint::optional(ReadScope::WorkspaceOnly)),
+            read_roots: Some(Constraint::optional(vec!["/extra/ro".to_owned()])),
             network_access: Some(Constraint::required(false)),
             non_persistent_history: Some(Constraint::optional(true)),
             tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
@@ -2868,6 +2919,10 @@ mod tests {
         assert_eq!(
             c_val["read_scope"],
             json!({ "value": "workspace_only", "required": false })
+        );
+        assert_eq!(
+            c_val["read_roots"],
+            json!({ "value": ["/extra/ro"], "required": false })
         );
         assert_eq!(
             c_val["network_access"],
@@ -3543,6 +3598,111 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn enforce_read_roots_matrix() {
+        let only_roots = SessionConstraints {
+            read_roots: Some(Constraint::optional(vec!["/a".into()])),
+            ..SessionConstraints::default()
+        };
+        assert!(!only_roots.is_empty());
+
+        // Legacy JSON missing `read_roots` deserializes safely to defaults.
+        let legacy_eff: EffectiveSettings = serde_json::from_str("{}").expect("legacy eff");
+        assert_eq!(legacy_eff.read_roots, EffectiveSetting::unverified_null());
+        let legacy_c: SessionConstraints = serde_json::from_str("{}").expect("legacy constraints");
+        assert!(legacy_c.read_roots.is_none());
+
+        // Unknown field inside `read_roots` constraint object fails deserialization.
+        assert!(
+            serde_json::from_str::<SessionConstraints>(
+                r#"{"read_roots":{"value":["/a"],"required":false,"extra":1}}"#
+            )
+            .is_err()
+        );
+
+        // Empty `read_roots: []` preserves ProviderReported([]) and upgrades None/Unverified to dolgorae_enforced([]).
+        let req_empty = SessionConstraints {
+            read_roots: Some(Constraint::required(Vec::new())),
+            ..SessionConstraints::default()
+        };
+        let mut eff_prov_empty = EffectiveSettings {
+            read_roots: EffectiveSetting::provider_reported(Vec::new()),
+            ..EffectiveSettings::default()
+        };
+        validate_session_constraints(&req_empty, &mut eff_prov_empty).expect("prov empty ok");
+        assert_eq!(
+            eff_prov_empty.read_roots,
+            EffectiveSetting::provider_reported(Vec::new())
+        );
+
+        let mut eff_default = EffectiveSettings::default();
+        validate_session_constraints(&req_empty, &mut eff_default).expect("default empty ok");
+        assert_eq!(
+            eff_default.read_roots,
+            EffectiveSetting::dolgorae_enforced(Vec::new())
+        );
+
+        // Empty requested vs non-empty actual fails required: true and downgrades required: false.
+        let mut eff_unexpected = EffectiveSettings {
+            read_roots: EffectiveSetting::provider_reported(vec!["/unexpected".into()]),
+            ..EffectiveSettings::default()
+        };
+        assert!(matches!(
+            validate_session_constraints(&req_empty, &mut eff_unexpected),
+            Err(DriverError::Unsupported(_))
+        ));
+        let opt_empty = SessionConstraints {
+            read_roots: Some(Constraint::optional(Vec::new())),
+            ..SessionConstraints::default()
+        };
+        validate_session_constraints(&opt_empty, &mut eff_unexpected).expect("opt empty");
+        assert_eq!(
+            eff_unexpected.read_roots.evidence,
+            SettingEvidence::Unverified
+        );
+
+        // Non-empty requested matches regardless of order when evidence != Unverified.
+        let req_two = SessionConstraints {
+            read_roots: Some(Constraint::required(vec!["/a".into(), "/b".into()])),
+            ..SessionConstraints::default()
+        };
+        let mut eff_two = EffectiveSettings {
+            read_roots: EffectiveSetting::dolgorae_enforced(vec!["/b".into(), "/a".into()]),
+            ..EffectiveSettings::default()
+        };
+        validate_session_constraints(&req_two, &mut eff_two).expect("set match succeeds");
+        assert_eq!(
+            eff_two.read_roots.evidence,
+            SettingEvidence::DolgoraeEnforced
+        );
+
+        // Non-empty requested fails required: true when missing/unverified/partial, downgrades required: false.
+        for bad_eff in [
+            EffectiveSetting::unverified_null(),
+            EffectiveSetting::unverified(Some(vec!["/a".into(), "/b".into()])),
+            EffectiveSetting::dolgorae_enforced(vec!["/a".into()]),
+        ] {
+            let mut e_req = EffectiveSettings {
+                read_roots: bad_eff.clone(),
+                ..EffectiveSettings::default()
+            };
+            assert!(matches!(
+                validate_session_constraints(&req_two, &mut e_req),
+                Err(DriverError::Unsupported(_))
+            ));
+            let opt_two = SessionConstraints {
+                read_roots: Some(Constraint::optional(vec!["/a".into(), "/b".into()])),
+                ..SessionConstraints::default()
+            };
+            let mut e_opt = EffectiveSettings {
+                read_roots: bad_eff,
+                ..EffectiveSettings::default()
+            };
+            validate_session_constraints(&opt_two, &mut e_opt).expect("opt proceeds");
+            assert_eq!(e_opt.read_roots.evidence, SettingEvidence::Unverified);
         }
     }
 }

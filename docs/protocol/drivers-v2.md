@@ -139,6 +139,19 @@ grant mappings private, and exposes only opaque `String` IDs and
       propagate their underlying `DriverError`. When no caller-declared servers
       are present, no post-start `mcpServerStatus/list` RPC is sent and
       `effective_settings.mcp_servers` reports `dolgorae_enforced([])`.
+    - Read-only roots (`TASK-135`): `codex-cli 0.172.0` exposes no native
+      read-only root attachment parameter on `thread/start` or `thread/resume`
+      (row 19), and `driver-codex-app` advertises `features.read_roots =
+      Some(false)`. When `constraints.read_roots` is omitted or empty (`[]`),
+      `thread/start` and `thread/resume` parameters stay unchanged and
+      `effective_settings.read_roots` reports `dolgorae_enforced([])`. When a
+      non-empty `read_roots` list is requested, `build_effective` reports
+      `read_roots: { value: null, evidence: "unverified" }` alongside
+      `read_scope: { value: null, evidence: "unverified" }`; `required: true`
+      fails before any turn runs with `DriverError::Unsupported` (`501
+      DRIVER_UNSUPPORTED`, plus child shutdown for direct driver callers and a
+      pre-spawn `CoreEngine` gate), while `required: false` proceeds with
+      `"evidence": "unverified"` and no wire parameter changes.
   - `thread/resume`: requires `threadId`; accepts `model`, `cwd`, `sandbox`,
     `approvalPolicy`, `approvalsReviewer`, `developerInstructions`,
     `baseInstructions`, `config`, and `excludeTurns`. Resuming an ephemeral
@@ -717,10 +730,11 @@ their existing behavior and report unobserved signals as unknown or unverified:
   session, and persisted `non_persistent_history` resume support before closing
   a live handle or invoking `AgentDriver::resume_session`, failing with HTTP
   `501` (`DRIVER_UNSUPPORTED`) when resume is unsupported.
-- **Session constraints, effective settings, and qualified versions (`TASK-124`)**:
+- **Session constraints, effective settings, and qualified versions (`TASK-124`, `TASK-125`, `TASK-126`, `TASK-135`)**:
   `SessionSpec.constraints` and `ResumeSpec.constraints` carry optional
-  `SessionConstraints` (`write_scope`, `read_scope`, `network_access`,
-  `non_persistent_history`, each `{value, required}`). `DriverSession::effective_settings()`
+  `SessionConstraints` (`write_scope`, `read_scope`, `read_roots`,
+  `network_access`, `non_persistent_history`, `tool_surface`,
+  `config_isolation`, `web_search`, each `{value, required}`). `DriverSession::effective_settings()`
   defaults to `EffectiveSettings::default()` (all settings `unverified` and
   `auth_mode.value = "unknown"`, never `null`) so unported drivers stay truthful
   with zero glue. `CoreEngine` merges core-owned fields, rejects `usage_billed`

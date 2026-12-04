@@ -538,8 +538,8 @@ logs, artifacts, and `SessionSnapshot`. Added `AttachedMcpServer` (`name`,
 parity), verify caller MCP attachment and tool counts after `thread/start` and
 `thread/resume` via paginated `mcpServerStatus/list` (`threadId`), fail closed
 with child cleanup on attach failure, map missing wire `serverName` to `""` to
-prevent false-positive `allow` matches, answer allowed caller and `"dolgorae"`
-MCP requests silently without emitting interactions (`mcp_allow_enforcer:
+prevent false-positive `allow` matches, answer approval-only allowed caller and
+`"dolgorae"` MCP requests silently without emitting interactions (`mcp_allow_enforcer:
 "dolgorae"`), and close the `TASK-125` follow-ups (unparseable `webSearch` ->
 `unverified`, `INTERNAL_MAILBOX_MCP_SERVER` constant reuse, non-classified
 `skills/list` error propagation, spec allowlist wording, `ADR-003` line-budget
@@ -552,21 +552,32 @@ fake tests plus `make test`.
 
 ### TASK-135: Attach Read-Only Roots
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-124`.
 
-Accept `read_roots` at session creation: extra directories that the session
-may read and may not write. Report the effective read scope. In
-`driver-codex-app`, `codex-cli 0.172.0` exposes no native read-only root
-attachment parameter on `thread/start` (per `TASK-105`). Where a provider
-cannot attach a directory read-only (including Codex unless an OS-enforced
-mechanism is available), the constraint follows the `required` rule.
-Synchronize `docs/protocol/openapi-v2.yaml` and `docs/protocol/drivers-v2.md`.
-
-Verification: core and API tests cover the request, the report, and a
-directory that does not exist; a test against the Codex fake covers the
-required/optional constraint handling when native read-only root attachment is
-absent; `make test` passes.
+Added `SessionConstraints.read_roots` (`Option<Constraint<Vec<String>>>`),
+`EffectiveSettings.read_roots` (`EffectiveSetting<Vec<String>>`,
+`#[serde(default)]` preserving SQLite `SCHEMA_VERSION = 3` compatibility), and
+pure SPI `enforce_read_roots` evaluation in `validate_session_constraints`
+(keeping `dolgorae-spi` free of filesystem I/O and preserving
+`ProviderReported([])` on empty requests). Wired `dolgorae-core` to validate,
+canonicalize, and deduplicate requested directories before driver spawn
+(`400 BAD_REQUEST` on empty/whitespace, missing, or non-directory entries;
+`403 FORBIDDEN_SCOPE` when a scoped actor escapes its bound workspace, including
+via symlinks), enforce a pre-spawn `501 DRIVER_UNSUPPORTED` gate on both
+session creation and resume when `features.read_roots == Some(false)` and
+`required: true`, and report `dolgorae_enforced([])` when omitted or empty.
+Updated MCP `dolgorae_session_start` schema (`items.pattern: ".*\\S.*"`) and
+`driver-codex-app` (where `codex-cli 0.172.0` exposes no native read-only root
+parameter on `thread/start` or `thread/resume`, failing `required: true` with
+`DriverError::Unsupported` and child cleanup, proceeding with `unverified`
+`read_roots` and `read_scope` on `required: false`, and keeping wire parameters
+unchanged), and cleaned up the `TASK-126` URL-elicitation branch and
+approval-only wording nits. Synchronized `docs/protocol/openapi-v2.yaml`,
+`docs/protocol/mcp-v2.md`, `docs/protocol/drivers-v2.md`,
+`docs/specs/README.md`, `skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`, and
+verified with SPI, core, API, MCP, guard, OpenAPI `$ref`, and Codex fake tests
+plus `make test`.
 
 ### TASK-136: Extend the Tool Activity Record
 

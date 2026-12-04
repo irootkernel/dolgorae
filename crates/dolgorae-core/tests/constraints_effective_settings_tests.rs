@@ -44,12 +44,14 @@ struct ConfigurableDriver {
     native_schema: bool,
     mcp_injection: bool,
     caller_mcp_attach_verification: bool,
+    read_roots_feature: Mutex<Option<bool>>,
     effective: Mutex<EffectiveSettings>,
     starts: Arc<AtomicUsize>,
     closes: Arc<AtomicUsize>,
     event_tx: Mutex<Option<EventSender>>,
     race_db_path: Mutex<Option<PathBuf>>,
     last_spec: Mutex<Option<SessionSpec>>,
+    last_resume_spec: Mutex<Option<ResumeSpec>>,
 }
 
 impl ConfigurableDriver {
@@ -59,12 +61,14 @@ impl ConfigurableDriver {
             native_schema,
             mcp_injection: true,
             caller_mcp_attach_verification: true,
+            read_roots_feature: Mutex::new(None),
             effective: Mutex::new(effective),
             starts: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             event_tx: Mutex::new(None),
             race_db_path: Mutex::new(None),
             last_spec: Mutex::new(None),
+            last_resume_spec: Mutex::new(None),
         })
     }
 
@@ -78,12 +82,14 @@ impl ConfigurableDriver {
             native_schema,
             mcp_injection: false,
             caller_mcp_attach_verification: true,
+            read_roots_feature: Mutex::new(None),
             effective: Mutex::new(effective),
             starts: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             event_tx: Mutex::new(None),
             race_db_path: Mutex::new(None),
             last_spec: Mutex::new(None),
+            last_resume_spec: Mutex::new(None),
         })
     }
 
@@ -97,12 +103,14 @@ impl ConfigurableDriver {
             native_schema,
             mcp_injection: true,
             caller_mcp_attach_verification: false,
+            read_roots_feature: Mutex::new(None),
             effective: Mutex::new(effective),
             starts: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             event_tx: Mutex::new(None),
             race_db_path: Mutex::new(None),
             last_spec: Mutex::new(None),
+            last_resume_spec: Mutex::new(None),
         })
     }
 
@@ -247,6 +255,7 @@ impl AgentDriver for ConfigurableDriver {
         let id = self.id.clone();
         let native_schema = self.native_schema;
         let mcp_injection = self.mcp_injection;
+        let read_roots = *self.read_roots_feature.lock().unwrap();
         Box::pin(async move {
             Ok(DriverCapabilities {
                 driver_id: id,
@@ -255,7 +264,10 @@ impl AgentDriver for ConfigurableDriver {
                 unavailable_reason: None,
                 models: Vec::new(),
                 qualified_versions: Vec::new(),
-                features: DriverFeatures::default(),
+                features: DriverFeatures {
+                    read_roots,
+                    ..DriverFeatures::default()
+                },
                 supports_effort: true,
                 supports_interactive_approval: true,
                 native_output_schema: native_schema,
@@ -305,6 +317,7 @@ impl AgentDriver for ConfigurableDriver {
         Self: 'async_trait,
     {
         self.starts.fetch_add(1, Ordering::SeqCst);
+        *self.last_resume_spec.lock().unwrap() = Some(spec.clone());
         let eff = self.effective.lock().unwrap().clone();
         let closes = Arc::clone(&self.closes);
         let (tx, rx) = event_channel(64);
@@ -1628,4 +1641,346 @@ async fn task126_core_caller_mcp_validation_attach_scoped_actor_and_zero_secret_
             );
         }
     }
+}
+
+#[tokio::test]
+async fn task135_read_roots_validation_canonicalization_scope_and_resume() {
+    let home = TempDir::new("t135-home");
+    let ws = TempDir::new("t135-ws");
+    let ro_a = TempDir::new("t135-ro-a");
+    let ro_b = TempDir::new("t135-ro-b");
+    let sub_dir = ws.path().join("sub-ro");
+    fs::create_dir_all(&sub_dir).expect("mkdir sub");
+    let regular_file = ws.path().join("not-a-dir.txt");
+    fs::write(&regular_file, "hello").expect("write file");
+    let missing_dir = ws.path().join("does-not-exist-135");
+
+    let ro_a_canon = fs::canonicalize(ro_a.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let ro_b_canon = fs::canonicalize(ro_b.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let sub_canon = fs::canonicalize(&sub_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Symlink inside workspace pointing outside workspace (for symlink-safe ScopedActor test)
+    // and symlink alias pointing to ro_a (for deduplication test).
+    #[cfg(unix)]
+    let (escape_link, alias_link) = {
+        let esc = ws.path().join("escape-link");
+        std::os::unix::fs::symlink(ro_a.path(), &esc).expect("symlink escape");
+        let alias = ws.path().join("ro-a-alias");
+        std::os::unix::fs::symlink(ro_a.path(), &alias).expect("symlink alias");
+        (esc, alias)
+    };
+
+    let drv_supported = ConfigurableDriver::new(
+        "drv-ro-ok",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            read_scope: EffectiveSetting::provider_reported(ReadScope::WorkspaceOnly),
+            read_roots: EffectiveSetting::dolgorae_enforced(vec![
+                ro_a_canon.clone(),
+                ro_b_canon.clone(),
+            ]),
+            ..EffectiveSettings::default()
+        },
+    );
+    *drv_supported.read_roots_feature.lock().unwrap() = Some(true);
+
+    let drv_no_native = ConfigurableDriver::new(
+        "drv-no-ro",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            read_scope: EffectiveSetting::unverified_null(),
+            read_roots: EffectiveSetting::unverified_null(),
+            ..EffectiveSettings::default()
+        },
+    );
+    *drv_no_native.read_roots_feature.lock().unwrap() = Some(false);
+
+    let drv_unported = ConfigurableDriver::new(
+        "drv-unported",
+        false,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![
+            Arc::clone(&drv_supported) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_no_native) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_unported) as Arc<dyn AgentDriver>,
+        ],
+    )
+    .await
+    .expect("engine");
+
+    // 1. Invalid read_roots fail pre-spawn with 400 BAD_REQUEST (missing, regular file, empty/whitespace).
+    for bad in [
+        missing_dir.to_string_lossy().into_owned(),
+        regular_file.to_string_lossy().into_owned(),
+        String::new(),
+        "   ".to_owned(),
+    ] {
+        let mut req = base_req(ws.path(), "drv-ro-ok", AccessMode::WorkspaceWrite);
+        req.constraints.read_roots = Some(Constraint::optional(vec![bad.clone()]));
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, req)
+            .await
+            .expect_err("bad read_root must fail");
+        assert_eq!(err.code, ErrorCode::BadRequest, "bad read_root={bad:?}");
+    }
+    assert_eq!(drv_supported.starts.load(Ordering::SeqCst), 0);
+
+    // 2. Supported driver: canonicalize, deduplicate (including symlink alias), and report read_roots & read_scope
+    //    in both WorkspaceWrite and ReadOnly modes, plus resume re-verification.
+    for access in [AccessMode::WorkspaceWrite, AccessMode::ReadOnly] {
+        let mut raw_roots = vec![
+            ro_a.path().to_string_lossy().into_owned(),
+            ro_b.path().to_string_lossy().into_owned(),
+            ro_a.path().to_string_lossy().into_owned(),
+        ];
+        #[cfg(unix)]
+        raw_roots.push(alias_link.to_string_lossy().into_owned());
+
+        let mut req = base_req(ws.path(), "drv-ro-ok", access);
+        req.constraints.read_roots = Some(Constraint::required(raw_roots));
+        req.constraints.read_scope = Some(Constraint::required(ReadScope::WorkspaceOnly));
+        let snap = engine
+            .create_session(&CallerContext::ExternalHost, req)
+            .await
+            .expect("supported read_roots succeeds");
+        assert_eq!(
+            snap.effective_settings.read_roots,
+            EffectiveSetting::dolgorae_enforced(vec![ro_a_canon.clone(), ro_b_canon.clone()])
+        );
+        assert_eq!(
+            snap.effective_settings.read_scope,
+            EffectiveSetting::provider_reported(ReadScope::WorkspaceOnly)
+        );
+        let launched = drv_supported
+            .last_spec
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("spec");
+        assert_eq!(
+            launched.constraints.read_roots.expect("rr").value,
+            vec![ro_a_canon.clone(), ro_b_canon.clone()]
+        );
+
+        let resumed = engine
+            .resume_session(
+                &CallerContext::ExternalHost,
+                &snap.session_id,
+                ResumeSessionRequest::default(),
+            )
+            .await
+            .expect("resume preserves canonical read_roots");
+        assert_eq!(
+            resumed.effective_settings.read_roots,
+            EffectiveSetting::dolgorae_enforced(vec![ro_a_canon.clone(), ro_b_canon.clone()])
+        );
+        let resume_spec = drv_supported
+            .last_resume_spec
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("resume spec");
+        assert_eq!(
+            resume_spec.constraints.read_roots.expect("rr").value,
+            vec![ro_a_canon.clone(), ro_b_canon.clone()]
+        );
+        engine
+            .close_session(&CallerContext::ExternalHost, &snap.session_id)
+            .await
+            .expect("close");
+    }
+
+    // 3. Driver advertising features.read_roots == Some(false): pre-spawn 501 on required: true
+    //    in both WorkspaceWrite and ReadOnly modes, and unverified on required: false (start + resume).
+    for access in [AccessMode::WorkspaceWrite, AccessMode::ReadOnly] {
+        let mut req_fail = base_req(ws.path(), "drv-no-ro", access);
+        req_fail.constraints.read_roots = Some(Constraint::required(vec![
+            ro_a.path().to_string_lossy().into_owned(),
+        ]));
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, req_fail)
+            .await
+            .expect_err("required read_roots on unsupported driver fails");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported);
+    }
+    assert_eq!(
+        drv_no_native.starts.load(Ordering::SeqCst),
+        0,
+        "pre-spawn gate must block before spawning driver"
+    );
+
+    let mut req_opt = base_req(ws.path(), "drv-no-ro", AccessMode::WorkspaceWrite);
+    req_opt.constraints.read_roots = Some(Constraint::optional(vec![
+        ro_a.path().to_string_lossy().into_owned(),
+    ]));
+    let snap_opt = engine
+        .create_session(&CallerContext::ExternalHost, req_opt)
+        .await
+        .expect("optional read_roots proceeds unverified");
+    assert_eq!(
+        snap_opt.effective_settings.read_roots,
+        EffectiveSetting::unverified_null()
+    );
+    assert_eq!(
+        snap_opt.effective_settings.read_scope,
+        EffectiveSetting::unverified_null()
+    );
+    let resumed_opt = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap_opt.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resume optional read_roots");
+    assert_eq!(
+        resumed_opt.effective_settings.read_roots,
+        EffectiveSetting::unverified_null()
+    );
+    engine
+        .close_session(&CallerContext::ExternalHost, &snap_opt.session_id)
+        .await
+        .expect("close opt");
+
+    // 4. Persisted required: true read_roots also fails pre-spawn on resume if driver flips to read_roots: Some(false).
+    let mut req_flip = base_req(ws.path(), "drv-ro-ok", AccessMode::ReadOnly);
+    req_flip.constraints.read_roots = Some(Constraint::required(vec![
+        ro_a.path().to_string_lossy().into_owned(),
+        ro_b.path().to_string_lossy().into_owned(),
+    ]));
+    let snap_flip = engine
+        .create_session(&CallerContext::ExternalHost, req_flip)
+        .await
+        .expect("create before flip");
+    let starts_before_flip = drv_supported.starts.load(Ordering::SeqCst);
+    *drv_supported.read_roots_feature.lock().unwrap() = Some(false);
+    let flip_err = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap_flip.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect_err("resume must fail pre-spawn when driver drops read_roots");
+    assert_eq!(flip_err.code, ErrorCode::DriverUnsupported);
+    assert_eq!(
+        drv_supported.starts.load(Ordering::SeqCst),
+        starts_before_flip
+    );
+    *drv_supported.read_roots_feature.lock().unwrap() = Some(true);
+    engine
+        .close_session(&CallerContext::ExternalHost, &snap_flip.session_id)
+        .await
+        .expect("close flip");
+
+    // 5. Unported driver (features.read_roots == None): required: true cleans up driver & fails 501;
+    //    empty [] or omitted read_roots succeeds with dolgorae_enforced([]).
+    let mut req_unp = base_req(ws.path(), "drv-unported", AccessMode::WorkspaceWrite);
+    req_unp.constraints.read_roots = Some(Constraint::required(vec![
+        ro_a.path().to_string_lossy().into_owned(),
+    ]));
+    let unp_err = engine
+        .create_session(&CallerContext::ExternalHost, req_unp)
+        .await
+        .expect_err("unported driver fails required read_roots");
+    assert_eq!(unp_err.code, ErrorCode::DriverUnsupported);
+    assert_eq!(drv_unported.closes.load(Ordering::SeqCst), 1);
+
+    let mut req_empty = base_req(ws.path(), "drv-unported", AccessMode::ReadOnly);
+    req_empty.constraints.read_roots = Some(Constraint::required(Vec::new()));
+    let snap_empty = engine
+        .create_session(&CallerContext::ExternalHost, req_empty)
+        .await
+        .expect("empty read_roots succeeds");
+    assert_eq!(
+        snap_empty.effective_settings.read_roots,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+
+    // 6. ScopedActor: outside directory & symlink escape rejected with 403 FORBIDDEN_SCOPE;
+    //    in-workspace subdir allowed.
+    let mut parent_req = base_req(ws.path(), "drv-unported", AccessMode::ReadOnly);
+    parent_req.allow_delegation = true;
+    let parent = engine
+        .create_session(&CallerContext::ExternalHost, parent_req)
+        .await
+        .expect("parent");
+    assert_eq!(
+        parent.effective_settings.read_roots,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+    let tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &parent.session_id)
+        .await
+        .expect("mint");
+    let scope = engine.authenticate_actor_token(&tok).await.expect("auth");
+
+    let mut esc_direct = base_req(ws.path(), "drv-ro-ok", AccessMode::ReadOnly);
+    esc_direct.parent_session_id = Some(parent.session_id.clone());
+    esc_direct.constraints.read_roots = Some(Constraint::optional(vec![
+        ro_a.path().to_string_lossy().into_owned(),
+    ]));
+    assert_eq!(
+        engine
+            .create_session(&CallerContext::ScopedActor(scope.clone()), esc_direct)
+            .await
+            .expect_err("direct escape")
+            .code,
+        ErrorCode::ForbiddenScope
+    );
+
+    #[cfg(unix)]
+    {
+        let mut esc_sym = base_req(ws.path(), "drv-ro-ok", AccessMode::ReadOnly);
+        esc_sym.parent_session_id = Some(parent.session_id.clone());
+        esc_sym.constraints.read_roots = Some(Constraint::optional(vec![
+            escape_link.to_string_lossy().into_owned(),
+        ]));
+        assert_eq!(
+            engine
+                .create_session(&CallerContext::ScopedActor(scope.clone()), esc_sym)
+                .await
+                .expect_err("symlink escape")
+                .code,
+            ErrorCode::ForbiddenScope
+        );
+    }
+
+    *drv_supported.effective.lock().unwrap() = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        read_scope: EffectiveSetting::provider_reported(ReadScope::WorkspaceOnly),
+        read_roots: EffectiveSetting::dolgorae_enforced(vec![sub_canon.clone()]),
+        ..EffectiveSettings::default()
+    };
+    let mut scoped_ok = base_req(ws.path(), "drv-ro-ok", AccessMode::ReadOnly);
+    scoped_ok.parent_session_id = Some(parent.session_id.clone());
+    scoped_ok.constraints.read_roots = Some(Constraint::required(vec![
+        sub_dir.to_string_lossy().into_owned(),
+    ]));
+    let child = engine
+        .create_session(&CallerContext::ScopedActor(scope), scoped_ok)
+        .await
+        .expect("in-workspace read_root allowed for scoped actor");
+    assert_eq!(
+        child.effective_settings.read_roots,
+        EffectiveSetting::dolgorae_enforced(vec![sub_canon])
+    );
 }

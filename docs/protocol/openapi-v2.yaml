@@ -1052,6 +1052,16 @@ components:
         value: { $ref: "#/components/schemas/ReadScope" }
         required: { type: boolean }
 
+    ConstraintReadRoots:
+      type: object
+      additionalProperties: false
+      required: [value, required]
+      properties:
+        value:
+          type: array
+          items: { type: string, minLength: 1, pattern: ".*\\S.*" }
+        required: { type: boolean }
+
     ConstraintBool:
       type: object
       additionalProperties: false
@@ -1079,6 +1089,10 @@ components:
         read_scope:
           oneOf:
             - $ref: "#/components/schemas/ConstraintReadScope"
+            - type: "null"
+        read_roots:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintReadRoots"
             - type: "null"
         network_access:
           oneOf:
@@ -1187,6 +1201,17 @@ components:
             - type: "null"
         evidence: { $ref: "#/components/schemas/SettingEvidence" }
 
+    EffectiveSettingReadRoots:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - type: array
+              items: { type: string }
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
     EffectiveSettingBool:
       type: object
       required: [value, evidence]
@@ -1285,6 +1310,7 @@ components:
         - working_directory
         - write_scope
         - read_scope
+        - read_roots
         - network_access
         - model
         - effort
@@ -1301,6 +1327,7 @@ components:
         working_directory: { $ref: "#/components/schemas/EffectiveSettingString" }
         write_scope: { $ref: "#/components/schemas/EffectiveSettingWriteScope" }
         read_scope: { $ref: "#/components/schemas/EffectiveSettingReadScope" }
+        read_roots: { $ref: "#/components/schemas/EffectiveSettingReadRoots" }
         network_access: { $ref: "#/components/schemas/EffectiveSettingBool" }
         model: { $ref: "#/components/schemas/EffectiveSettingString" }
         effort: { $ref: "#/components/schemas/EffectiveSettingString" }

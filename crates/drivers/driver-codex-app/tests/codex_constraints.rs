@@ -2013,3 +2013,137 @@ async fn task126_carry_forwards_m1_m3_m6() {
     resumed.close().await.expect("close resumed");
     assert_eq!(surfaced, vec!["ambient_mcp".to_owned()]);
 }
+
+#[tokio::test]
+async fn task135_codex_read_roots_required_optional_empty_and_resume() {
+    let tmp = TempDir::new("codex-t135-ro");
+    let ro_dir = TempDir::new("codex-t135-extra");
+    let log = tmp.path().join("t135-log.jsonl");
+    let wrapper = make_wrapper(
+        tmp.path(),
+        "codex-t135.sh",
+        &[("FAKE_CODEX_LOG", log.to_str().unwrap())],
+    );
+    let drv = CodexDriver::with_binary(wrapper);
+
+    // Capabilities advertise read_roots: Some(false).
+    let caps = drv.probe().await.expect("probe");
+    assert_eq!(caps.features.read_roots, Some(false));
+
+    // Unconstrained session reports dolgorae_enforced([]) and preserves wire parity.
+    let unconstrained = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    let s_uncon = drv
+        .start_session(unconstrained)
+        .await
+        .expect("unconstrained");
+    assert_eq!(
+        s_uncon.effective_settings().read_roots,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+    assert_eq!(
+        s_uncon.effective_settings().read_scope,
+        EffectiveSetting::unverified_null()
+    );
+    s_uncon.close().await.expect("close uncon");
+
+    // Empty read_roots: [] with required: true succeeds and emits no extra thread/start fields.
+    let _ = fs::remove_file(&log);
+    let mut empty_spec = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    empty_spec.constraints.read_roots = Some(Constraint::required(Vec::new()));
+    let s_empty = drv
+        .start_session(empty_spec)
+        .await
+        .expect("empty read_roots succeeds");
+    assert_eq!(
+        s_empty.effective_settings().read_roots,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+    let empty_ts = read_logged_thread_start(&log);
+    assert!(empty_ts.get("config").is_none());
+    assert!(empty_ts.get("readRoots").is_none());
+    assert!(empty_ts.get("readableRoots").is_none());
+    s_empty.close().await.expect("close empty");
+
+    // Non-empty read_roots in BOTH WorkspaceWrite and ReadOnly modes:
+    // required: true -> DriverError::Unsupported (pre-turn),
+    // required: false -> proceeds with unverified read_roots & read_scope and no wire drift.
+    let ro_str = ro_dir.path().to_string_lossy().into_owned();
+    for access in [AccessMode::WorkspaceWrite, AccessMode::ReadOnly] {
+        let mut req_spec = base_spec(tmp.path(), access, ApprovalPolicy::AutoDeny);
+        req_spec.constraints.read_roots = Some(Constraint::required(vec![ro_str.clone()]));
+        assert!(
+            matches!(
+                drv.start_session(req_spec).await.err(),
+                Some(DriverError::Unsupported(_))
+            ),
+            "required read_roots must fail Unsupported for access={access:?}"
+        );
+
+        let _ = fs::remove_file(&log);
+        let mut opt_spec = base_spec(tmp.path(), access, ApprovalPolicy::AutoDeny);
+        opt_spec.constraints.read_roots = Some(Constraint::optional(vec![ro_str.clone()]));
+        let s_opt = drv
+            .start_session(opt_spec)
+            .await
+            .expect("optional read_roots proceeds unverified");
+        assert_eq!(
+            s_opt.effective_settings().read_roots,
+            EffectiveSetting::unverified_null()
+        );
+        assert_eq!(
+            s_opt.effective_settings().read_scope,
+            EffectiveSetting::unverified_null()
+        );
+        let opt_ts = read_logged_thread_start(&log);
+        assert!(opt_ts.get("config").is_none());
+        assert!(opt_ts.get("readRoots").is_none());
+        assert!(opt_ts.get("readableRoots").is_none());
+        s_opt.close().await.expect("close opt");
+    }
+
+    // Resume with non-empty read_roots: required: true -> Unsupported, required: false -> unverified.
+    let mk_resume = |required: bool| ResumeSpec {
+        provider_session_id: "thr-resume-135".into(),
+        workspace: tmp.path().to_path_buf(),
+        role_instructions: None,
+        model: Some("gpt-5".into()),
+        effort: None,
+        access: AccessMode::WorkspaceWrite,
+        approval_policy: ApprovalPolicy::AutoDeny,
+        output_schema: None,
+        mcp_servers: Vec::new(),
+        env: BTreeMap::new(),
+        constraints: SessionConstraints {
+            read_roots: Some(Constraint {
+                value: vec![ro_str.clone()],
+                required,
+            }),
+            ..SessionConstraints::default()
+        },
+    };
+    assert!(matches!(
+        drv.resume_session(mk_resume(true)).await.err(),
+        Some(DriverError::Unsupported(_))
+    ));
+    let s_res = drv
+        .resume_session(mk_resume(false))
+        .await
+        .expect("optional resume succeeds unverified");
+    assert_eq!(
+        s_res.effective_settings().read_roots,
+        EffectiveSetting::unverified_null()
+    );
+    assert_eq!(
+        s_res.effective_settings().read_scope,
+        EffectiveSetting::unverified_null()
+    );
+    s_res.close().await.expect("close resume");
+}

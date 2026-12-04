@@ -1930,5 +1930,158 @@ async fn constraints_effective_settings_and_qualified_versions_http_contract() {
     assert_eq!(st_scoped, 403);
     assert_eq!(body_scoped["error"]["code"], "FORBIDDEN_SCOPE");
 
+    // TASK-135: read_roots validation (missing dir, file, whitespace, unknown field -> 400),
+    // report (201 with canonicalized read_roots + read_scope), required/optional unsupported
+    // (501 / 201 unverified), and scoped actor escape (403).
+    let ro_dir = TempDir::new("http-t135-ro");
+    let ro_canon = std::fs::canonicalize(ro_dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let ro_file = ws.path().join("t135-not-a-dir.txt");
+    std::fs::write(&ro_file, "x").unwrap();
+    let ro_missing = ws.path().join("t135-missing-dir");
+
+    for bad_rr in [
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "constraints": { "read_roots": { "value": [ro_missing], "required": false } }
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "constraints": { "read_roots": { "value": [ro_file], "required": false } }
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "constraints": { "read_roots": { "value": ["   "], "required": false } }
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "constraints": { "read_roots": { "value": [ro_dir.path()], "required": false, "extra": 1 } }
+        }),
+    ] {
+        let s = serde_json::to_string(&bad_rr).unwrap();
+        let (st, body) = raw_http(
+            &srv.socket_path,
+            &format!(
+                "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                s.len(),
+                s
+            ),
+        )
+        .await;
+        assert_eq!(st, 400, "expected 400 for {bad_rr}, got {body}");
+        assert_eq!(body["error"]["code"], "BAD_REQUEST");
+    }
+
+    // Supported report: canonicalized read_roots + read_scope.
+    drv_ref.set_next_effective(EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        read_scope: EffectiveSetting::provider_reported(dolgorae_core::ReadScope::WorkspaceOnly),
+        read_roots: EffectiveSetting::dolgorae_enforced(vec![ro_canon.clone()]),
+        ..EffectiveSettings::default()
+    });
+    let req_rr_ok = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "access": "workspace_write",
+        "constraints": {
+            "read_roots": { "value": [ro_dir.path(), ro_dir.path()], "required": true },
+            "read_scope": { "value": "workspace_only", "required": true }
+        }
+    }))
+    .unwrap();
+    let (st_rr_ok, snap_rr_ok) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_rr_ok.len(),
+            req_rr_ok
+        ),
+    )
+    .await;
+    assert_eq!(st_rr_ok, 201);
+    assert_eq!(
+        snap_rr_ok["effective_settings"]["read_roots"],
+        json!({ "value": [ro_canon], "evidence": "dolgorae_enforced" })
+    );
+    assert_eq!(
+        snap_rr_ok["effective_settings"]["read_scope"],
+        json!({ "value": "workspace_only", "evidence": "provider_reported" })
+    );
+
+    // Unenforced driver: required: true -> 501 DRIVER_UNSUPPORTED, required: false -> 201 unverified.
+    drv_ref.set_next_effective(EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        ..EffectiveSettings::default()
+    });
+    let req_rr_req = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": { "read_roots": { "value": [ro_dir.path()], "required": true } }
+    }))
+    .unwrap();
+    let (st_rr_501, body_rr_501) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_rr_req.len(),
+            req_rr_req
+        ),
+    )
+    .await;
+    assert_eq!(st_rr_501, 501);
+    assert_eq!(body_rr_501["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    let req_rr_opt = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": { "read_roots": { "value": [ro_dir.path()], "required": false } }
+    }))
+    .unwrap();
+    let (st_rr_opt, snap_rr_opt) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_rr_opt.len(),
+            req_rr_opt
+        ),
+    )
+    .await;
+    assert_eq!(st_rr_opt, 201);
+    assert_eq!(
+        snap_rr_opt["effective_settings"]["read_roots"],
+        json!({ "value": null, "evidence": "unverified" })
+    );
+    assert_eq!(
+        snap_rr_opt["effective_settings"]["read_scope"],
+        json!({ "value": null, "evidence": "unverified" })
+    );
+
+    // Scoped actor bearer token sending outside read_root -> 403 FORBIDDEN_SCOPE.
+    let req_scoped_rr = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "parent_session_id": parent_sid,
+        "constraints": { "read_roots": { "value": [ro_dir.path()], "required": false } }
+    }))
+    .unwrap();
+    let (st_scoped_rr, body_scoped_rr) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            actor_tok.as_str(),
+            req_scoped_rr.len(),
+            req_scoped_rr
+        ),
+    )
+    .await;
+    assert_eq!(st_scoped_rr, 403);
+    assert_eq!(body_scoped_rr["error"]["code"], "FORBIDDEN_SCOPE");
+
     srv.stop().await;
 }

@@ -430,11 +430,12 @@ impl CoreEngine {
     pub async fn create_session(
         &self,
         caller: &CallerContext,
-        req: CreateSessionRequest,
+        mut req: CreateSessionRequest,
     ) -> Result<SessionSnapshot, CoreError> {
         let explicit_refs = crate::context::validate_explicit_context_refs(&req.context_refs)?;
         let canon_ws = canonicalize_workspace(&req.workspace)?;
         let canon_ws_str = path_to_string(&canon_ws)?;
+        let canon_read_roots = canonicalize_read_roots(&mut req.constraints)?;
 
         let parent_id = match caller {
             CallerContext::ExternalHost => req.parent_session_id.clone(),
@@ -457,6 +458,15 @@ impl CoreEngine {
                         canon_ws.display(),
                         scope.workspace.display()
                     )));
+                }
+                for root in &canon_read_roots {
+                    if !root.starts_with(&scope.workspace) {
+                        return Err(CoreError::forbidden_scope(format!(
+                            "read_root '{}' escapes actor workspace '{}'",
+                            root.display(),
+                            scope.workspace.display()
+                        )));
+                    }
                 }
                 Some(scope.session_id.clone())
             }
@@ -581,6 +591,7 @@ impl CoreEngine {
         }
 
         validate_session_request_constraints(access, &req.constraints)?;
+        check_read_roots_driver_support(&driver_id, caps.features.read_roots, &req.constraints)?;
         dolgorae_spi::validate_caller_mcp_servers(&req.mcp_servers)
             .map_err(CoreError::bad_request)?;
         if !req.mcp_servers.is_empty()
@@ -859,6 +870,11 @@ impl CoreEngine {
 
         let access = req.access.unwrap_or(rec.snapshot.access);
         validate_session_request_constraints(access, &rec.constraints)?;
+        check_read_roots_driver_support(
+            &rec.snapshot.driver,
+            caps.features.read_roots,
+            &rec.constraints,
+        )?;
         if let CallerContext::ScopedActor(scope) = caller
             && scope.access == AccessMode::ReadOnly
             && access == AccessMode::WorkspaceWrite
@@ -2415,21 +2431,69 @@ fn is_target_settled(state: &crate::store::WaitTargetState) -> bool {
     }
 }
 
-fn canonicalize_workspace(path: &Path) -> Result<PathBuf, CoreError> {
+fn canonicalize_dir(label: &str, path: &Path) -> Result<PathBuf, CoreError> {
     if !path.exists() {
         return Err(CoreError::bad_request(format!(
-            "workspace '{}' does not exist",
+            "{label} '{}' does not exist",
             path.display()
         )));
     }
     if !path.is_dir() {
         return Err(CoreError::bad_request(format!(
-            "workspace '{}' is not a directory",
+            "{label} '{}' is not a directory",
             path.display()
         )));
     }
     fs::canonicalize(path)
-        .map_err(|e| CoreError::bad_request(format!("failed to canonicalize workspace: {e}")))
+        .map_err(|e| CoreError::bad_request(format!("failed to canonicalize {label}: {e}")))
+}
+
+fn canonicalize_workspace(path: &Path) -> Result<PathBuf, CoreError> {
+    canonicalize_dir("workspace", path)
+}
+
+fn canonicalize_read_roots(
+    constraints: &mut SessionConstraints,
+) -> Result<Vec<PathBuf>, CoreError> {
+    let Some(ref mut rr) = constraints.read_roots else {
+        return Ok(Vec::new());
+    };
+    let mut canon_paths = Vec::with_capacity(rr.value.len());
+    let mut canon_strs = Vec::with_capacity(rr.value.len());
+    let mut seen = HashSet::new();
+    for raw in &rr.value {
+        if raw.trim().is_empty() {
+            return Err(CoreError::bad_request(
+                "read_roots entries must not be empty or whitespace",
+            ));
+        }
+        let canon = canonicalize_dir("read_root", Path::new(raw))?;
+        let canon_str = path_to_string(&canon)?;
+        if seen.insert(canon_str.clone()) {
+            canon_paths.push(canon);
+            canon_strs.push(canon_str);
+        }
+    }
+    rr.value = canon_strs;
+    Ok(canon_paths)
+}
+
+fn check_read_roots_driver_support(
+    driver_id: &str,
+    read_roots_feature: Option<bool>,
+    constraints: &SessionConstraints,
+) -> Result<(), CoreError> {
+    if constraints
+        .read_roots
+        .as_ref()
+        .is_some_and(|r| r.required && !r.value.is_empty())
+        && read_roots_feature == Some(false)
+    {
+        return Err(CoreError::driver_unsupported(format!(
+            "driver '{driver_id}' does not support read_roots"
+        )));
+    }
+    Ok(())
 }
 
 fn path_to_string(path: &Path) -> Result<String, CoreError> {
@@ -2573,6 +2637,14 @@ fn assemble_and_verify_effective_settings(
     if effective.approval_behavior.value.is_none() {
         effective.approval_behavior =
             EffectiveSetting::unverified(Some(ApprovalBehaviorValue::new(approval_policy, None)));
+    }
+    if constraints
+        .read_roots
+        .as_ref()
+        .is_none_or(|r| r.value.is_empty())
+        && effective.read_roots.value.is_none()
+    {
+        effective.read_roots = EffectiveSetting::dolgorae_enforced(Vec::new());
     }
     effective.output_schema =
         OutputSchemaReport::effective(has_output_schema, native_output_schema);

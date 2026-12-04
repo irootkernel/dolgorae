@@ -55,6 +55,10 @@ fn session_constraints_schema() -> Value {
         "properties": {
             "write_scope": constraint_schema(json!({ "type": "string", "enum": ["none", "workspace_only"] })),
             "read_scope": constraint_schema(json!({ "type": "string", "enum": ["workspace_only", "unrestricted"] })),
+            "read_roots": constraint_schema(json!({
+                "type": "array",
+                "items": { "type": "string", "minLength": 1, "pattern": ".*\\S.*" }
+            })),
             "network_access": constraint_schema(json!({ "type": "boolean" })),
             "non_persistent_history": constraint_schema(json!({ "type": "boolean" })),
             "tool_surface": constraint_schema(json!({

@@ -357,10 +357,21 @@ fn build_effective(
         .or_else(|| json_opt_bool(res, &["ephemeral"]));
     let ap_raw = json_str_owned(res, &["approvalPolicy", "approval_policy"]);
     let model_raw = json_str_owned(res, &["model"]);
+    let read_roots = if spec
+        .constraints
+        .read_roots
+        .as_ref()
+        .is_none_or(|r| r.value.is_empty())
+    {
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    } else {
+        EffectiveSetting::unverified_null()
+    };
     EffectiveSettings {
         working_directory: EffectiveSetting::reported_or_unverified(res_cwd, None),
         write_scope,
         read_scope: EffectiveSetting::unverified_null(),
+        read_roots,
         network_access,
         model: EffectiveSetting::reported_or_unverified(model_raw, spec.model.clone()),
         effort: EffectiveSetting::for_effort(spec.effort.as_deref(), effort),

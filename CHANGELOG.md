@@ -70,12 +70,26 @@ development commits.
   caller-declared servers, tool counts, and `runs_outside_provider_sandbox` in
   `effective_settings.mcp_servers`, add the MCP `allow` approval-bypass rule in
   `dolgorae-spi` (`evaluate_interaction_with_mcp_allow`) and `driver-codex-app`
-  (silent auto-accept on caller-declared and `"dolgorae"` mailbox MCP requests
-  with `effective_settings.approval_behavior.value.mcp_allow_enforcer =
+  (silent auto-accept on approval-only caller-declared and `"dolgorae"` mailbox
+  MCP requests with `effective_settings.approval_behavior.value.mcp_allow_enforcer =
   "dolgorae"`), verify post-start attachment via paginated `mcpServerStatus/list`
   (`threadId`) on Codex while preserving unconstrained parity, and fail closed
   on unparseable Codex `webSearch` values and non-classified `skills/list`
   errors.
+- Add the `read_roots` session constraint (`{ value: string[], required: bool }`)
+  and `effective_settings.read_roots` report across SPI, core, HTTP
+  `POST /v2/sessions`, External Host MCP `dolgorae_session_start`, and
+  `driver-codex-app` (preserving SQLite `SCHEMA_VERSION = 3` compatibility with
+  existing rows). Validate, canonicalize, and deduplicate requested directories
+  in `dolgorae-core` before driver spawn (`400 BAD_REQUEST` on empty/whitespace,
+  missing, or non-directory paths; `403 FORBIDDEN_SCOPE` when a scoped actor
+  escapes its bound workspace via direct path or symlink), fail fast with `501
+  DRIVER_UNSUPPORTED` on `required: true` when a driver advertises
+  `features.read_roots = false` or cannot enforce attachment (on both session
+  creation and resume), report `dolgorae_enforced([])` when omitted or empty
+  `[]`, and proceed with `unverified` `read_roots` and `read_scope` on
+  `required: false` without altering Codex `thread/start` or `thread/resume`
+  parameters.
 - Add `tool_surface` (`native_tools` group `none | workspace_files | full` plus
   `allowed_mcp_servers`), two-group `config_isolation`, and `web_search`
   constraints and effective settings reports across SPI, core, HTTP API, MCP
