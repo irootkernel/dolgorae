@@ -217,16 +217,16 @@ pub(crate) fn parse_assistant_blocks(
                     .or_else(|| cmd.clone())
                     .or_else(|| paths.first().cloned());
                 tool_names.insert(item_id.clone(), tool_name.clone());
-                events.push(NormalizedEvent::ToolActivity {
-                    turn_id: turn_id.to_owned(),
+                events.push(NormalizedEvent::tool_activity(
+                    turn_id.to_owned(),
                     item_id,
                     tool_name,
-                    status: ToolActivityStatus::Started,
+                    ToolActivityStatus::Started,
                     summary,
-                    command: cmd,
-                    exit_status: None,
+                    cmd,
+                    None,
                     paths,
-                });
+                ));
             }
             _ => {}
         }
@@ -263,16 +263,16 @@ pub(crate) fn parse_user_tool_results(
         } else {
             ToolActivityStatus::Completed
         };
-        out.push(NormalizedEvent::ToolActivity {
-            turn_id: turn_id.to_owned(),
+        out.push(NormalizedEvent::tool_activity(
+            turn_id.to_owned(),
             item_id,
             tool_name,
             status,
-            summary: extract_summary(block.get("content")),
-            command: None,
-            exit_status: None,
-            paths: Vec::new(),
-        });
+            extract_summary(block.get("content")),
+            None,
+            None,
+            Vec::new(),
+        ));
     }
     out
 }

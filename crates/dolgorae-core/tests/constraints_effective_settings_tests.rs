@@ -10,15 +10,16 @@ use std::time::Duration;
 use dolgorae_core::{
     AccessMode, AgentDriver, AnswerInteractionRequest, ApprovalBehaviorValue, ApprovalPolicy,
     AttachedMcpServer, AuthMode, CallerContext, Constraint, CoreConfig, CoreEngine,
-    CreateSessionRequest, DecisionKind, DecisionOption, DriverBinaryIdentity, DriverCapabilities,
-    DriverError, DriverFeatures, DriverSession, EffectiveAuthMode, EffectiveSetting,
-    EffectiveSettings, ErrorCode, ExitProof, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer,
-    InteractionKind, InteractionRequest, InteractionStatus, McpAllowEnforcer, McpServerInjection,
-    NormalizedEvent, OutputSchemaReport, ReadScope, ResumeSessionRequest, ResumeSpec,
-    SessionCapabilities, SessionConstraints, SessionFilter, SessionSpec, SettingEvidence, TurnAck,
-    TurnInput, WriteScope,
+    CreateSessionRequest, Cursor, DecisionKind, DecisionOption, DriverBinaryIdentity,
+    DriverCapabilities, DriverError, DriverFeatures, DriverSession, EffectiveAuthMode,
+    EffectiveSetting, EffectiveSettings, ErrorCode, ExitProof, INTERNAL_MAILBOX_MCP_SERVER,
+    InteractionAnswer, InteractionKind, InteractionRequest, InteractionStatus, McpAllowEnforcer,
+    McpServerInjection, NormalizedEvent, OutputSchemaReport, ReadScope, ReplayResult,
+    ResumeSessionRequest, ResumeSpec, SessionCapabilities, SessionConstraints, SessionFilter,
+    SessionSpec, SettingEvidence, ToolActivityDetails, ToolActivityOutcome, ToolActivityStatus,
+    TurnAck, TurnInput, WriteScope,
 };
-use dolgorae_spi::{EventReceiver, EventSender, UserQuestionItem, event_channel};
+use dolgorae_spi::{EventReceiver, EventSender, FileChangeEntry, UserQuestionItem, event_channel};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -1982,5 +1983,717 @@ async fn task135_read_roots_validation_canonicalization_scope_and_resume() {
     assert_eq!(
         child.effective_settings.read_roots,
         EffectiveSetting::dolgorae_enforced(vec![sub_canon])
+    );
+}
+
+#[tokio::test]
+async fn task136_durable_tool_activity_records_read_write_web_mcp_legacy_and_denied() {
+    let home = TempDir::new("t136-home");
+    let ws = TempDir::new("t136-ws");
+    let drv = ConfigurableDriver::new(
+        "drv-t136",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![Arc::clone(&drv) as Arc<dyn AgentDriver>],
+    )
+    .await
+    .expect("core engine");
+
+    let snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_req(ws.path(), "drv-t136", AccessMode::WorkspaceWrite),
+        )
+        .await
+        .expect("create session");
+    let sid = snap.session_id.clone();
+    let (_, mut live_rx) = engine
+        .subscribe_events(&CallerContext::ExternalHost, &sid, None)
+        .await
+        .expect("subscribe");
+    let tx = drv.sender();
+
+    // 1. Native file read (paths_read populated, paths_written empty).
+    tx.send(
+        NormalizedEvent::tool_activity(
+            "t1".into(),
+            "it-read".into(),
+            "command_execution",
+            ToolActivityStatus::Completed,
+            Some("read files".into()),
+            Some("cat README.md".into()),
+            Some(0),
+            Vec::new(),
+        )
+        .with_tool_details(ToolActivityDetails {
+            paths_read: vec!["README.md".into(), "docs/specs/README.md".into()],
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 2. Native file write (paths_written kept apart from paths_read; legacy paths kept).
+    tx.send(
+        NormalizedEvent::tool_activity(
+            "t1".into(),
+            "it-write".into(),
+            "file_change",
+            ToolActivityStatus::Completed,
+            Some("renamed module".into()),
+            None,
+            None,
+            vec!["src/old.rs".into()],
+        )
+        .with_tool_details(ToolActivityDetails {
+            paths_written: vec!["src/old.rs".into(), "src/new.rs".into()],
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 3. Web search with explicit valid RFC 3339 driver timestamp (fractional + offset).
+    tx.send(
+        NormalizedEvent::tool_activity(
+            "t1".into(),
+            "it-web".into(),
+            "web_search",
+            ToolActivityStatus::Completed,
+            Some("sqlite wal".into()),
+            None,
+            None,
+            Vec::new(),
+        )
+        .with_tool_details(ToolActivityDetails {
+            query: Some("sqlite wal".into()),
+            urls: vec![
+                "https://sqlite.org/wal.html".into(),
+                "https://docs.rs/rusqlite".into(),
+            ],
+            outcome: Some(ToolActivityOutcome::Completed),
+            timestamp: Some("2026-12-04T12:00:00.250+09:00".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 3b. Malformed/invalid RFC 3339 driver timestamps fall back to durable created_at.
+    for (item_id, bad_ts) in [
+        ("it-bad-ts-str", "not-a-timestamp"),
+        ("it-bad-ts-cal", "2026-02-30T12:00:00Z"),
+    ] {
+        tx.send(
+            NormalizedEvent::tool_activity(
+                "t1".into(),
+                item_id.into(),
+                "shell",
+                ToolActivityStatus::Completed,
+                Some("ok".into()),
+                None,
+                Some(0),
+                Vec::new(),
+            )
+            .with_tool_details(ToolActivityDetails {
+                timestamp: Some(bad_ts.into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 4. MCP tool call with mcp_server & tool_name.
+    tx.send(
+        NormalizedEvent::tool_activity(
+            "t1".into(),
+            "it-mcp".into(),
+            "lookup_spec",
+            ToolActivityStatus::Completed,
+            Some("found".into()),
+            None,
+            None,
+            Vec::new(),
+        )
+        .with_tool_details(ToolActivityDetails {
+            mcp_server: Some("docs_mcp".into()),
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 5. Legacy minimal ToolActivity (no details) keeps all 7 legacy fields + derives outcome/timestamp.
+    tx.send(NormalizedEvent::tool_activity(
+        "t1".into(),
+        "it-legacy".into(),
+        "shell",
+        ToolActivityStatus::Failed,
+        Some("exit 2".into()),
+        Some("false".into()),
+        Some(2),
+        vec!["Cargo.toml".into()],
+    ))
+    .await
+    .unwrap();
+
+    // 6. Ephemeral Delta must NOT create a durable tool_activity row.
+    tx.send(NormalizedEvent::tool_activity(
+        "t1".into(),
+        "it-delta".into(),
+        "command_execution",
+        ToolActivityStatus::Delta,
+        Some("streaming chunk".into()),
+        None,
+        None,
+        Vec::new(),
+    ))
+    .await
+    .unwrap();
+
+    // 7. Auto-denied interactions across FileChangeApproval (with diff), McpElicitation (with schema),
+    //    UserQuestion (secret), PermissionRequest, and Unsupported (with secret payload).
+    let std_opts = DecisionOption::list(&[
+        ("allow_once", "Allow", DecisionKind::AllowOnce),
+        ("deny_once", "Deny", DecisionKind::DenyOnce),
+        ("cancel", "Cancel", DecisionKind::Cancel),
+    ]);
+    let auto_denied_reqs = vec![
+        InteractionRequest::new(
+            "auto-fc",
+            "t1",
+            InteractionKind::FileChangeApproval {
+                changes: vec![FileChangeEntry::new(
+                    "  src/a.rs  ",
+                    Some(" src/b.rs ".into()),
+                    "update",
+                    Some("SECRET_UNIFIED_DIFF_TEXT".into()),
+                )],
+                reason: Some("outside workspace".into()),
+            },
+            "item/fileChange/requestApproval",
+            "Approve 1 file change",
+            std_opts.clone(),
+        ),
+        InteractionRequest::new(
+            "auto-mcp",
+            "t1",
+            InteractionKind::McpElicitation {
+                server_name: "vault_mcp".into(),
+                message: "Confirm vault scope".into(),
+                requested_schema: Some(json!({"secret_schema_marker": "MUST_NOT_LEAK"})),
+            },
+            "mcpServer/elicitation/request",
+            "MCP elicitation from vault_mcp",
+            std_opts.clone(),
+        ),
+        {
+            let mut q = InteractionRequest::new(
+                "auto-secret-q",
+                "t1",
+                InteractionKind::UserQuestion {
+                    questions: vec![UserQuestionItem {
+                        id: "q1".into(),
+                        header: Some("API Secret".into()),
+                        question: "RAW_SECRET_PROMPT_VALUE".into(),
+                        options: Vec::new(),
+                        allows_other: true,
+                        is_secret: true,
+                    }],
+                },
+                "item/tool/requestUserInput",
+                "Secret question",
+                std_opts.clone(),
+            );
+            q.protected = true;
+            q
+        },
+        InteractionRequest::new(
+            "auto-unsup",
+            "t1",
+            InteractionKind::Unsupported {
+                original_kind: "vendor/customOp".into(),
+                reason: Some("unmapped".into()),
+                payload: json!({"opaque_secret": "RAW_UNSUPPORTED_SECRET"}),
+            },
+            "vendor/customOp",
+            "Unsupported vendor op",
+            std_opts.clone(),
+        ),
+    ];
+    for req in auto_denied_reqs {
+        let iid = req.interaction_id.clone();
+        tx.send(NormalizedEvent::InteractionRequested { request: req })
+            .await
+            .unwrap();
+        tx.send(NormalizedEvent::interaction_resolved(
+            iid,
+            "t1".into(),
+            Some("deny_once".into()),
+        ))
+        .await
+        .unwrap();
+    }
+
+    // 8. Interactive user-denied CommandApproval (Pending branch) + allow_once + cancel (non-denied).
+    let cmd_req = InteractionRequest::new(
+        "user-deny-cmd",
+        "t1",
+        InteractionKind::CommandApproval {
+            command: vec!["rm".into(), "-rf".into(), "/etc".into()],
+            cwd: Some("/tmp".into()),
+            reason: Some("dangerous command".into()),
+        },
+        "item/commandExecution/requestApproval",
+        "Run command: rm -rf /etc",
+        std_opts.clone(),
+    );
+    tx.send(NormalizedEvent::InteractionRequested { request: cmd_req })
+        .await
+        .unwrap();
+    let allow_req = InteractionRequest::new(
+        "user-allow-perm",
+        "t1",
+        InteractionKind::PermissionRequest {
+            permissions: vec!["filesystem:read:/tmp".into()],
+            reason: None,
+        },
+        "item/permissions/requestApproval",
+        "Permission grant",
+        std_opts.clone(),
+    );
+    tx.send(NormalizedEvent::InteractionRequested { request: allow_req })
+        .await
+        .unwrap();
+    let cancel_req = InteractionRequest::new(
+        "user-cancel-perm",
+        "t1",
+        InteractionKind::PermissionRequest {
+            permissions: vec!["network:read".into()],
+            reason: None,
+        },
+        "item/permissions/requestApproval",
+        "Cancel permission",
+        std_opts.clone(),
+    );
+    tx.send(NormalizedEvent::InteractionRequested {
+        request: cancel_req,
+    })
+    .await
+    .unwrap();
+
+    // Wait for all three pending interactions to persist.
+    let pending_list = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = engine
+                .list_interactions(
+                    &CallerContext::ExternalHost,
+                    &sid,
+                    Some(InteractionStatus::Pending),
+                )
+                .await
+                .unwrap();
+            if list.interactions.len() == 3 {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("three pending interactions");
+
+    // Deny `user-deny-cmd` via answer_interaction and verify cursor/revision stamp invariant.
+    let deny_rec = pending_list
+        .interactions
+        .iter()
+        .find(|i| i.interaction_id == "user-deny-cmd")
+        .unwrap();
+    let deny_resp = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &sid,
+            "user-deny-cmd",
+            AnswerInteractionRequest {
+                turn_id: "t1".into(),
+                session_generation: deny_rec.session_generation,
+                expected_interaction_revision: pending_list.interaction_revision,
+                expected_session_revision: pending_list.session_revision,
+                decision_id: "deny_once".into(),
+                answers: BTreeMap::new(),
+                payload: Some(json!({"secret_user_note": "USER_ANSWER_SECRET"})),
+            },
+        )
+        .await
+        .expect("deny answer");
+    assert_eq!(
+        deny_resp.head_cursor.value(),
+        deny_resp.session_revision,
+        "head_cursor must match final post-tool_activity revision"
+    );
+    assert_eq!(
+        deny_resp.session_revision,
+        deny_resp.interaction_revision + 1,
+        "denied answer appends interaction_resolved (C) + tool_activity (C+1)"
+    );
+
+    // Allow `user-allow-perm` and cancel `user-cancel-perm` -> neither produces a denied tool_activity.
+    let after_deny = engine
+        .list_interactions(
+            &CallerContext::ExternalHost,
+            &sid,
+            Some(InteractionStatus::Pending),
+        )
+        .await
+        .unwrap();
+    let allow_rec = after_deny
+        .interactions
+        .iter()
+        .find(|i| i.interaction_id == "user-allow-perm")
+        .unwrap();
+    let allow_resp = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &sid,
+            "user-allow-perm",
+            AnswerInteractionRequest {
+                turn_id: "t1".into(),
+                session_generation: allow_rec.session_generation,
+                expected_interaction_revision: after_deny.interaction_revision,
+                expected_session_revision: after_deny.session_revision,
+                decision_id: "allow_once".into(),
+                answers: BTreeMap::new(),
+                payload: None,
+            },
+        )
+        .await
+        .expect("allow answer");
+    assert_eq!(allow_resp.session_revision, allow_resp.interaction_revision);
+
+    let after_allow = engine
+        .list_interactions(
+            &CallerContext::ExternalHost,
+            &sid,
+            Some(InteractionStatus::Pending),
+        )
+        .await
+        .unwrap();
+    let cancel_rec = after_allow
+        .interactions
+        .iter()
+        .find(|i| i.interaction_id == "user-cancel-perm")
+        .unwrap();
+    let cancel_resp = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &sid,
+            "user-cancel-perm",
+            AnswerInteractionRequest {
+                turn_id: "t1".into(),
+                session_generation: cancel_rec.session_generation,
+                expected_interaction_revision: after_allow.interaction_revision,
+                expected_session_revision: after_allow.session_revision,
+                decision_id: "cancel".into(),
+                answers: BTreeMap::new(),
+                payload: None,
+            },
+        )
+        .await
+        .expect("cancel answer");
+    assert_eq!(
+        cancel_resp.session_revision,
+        cancel_resp.interaction_revision
+    );
+
+    // 9. Concurrent race-upgrade branch on a second session where driver emits
+    //    InteractionResolved(None) before commit_interaction_answer runs.
+    *drv.race_db_path.lock().unwrap() = Some(home.path().join("state.db"));
+    let race_snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_req(ws.path(), "drv-t136", AccessMode::ReadOnly),
+        )
+        .await
+        .expect("create race session");
+    let race_sid = race_snap.session_id.clone();
+    let race_tx = drv.sender();
+    let race_req = InteractionRequest::new(
+        "race-deny-perm",
+        "turn-1",
+        InteractionKind::PermissionRequest {
+            permissions: vec!["filesystem:write:/etc".into()],
+            reason: Some("system write".into()),
+        },
+        "item/permissions/requestApproval",
+        "Race permission",
+        std_opts,
+    );
+    race_tx
+        .send(NormalizedEvent::InteractionRequested { request: race_req })
+        .await
+        .unwrap();
+    let race_rec = wait_for_pending_interaction(&engine, &race_sid, "race-deny-perm").await;
+    let race_resp = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &race_sid,
+            "race-deny-perm",
+            AnswerInteractionRequest {
+                turn_id: race_rec.turn_id,
+                session_generation: race_rec.session_generation,
+                expected_interaction_revision: race_rec.interaction_revision,
+                expected_session_revision: race_rec.session_revision,
+                decision_id: "deny_once".into(),
+                answers: BTreeMap::new(),
+                payload: None,
+            },
+        )
+        .await
+        .expect("race deny answer");
+    assert_eq!(race_resp.head_cursor.value(), race_resp.session_revision);
+    assert!(race_resp.session_revision > race_resp.interaction_revision);
+    let race_tl = engine
+        .get_timeline(&CallerContext::ExternalHost, &race_sid, None, 50)
+        .await
+        .expect("race timeline");
+    let race_den = race_tl
+        .items
+        .iter()
+        .find(|it| {
+            it.kind == "tool_activity"
+                && it.payload.as_ref().unwrap()["item_id"] == "interaction:race-deny-perm"
+        })
+        .expect("race denied tool_activity")
+        .payload
+        .as_ref()
+        .unwrap();
+    assert_eq!(race_den["outcome"], json!("denied"));
+    assert_eq!(race_den["denied"]["kind"], json!("permission_request"));
+    assert_eq!(
+        race_den["denied"]["requested"],
+        json!("filesystem:write:/etc")
+    );
+
+    // Collect live events to verify ephemeral tool_delta and cursor-ordered broadcast.
+    let mut live_events = Vec::new();
+    while let Ok(ev) = live_rx.try_recv() {
+        live_events.push(ev);
+    }
+    assert!(
+        live_events
+            .iter()
+            .any(|e| e.event_type == "tool_delta" && e.cursor.is_none()),
+        "ephemeral tool_delta must broadcast live without cursor"
+    );
+    let live_deny_res_pos = live_events
+        .iter()
+        .position(|e| {
+            e.event_type == "interaction_resolved" && e.payload["interaction_id"] == "user-deny-cmd"
+        })
+        .expect("live interaction_resolved");
+    let live_deny_tool_pos = live_events
+        .iter()
+        .position(|e| {
+            e.event_type == "tool_activity" && e.payload["item_id"] == "interaction:user-deny-cmd"
+        })
+        .expect("live denied tool_activity");
+    assert!(live_deny_tool_pos > live_deny_res_pos);
+    assert_eq!(
+        live_events[live_deny_tool_pos].cursor,
+        Some(deny_resp.head_cursor)
+    );
+
+    // Query durable timeline and durable event replay.
+    let timeline = engine
+        .get_timeline(&CallerContext::ExternalHost, &sid, None, 200)
+        .await
+        .expect("timeline");
+    let replay = match engine
+        .subscribe_events(&CallerContext::ExternalHost, &sid, Some(Cursor(0)))
+        .await
+        .expect("replay")
+        .0
+    {
+        ReplayResult::Events(evs) => evs,
+        other => panic!("expected events replay, got {other:?}"),
+    };
+    let tool_items: Vec<_> = timeline
+        .items
+        .iter()
+        .filter(|it| it.kind == "tool_activity")
+        .collect();
+    let replay_tools: Vec<_> = replay
+        .iter()
+        .filter(|ev| ev.event_type == "tool_activity")
+        .collect();
+    assert_eq!(tool_items.len(), replay_tools.len());
+
+    // Ephemeral delta must not appear in durable storage.
+    assert!(
+        !tool_items
+            .iter()
+            .any(|it| it.payload.as_ref().unwrap()["item_id"] == "it-delta")
+    );
+    // Allow/cancel interactions must not emit denied tool_activity.
+    assert!(
+        !tool_items
+            .iter()
+            .any(|it| it.payload.as_ref().unwrap()["item_id"] == "interaction:user-allow-perm")
+    );
+    assert!(
+        !tool_items
+            .iter()
+            .any(|it| it.payload.as_ref().unwrap()["item_id"] == "interaction:user-cancel-perm")
+    );
+
+    let find_item = |id: &str| {
+        tool_items
+            .iter()
+            .find(|it| it.payload.as_ref().unwrap()["item_id"] == id)
+            .unwrap_or_else(|| panic!("missing durable tool_activity '{id}'"))
+    };
+
+    // Check read
+    let read_it = find_item("it-read");
+    let rp = read_it.payload.as_ref().unwrap();
+    assert_eq!(
+        rp["paths_read"],
+        json!(["README.md", "docs/specs/README.md"])
+    );
+    assert_eq!(rp["paths_written"], json!([]));
+    assert_eq!(rp["outcome"], json!("completed"));
+    assert_eq!(rp["timestamp"], json!(read_it.created_at));
+
+    // Check write
+    let write_it = find_item("it-write");
+    let wp = write_it.payload.as_ref().unwrap();
+    assert_eq!(wp["paths"], json!(["src/old.rs"]));
+    assert_eq!(wp["paths_read"], json!([]));
+    assert_eq!(wp["paths_written"], json!(["src/old.rs", "src/new.rs"]));
+    assert_eq!(wp["outcome"], json!("completed"));
+
+    // Check web search (valid RFC 3339 with offset preserved) and malformed timestamp fallbacks.
+    let web_it = find_item("it-web");
+    let webp = web_it.payload.as_ref().unwrap();
+    assert_eq!(webp["tool_name"], json!("web_search"));
+    assert_eq!(webp["query"], json!("sqlite wal"));
+    assert_eq!(
+        webp["urls"],
+        json!(["https://sqlite.org/wal.html", "https://docs.rs/rusqlite"])
+    );
+    assert_eq!(webp["timestamp"], json!("2026-12-04T12:00:00.250+09:00"));
+    for bad_id in ["it-bad-ts-str", "it-bad-ts-cal"] {
+        let bad_it = find_item(bad_id);
+        let badp = bad_it.payload.as_ref().unwrap();
+        assert_eq!(
+            badp["timestamp"],
+            json!(bad_it.created_at),
+            "invalid RFC 3339 timestamp for {bad_id} must fall back to created_at"
+        );
+    }
+
+    // Check MCP call
+    let mcp_it = find_item("it-mcp");
+    let mcpp = mcp_it.payload.as_ref().unwrap();
+    assert_eq!(mcpp["mcp_server"], json!("docs_mcp"));
+    assert_eq!(mcpp["tool_name"], json!("lookup_spec"));
+    assert_eq!(mcpp["outcome"], json!("completed"));
+    assert_eq!(mcpp["timestamp"], json!(mcp_it.created_at));
+
+    // Check legacy 7-field preservation
+    let leg_it = find_item("it-legacy");
+    let legp = leg_it.payload.as_ref().unwrap();
+    assert_eq!(legp["item_id"], json!("it-legacy"));
+    assert_eq!(legp["tool_name"], json!("shell"));
+    assert_eq!(legp["status"], json!("failed"));
+    assert_eq!(legp["summary"], json!("exit 2"));
+    assert_eq!(legp["command"], json!("false"));
+    assert_eq!(legp["exit_status"], json!(2));
+    assert_eq!(legp["paths"], json!(["Cargo.toml"]));
+    assert_eq!(legp["outcome"], json!("failed"));
+    assert_eq!(legp["timestamp"], json!(leg_it.created_at));
+    assert!(legp["denied"].is_null());
+
+    // Check denied records & secret/diff/schema/payload hygiene
+    let fc_den = find_item("interaction:auto-fc").payload.as_ref().unwrap();
+    assert_eq!(fc_den["status"], json!("failed"));
+    assert_eq!(fc_den["outcome"], json!("denied"));
+    assert_eq!(fc_den["paths_written"], json!(["src/a.rs", "src/b.rs"]));
+    assert_eq!(fc_den["denied"]["kind"], json!("file_change_approval"));
+
+    let mcp_den = find_item("interaction:auto-mcp").payload.as_ref().unwrap();
+    assert_eq!(mcp_den["mcp_server"], json!("vault_mcp"));
+    assert_eq!(mcp_den["outcome"], json!("denied"));
+    assert_eq!(mcp_den["denied"]["kind"], json!("mcp_elicitation"));
+    assert_eq!(mcp_den["denied"]["requested"], json!("Confirm vault scope"));
+
+    let secret_q_den = find_item("interaction:auto-secret-q")
+        .payload
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        secret_q_den["denied"]["requested"],
+        json!("[secret prompt]")
+    );
+
+    let unsup_den = find_item("interaction:auto-unsup")
+        .payload
+        .as_ref()
+        .unwrap();
+    assert_eq!(unsup_den["denied"]["kind"], json!("unsupported"));
+    assert_eq!(unsup_den["denied"]["requested"], json!("vendor/customOp"));
+
+    let cmd_den = find_item("interaction:user-deny-cmd")
+        .payload
+        .as_ref()
+        .unwrap();
+    assert_eq!(cmd_den["command"], json!("rm -rf /etc"));
+    assert_eq!(cmd_den["outcome"], json!("denied"));
+    assert_eq!(cmd_den["denied"]["kind"], json!("command_approval"));
+    assert_eq!(
+        cmd_den["denied"]["requested"],
+        json!("rm -rf /etc (cwd=/tmp)")
+    );
+    assert_eq!(cmd_den["denied"]["reason"], json!("dangerous command"));
+
+    // Ensure sensitive values NEVER leaked into any durable tool_activity payload.
+    let serialized_tools = serde_json::to_string(&tool_items).unwrap();
+    for forbidden in [
+        "SECRET_UNIFIED_DIFF_TEXT",
+        "MUST_NOT_LEAK",
+        "RAW_SECRET_PROMPT_VALUE",
+        "RAW_UNSUPPORTED_SECRET",
+        "USER_ANSWER_SECRET",
+    ] {
+        assert!(
+            !serialized_tools.contains(forbidden),
+            "forbidden value '{forbidden}' leaked into tool_activity: {serialized_tools}"
+        );
+    }
+
+    // Final session snapshot stamp invariant holds.
+    let final_snap = engine
+        .get_session(&CallerContext::ExternalHost, &sid)
+        .await
+        .unwrap();
+    assert_eq!(final_snap.head_cursor.value(), final_snap.revision);
+    assert!(final_snap.interaction_revision <= final_snap.revision);
+    assert_eq!(
+        final_snap
+            .effective_settings
+            .approval_behavior
+            .value
+            .as_ref()
+            .map(|v| v.denied_interactions_count),
+        Some(5)
     );
 }

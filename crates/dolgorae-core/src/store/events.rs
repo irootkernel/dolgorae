@@ -6,7 +6,8 @@ use serde_json::Value;
 use crate::MAX_PAGE_BYTES;
 use crate::error::CoreError;
 use crate::types::{
-    ArtifactRef, Cursor, ReplayResult, SessionEvent, TimelineItem, TimelinePage, now_rfc3339,
+    ArtifactRef, Cursor, ReplayResult, SessionEvent, TimelineItem, TimelinePage, is_valid_rfc3339,
+    now_rfc3339,
 };
 
 use super::helpers::{db_err, de_err, format_page_token, parse_page_token, ser_err};
@@ -196,7 +197,17 @@ pub(super) fn append_event_tx(
         int_rev as u64
     };
     let created_at = now_rfc3339();
-    let payload_json = serde_json::to_string(&event.payload).map_err(ser_err)?;
+    let mut payload = event.payload.clone();
+    if event.event_type == "tool_activity"
+        && let Some(obj) = payload.as_object_mut()
+        && obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .is_none_or(|ts| !is_valid_rfc3339(ts))
+    {
+        obj.insert("timestamp".to_owned(), Value::String(created_at.clone()));
+    }
+    let payload_json = serde_json::to_string(&payload).map_err(ser_err)?;
     let artifact_json = event
         .artifact
         .as_ref()
@@ -258,7 +269,7 @@ pub(super) fn append_event_tx(
         event_type: event.event_type.clone(),
         turn_id: event.turn_id.clone(),
         created_at,
-        payload: event.payload.clone(),
+        payload,
     };
     Ok((emitted, new_rev, new_int_rev))
 }

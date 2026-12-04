@@ -218,16 +218,16 @@ impl DriverSession for MockDriverSession {
                 .load(Ordering::Relaxed)
             {
                 self.control
-                    .emit(NormalizedEvent::ToolActivity {
-                        turn_id: "turn-1".to_owned(),
-                        item_id: "tool-resume-1".to_owned(),
-                        tool_name: "shell".to_owned(),
-                        status: ToolActivityStatus::Started,
-                        summary: Some("resumed immediately after approval".to_owned()),
-                        command: Some("ls".to_owned()),
-                        exit_status: None,
-                        paths: Vec::new(),
-                    })
+                    .emit(NormalizedEvent::tool_activity(
+                        "turn-1".to_owned(),
+                        "tool-resume-1".to_owned(),
+                        "shell",
+                        ToolActivityStatus::Started,
+                        Some("resumed immediately after approval".to_owned()),
+                        Some("ls".to_owned()),
+                        None,
+                        Vec::new(),
+                    ))
                     .await;
                 // Let the drain task persist ToolActivity and bump session.revision
                 // BEFORE driver.answer_interaction returns Ok(()).
@@ -622,16 +622,16 @@ async fn stamps_ephemeral_deltas_and_distinct_page_tokens() {
         delta: "partial ".to_owned(),
     })
     .await;
-    ctrl.emit(NormalizedEvent::ToolActivity {
-        turn_id: accepted.turn_id.clone(),
-        item_id: "tool-1".to_owned(),
-        tool_name: "shell".to_owned(),
-        status: ToolActivityStatus::Delta,
-        summary: Some("stdout chunk".to_owned()),
-        command: None,
-        exit_status: None,
-        paths: Vec::new(),
-    })
+    ctrl.emit(NormalizedEvent::tool_activity(
+        accepted.turn_id.clone(),
+        "tool-1".to_owned(),
+        "shell",
+        ToolActivityStatus::Delta,
+        Some("stdout chunk".to_owned()),
+        None,
+        None,
+        Vec::new(),
+    ))
     .await;
     ctrl.emit(NormalizedEvent::AssistantMessage {
         turn_id: accepted.turn_id.clone(),

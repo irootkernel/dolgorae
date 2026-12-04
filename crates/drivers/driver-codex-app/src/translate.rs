@@ -376,12 +376,80 @@ pub(crate) fn classify_rpc_error(method: &str, err: &Value) -> DriverError {
     DriverError::classified(kind, format!("rpc '{method}': {detail}"), native_code)
 }
 
-fn item_status(done: bool, failed: bool) -> ToolActivityStatus {
-    match (done, failed) {
-        (false, _) => ToolActivityStatus::Started,
-        (true, true) => ToolActivityStatus::Failed,
-        (true, false) => ToolActivityStatus::Completed,
+fn push_unique(out: &mut Vec<String>, val: Option<&str>) {
+    if let Some(s) = val.map(str::trim).filter(|s| !s.is_empty())
+        && !out.iter().any(|existing| existing == s)
+    {
+        out.push(s.to_owned());
     }
+}
+
+fn item_outcome(
+    done: bool,
+    failed: bool,
+    declined: bool,
+) -> (ToolActivityStatus, ToolActivityOutcome) {
+    match (done, declined, failed) {
+        (false, _, _) => (ToolActivityStatus::Started, ToolActivityOutcome::Started),
+        (true, true, _) => (ToolActivityStatus::Failed, ToolActivityOutcome::Denied),
+        (true, false, true) => (ToolActivityStatus::Failed, ToolActivityOutcome::Failed),
+        (true, false, false) => (
+            ToolActivityStatus::Completed,
+            ToolActivityOutcome::Completed,
+        ),
+    }
+}
+
+fn extract_command_actions(item: &Value) -> (Vec<String>, Option<String>) {
+    let (mut paths_read, mut query) = (Vec::new(), None);
+    let primary = json_arr(item, "commandActions");
+    let actions = if primary.is_empty() {
+        json_arr(item, "command_actions")
+    } else {
+        primary
+    };
+    for act in actions {
+        let kind = json_str(act, &["type"]).unwrap_or_default();
+        if matches!(kind, "read" | "listFiles" | "list_files" | "search") {
+            push_unique(&mut paths_read, json_str(act, &["path"]));
+        }
+        if kind == "search" && query.is_none() {
+            query = json_str_owned(act, &["query"]).filter(|q| !q.trim().is_empty());
+        }
+    }
+    (paths_read, query)
+}
+
+fn extract_web_search(item: &Value) -> (Option<String>, Vec<String>) {
+    let action = item.get("action");
+    let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.to_owned());
+    let query = json_str(item, &["query"])
+        .and_then(non_empty)
+        .or_else(|| {
+            action
+                .and_then(|a| json_str(a, &["query", "pattern"]))
+                .and_then(non_empty)
+        })
+        .or_else(|| {
+            action.and_then(|a| {
+                json_arr(a, "queries")
+                    .iter()
+                    .find_map(Value::as_str)
+                    .and_then(non_empty)
+            })
+        });
+    let mut urls = Vec::new();
+    if let Some(a) = action {
+        push_unique(&mut urls, json_str(a, &["url", "link", "href"]));
+    }
+    for res in json_arr(item, "results") {
+        push_unique(
+            &mut urls,
+            res.as_str()
+                .or_else(|| json_str(res, &["url", "link", "href"])),
+        );
+    }
+    (query, urls)
 }
 
 fn map_item(
@@ -400,72 +468,94 @@ fn map_item(
         .or_else(|| json_str(params, &["itemId", "item_id"]))
         .unwrap_or("item")
         .into();
-    let failed = json_str(item, &["status"]) == Some("failed");
-    let summary = json_str_owned(item, &["summary"]);
-    match json_str(item, &["type"]).unwrap_or_default() {
-        "agentMessage" if done => {
-            let text = json_str_owned(item, &["text"]).unwrap_or_else(|| {
-                json_arr(item, "content")
-                    .iter()
-                    .filter_map(|p| json_str(p, &["text"]))
-                    .collect()
-            });
-            let structured = schema
-                .then(|| serde_json::from_str::<Value>(&text).ok())
-                .flatten();
-            Some(NormalizedEvent::assistant_message(
-                tid,
-                Some(iid),
-                text,
-                structured,
-            ))
+    let item_type = json_str(item, &["type"]).unwrap_or_default();
+    if item_type == "agentMessage" {
+        if !done {
+            return None;
         }
+        let text = json_str_owned(item, &["text"]).unwrap_or_else(|| {
+            json_arr(item, "content")
+                .iter()
+                .filter_map(|p| json_str(p, &["text"]))
+                .collect()
+        });
+        let structured = schema
+            .then(|| serde_json::from_str::<Value>(&text).ok())
+            .flatten();
+        return Some(NormalizedEvent::assistant_message(
+            tid,
+            Some(iid),
+            text,
+            structured,
+        ));
+    }
+
+    let status_str = json_str(item, &["status"]);
+    let (mut failed, declined) = (status_str == Some("failed"), status_str == Some("declined"));
+    let mut summary = json_str_owned(item, &["summary"]);
+    let (mut cmd, mut exit, mut paths) = (None, None, Vec::new());
+    let mut details = ToolActivityDetails::default();
+    let (tool_name, denied_kind, denied_req): (String, &str, Option<String>) = match item_type {
         "commandExecution" => {
             let argv = extract_argv(item);
-            let exit = json_i64(item, &["exitCode", "exit_code", "exitStatus"])
+            exit = json_i64(item, &["exitCode", "exit_code", "exitStatus"])
                 .and_then(|v| i32::try_from(v).ok());
-            let cmd_sum = json_str_owned(item, &["aggregatedOutput", "output", "summary"]);
-            let cmd = (!argv.is_empty()).then(|| argv.join(" "));
-            let st = item_status(done, failed || exit.is_some_and(|c| c != 0));
-            Some(NormalizedEvent::tool_activity(
-                tid,
-                iid,
-                "command_execution",
-                st,
-                cmd_sum,
-                cmd,
-                exit,
-                Vec::new(),
-            ))
+            summary = json_str_owned(item, &["aggregatedOutput", "output", "summary"]);
+            cmd = (!argv.is_empty()).then(|| argv.join(" "));
+            failed = failed || exit.is_some_and(|c| c != 0);
+            (details.paths_read, details.query) = extract_command_actions(item);
+            ("command_execution".into(), "command_execution", cmd.clone())
         }
         "fileChange" => {
-            let paths = extract_changes(item).into_iter().map(|c| c.path).collect();
-            Some(NormalizedEvent::tool_activity(
-                tid,
-                iid,
-                "file_change",
-                item_status(done, failed),
-                summary,
-                None,
-                None,
-                paths,
-            ))
+            let changes = extract_changes(item);
+            paths = changes.iter().map(|c| c.path.clone()).collect();
+            for c in &changes {
+                push_unique(&mut details.paths_written, Some(c.path.as_str()));
+                push_unique(&mut details.paths_written, c.move_path.as_deref());
+            }
+            let req = (!details.paths_written.is_empty()).then(|| details.paths_written.join(", "));
+            ("file_change".into(), "file_change", req)
         }
         "mcpToolCall" => {
             let name = json_str(item, &["tool", "toolName", "name"]).unwrap_or("mcp_tool");
-            Some(NormalizedEvent::tool_activity(
-                tid,
-                iid,
-                name,
-                item_status(done, failed),
-                summary,
-                None,
-                None,
-                Vec::new(),
-            ))
+            details.mcp_server = json_str_owned(item, &["server", "serverName", "server_name"])
+                .filter(|s| !s.trim().is_empty());
+            summary = summary.or_else(|| error_message(item, item));
+            (name.into(), "mcp_tool_call", Some(name.into()))
         }
-        _ => None,
+        "webSearch" => {
+            (details.query, details.urls) = extract_web_search(item);
+            summary = summary
+                .or_else(|| details.query.clone())
+                .or_else(|| details.urls.first().cloned());
+            let req = details
+                .query
+                .clone()
+                .or_else(|| details.urls.first().cloned());
+            ("web_search".into(), "web_search", req)
+        }
+        "imageView" => {
+            push_unique(&mut paths, json_str(item, &["path"]));
+            details.paths_read = paths.clone();
+            ("image_view".into(), "image_view", paths.first().cloned())
+        }
+        _ => return None,
+    };
+
+    let (st, outcome) = item_outcome(done, failed, declined);
+    details.outcome = Some(outcome);
+    if done && declined {
+        details.denied = Some(DeniedToolRequest {
+            kind: denied_kind.into(),
+            title: None,
+            requested: denied_req,
+            reason: Some("declined".into()),
+        });
     }
+    Some(
+        NormalizedEvent::tool_activity(tid, iid, tool_name, st, summary, cmd, exit, paths)
+            .with_tool_details(details),
+    )
 }
 
 pub(crate) fn map_notification(
@@ -553,5 +643,157 @@ pub(crate) fn map_notification(
             Some(NormalizedEvent::error(opt_turn, msg, retry, kind, native))
         }
         _ => Some(NormalizedEvent::unknown(method, Some(params.clone()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_started_always_maps_to_started_and_mcp_error_and_queries_fallback() {
+        let started_declined = map_notification(
+            "item/started",
+            &json!({
+                "turnId": "t1",
+                "item": {
+                    "id": "c1",
+                    "type": "commandExecution",
+                    "command": "echo hi",
+                    "status": "declined",
+                    "exitCode": 1
+                }
+            }),
+            Some("t1"),
+            false,
+        )
+        .expect("started event");
+        assert!(matches!(
+            started_declined,
+            NormalizedEvent::ToolActivity {
+                status: ToolActivityStatus::Started,
+                outcome: Some(ToolActivityOutcome::Started),
+                denied: None,
+                ..
+            }
+        ));
+
+        let mcp_err = map_notification(
+            "item/completed",
+            &json!({
+                "turnId": "t1",
+                "item": {
+                    "id": "m1",
+                    "type": "mcpToolCall",
+                    "server": "srv_a",
+                    "tool": "do_work",
+                    "status": "failed",
+                    "error": { "message": "tool crashed" }
+                }
+            }),
+            Some("t1"),
+            false,
+        )
+        .expect("mcp failed event");
+        assert!(matches!(
+            mcp_err,
+            NormalizedEvent::ToolActivity {
+                mcp_server: Some(srv),
+                tool_name,
+                status: ToolActivityStatus::Failed,
+                outcome: Some(ToolActivityOutcome::Failed),
+                summary: Some(sum),
+                ..
+            } if srv == "srv_a" && tool_name == "do_work" && sum == "tool crashed"
+        ));
+
+        let ws_queries = map_notification(
+            "item/completed",
+            &json!({
+                "turnId": "t1",
+                "item": {
+                    "id": "w1",
+                    "type": "webSearch",
+                    "query": "",
+                    "action": { "type": "search", "queries": ["first query", "second"] },
+                    "results": ["https://example.org/a", { "link": "https://example.org/b" }]
+                }
+            }),
+            Some("t1"),
+            false,
+        )
+        .expect("ws queries event");
+        assert!(matches!(
+            ws_queries,
+            NormalizedEvent::ToolActivity {
+                tool_name,
+                query: Some(q),
+                urls,
+                ..
+            } if tool_name == "web_search"
+                && q == "first query"
+                && urls == vec!["https://example.org/a", "https://example.org/b"]
+        ));
+
+        // item/completed: status == "declined" with exitCode == 1 prefers Denied over Failed.
+        let declined_with_exit = map_notification(
+            "item/completed",
+            &json!({
+                "turnId": "t1",
+                "item": {
+                    "id": "c-dec",
+                    "type": "commandExecution",
+                    "command": "rm -rf /tmp/x",
+                    "status": "declined",
+                    "exitCode": 1
+                }
+            }),
+            Some("t1"),
+            false,
+        )
+        .expect("declined with exit");
+        assert!(matches!(
+            declined_with_exit,
+            NormalizedEvent::ToolActivity {
+                status: ToolActivityStatus::Failed,
+                outcome: Some(ToolActivityOutcome::Denied),
+                exit_status: Some(1),
+                denied: Some(DeniedToolRequest {
+                    kind,
+                    reason: Some(reason),
+                    ..
+                }),
+                ..
+            } if kind == "command_execution" && reason == "declined"
+        ));
+
+        // item/completed: status == "failed" or non-zero exitCode without declined -> Failed, denied: None.
+        for (id, status, exit) in [("c-fail", "failed", 0), ("c-nz", "completed", 1)] {
+            let failed_ev = map_notification(
+                "item/completed",
+                &json!({
+                    "turnId": "t1",
+                    "item": {
+                        "id": id,
+                        "type": "commandExecution",
+                        "command": "false",
+                        "status": status,
+                        "exitCode": exit
+                    }
+                }),
+                Some("t1"),
+                false,
+            )
+            .expect("failed command");
+            assert!(matches!(
+                failed_ev,
+                NormalizedEvent::ToolActivity {
+                    status: ToolActivityStatus::Failed,
+                    outcome: Some(ToolActivityOutcome::Failed),
+                    denied: None,
+                    ..
+                }
+            ));
+        }
     }
 }

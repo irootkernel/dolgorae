@@ -1532,6 +1532,58 @@ pub enum ToolActivityStatus {
     Unknown,
 }
 
+/// Normalized outcome of a tool call or denied tool request (`specs` §13.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolActivityOutcome {
+    Started,
+    Completed,
+    Failed,
+    Denied,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ToolActivityOutcome {
+    /// Derives a default outcome from a lifecycle status when a driver does not
+    /// supply an explicit outcome (for example, `Denied`).
+    pub fn from_status(status: ToolActivityStatus) -> Self {
+        match status {
+            ToolActivityStatus::Started => Self::Started,
+            ToolActivityStatus::Completed => Self::Completed,
+            ToolActivityStatus::Failed => Self::Failed,
+            ToolActivityStatus::Delta | ToolActivityStatus::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Non-secret summary of what was requested for a denied tool call or
+/// interaction (`specs` §13.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeniedToolRequest {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Additive detail bundle attached to `NormalizedEvent::ToolActivity` via
+/// [`NormalizedEvent::with_tool_details`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolActivityDetails {
+    pub mcp_server: Option<String>,
+    pub paths_read: Vec<String>,
+    pub paths_written: Vec<String>,
+    pub query: Option<String>,
+    pub urls: Vec<String>,
+    pub outcome: Option<ToolActivityOutcome>,
+    pub timestamp: Option<String>,
+    pub denied: Option<DeniedToolRequest>,
+}
+
 /// Token and cost accounting reported by a driver.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageMetrics {
@@ -1687,6 +1739,22 @@ pub enum NormalizedEvent {
         exit_status: Option<i32>,
         #[serde(default)]
         paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_server: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths_read: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths_written: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        urls: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ToolActivityOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        denied: Option<DeniedToolRequest>,
     },
     InteractionRequested {
         request: InteractionRequest,
@@ -1773,7 +1841,41 @@ impl NormalizedEvent {
             command,
             exit_status,
             paths,
+            mcp_server: None,
+            paths_read: Vec::new(),
+            paths_written: Vec::new(),
+            query: None,
+            urls: Vec::new(),
+            outcome: None,
+            timestamp: None,
+            denied: None,
         }
+    }
+
+    /// Attaches additive `specs` §13.7 detail fields to a `ToolActivity` event.
+    pub fn with_tool_details(mut self, details: ToolActivityDetails) -> Self {
+        if let Self::ToolActivity {
+            mcp_server,
+            paths_read,
+            paths_written,
+            query,
+            urls,
+            outcome,
+            timestamp,
+            denied,
+            ..
+        } = &mut self
+        {
+            *mcp_server = details.mcp_server;
+            *paths_read = details.paths_read;
+            *paths_written = details.paths_written;
+            *query = details.query;
+            *urls = details.urls;
+            *outcome = details.outcome;
+            *timestamp = details.timestamp;
+            *denied = details.denied;
+        }
+        self
     }
 
     pub fn interaction_resolved(
@@ -1857,6 +1959,22 @@ enum KnownNormalizedEvent {
         exit_status: Option<i32>,
         #[serde(default)]
         paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_server: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths_read: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths_written: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        urls: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ToolActivityOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        denied: Option<DeniedToolRequest>,
     },
     InteractionRequested {
         request: InteractionRequest,
@@ -1933,6 +2051,14 @@ impl From<KnownNormalizedEvent> for NormalizedEvent {
                 command,
                 exit_status,
                 paths,
+                mcp_server,
+                paths_read,
+                paths_written,
+                query,
+                urls,
+                outcome,
+                timestamp,
+                denied,
             } => Self::ToolActivity {
                 turn_id,
                 item_id,
@@ -1942,6 +2068,14 @@ impl From<KnownNormalizedEvent> for NormalizedEvent {
                 command,
                 exit_status,
                 paths,
+                mcp_server,
+                paths_read,
+                paths_written,
+                query,
+                urls,
+                outcome,
+                timestamp,
+                denied,
             },
             KnownNormalizedEvent::InteractionRequested { request } => {
                 Self::InteractionRequested { request }
@@ -2584,16 +2718,16 @@ mod tests {
                 text: "hello world".to_owned(),
                 structured_output: Some(json!({"verdict": "ok"})),
             },
-            NormalizedEvent::ToolActivity {
-                turn_id: "t1".to_owned(),
-                item_id: "tool-1".to_owned(),
-                tool_name: "shell".to_owned(),
-                status: ToolActivityStatus::Completed,
-                summary: Some("tests passed".to_owned()),
-                command: Some("cargo test".to_owned()),
-                exit_status: Some(0),
-                paths: vec!["src/lib.rs".to_owned()],
-            },
+            NormalizedEvent::tool_activity(
+                "t1".to_owned(),
+                "tool-1".to_owned(),
+                "shell",
+                ToolActivityStatus::Completed,
+                Some("tests passed".to_owned()),
+                Some("cargo test".to_owned()),
+                Some(0),
+                vec!["src/lib.rs".to_owned()],
+            ),
             NormalizedEvent::InteractionResolved {
                 interaction_id: "req-1".to_owned(),
                 turn_id: "t1".to_owned(),
@@ -3704,5 +3838,132 @@ mod tests {
             validate_session_constraints(&opt_two, &mut e_opt).expect("opt proceeds");
             assert_eq!(e_opt.read_roots.evidence, SettingEvidence::Unverified);
         }
+    }
+
+    #[test]
+    fn task136_tool_activity_extended_round_trip_and_tolerant_reader() {
+        // 1. Legacy 8-field JSON deserializes cleanly with default additive fields.
+        let legacy: NormalizedEvent = serde_json::from_value(json!({
+            "type": "tool_activity",
+            "turn_id": "t-legacy",
+            "item_id": "i-legacy",
+            "tool_name": "command_execution",
+            "status": "completed",
+            "summary": "ok",
+            "command": "echo hi",
+            "exit_status": 0,
+            "paths": ["src/lib.rs"]
+        }))
+        .expect("legacy tool_activity must deserialize");
+        assert_eq!(
+            legacy,
+            NormalizedEvent::tool_activity(
+                "t-legacy".into(),
+                "i-legacy".into(),
+                "command_execution",
+                ToolActivityStatus::Completed,
+                Some("ok".into()),
+                Some("echo hi".into()),
+                Some(0),
+                vec!["src/lib.rs".into()],
+            )
+        );
+
+        // Minimal tool_activity omits empty/None additive fields on serialization.
+        let legacy_val = serde_json::to_value(&legacy).expect("serialize legacy");
+        assert!(legacy_val.get("mcp_server").is_none());
+        assert!(legacy_val.get("paths_read").is_none());
+        assert!(legacy_val.get("paths_written").is_none());
+        assert!(legacy_val.get("query").is_none());
+        assert!(legacy_val.get("urls").is_none());
+        assert!(legacy_val.get("outcome").is_none());
+        assert!(legacy_val.get("timestamp").is_none());
+        assert!(legacy_val.get("denied").is_none());
+
+        // 2. Extended event with all TASK-136 fields round-trips losslessly.
+        let extended = NormalizedEvent::tool_activity(
+            "t-ext".into(),
+            "i-ext".into(),
+            "web_search",
+            ToolActivityStatus::Failed,
+            Some("blocked".into()),
+            None,
+            None,
+            vec!["src/a.rs".into()],
+        )
+        .with_tool_details(ToolActivityDetails {
+            mcp_server: Some("docs_mcp".into()),
+            paths_read: vec!["README.md".into()],
+            paths_written: vec!["src/a.rs".into(), "src/b.rs".into()],
+            query: Some("sqlite wal".into()),
+            urls: vec!["https://sqlite.org/wal.html".into()],
+            outcome: Some(ToolActivityOutcome::Denied),
+            timestamp: Some("2026-12-04T12:00:00Z".into()),
+            denied: Some(DeniedToolRequest {
+                kind: "web_search".into(),
+                title: Some("Web search blocked".into()),
+                requested: Some("sqlite wal".into()),
+                reason: Some("declined".into()),
+            }),
+        });
+        let encoded = serde_json::to_string(&extended).expect("serialize extended");
+        let decoded: NormalizedEvent =
+            serde_json::from_str(&encoded).expect("deserialize extended");
+        assert_eq!(decoded, extended);
+
+        // 3. Tolerant reader: unknown outcome -> Unknown, extra fields ignored.
+        let future: NormalizedEvent = serde_json::from_value(json!({
+            "type": "tool_activity",
+            "turn_id": "t-fut",
+            "item_id": "i-fut",
+            "tool_name": "lookup",
+            "status": "completed",
+            "outcome": "throttled_future_variant",
+            "mcp_server": "srv",
+            "denied": {
+                "kind": "command_approval",
+                "requested": "rm -rf /",
+                "future_denied_key": 123
+            },
+            "future_top_level_key": ["ignored"]
+        }))
+        .expect("future tolerant tool_activity must deserialize");
+        match future {
+            NormalizedEvent::ToolActivity {
+                mcp_server,
+                outcome,
+                denied,
+                ..
+            } => {
+                assert_eq!(mcp_server.as_deref(), Some("srv"));
+                assert_eq!(outcome, Some(ToolActivityOutcome::Unknown));
+                let d = denied.expect("denied present");
+                assert_eq!(d.kind, "command_approval");
+                assert_eq!(d.requested.as_deref(), Some("rm -rf /"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 4. Default outcome derivation covers every ToolActivityStatus variant.
+        assert_eq!(
+            ToolActivityOutcome::from_status(ToolActivityStatus::Started),
+            ToolActivityOutcome::Started
+        );
+        assert_eq!(
+            ToolActivityOutcome::from_status(ToolActivityStatus::Completed),
+            ToolActivityOutcome::Completed
+        );
+        assert_eq!(
+            ToolActivityOutcome::from_status(ToolActivityStatus::Failed),
+            ToolActivityOutcome::Failed
+        );
+        assert_eq!(
+            ToolActivityOutcome::from_status(ToolActivityStatus::Delta),
+            ToolActivityOutcome::Unknown
+        );
+        assert_eq!(
+            ToolActivityOutcome::from_status(ToolActivityStatus::Unknown),
+            ToolActivityOutcome::Unknown
+        );
     }
 }

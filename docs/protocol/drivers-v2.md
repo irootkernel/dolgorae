@@ -178,11 +178,15 @@ grant mappings private, and exposes only opaque `String` IDs and
     `NormalizedEvent::SessionClosed`.
   - `ThreadItem` includes `userMessage`, `agentMessage`, `commandExecution`,
     `fileChange`, `mcpToolCall`, `webSearch` (`{id, query, action, results}`
-    where `action` is `search | openPage | findInPage | other`),
-    `collabAgentToolCall`, `subAgentActivity`, `reasoning`, `plan`, and
-    `contextCompaction`. `driver-codex-app` currently maps `commandExecution`,
-    `fileChange`, and `mcpToolCall` items to `NormalizedEvent::ToolActivity`
-    (while `webSearch` is ignored until `TASK-136`).
+    where `action` is `search | openPage | findInPage | other`), `imageView`
+    (`{id, path}`), `collabAgentToolCall`, `subAgentActivity`, `reasoning`,
+    `plan`, and `contextCompaction`. `driver-codex-app` maps `commandExecution`,
+    `fileChange`, `mcpToolCall`, `webSearch`, and `imageView` items to
+    `NormalizedEvent::ToolActivity` with the additive `TASK-136` fields
+    (`mcp_server`, `paths_read`, `paths_written`, `query`, `urls`, `outcome`,
+    and `denied` for `declined` items; any subsequent provider `declined` item
+    completion is recorded under its provider item ID separately from Core's
+    `interaction:<interaction_id>` denied-interaction record).
 - **Reverse `ServerRequest` messages** (native integer/string JSON-RPC `id`
   mapped privately to opaque `interaction_id: String`; reply
   `{"id": req_id, "result": {...}}`):
@@ -405,7 +409,7 @@ driver behavior.
 | 15. Access-mode read and write scope | `0.172.0` | `observed (partial)` | Live-observed: `workspace-write` writes to `/tmp` without approval by default; setting `sandbox_workspace_write.exclude_slash_tmp = true`, `exclude_tmpdir_env_var = true`, and `network_access = false` excludes both temporary directories and disables network access, reflected in `thread/start` response `sandbox` and verified by live denial of `/tmp` writes. `read-only` reports `{type: "readOnly", networkAccess: false}` and prevents writes. Unobserved: live read-outside-workspace and `/tmp`-read boundaries across `read-only` and `workspace-write`. |
 | 16. Caller-supplied MCP server | `0.172.0` | `observed` | Runs outside the provider sandbox (2026-11-28). Tool calls prompt for approval per call, so current `auto_deny` and `auto_approve_scoped` deny every MCP tool call until `TASK-126` adds the `allow` rule. `mcpServerStatus/list` reports per-server connection status and tool catalog. |
 | 17. Turn end after denied request | `0.172.0` | `observed` | Replying `{"decision": "decline"}` returns "rejected by user" to the model, lets the model finish with a final `agentMessage`, and emits `turn/completed` with `status: "completed"`. Replying `{"decision": "cancel"}` interrupts immediately and emits `turn/completed` with `status: "interrupted"` and no final answer. |
-| 18. Web tool scope and observability | `0.172.0` | `observed (partial)` | Live-observed: completed `webSearch` items for `action.type: "search"` record `query` and `results` (titles, domains, snippets, URLs). Schema-declared (`unobserved` live): `WebSearchAction` also includes `openPage { url }` and `findInPage { pattern, url }`; whether `openPage` can fetch arbitrary caller-prompted URLs outside search results remains `unobserved`. |
+| 18. Web tool scope and observability | `0.172.0` | `observed (partial)` | Live-observed: completed `webSearch` items for `action.type: "search"` record `query` and `results` (titles, domains, snippets, URLs). Schema-declared (`unobserved` live): `WebSearchAction` also includes `openPage { url }` and `findInPage { pattern, url }`; whether `openPage` can fetch arbitrary caller-prompted URLs outside search results remains `unobserved`. `driver-codex-app` maps `webSearch` items (`search`, `openPage`, `findInPage`, and `results`) into `NormalizedEvent::ToolActivity` (`tool_name: "web_search"`, `query`, and deduplicated `urls`). |
 | 19. Extra read-only directories (`read_roots`) | `0.172.0` | `observed` | `thread/start` has no native read-only root attachment parameter (`sandbox_workspace_write.writable_roots` grants write access; `runtimeWorkspaceRoots` is response metadata). Reads outside the workspace follow OS sandbox and filesystem permissions with no explicit read-root allowlist; `TASK-135` applies the `required` constraint rule accordingly. |
 | 20. Non-persistent provider history | `0.172.0` | `observed` | Supported natively via `thread/start` `"ephemeral": true`. No rollout file is written and `thread/resume` fails with `-32600` (`no rollout found`). Note that sub-agent spawning failed on ephemeral threads. |
 
@@ -514,9 +518,11 @@ for protocol drift.
    `FAKE_CODEX_MCP_STATUS_MIDPAGE_ERROR`, `FAKE_CODEX_MCP_STATUS_INFINITE_PAGES`,
    and post-start `threadId` hooks `FAKE_CODEX_ATTACH_*`), and `skills/list`
    (controlled by `FAKE_CODEX_SKILLS`, `FAKE_CODEX_SKILLS_UNSUPPORTED`, and
-   `FAKE_CODEX_SKILLS_EXIT_CRASH`). It still does not implement
+   `FAKE_CODEX_SKILLS_EXIT_CRASH`), and extended tool-activity items
+   (`commandActions`, `fileChange` with `move_path`, `mcpToolCall`, `webSearch`
+   with `search`/`openPage`/`findInPage`/`results`, `imageView`, and `declined`
+   items via `tool_activity_extended`). It still does not implement
    `account/rateLimits/read`, `ephemeral: true` resume rejection (`-32600`),
-   `webSearch` items (`action`, `query`, `results`),
    `collabAgentToolCall`/`subAgentActivity`, or live per-call MCP tool approval
    prompting (its synthetic `mcpServer/elicitation/request` scenarios,
    including `mcp_allow_mix` and `mcp_allow_named_mcp`, do not reproduce live

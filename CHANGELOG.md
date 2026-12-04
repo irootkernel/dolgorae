@@ -110,6 +110,20 @@ development commits.
   downgrading `tool_surface`, and fail closed to `unverified` on MCP listing
   RPC errors or 16-page truncation or `native_tools: none` under
   `workspace_write`.
+- Extend `NormalizedEvent::ToolActivity` in `dolgorae-spi` and durable
+  `tool_activity` events in `dolgorae-core` with additive tolerant-reader fields
+  (`mcp_server`, `paths_read`, `paths_written`, `query`, `urls`, `outcome`,
+  `timestamp`, and `denied`) while preserving all existing fields and SQLite
+  `SCHEMA_VERSION = 3`. Persist a durable `tool_activity` record with
+  `outcome: "denied"` and non-secret `denied` request details whenever an
+  interaction is denied by a driver or external host (updating session revision
+  and cursor stamps atomically in the same transaction without leaking user
+  answers, MCP secrets, file diffs, or raw unsupported payloads). Update
+  `driver-codex-app` to populate the extended fields across `commandExecution`
+  (`commandActions` read/list/search paths and queries), `fileChange`
+  (`paths_written` including `move_path`), `mcpToolCall` (`mcp_server`),
+  `webSearch` (`search`, `openPage`, `findInPage`, and deduplicated result
+  URLs), `imageView`, and `declined` items.
 
 ### Changed
 

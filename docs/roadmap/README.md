@@ -581,21 +581,30 @@ plus `make test`.
 
 ### TASK-136: Extend the Tool Activity Record
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-126`.
 
-Extend the tool activity event in the SPI and core to the record that
-`TASK-107` specifies: the MCP server, the tool name, the outcome, and the time
-for every call; the paths read and the paths written, kept apart, for native
-file tools; the query and the addresses for web search where the provider
-exposes them; and what was requested for a denied request. The existing fields
-stay. In `driver-codex-app`, fill the record, including the web search item
-that the driver ignores today. Synchronize `docs/protocol/openapi-v2.yaml` and
-`docs/protocol/drivers-v2.md`.
-
-Verification: SPI tolerant-reader tests cover the new fields; core tests cover
-the durable event for a read, a write, a web search, an MCP call, and a denied
-request; existing events keep every current field; `make test` passes.
+Extended `NormalizedEvent::ToolActivity` (and `KnownNormalizedEvent::ToolActivity`)
+in `dolgorae-spi` with additive tolerant-reader types (`ToolActivityOutcome`,
+`DeniedToolRequest`, `ToolActivityDetails`) and defaulted fields (`mcp_server`,
+`paths_read`, `paths_written`, `query`, `urls`, `outcome`, `timestamp`,
+`denied`) while keeping all existing fields and `NormalizedEvent::tool_activity`
+unchanged. Updated `dolgorae-core` to persist all extended fields on durable
+`tool_activity` events (preserving SQLite `SCHEMA_VERSION = 3`, deriving
+`outcome`, stamping RFC 3339 `timestamp` from `created_at` when omitted, and
+keeping `ToolActivityStatus::Delta` ephemeral as `tool_delta`) and to append a
+durable denied `tool_activity` event (`outcome: "denied"`, non-secret `denied`
+request summary, atomic revision and cursor stamps, no user answers, MCP
+secrets, file diffs, or raw unsupported payloads) on driver auto-denials and
+external-host denials, including the concurrent resolution race branch. Updated
+`driver-codex-app` (`translate.rs`) to populate `commandExecution`
+`commandActions` (`paths_read`, `query`), `fileChange` `paths_written`
+(including `move_path`), `mcpToolCall` `mcp_server`, `webSearch` (`search`,
+`openPage`, `findInPage`, and deduplicated `urls`), `imageView`, and `declined`
+items. Synchronized `docs/protocol/openapi-v2.yaml`,
+`docs/protocol/drivers-v2.md`, `docs/specs/README.md`, and `CHANGELOG.md`, and
+verified with SPI tolerant-reader, Core durable read/write/web/MCP/legacy/denied,
+Codex fake, guard, OpenAPI `$ref`, and `make test` runs.
 
 ### TASK-127: Extend Conformance to Constraints and Verify Codex Live
 

@@ -1160,6 +1160,262 @@ def main() -> int:
                 )
                 continue
 
+            if prompt == "tool_activity_extended":
+                emit(
+                    {
+                        "method": "item/started",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "cmd-read-1",
+                                "type": "commandExecution",
+                                "command": "cat README.md && rg wal src",
+                                "cwd": workspace,
+                                "status": "inProgress",
+                                "commandActions": [
+                                    {
+                                        "type": "read",
+                                        "command": "cat README.md",
+                                        "name": "README.md",
+                                        "path": "README.md",
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "cmd-read-1",
+                                "type": "commandExecution",
+                                "command": "cat README.md && rg wal src",
+                                "cwd": workspace,
+                                "status": "completed",
+                                "exitCode": 0,
+                                "aggregatedOutput": "ok",
+                                "commandActions": [
+                                    {
+                                        "type": "read",
+                                        "command": "cat README.md",
+                                        "name": "README.md",
+                                        "path": "README.md",
+                                    },
+                                    {
+                                        "type": "search",
+                                        "command": "rg wal src",
+                                        "path": "src",
+                                        "query": "wal",
+                                    },
+                                    {
+                                        "type": "listFiles",
+                                        "command": "ls docs",
+                                        "path": "docs",
+                                    },
+                                ],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "fc-write-1",
+                                "type": "fileChange",
+                                "status": "completed",
+                                "changes": [
+                                    {
+                                        "path": "src/old.rs",
+                                        "kind": {"type": "update", "move_path": "src/new.rs"},
+                                        "diff": "--- a/src/old.rs\n+++ b/src/new.rs\n",
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "mcp-call-1",
+                                "type": "mcpToolCall",
+                                "server": "docs_mcp",
+                                "tool": "lookup_spec",
+                                "arguments": {"token": "SUPER_SECRET_ARG"},
+                                "status": "completed",
+                                "summary": "Spec looked up",
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/started",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "ws-1",
+                                "type": "webSearch",
+                                "query": "sqlite wal mode",
+                                "action": {"type": "search", "query": "sqlite wal mode"},
+                                "results": None,
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "ws-1",
+                                "type": "webSearch",
+                                "query": "sqlite wal mode",
+                                "action": {"type": "search", "query": "sqlite wal mode"},
+                                "results": [
+                                    {"title": "WAL", "url": "https://sqlite.org/wal.html"},
+                                    {"title": "WAL dup", "url": "https://sqlite.org/wal.html"},
+                                    {"title": "Rusqlite", "url": "https://docs.rs/rusqlite"},
+                                ],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "ws-open-1",
+                                "type": "webSearch",
+                                "query": "",
+                                "action": {
+                                    "type": "openPage",
+                                    "url": "https://sqlite.org/wal.html",
+                                },
+                                "results": None,
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "ws-find-1",
+                                "type": "webSearch",
+                                "query": "",
+                                "action": {
+                                    "type": "findInPage",
+                                    "url": "https://docs.rs/rusqlite",
+                                    "pattern": "Connection",
+                                },
+                                "results": None,
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "img-1",
+                                "type": "imageView",
+                                "path": "assets/diagram.png",
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "cmd-declined-1",
+                                "type": "commandExecution",
+                                "command": "rm -rf /tmp/forbidden",
+                                "cwd": workspace,
+                                "status": "declined",
+                                "exitCode": 1,
+                                "commandActions": [],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "cmd-failed-1",
+                                "type": "commandExecution",
+                                "command": "false",
+                                "cwd": workspace,
+                                "status": "failed",
+                                "exitCode": 1,
+                                "commandActions": [],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "cmd-nonzero-1",
+                                "type": "commandExecution",
+                                "command": "test -f missing",
+                                "cwd": workspace,
+                                "status": "completed",
+                                "exitCode": 2,
+                                "commandActions": [],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "fc-declined-1",
+                                "type": "fileChange",
+                                "status": "declined",
+                                "changes": [
+                                    {"path": "/etc/hosts", "kind": "update", "diff": "..."}
+                                ],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
+
             if prompt == "spawn_grandchild":
                 grandchild = subprocess.Popen(
                     [sys.executable, "-c", "import time; time.sleep(60)"],

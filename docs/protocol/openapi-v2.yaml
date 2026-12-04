@@ -366,11 +366,14 @@ paths:
       summary: Stream session events over SSE with exclusive Last-Event-ID replay
       description: |
         Emits `text/event-stream`. Domain events carry `id: <cursor>` matching
-        their canonical decimal u64 cursor. Reconnecting with `Last-Event-ID`
-        (or `?after=<cursor>`) replays strictly greater cursors (`cursor > after`).
-        When requested history is expired or gapped, emits `event: refresh_required`
-        with a structured scope mask. Heartbeats emit `event: heartbeat` without
-        advancing the cursor.
+        their canonical decimal u64 cursor and a `SessionEvent` JSON `data`
+        frame (`{cursor, event_type, turn_id, created_at, payload}`).
+        Reconnecting with `Last-Event-ID` (or `?after=<cursor>`) replays
+        strictly greater cursors (`cursor > after`). When requested history is
+        expired or gapped, emits `event: refresh_required` with a structured
+        scope mask. Heartbeats emit `event: heartbeat` without advancing the
+        cursor. When `event_type` is `tool_activity`, the `SessionEvent.payload`
+        object conforms to `#/components/schemas/ToolActivityPayload`.
       parameters:
         - $ref: "#/components/parameters/SessionId"
         - name: Last-Event-ID
@@ -1448,10 +1451,76 @@ components:
         kind: { type: string }
         created_at: { type: string, format: date-time }
         inline_text: { type: [string, "null"] }
-        payload: { type: [object, "null"] }
+        payload:
+          description: Event-specific JSON payload. When `kind` is `tool_activity`, conforms to `ToolActivityPayload`.
+          anyOf:
+            - $ref: "#/components/schemas/ToolActivityPayload"
+            - type: object
+            - type: "null"
         artifact:
           oneOf:
             - $ref: "#/components/schemas/ArtifactRef"
+            - type: "null"
+
+    ToolActivityStatus:
+      type: string
+      enum: [started, delta, completed, failed, unknown]
+
+    ToolActivityOutcome:
+      type: string
+      enum: [started, completed, failed, denied, unknown]
+
+    DeniedToolRequest:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          description: Provider-neutral category of the denied request (for example, `command_approval`, `file_change_approval`, `permission_request`, `mcp_elicitation`, `user_question`, `unsupported`, or a native tool item category).
+        title: { type: [string, "null"] }
+        requested:
+          type: [string, "null"]
+          description: Non-secret summary of what was requested (omits user answers, MCP secrets, file diffs, and raw unsupported provider payloads).
+        reason: { type: [string, "null"] }
+
+    ToolActivityPayload:
+      type: object
+      required:
+        - item_id
+        - tool_name
+        - status
+        - paths
+        - paths_read
+        - paths_written
+        - urls
+        - outcome
+        - timestamp
+      properties:
+        item_id: { type: string }
+        tool_name: { type: string }
+        status: { $ref: "#/components/schemas/ToolActivityStatus" }
+        summary: { type: [string, "null"] }
+        command: { type: [string, "null"] }
+        exit_status: { type: [integer, "null"] }
+        paths:
+          type: array
+          items: { type: string }
+        mcp_server: { type: [string, "null"] }
+        paths_read:
+          type: array
+          items: { type: string }
+        paths_written:
+          type: array
+          items: { type: string }
+        query: { type: [string, "null"] }
+        urls:
+          type: array
+          items: { type: string }
+        outcome: { $ref: "#/components/schemas/ToolActivityOutcome" }
+        timestamp: { type: string, format: date-time }
+        denied:
+          oneOf:
+            - $ref: "#/components/schemas/DeniedToolRequest"
             - type: "null"
 
     TimelinePage:

@@ -225,20 +225,20 @@ pub(crate) fn map_session_update(
                 Some("failed" | "error" | "cancelled") => ToolActivityStatus::Failed,
                 Some(_) => ToolActivityStatus::Unknown,
             };
-            NormalizedEvent::ToolActivity {
+            NormalizedEvent::tool_activity(
                 turn_id,
-                item_id: first_str(update, &["toolCallId"])
+                first_str(update, &["toolCallId"])
                     .unwrap_or("tool")
                     .to_owned(),
-                tool_name: first_str(update, &["title", "kind"])
+                first_str(update, &["title", "kind"])
                     .unwrap_or("tool")
                     .to_owned(),
                 status,
-                summary: first_str(update, &["title"]).map(str::to_owned),
-                command: extract_command(update).map(|a| a.join(" ")),
-                exit_status: extract_exit_status(update),
-                paths: extract_paths(update),
-            }
+                first_str(update, &["title"]).map(str::to_owned),
+                extract_command(update).map(|a| a.join(" ")),
+                extract_exit_status(update),
+                extract_paths(update),
+            )
         }
         "usage_update" => NormalizedEvent::Usage {
             turn_id: active_turn_id.map(str::to_owned),

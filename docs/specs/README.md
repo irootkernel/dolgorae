@@ -826,16 +826,25 @@ workspace-editing verification).*
 `webSearch`), `TASK-133` (Agy), `TASK-134` (Claude).*
 
 Additive extension to `NormalizedEvent::ToolActivity` and durable
-`tool_activity` events (preserving all existing fields):
+`tool_activity` events (preserving all existing fields: `item_id`, `tool_name`,
+`status`, `summary`, `command`, `exit_status`, and `paths`):
 
-- Records `mcp_server` (for MCP calls), `tool_name`, `outcome`, and timestamp
-  for every call.
+- Records `mcp_server` (for MCP calls), `tool_name`, `outcome`
+  (`started | completed | failed | denied | unknown`), and RFC 3339 `timestamp`
+  (driver-supplied or event `created_at`) for every durable call.
 - Separates `paths_read` and `paths_written` for native file tools.
-- Records `query` and returned addresses/URLs for web search where the provider
-  exposes them (Codex `webSearch` `search` exposes `query` and result URLs;
-  Claude `WebSearch` exposes `input.query` and returned link titles/URLs; Agy
-  `search_web` exposes `query` only and no returned URLs).
-- Records what was requested for a denied request.
+- Records `query` and deduplicated returned addresses in `urls` for web search
+  where the provider exposes them (Codex `webSearch` exposes `query` and result
+  or page URLs across `search`, `openPage`, and `findInPage`; Claude `WebSearch`
+  exposes `input.query` and returned link titles/URLs; Agy `search_web` exposes
+  `query` only and no returned URLs).
+- Records what was requested in `denied` (`{ kind, title?, requested?, reason? }`)
+  for denied requests (both declined native tool items and denied interactions
+  resolved by a driver or external host), omitting user answers, MCP `env`
+  secrets, file diffs, and raw unsupported provider payloads. A denied
+  interaction record (`item_id: "interaction:<interaction_id>"`) and any
+  subsequent provider-emitted `declined` item completion record are persisted
+  independently with distinct `item_id` values.
 
 ## 14. Unattended Session Records, Purge, Exit Proof, Inline Instructions, and Reinforced Mailbox
 

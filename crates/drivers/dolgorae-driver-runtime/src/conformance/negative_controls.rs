@@ -338,16 +338,16 @@ impl DriverSession for MockSession {
             match input.text.as_str() {
                 "basic_stream" => {
                     let _ = tx
-                        .send(NormalizedEvent::ToolActivity {
-                            turn_id: tid.clone(),
-                            item_id: "tool-1".to_owned(),
-                            tool_name: "command_execution".to_owned(),
-                            status: ToolActivityStatus::Completed,
-                            summary: Some("ok".to_owned()),
-                            command: Some("echo hi".to_owned()),
-                            exit_status: Some(0),
-                            paths: Vec::new(),
-                        })
+                        .send(NormalizedEvent::tool_activity(
+                            tid.clone(),
+                            "tool-1".to_owned(),
+                            "command_execution",
+                            ToolActivityStatus::Completed,
+                            Some("ok".to_owned()),
+                            Some("echo hi".to_owned()),
+                            Some(0),
+                            Vec::new(),
+                        ))
                         .await;
                     let _ = tx
                         .send(NormalizedEvent::TextDelta {

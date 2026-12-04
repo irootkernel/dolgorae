@@ -18,7 +18,7 @@ use dolgorae_spi::{
     DriverErrorKind, DriverFeatures, DriverSession, EffectiveSetting, EffectiveSettings,
     EventReceiver, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer, McpServerInjection,
     NormalizedEvent, OutputSchemaReport, ResumeSpec, SessionConstraints, SessionSpec,
-    SettingEvidence, SettingScope, ToolActivityStatus, TurnInput, WriteScope,
+    SettingEvidence, SettingScope, ToolActivityOutcome, ToolActivityStatus, TurnInput, WriteScope,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -39,7 +39,8 @@ use crate::types::{
     InteractionStatus, MailboxMessage, MailboxPage, PostMailboxRequest, ReplayResult,
     ResumeSessionRequest, RoleDetail, RoleSummary, SchemaValidationResult, SessionEvent,
     SessionFilter, SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelinePage,
-    TurnAccepted, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease, now_rfc3339,
+    TurnAccepted, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    is_valid_rfc3339, now_rfc3339,
 };
 
 const MIN_BROADCAST_CAPACITY: usize = 4;
@@ -1469,13 +1470,13 @@ impl CoreEngine {
 
         driver_session.answer_interaction(spi_answer).await?;
 
-        let (resp, maybe_ev) = self
+        let (resp, events) = self
             .inner
             .store
             .commit_interaction_answer(session_id, interaction_id, req, answer_json)
             .await?;
 
-        if let Some(ev) = maybe_ev {
+        for ev in events {
             self.inner.emit_live(session_id, ev);
         }
         Ok(resp)
@@ -1937,6 +1938,14 @@ async fn drain_driver_events(
                 command,
                 exit_status,
                 paths,
+                mcp_server,
+                paths_read,
+                paths_written,
+                query,
+                urls,
+                outcome,
+                timestamp,
+                denied,
             } => {
                 if status == ToolActivityStatus::Delta {
                     // Ephemeral live-only streaming tool output.
@@ -1975,6 +1984,11 @@ async fn drain_driver_events(
                         },
                         None => (None, None),
                     };
+                    let resolved_outcome =
+                        outcome.unwrap_or_else(|| ToolActivityOutcome::from_status(status));
+                    let resolved_ts = timestamp
+                        .map(|ts| ts.trim().to_owned())
+                        .filter(|ts| is_valid_rfc3339(ts));
                     match inner
                         .store
                         .append_durable_event(NewDurableEvent {
@@ -1990,6 +2004,14 @@ async fn drain_driver_events(
                                 "command": command,
                                 "exit_status": exit_status,
                                 "paths": paths,
+                                "mcp_server": mcp_server,
+                                "paths_read": paths_read,
+                                "paths_written": paths_written,
+                                "query": query,
+                                "urls": urls,
+                                "outcome": resolved_outcome,
+                                "timestamp": resolved_ts,
+                                "denied": denied,
                             }),
                             artifact,
                             bump_interaction_revision: false,
@@ -2131,9 +2153,9 @@ async fn drain_driver_events(
                     )
                     .await
                 {
-                    Ok(maybe_ev) => {
+                    Ok(events) => {
                         consecutive_store_errors = 0;
-                        if let Some(ev) = maybe_ev {
+                        for ev in events {
                             inner.emit_live(&session_id, ev);
                         }
                     }

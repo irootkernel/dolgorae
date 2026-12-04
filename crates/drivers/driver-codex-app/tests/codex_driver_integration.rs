@@ -5,9 +5,9 @@ use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, InteractionAnswer, InteractionKind,
-    McpServerInjection, NormalizedEvent, ResumeSpec, SessionSpec, ToolActivityStatus, TurnInput,
-    TurnTerminalStatus,
+    AccessMode, AgentDriver, ApprovalPolicy, DeniedToolRequest, InteractionAnswer, InteractionKind,
+    McpServerInjection, NormalizedEvent, ResumeSpec, SessionSpec, ToolActivityOutcome,
+    ToolActivityStatus, TurnInput, TurnTerminalStatus,
 };
 use driver_codex_app::CodexDriver;
 use serde_json::{Value, json};
@@ -995,6 +995,244 @@ async fn provider_env_hygiene_probe_start_and_resume() {
     assert!(lines[3]["DOLGORAE_ACTOR_TOKEN"].is_null());
     assert!(lines[3]["DOLGORAE_LEAK"].is_null());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn task136_codex_extended_tool_activity_web_search_actions_mcp_and_declined() {
+    let dir = temp_dir("t136-ext");
+    let log = dir.join("transcript.jsonl");
+    let wrapper = make_logged_wrapper(&dir, &log);
+
+    let driver = CodexDriver::with_binary(wrapper);
+    let mut session = driver
+        .start_session(base_spec(
+            dir.clone(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start_session");
+    let mut rx = session.take_events().expect("take_events");
+
+    session
+        .send_turn(TurnInput {
+            text: "tool_activity_extended".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send_turn");
+    let events = drain_until_turn_completed(&mut rx).await;
+
+    // 1. commandExecution Started vs Completed with commandActions (read, search, listFiles).
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Started,
+            outcome: Some(ToolActivityOutcome::Started),
+            paths_read,
+            ..
+        } if item_id == "cmd-read-1"
+            && tool_name == "command_execution"
+            && paths_read == &vec!["README.md".to_owned()]
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            exit_status: Some(0),
+            paths_read,
+            paths_written,
+            query,
+            ..
+        } if item_id == "cmd-read-1"
+            && tool_name == "command_execution"
+            && paths_read == &vec!["README.md".to_owned(), "src".to_owned(), "docs".to_owned()]
+            && paths_written.is_empty()
+            && query.as_deref() == Some("wal")
+    )));
+
+    // 2. fileChange populates paths_written (including move_path) and keeps legacy paths.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            paths,
+            paths_read,
+            paths_written,
+            ..
+        } if item_id == "fc-write-1"
+            && tool_name == "file_change"
+            && paths == &vec!["src/old.rs".to_owned()]
+            && paths_read.is_empty()
+            && paths_written == &vec!["src/old.rs".to_owned(), "src/new.rs".to_owned()]
+    )));
+
+    // 3. mcpToolCall records mcp_server + tool_name without leaking arguments.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            mcp_server,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..
+        } if item_id == "mcp-call-1"
+            && tool_name == "lookup_spec"
+            && mcp_server.as_deref() == Some("docs_mcp")
+    )));
+    let serialized = serde_json::to_string(&events).unwrap();
+    assert!(
+        !serialized.contains("SUPER_SECRET_ARG"),
+        "MCP tool call arguments must not leak into ToolActivity"
+    );
+
+    // 4. webSearch (search with deduplicated results, openPage, findInPage).
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Started,
+            outcome: Some(ToolActivityOutcome::Started),
+            query,
+            ..
+        } if item_id == "ws-1"
+            && tool_name == "web_search"
+            && query.as_deref() == Some("sqlite wal mode")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            query,
+            urls,
+            ..
+        } if item_id == "ws-1"
+            && tool_name == "web_search"
+            && query.as_deref() == Some("sqlite wal mode")
+            && urls == &vec![
+                "https://sqlite.org/wal.html".to_owned(),
+                "https://docs.rs/rusqlite".to_owned()
+            ]
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            urls,
+            ..
+        } if item_id == "ws-open-1"
+            && tool_name == "web_search"
+            && urls == &vec!["https://sqlite.org/wal.html".to_owned()]
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            query,
+            urls,
+            ..
+        } if item_id == "ws-find-1"
+            && tool_name == "web_search"
+            && query.as_deref() == Some("Connection")
+            && urls == &vec!["https://docs.rs/rusqlite".to_owned()]
+    )));
+
+    // 5. imageView populates paths and paths_read.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            paths,
+            paths_read,
+            paths_written,
+            ..
+        } if item_id == "img-1"
+            && tool_name == "image_view"
+            && paths == &vec!["assets/diagram.png".to_owned()]
+            && paths_read == &vec!["assets/diagram.png".to_owned()]
+            && paths_written.is_empty()
+    )));
+
+    // 6. Declined commandExecution (even with non-zero exitCode) & fileChange map to Failed + Denied,
+    //    while failed or non-zero exitCode without declined map to Failed + Failed with denied: None.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Failed,
+            outcome: Some(ToolActivityOutcome::Denied),
+            exit_status: Some(1),
+            denied: Some(DeniedToolRequest {
+                kind,
+                requested: Some(req),
+                reason: Some(reason),
+                ..
+            }),
+            ..
+        } if item_id == "cmd-declined-1"
+            && tool_name == "command_execution"
+            && kind == "command_execution"
+            && req == "rm -rf /tmp/forbidden"
+            && reason == "declined"
+    )));
+    for (expected_id, expected_exit) in [("cmd-failed-1", 1), ("cmd-nonzero-1", 2)] {
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NormalizedEvent::ToolActivity {
+                item_id,
+                tool_name,
+                status: ToolActivityStatus::Failed,
+                outcome: Some(ToolActivityOutcome::Failed),
+                exit_status: Some(code),
+                denied: None,
+                ..
+            } if item_id == expected_id
+                && tool_name == "command_execution"
+                && *code == expected_exit
+        )));
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Failed,
+            outcome: Some(ToolActivityOutcome::Denied),
+            denied: Some(DeniedToolRequest {
+                kind,
+                requested: Some(req),
+                reason: Some(reason),
+                ..
+            }),
+            ..
+        } if item_id == "fc-declined-1"
+            && tool_name == "file_change"
+            && kind == "file_change"
+            && req == "/etc/hosts"
+            && reason == "declined"
+    )));
+
+    session.close().await.expect("close");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

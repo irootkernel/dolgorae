@@ -646,3 +646,71 @@ pub(crate) fn format_unix_rfc3339(secs: u64) -> String {
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
+
+/// Validates RFC 3339 date-time strings (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`).
+pub(crate) fn is_valid_rfc3339(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    let parse_u32 = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        parse_u32(&b[0..4]),
+        parse_u32(&b[5..7]),
+        parse_u32(&b[8..10]),
+        parse_u32(&b[11..13]),
+        parse_u32(&b[14..16]),
+        parse_u32(&b[17..19]),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 60 {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > max_day {
+        return false;
+    }
+    let mut i = 19;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    let tz = &b[i..];
+    if tz == b"Z" || tz == b"z" {
+        return true;
+    }
+    if tz.len() == 6 && matches!(tz[0], b'+' | b'-') && tz[3] == b':' {
+        let (Some(tzh), Some(tzm)) = (parse_u32(&tz[1..3]), parse_u32(&tz[4..6])) else {
+            return false;
+        };
+        return tzh <= 23 && tzm <= 59;
+    }
+    false
+}

@@ -1,8 +1,11 @@
 //! Durable interaction lifecycle, optimistic concurrency validation, and expiry.
 
-use dolgorae_spi::{DecisionKind, DecisionOption, InteractionKind, InteractionRequest};
+use dolgorae_spi::{
+    DecisionKind, DecisionOption, DeniedToolRequest, InteractionKind, InteractionRequest,
+    ToolActivityOutcome, ToolActivityStatus,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::MAX_INLINE_BYTES;
 use crate::error::CoreError;
@@ -26,6 +29,189 @@ pub(super) fn decision_is_denied(decisions_json: &str, decision_id: Option<&str>
         return matches!(opt.kind, DecisionKind::DenyOnce | DecisionKind::DenySession);
     }
     matches!(did, "deny_once" | "deny_session" | "deny" | "decline")
+}
+
+fn non_empty_str(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn push_unique_path(out: &mut Vec<String>, path: &str) {
+    let trimmed = path.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Builds a durable `tool_activity` record summarizing a denied interaction
+/// without exposing user answers, MCP secrets, file diffs, or raw unsupported
+/// provider payloads (`specs` §13.7).
+fn build_denied_tool_activity(
+    session_id: String,
+    interaction_id: &str,
+    turn_id: String,
+    kind_json: &str,
+    original_kind: &str,
+    title: &str,
+    protected: bool,
+) -> NewDurableEvent {
+    let kind: InteractionKind =
+        serde_json::from_str(kind_json).unwrap_or_else(|_| InteractionKind::Unsupported {
+            original_kind: original_kind.to_owned(),
+            reason: None,
+            payload: Value::Null,
+        });
+    let title_opt = non_empty_str(title);
+    let mut command: Option<String> = None;
+    let mut paths_written: Vec<String> = Vec::new();
+    let mut mcp_server: Option<String> = None;
+
+    let (tool_name, denied) = match kind {
+        InteractionKind::CommandApproval {
+            command: argv,
+            cwd,
+            reason,
+        } => {
+            let cmd = (!argv.is_empty()).then(|| argv.join(" "));
+            let requested = match (&cmd, cwd.as_deref().and_then(non_empty_str)) {
+                (Some(c), Some(d)) => Some(format!("{c} (cwd={d})")),
+                (Some(c), None) => Some(c.clone()),
+                (None, Some(d)) => Some(format!("cwd={d}")),
+                (None, None) => None,
+            };
+            command = cmd;
+            (
+                "command_execution".to_owned(),
+                DeniedToolRequest {
+                    kind: "command_approval".to_owned(),
+                    title: title_opt.clone(),
+                    requested,
+                    reason,
+                },
+            )
+        }
+        InteractionKind::FileChangeApproval { changes, reason } => {
+            for change in &changes {
+                push_unique_path(&mut paths_written, &change.path);
+                if let Some(mv) = change.move_path.as_deref() {
+                    push_unique_path(&mut paths_written, mv);
+                }
+            }
+            let requested = (!paths_written.is_empty()).then(|| paths_written.join(", "));
+            (
+                "file_change".to_owned(),
+                DeniedToolRequest {
+                    kind: "file_change_approval".to_owned(),
+                    title: title_opt.clone(),
+                    requested,
+                    reason,
+                },
+            )
+        }
+        InteractionKind::PermissionRequest {
+            permissions,
+            reason,
+        } => {
+            let requested = (!permissions.is_empty()).then(|| permissions.join(", "));
+            (
+                "permission_request".to_owned(),
+                DeniedToolRequest {
+                    kind: "permission_request".to_owned(),
+                    title: title_opt.clone(),
+                    requested,
+                    reason,
+                },
+            )
+        }
+        InteractionKind::McpElicitation {
+            server_name,
+            message,
+            ..
+        } => {
+            mcp_server = non_empty_str(&server_name);
+            (
+                "mcp_elicitation".to_owned(),
+                DeniedToolRequest {
+                    kind: "mcp_elicitation".to_owned(),
+                    title: title_opt.clone(),
+                    requested: non_empty_str(&message),
+                    reason: None,
+                },
+            )
+        }
+        InteractionKind::UserQuestion { questions } => {
+            let labels: Vec<String> = questions
+                .iter()
+                .map(|q| {
+                    if protected || q.is_secret {
+                        "[secret prompt]".to_owned()
+                    } else {
+                        q.header
+                            .as_deref()
+                            .and_then(non_empty_str)
+                            .unwrap_or_else(|| q.question.clone())
+                    }
+                })
+                .collect();
+            let requested = (!labels.is_empty()).then(|| labels.join("; "));
+            (
+                "user_question".to_owned(),
+                DeniedToolRequest {
+                    kind: "user_question".to_owned(),
+                    title: title_opt.clone(),
+                    requested,
+                    reason: None,
+                },
+            )
+        }
+        InteractionKind::Unsupported {
+            original_kind: orig,
+            reason,
+            ..
+        } => {
+            let tool = non_empty_str(&orig).unwrap_or_else(|| "unsupported".to_owned());
+            (
+                tool,
+                DeniedToolRequest {
+                    kind: "unsupported".to_owned(),
+                    title: title_opt.clone(),
+                    requested: non_empty_str(&orig),
+                    reason,
+                },
+            )
+        }
+    };
+
+    let summary = title_opt
+        .or_else(|| denied.requested.clone())
+        .or_else(|| denied.reason.clone());
+    let paths = paths_written.clone();
+
+    NewDurableEvent {
+        session_id,
+        event_type: "tool_activity".to_owned(),
+        turn_id: Some(turn_id),
+        inline_text: summary.clone(),
+        payload: json!({
+            "item_id": format!("interaction:{interaction_id}"),
+            "tool_name": tool_name,
+            "status": ToolActivityStatus::Failed,
+            "summary": summary,
+            "command": command,
+            "exit_status": Value::Null,
+            "paths": paths,
+            "mcp_server": mcp_server,
+            "paths_read": Vec::<String>::new(),
+            "paths_written": paths_written,
+            "query": Value::Null,
+            "urls": Vec::<String>::new(),
+            "outcome": ToolActivityOutcome::Denied,
+            "timestamp": Value::Null,
+            "denied": denied,
+        }),
+        artifact: None,
+        bump_interaction_revision: false,
+    }
 }
 
 impl Store {
@@ -130,27 +316,39 @@ impl Store {
         interaction_id: &str,
         turn_id: &str,
         decision_id: Option<String>,
-    ) -> Result<Option<SessionEvent>, CoreError> {
+    ) -> Result<Vec<SessionEvent>, CoreError> {
         let sid = session_id.to_owned();
         let iid = interaction_id.to_owned();
         let tid = turn_id.to_owned();
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let now = now_rfc3339();
-            let current: Option<(String, String)> = tx
+            let current: Option<(String, String, String, String, String, i64)> = tx
                 .query_row(
-                    "SELECT status, decisions_json FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
+                    "SELECT status, decisions_json, kind_json, original_kind, title, protected
+                     FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
                     params![sid, iid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(db_err)?;
 
-            let Some((status_str, decisions_json)) = current else {
-                return Ok(None);
+            let Some((status_str, decisions_json, kind_json, original_kind, title, protected)) =
+                current
+            else {
+                return Ok(Vec::new());
             };
             if status_str != "pending" {
-                return Ok(None);
+                return Ok(Vec::new());
             }
 
             let is_denied = i64::from(decision_is_denied(&decisions_json, decision_id.as_deref()));
@@ -169,7 +367,7 @@ impl Store {
                 tx,
                 max_ret,
                 &NewDurableEvent {
-                    session_id: sid,
+                    session_id: sid.clone(),
                     event_type: "interaction_resolved".to_owned(),
                     turn_id: Some(tid.clone()),
                     inline_text: None,
@@ -183,7 +381,22 @@ impl Store {
                 },
             )?;
 
-            Ok(Some(ev))
+            let mut emitted = vec![ev];
+            if is_denied == 1 {
+                let denied_ev = build_denied_tool_activity(
+                    sid,
+                    &iid,
+                    tid,
+                    &kind_json,
+                    &original_kind,
+                    &title,
+                    protected != 0,
+                );
+                let (tool_ev, _, _) = append_event_tx(tx, max_ret, &denied_ev)?;
+                emitted.push(tool_ev);
+            }
+
+            Ok(emitted)
         })
         .await
     }
@@ -208,22 +421,55 @@ impl Store {
         interaction_id: &str,
         req: AnswerInteractionRequest,
         answer_json: String,
-    ) -> Result<(AnswerInteractionResponse, Option<SessionEvent>), CoreError> {
+    ) -> Result<(AnswerInteractionResponse, Vec<SessionEvent>), CoreError> {
         let sid = session_id.to_owned();
         let iid = interaction_id.to_owned();
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let session = load_session_record_tx(tx, &sid)?;
-            let current: Option<(String, String, Option<String>)> = tx
+            type Row = (
+                String,
+                String,
+                Option<String>,
+                i64,
+                String,
+                String,
+                String,
+                i64,
+            );
+            let current: Option<Row> = tx
                 .query_row(
-                    "SELECT status, decisions_json, decision_id FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
+                    "SELECT status, decisions_json, decision_id, is_denied,
+                            kind_json, original_kind, title, protected
+                     FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
                     params![sid, iid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(db_err)?;
 
-            let Some((status_str, decisions_json, existing_decision_id)) = current else {
+            let Some((
+                status_str,
+                decisions_json,
+                existing_decision_id,
+                existing_is_denied,
+                kind_json,
+                original_kind,
+                title,
+                protected,
+            )) = current
+            else {
                 return Err(CoreError::not_found(format!(
                     "interaction '{iid}' not found on session '{sid}'"
                 )));
@@ -245,13 +491,13 @@ impl Store {
                     )
                     .map_err(db_err)?;
 
-                    let (ev, new_rev, new_int_rev) = append_event_tx(
+                    let (ev, mut final_rev, new_int_rev) = append_event_tx(
                         tx,
                         max_ret,
                         &NewDurableEvent {
-                            session_id: sid,
+                            session_id: sid.clone(),
                             event_type: "interaction_resolved".to_owned(),
-                            turn_id: Some(req.turn_id),
+                            turn_id: Some(req.turn_id.clone()),
                             inline_text: None,
                             payload: json!({
                                 "interaction_id": iid,
@@ -262,19 +508,39 @@ impl Store {
                         },
                     )?;
 
+                    let mut emitted = vec![ev];
+                    if is_denied == 1 {
+                        let denied_ev = build_denied_tool_activity(
+                            sid,
+                            &iid,
+                            req.turn_id,
+                            &kind_json,
+                            &original_kind,
+                            &title,
+                            protected != 0,
+                        );
+                        let (tool_ev, tool_rev, _) = append_event_tx(tx, max_ret, &denied_ev)?;
+                        final_rev = tool_rev;
+                        emitted.push(tool_ev);
+                    }
+
                     let resp = AnswerInteractionResponse {
                         interaction_id: iid,
                         status: InteractionStatus::Resolved,
-                        session_revision: new_rev,
+                        session_revision: final_rev,
                         interaction_revision: new_int_rev,
-                        head_cursor: Cursor(new_rev),
+                        head_cursor: Cursor(final_rev),
                     };
-                    Ok((resp, Some(ev)))
+                    Ok((resp, emitted))
                 }
                 InteractionStatus::Resolved => {
                     // Driver emitted `InteractionResolved` concurrently while `answer_interaction`
                     // returned Ok(()): record answer_json and denial status if missing without double-emitting.
-                    let update_denied = i64::from(existing_decision_id.is_none() && is_denied == 1);
+                    let update_denied = i64::from(
+                        existing_decision_id.is_none()
+                            && existing_is_denied == 0
+                            && is_denied == 1,
+                    );
                     tx.execute(
                         "UPDATE interactions
                          SET decision_id = COALESCE(decision_id, ?1),
@@ -284,15 +550,33 @@ impl Store {
                         params![req.decision_id, update_denied, answer_json, sid, iid],
                     )
                     .map_err(db_err)?;
+
+                    let mut final_rev = session.snapshot.revision;
+                    let mut emitted = Vec::new();
+                    if update_denied == 1 {
+                        let denied_ev = build_denied_tool_activity(
+                            sid,
+                            &iid,
+                            req.turn_id,
+                            &kind_json,
+                            &original_kind,
+                            &title,
+                            protected != 0,
+                        );
+                        let (tool_ev, tool_rev, _) = append_event_tx(tx, max_ret, &denied_ev)?;
+                        final_rev = tool_rev;
+                        emitted.push(tool_ev);
+                    }
+
                     Ok((
                         AnswerInteractionResponse {
                             interaction_id: iid,
                             status: InteractionStatus::Resolved,
-                            session_revision: session.snapshot.revision,
+                            session_revision: final_rev,
                             interaction_revision: session.snapshot.interaction_revision,
-                            head_cursor: session.snapshot.head_cursor,
+                            head_cursor: Cursor(final_rev),
                         },
-                        None,
+                        emitted,
                     ))
                 }
                 InteractionStatus::Expired => {
