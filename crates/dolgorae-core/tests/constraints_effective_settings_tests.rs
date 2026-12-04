@@ -399,6 +399,7 @@ async fn core_enforces_required_optional_contradictory_usage_billed_and_output_s
         read_scope: Some(Constraint::optional(ReadScope::WorkspaceOnly)),
         network_access: Some(Constraint::optional(false)),
         non_persistent_history: Some(Constraint::required(true)),
+        ..SessionConstraints::default()
     };
     let snap = engine
         .create_session(&CallerContext::ExternalHost, opt_req)
@@ -933,5 +934,303 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
             .as_ref()
             .map(|v| v.denied_interactions_count),
         Some(2)
+    );
+}
+
+#[tokio::test]
+async fn task125_tool_surface_config_isolation_web_search_and_pre_task125_v3_compat() {
+    use dolgorae_spi::{
+        ConfigIsolationGroup1, ConfigIsolationGroup2, ConfigIsolationReport, NativeToolGroup,
+        ToolSurfaceConstraint, ToolSurfaceEnforcer, ToolSurfaceForm, ToolSurfaceReport,
+    };
+
+    let home = TempDir::new("core-t125-home");
+    let ws = TempDir::new("core-t125-ws");
+    let eff_unremovable_ws = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        network_access: EffectiveSetting::provider_reported(false),
+        tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+            native_tools: Some(NativeToolGroup::WorkspaceFiles),
+            allowed_mcp_servers: vec![],
+            form: ToolSurfaceForm::Contained,
+            enforcer: ToolSurfaceEnforcer::Provider,
+            remaining_native_tools: vec!["apply_patch".into(), "search_web".into()],
+        }),
+        web_search: EffectiveSetting::provider_reported(true),
+        config_isolation: ConfigIsolationReport {
+            group_1: EffectiveSetting::dolgorae_enforced(ConfigIsolationGroup1 {
+                isolated: true,
+                hooks_removed: true,
+                plugins_removed: true,
+                user_mcp_servers_removed: true,
+                disabled_plugin_ids: vec![],
+                disabled_user_mcp_servers: vec!["ambient".into()],
+            }),
+            group_2: EffectiveSetting::provider_reported(ConfigIsolationGroup2 {
+                isolated: false,
+                instructions_removed: false,
+                memory_removed: true,
+                skills_removed: false,
+                loaded_instruction_sources: vec!["/home/user/.codex/AGENTS.md".into()],
+                remaining_skills: vec!["my-skill".into()],
+            }),
+        },
+        ..EffectiveSettings::default()
+    };
+    let drv = ConfigurableDriver::new("drv-t125", true, eff_unremovable_ws);
+    let drv_unported = ConfigurableDriver::new(
+        "drv-unported",
+        false,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![drv.clone(), drv_unported],
+    )
+    .await
+    .expect("engine");
+
+    // 1. Empty MCP server name in allowed_mcp_servers -> 400 BAD_REQUEST.
+    let mut bad_mcp = base_req(ws.path(), "drv-t125", AccessMode::WorkspaceWrite);
+    bad_mcp.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: vec!["  ".into()],
+    }));
+    let err = engine
+        .create_session(&CallerContext::ExternalHost, bad_mcp)
+        .await
+        .expect_err("empty allowed_mcp_servers entry must fail");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+
+    // 2. Path (b): decoupled web_search ({ value: false, required: false }) + Group 1 isolation with
+    //    partial Group 2 succeeds and preserves enforced tool_surface and network_access.
+    let mut decoupled = base_req(ws.path(), "drv-t125", AccessMode::WorkspaceWrite);
+    decoupled.constraints = SessionConstraints {
+        network_access: Some(Constraint::required(false)),
+        tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+            native_tools: NativeToolGroup::WorkspaceFiles,
+            allowed_mcp_servers: vec![],
+        })),
+        config_isolation: Some(Constraint::required(true)),
+        web_search: Some(Constraint::optional(false)),
+        ..SessionConstraints::default()
+    };
+    let snap = engine
+        .create_session(&CallerContext::ExternalHost, decoupled)
+        .await
+        .expect("decoupled web_search + Group 1 partial Group 2 succeeds");
+    assert_eq!(
+        snap.effective_settings.web_search,
+        EffectiveSetting::unverified(Some(true))
+    );
+    assert_eq!(
+        snap.effective_settings.tool_surface.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert_eq!(
+        snap.effective_settings.network_access.evidence,
+        SettingEvidence::ProviderReported
+    );
+    assert_eq!(
+        snap.effective_settings.config_isolation.group_1.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert_eq!(
+        snap.effective_settings.config_isolation.group_2.evidence,
+        SettingEvidence::ProviderReported
+    );
+    assert_eq!(
+        snap.effective_settings
+            .config_isolation
+            .group_2
+            .value
+            .as_ref()
+            .expect("group_2")
+            .loaded_instruction_sources,
+        vec!["/home/user/.codex/AGENTS.md".to_owned()]
+    );
+
+    // 3. Path (c): web_search: { value: false, required: true } fails with 501 DRIVER_UNSUPPORTED.
+    let mut req_ws_off = base_req(ws.path(), "drv-t125", AccessMode::WorkspaceWrite);
+    req_ws_off.constraints.web_search = Some(Constraint::required(false));
+    let err_c = engine
+        .create_session(&CallerContext::ExternalHost, req_ws_off)
+        .await
+        .expect_err("required unremovable web_search must fail");
+    assert_eq!(err_c.code, ErrorCode::DriverUnsupported);
+
+    // 4. Path (a): restricted tool_surface + web_search: None + effective web_search == true
+    //    violates tool_surface (required -> 501; optional -> tool_surface unverified).
+    let mut path_a_req = base_req(ws.path(), "drv-t125", AccessMode::WorkspaceWrite);
+    path_a_req.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: vec![],
+    }));
+    let err_a = engine
+        .create_session(&CallerContext::ExternalHost, path_a_req)
+        .await
+        .expect_err("path (a) required must fail");
+    assert_eq!(err_a.code, ErrorCode::DriverUnsupported);
+
+    let mut path_a_opt = base_req(ws.path(), "drv-t125", AccessMode::WorkspaceWrite);
+    path_a_opt.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: vec![],
+    }));
+    let snap_a_opt = engine
+        .create_session(&CallerContext::ExternalHost, path_a_opt)
+        .await
+        .expect("path (a) optional proceeds");
+    assert_eq!(
+        snap_a_opt.effective_settings.tool_surface.evidence,
+        SettingEvidence::Unverified
+    );
+
+    // 5. Unported driver defaults new fields to unverified_null: required fails 501, optional succeeds.
+    for (label, c) in [
+        (
+            "tool_surface",
+            SessionConstraints {
+                tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+                    native_tools: NativeToolGroup::WorkspaceFiles,
+                    allowed_mcp_servers: vec![],
+                })),
+                ..SessionConstraints::default()
+            },
+        ),
+        (
+            "config_isolation",
+            SessionConstraints {
+                config_isolation: Some(Constraint::required(true)),
+                ..SessionConstraints::default()
+            },
+        ),
+        (
+            "web_search",
+            SessionConstraints {
+                web_search: Some(Constraint::required(false)),
+                ..SessionConstraints::default()
+            },
+        ),
+    ] {
+        let mut req = base_req(ws.path(), "drv-unported", AccessMode::ReadOnly);
+        req.constraints = c;
+        let e = engine
+            .create_session(&CallerContext::ExternalHost, req)
+            .await
+            .expect_err(&format!("unported {label} required must fail"));
+        assert_eq!(e.code, ErrorCode::DriverUnsupported);
+    }
+
+    // 6. Pre-TASK-125 SQLite v3 JSON row (missing tool_surface/web_search/config_isolation keys)
+    //    deserializes cleanly without migration (SCHEMA_VERSION stays 3).
+    let db_path = home.path().join("state.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open state.db");
+        let pre125_constraints = r#"{"write_scope":{"value":"workspace_only","required":true}}"#;
+        let pre125_eff = r#"{"working_directory":{"value":"/tmp","evidence":"provider_reported"},"write_scope":{"value":"workspace_only","evidence":"provider_reported"},"read_scope":{"value":null,"evidence":"unverified"},"network_access":{"value":false,"evidence":"provider_reported"},"model":{"value":"m1","evidence":"provider_reported"},"effort":{"value":null,"evidence":"unverified"},"auth_mode":{"value":"subscription","evidence":"provider_reported"},"approval_behavior":{"value":{"policy":"auto_deny","provider_policy":null,"denied_interactions_count":0},"evidence":"provider_reported"},"non_persistent_history":{"value":false,"evidence":"provider_reported"},"driver_binary":{"value":null,"evidence":"unverified"},"output_schema":{"value":{"configured":false,"native_enforcement":false},"evidence":"dolgorae_enforced"}}"#;
+        conn.execute(
+            "UPDATE sessions SET constraints_json = ?1, effective_settings_json = ?2 WHERE session_id = ?3",
+            rusqlite::params![pre125_constraints, pre125_eff, snap.session_id],
+        )
+        .expect("overwrite with pre-TASK-125 v3 JSON");
+    }
+    let reloaded = engine
+        .get_session(&CallerContext::ExternalHost, &snap.session_id)
+        .await
+        .expect("pre-TASK-125 v3 row must load cleanly");
+    assert_eq!(
+        reloaded.effective_settings.tool_surface,
+        EffectiveSetting::unverified_null()
+    );
+    assert_eq!(
+        reloaded.effective_settings.web_search,
+        EffectiveSetting::unverified_null()
+    );
+    assert_eq!(
+        reloaded.effective_settings.config_isolation,
+        ConfigIsolationReport::default()
+    );
+
+    // 7. tool_surface `none` and `full` (including delegated session with allow_delegation: true
+    //    and allowed_mcp_servers: []) succeed across CoreEngine.
+    let drv_none = ConfigurableDriver::new(
+        "drv-none",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+                native_tools: Some(NativeToolGroup::None),
+                allowed_mcp_servers: vec![],
+                form: ToolSurfaceForm::Contained,
+                enforcer: ToolSurfaceEnforcer::Provider,
+                remaining_native_tools: vec!["apply_patch".into(), "functions.exec".into()],
+            }),
+            web_search: EffectiveSetting::dolgorae_enforced(false),
+            ..EffectiveSettings::default()
+        },
+    );
+    let drv_full = ConfigurableDriver::new(
+        "drv-full",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+                native_tools: Some(NativeToolGroup::Full),
+                allowed_mcp_servers: vec![],
+                form: ToolSurfaceForm::Unrestricted,
+                enforcer: ToolSurfaceEnforcer::Provider,
+                remaining_native_tools: vec!["shell".into(), "apply_patch".into()],
+            }),
+            ..EffectiveSettings::default()
+        },
+    );
+    let engine_modes = CoreEngine::new(
+        CoreConfig::new(TempDir::new("core-t125-modes").path().to_path_buf()),
+        vec![drv_none, drv_full],
+    )
+    .await
+    .expect("engine modes");
+
+    let mut none_req = base_req(ws.path(), "drv-none", AccessMode::ReadOnly);
+    none_req.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::None,
+        allowed_mcp_servers: vec![],
+    }));
+    let none_snap = engine_modes
+        .create_session(&CallerContext::ExternalHost, none_req)
+        .await
+        .expect("tool_surface none succeeds");
+    assert_eq!(
+        none_snap
+            .effective_settings
+            .tool_surface
+            .value
+            .expect("none ts")
+            .native_tools,
+        Some(NativeToolGroup::None)
+    );
+
+    let mut full_del_req = base_req(ws.path(), "drv-full", AccessMode::WorkspaceWrite);
+    full_del_req.allow_delegation = true;
+    full_del_req.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::Full,
+        allowed_mcp_servers: vec![],
+    }));
+    let full_snap = engine_modes
+        .create_session(&CallerContext::ExternalHost, full_del_req)
+        .await
+        .expect("delegated session with tool_surface full + allowed_mcp_servers: [] succeeds");
+    assert_eq!(
+        full_snap
+            .effective_settings
+            .tool_surface
+            .value
+            .expect("full ts")
+            .form,
+        ToolSurfaceForm::Unrestricted
     );
 }

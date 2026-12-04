@@ -63,6 +63,60 @@ grant mappings private, and exposes only opaque `String` IDs and
     requested constraints (failing `required: true` mismatches with
     `DriverError::Unsupported` and marking optional mismatches `unverified`),
     and advertises `qualified_versions: []` until live qualification (`TASK-127`).
+  - **Tool surface, configuration isolation, and web search (`TASK-125`)**:
+    when `SessionConstraints` is empty, `driver-codex-app` skips
+    `mcpServerStatus/list` and `skills/list` and emits the exact legacy
+    `thread/start` and `thread/resume` parameters. When `config_isolation` is
+    `true` or `tool_surface` is set, the driver queries `mcpServerStatus/list`
+    (paginating up to 16 pages) before `thread/start` or `thread/resume` and
+    merges per-thread overrides into the single `config` object. Any JSON-RPC
+    error from `mcpServerStatus/list` (including `-32601` or `-32000`) or
+    pagination truncation beyond 16 pages preserves already-discovered disables
+    and fails closed to `unverified` (`501 DRIVER_UNSUPPORTED` when
+    `required: true`, proceeding `unverified` when `required: false`), while
+    transport, exit, or timeout failures abort creation:
+    - `tool_surface` (`none` or `workspace_files`): sets
+      `features.{shell_tool, unified_exec, shell_snapshot} = false`,
+      `agents.enabled = false`, disables unallowed ambient user MCP servers via
+      `config.mcp_servers.<name>.enabled = false`, and sets
+      `web_search = "disabled"` unless `web_search` explicitly requests `true`.
+      `native_tools: full` keeps native tools enabled (`form: unrestricted`)
+      while still disabling unallowed ambient MCP servers. Dolgorae's
+      auto-injected internal `"dolgorae"` mailbox MCP server is governed by
+      delegation policy (`allow_delegation` / `parent_session_id`) and is
+      excluded from `allowed_mcp_servers` filtering and reporting. Because
+      `apply_patch` and `functions.exec` remain declared, restricted surfaces
+      report `form: contained`, `enforcer: provider`, and
+      `remaining_native_tools: ["apply_patch", "functions.exec"]` (plus
+      `"web_search"` when enabled). `native_tools: none` under
+      `workspace_write` (where `apply_patch` can modify files) and incomplete
+      `mcpServerStatus/list` discovery fail closed to `unverified`
+      (`required: true` returns `DriverError::Unsupported`). Attaching a
+      caller-declared MCP server does not by itself downgrade `tool_surface` to
+      `unverified` (external MCP side effects are reported separately on
+      `mcp_servers` per `docs/specs/README.md` §13.3/§13.6); `TASK-127` live
+      verification checks whether `functions.exec` can bypass provider-side tool
+      or sandbox boundaries beyond calling caller-declared MCP tools and sets
+      `tool_surface` to `unverified` if a bypass is observed.
+    - `config_isolation`: `value: true` sets
+      `features.{hooks, plugins, apps, memories} = false`,
+      `apps._default.enabled = false`, and disables every ambient user MCP
+      server not in caller-injected `spec.mcp_servers`, reporting Group 1
+      (`dolgorae_enforced` when `mcpServerStatus/list` completes without
+      truncation or JSON-RPC error, or `unverified` otherwise). It reads
+      `instructionSources` and `disabledPluginIds` from the thread response and
+      runs best-effort `skills/list` for Group 2, reporting `provider_reported`
+      only when both `instructionSources` and `skills/list` succeed (else
+      `unverified`) while leaving `~/.codex/AGENTS.md` and skills present
+      (`isolated: false`) without failing `required: true`. `value: false`
+      sends no isolation overrides and skips `skills/list`.
+    - `web_search`: `false` sets `config.web_search = "disabled"` and `true`
+      sets `config.web_search = "live"`. If the response echoes `webSearch` or
+      `web_search`, that value is reported as `provider_reported`; otherwise an
+      applied per-thread override reports `dolgorae_enforced`. An unremovable
+      `web_search` tool follows the three-way decoupling rule (`web_search:
+      { value: false, required: false }` marks only `web_search` `unverified`
+      without downgrading `tool_surface` or `network_access`).
   - `thread/resume`: requires `threadId`; accepts `model`, `cwd`, `sandbox`,
     `approvalPolicy`, `approvalsReviewer`, `developerInstructions`,
     `baseInstructions`, `config`, and `excludeTurns`. Resuming an ephemeral
@@ -377,18 +431,21 @@ for protocol drift.
    flag (real Codex also accepts `-c`, `--enable`, `--disable`, `--strict-config`,
    and `--listen`).
 2. **`thread/start` and `thread/resume` response fields**:
-   The fake now reflects the requested `sandbox` mode, `config.sandbox_workspace_write`
+   The fake reflects the requested `sandbox` mode, `config.sandbox_workspace_write`
    (`writableRoots` defaulting to `[]`, `networkAccess`, `excludeSlashTmp`,
-   `excludeTmpdirEnvVar`), `model`, `approvalPolicy`, and `thread.ephemeral`
+   `excludeTmpdirEnvVar`), `model`, `approvalPolicy`, `thread.ephemeral`
    (`bool(params.get("ephemeral", False))` on `thread/start` and `False` on
-   `thread/resume`, matching Codex `0.172.0` response schemas, with
-   `FAKE_CODEX_IGNORE_SANDBOX_CONFIG`, `FAKE_CODEX_OMIT_EPHEMERAL`,
-   `FAKE_CODEX_EXTRA_WRITABLE_ROOT`, `FAKE_CODEX_WRITABLE_ROOTS_CWD`, and
-   `FAKE_CODEX_OMIT_WRITABLE_ROOTS` test hooks), while still omitting
-   `modelProvider`, `approvalsReviewer`, `runtimeWorkspaceRoots`,
-   `instructionSources`, `disabledPluginIds`, and `multiAgentMode` and ignoring
-   `config.mcp_servers`, `outputSchema`, and `effort` during turns (producing
-   hardcoded JSON text in `basic_stream`).
+   `thread/resume`, matching Codex `0.172.0` response schemas),
+   `instructionSources` (defaulting to `["/home/fake/.codex/AGENTS.md"]`), and
+   `disabledPluginIds` (controlled by `FAKE_CODEX_DISABLED_PLUGINS`), with test
+   hooks `FAKE_CODEX_IGNORE_SANDBOX_CONFIG`, `FAKE_CODEX_OMIT_EPHEMERAL`,
+   `FAKE_CODEX_EXTRA_WRITABLE_ROOT`, `FAKE_CODEX_WRITABLE_ROOTS_CWD`,
+   `FAKE_CODEX_OMIT_WRITABLE_ROOTS`, `FAKE_CODEX_OMIT_INSTRUCTION_SOURCES`, and
+   `FAKE_CODEX_UNREMOVABLE_WEB_SEARCH` (which echoes `webSearch: "live"`). It
+   still omits `modelProvider`, `approvalsReviewer`, `runtimeWorkspaceRoots`,
+   and `multiAgentMode`, and ignores `config.mcp_servers`, `config.features`,
+   `config.agents`, `config.apps`, `config.web_search`, `outputSchema`, and
+   `effort` during turns (producing hardcoded JSON text in `basic_stream`).
 3. **`command` type in command items and approvals**: The fake sends `command`
    as a JSON array (`["cargo", "check"]`, `["echo", "hello"]`) in both
    `item/commandExecution/requestApproval` and `item/started`/`item/completed`
@@ -402,11 +459,15 @@ for protocol drift.
    `account/updated`, `account/rateLimits/updated`, and `turn.status: "inProgress"`
    on `turn/started`.
 6. **Missing RPCs, items, MCP approval flow, and synthetic JSON-RPC error shape**:
-   The fake now implements `account/read` (controlled by `FAKE_CODEX_AUTH_MODE`,
+   The fake implements `account/read` (controlled by `FAKE_CODEX_AUTH_MODE`,
    defaulting to `chatgpt` and supporting `apiKey`, `login_required`, `unknown`,
-   `-32601` `unsupported`, and `-32000` `rpc_error`), but still does not implement
-   `account/rateLimits/read`, `mcpServerStatus/list`, `ephemeral: true` resume
-   rejection (`-32600`), `webSearch` items (`action`, `query`, `results`),
+   `unrecognized`, `-32601` `unsupported`, and `-32000` `rpc_error`),
+   `mcpServerStatus/list` (controlled by `FAKE_CODEX_USER_MCPS`,
+   `FAKE_CODEX_MCP_STATUS_UNSUPPORTED`, `FAKE_CODEX_MCP_STATUS_RPC_ERROR`, and
+   `FAKE_CODEX_MCP_STATUS_INFINITE_PAGES`), and `skills/list` (controlled by
+   `FAKE_CODEX_SKILLS` and `FAKE_CODEX_SKILLS_UNSUPPORTED`). It still does not
+   implement `account/rateLimits/read`, `ephemeral: true` resume rejection
+   (`-32600`), `webSearch` items (`action`, `query`, `results`),
    `collabAgentToolCall`/`subAgentActivity`, or live per-call MCP tool approval
    prompting (its synthetic `mcpServer/elicitation/request` scenario does not
    reproduce per-call MCP tool approval). `fake_codex.py` emits

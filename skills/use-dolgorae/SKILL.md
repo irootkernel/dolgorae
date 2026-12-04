@@ -39,11 +39,14 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   (`TASK-103`, `TASK-109`, and `EPIC-028` validation), direct live CLI
   protocol characterization (`TASK-105`), shared runtime port, revised SPI/core/driver contract
   conformance, shared base conformance verification (`EPIC-028` / `TASK-108`
-  through `TASK-111`), and base session constraints, effective settings report,
-  pre-creation `account/read` authentication checks, and binary identity
-  (`TASK-124`); tool-surface and config isolation, caller MCP allow rules, and
-  live version qualification remain scheduled in `EPIC-034` (`TASK-125` through
-  `TASK-127`).
+  through `TASK-111`), base session constraints, effective settings report,
+  pre-creation `account/read` authentication checks, binary identity
+  (`TASK-124`), and tool surface control, two-group configuration isolation
+  (Group 1 enforced on `required: true` while Group 2 stays partial with global
+  instructions and skills reported), and decoupled web search (`TASK-125`);
+  caller MCP allow rules, read roots, extended tool activity, and live version
+  qualification remain scheduled in `EPIC-034` (`TASK-126`, `TASK-135`,
+  `TASK-136`, and `TASK-127`).
 - `agy-acp` and `claude-wire`: offline fake-stdio tests, opt-in live `probe()`
   tests, and direct live CLI protocol characterization (`TASK-105`); full
   contract conformance and end-to-end live driver verification with qualified

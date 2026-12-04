@@ -7,10 +7,10 @@ Enforces three mechanical invariants using Python 3 stdlib only:
    dev, and build dependencies (including exact 9-crate membership and a ban
    on enabling `test-support` on non-dev workspace dependencies).
 2. Evasion-proof physical production line budgets (core+spi+api+mcp+cli <= 22,000,
-   dolgorae-driver-runtime <= 1,500, each driver-* <= 1,500), excluding
-   brace-matched `#[cfg(test)]` and `#[cfg(feature = "test-support")]` items
-   while rejecting any non-test production item placed after a
-   `#[cfg(test)] mod` block.
+   dolgorae-driver-runtime <= 2,000, each driver-* <= 2,200 per ADR-002
+   Amendment 4), excluding brace-matched `#[cfg(test)]` and
+   `#[cfg(feature = "test-support")]` items while rejecting any non-test
+   production item placed after a `#[cfg(test)] mod` block.
 3. Scoped banned-term isolation on non-`#[cfg(test)]` source (including
    `#[cfg(feature = "test-support")]`) in `dolgorae-spi`, `dolgorae-core`,
    `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` (with an exact
@@ -31,8 +31,8 @@ from pathlib import Path
 
 CORE_GROUP_BUDGET = 22_000
 DRIVER_RUNTIME_CRATE = "dolgorae-driver-runtime"
-DRIVER_RUNTIME_BUDGET = 1_500
-DRIVER_BUDGET = 1_500
+DRIVER_RUNTIME_BUDGET = 2_000
+DRIVER_BUDGET = 2_200
 TEST_SUPPORT_FEATURE = "test-support"
 
 CORE_GROUP_CRATES = frozenset(

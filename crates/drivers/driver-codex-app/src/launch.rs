@@ -1,11 +1,17 @@
 //! Subprocess launch, child environment hygiene, and `codex app-server` handshake.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use dolgorae_driver_runtime::{json_opt_bool as jb, json_str as js, json_str_owned as jso, *};
+use dolgorae_driver_runtime::{
+    ChildEnvPolicy, RpcCorrelator, SharedNdjsonWriter, StderrTail, binary_identity_for_path,
+    binary_identity_setting, enforce_required_auth, json_arr, json_opt_bool, json_str,
+    json_str_owned, json_str_vec, partition_ambient_mcps, spawn_process_group,
+    validate_constraints, writable_roots_within_cwd,
+};
 use dolgorae_spi::*;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -16,15 +22,19 @@ use crate::session::{CodexSession, SessionState, SharedState, run_stdout_reader}
 use crate::{DRIVER_ID, QUALIFIED_VERSIONS};
 
 const EVENT_CAP: usize = 256;
+const MAX_MCP_STATUS_PAGES: usize = 16;
+const RESTRICTED_TOOLS: &[&str] = &["apply_patch", "functions.exec"];
+const FULL_TOOLS: &[&str] = &["shell", "apply_patch", "functions.exec", "sub_agents"];
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 fn parse_auth(res: &Value) -> (EffectiveAuthMode, Option<&'static str>) {
     let rep = EffectiveAuthMode::provider_reported;
-    match res.get("account").and_then(|a| js(a, &["type"])) {
+    match res.get("account").and_then(|a| json_str(a, &["type"])) {
         Some("chatgpt" | "chatgptAuthTokens") => (rep(AuthMode::Subscription), None),
         Some("apiKey") => (rep(AuthMode::UsageBilled), Some("apiKey")),
         _ if res.get("account").is_none_or(Value::is_null)
-            && jb(res, &["requiresOpenaiAuth", "requires_openai_auth"]) == Some(true) =>
+            && json_opt_bool(res, &["requiresOpenaiAuth", "requires_openai_auth"])
+                == Some(true) =>
         {
             (rep(AuthMode::LoginRequired), None)
         }
@@ -32,36 +42,23 @@ fn parse_auth(res: &Value) -> (EffectiveAuthMode, Option<&'static str>) {
     }
 }
 
-fn roots_within_cwd(sb: &Value, cwd: Option<&str>) -> bool {
-    let roots = sb.get("writableRoots").or_else(|| sb.get("writable_roots"));
-    let Some(arr) = roots.and_then(Value::as_array) else {
-        return false;
-    };
-    if arr.is_empty() {
-        return true;
-    }
-    let Some(c) = cwd else { return false };
-    let cp = std::fs::canonicalize(c).unwrap_or_else(|_| Path::new(c).to_path_buf());
-    arr.iter().all(|v| {
-        v.as_str().is_some_and(|r| {
-            r == c || std::fs::canonicalize(r).unwrap_or_else(|_| Path::new(r).to_path_buf()) == cp
-        })
-    })
-}
-
 fn parse_sandbox(
-    sb: Option<&Value>,
+    sandbox: Option<&Value>,
     cwd: Option<&str>,
 ) -> (EffectiveSetting<WriteScope>, EffectiveSetting<bool>) {
-    let Some(sb) = sb else {
+    let Some(sb) = sandbox else {
         return Default::default();
     };
-    let nv = jb(sb, &["networkAccess", "network_access"]);
-    let net = EffectiveSetting::reported_or_unverified(nv, None);
-    let excl = jb(sb, &["excludeSlashTmp", "exclude_slash_tmp"]) == Some(true)
-        && jb(sb, &["excludeTmpdirEnvVar", "exclude_tmpdir_env_var"]) == Some(true)
-        && roots_within_cwd(sb, cwd);
-    let ws = match js(sb, &["type"]) {
+    let net_val = json_opt_bool(sb, &["networkAccess", "network_access"]);
+    let net = EffectiveSetting::reported_or_unverified(net_val, None);
+    let roots = sb
+        .get("writableRoots")
+        .or_else(|| sb.get("writable_roots"))
+        .and_then(Value::as_array);
+    let excl = json_opt_bool(sb, &["excludeSlashTmp", "exclude_slash_tmp"]) == Some(true)
+        && json_opt_bool(sb, &["excludeTmpdirEnvVar", "exclude_tmpdir_env_var"]) == Some(true)
+        && writable_roots_within_cwd(roots.map(Vec::as_slice), cwd);
+    let ws = match json_str(sb, &["type"]) {
         Some("readOnly") => EffectiveSetting::provider_reported(WriteScope::None),
         Some("workspaceWrite") if excl => {
             EffectiveSetting::provider_reported(WriteScope::WorkspaceOnly)
@@ -71,39 +68,194 @@ fn parse_sandbox(
     (ws, net)
 }
 
+fn parse_web_search(res: &Value, desired: Option<bool>) -> EffectiveSetting<bool> {
+    let observed = match res.get("webSearch").or_else(|| res.get("web_search")) {
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "disabled" => Some(false),
+            "live" | "cached" | "indexed" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (observed, desired) {
+        (Some(val), _) => EffectiveSetting::provider_reported(val),
+        (None, Some(val)) => EffectiveSetting::dolgorae_enforced(val),
+        (None, None) => EffectiveSetting::unverified_null(),
+    }
+}
+
+async fn discover_ambient_mcps(
+    shared: &SharedState,
+    spec: &SessionSpec,
+) -> Result<(bool, Vec<String>, Vec<String>), DriverError> {
+    if !spec.constraints.isolates_config() && spec.constraints.tool_surface.is_none() {
+        return Ok((true, Vec::new(), Vec::new()));
+    }
+    let (mut names, mut cursor, mut complete) = (BTreeSet::new(), None::<String>, true);
+    for page in 0..MAX_MCP_STATUS_PAGES {
+        let params = cursor
+            .as_ref()
+            .map_or_else(|| json!({}), |c| json!({ "cursor": c }));
+        let res = match shared.send_rpc("mcpServerStatus/list", params).await {
+            Ok(val) => val,
+            Err(DriverError::Classified { .. }) => {
+                complete = false;
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        names.extend(
+            json_arr(&res, "data")
+                .iter()
+                .filter_map(|i| json_str(i, &["name"]).map(str::to_owned)),
+        );
+        cursor = json_str_owned(&res, &["nextCursor", "next_cursor"]);
+        if cursor.is_none() {
+            break;
+        }
+        if page + 1 == MAX_MCP_STATUS_PAGES {
+            complete = false;
+            break;
+        }
+    }
+    let (disabled, remaining) = partition_ambient_mcps(&spec.constraints, names, &spec.mcp_servers);
+    Ok((complete, disabled, remaining))
+}
+
+async fn list_skills_best_effort(shared: &SharedState, workspace: &Path) -> Option<Vec<String>> {
+    let params = json!({ "cwds": [workspace.to_string_lossy()] });
+    let res = shared.send_rpc("skills/list", params).await.ok()?;
+    let data = res.get("data").and_then(Value::as_array)?;
+    let skills: BTreeSet<String> = data
+        .iter()
+        .flat_map(|e| json_arr(e, "skills"))
+        .filter(|s| json_opt_bool(s, &["enabled"]) != Some(false))
+        .filter_map(|s| json_str(s, &["name", "path"]).map(str::to_owned))
+        .collect();
+    Some(skills.into_iter().collect())
+}
+
+fn build_tool_surface(
+    spec: &SessionSpec,
+    write_scope: &EffectiveSetting<WriteScope>,
+    web_search: &EffectiveSetting<bool>,
+    remaining_ambient_mcps: &[String],
+    mcp_discovery_ok: bool,
+) -> EffectiveSetting<ToolSurfaceReport> {
+    let Some(req) = spec.constraints.tool_surface.as_ref() else {
+        return EffectiveSetting::unverified_null();
+    };
+    let effective_mcps: Vec<String> = spec
+        .mcp_servers
+        .iter()
+        .filter(|s| s.name != INTERNAL_MAILBOX_MCP_SERVER)
+        .map(|s| s.name.clone())
+        .chain(remaining_ambient_mcps.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let restricted = req.value.native_tools != NativeToolGroup::Full;
+    let base = if restricted {
+        RESTRICTED_TOOLS
+    } else {
+        FULL_TOOLS
+    };
+    let mut remaining_native_tools: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+    if web_search.value == Some(true) || (!restricted && web_search.value != Some(false)) {
+        remaining_native_tools.push("web_search".to_owned());
+    }
+    let sandbox_ro = write_scope.evidence != SettingEvidence::Unverified
+        && write_scope.value == Some(WriteScope::None);
+    let apply_patch_conflict = req.value.native_tools == NativeToolGroup::None && !sandbox_ro;
+    let report = ToolSurfaceReport {
+        native_tools: Some(req.value.native_tools),
+        allowed_mcp_servers: effective_mcps,
+        form: if restricted {
+            ToolSurfaceForm::Contained
+        } else {
+            ToolSurfaceForm::Unrestricted
+        },
+        enforcer: ToolSurfaceEnforcer::Provider,
+        remaining_native_tools,
+    };
+    if mcp_discovery_ok && !apply_patch_conflict {
+        EffectiveSetting::dolgorae_enforced(report)
+    } else {
+        EffectiveSetting::unverified(Some(report))
+    }
+}
+
+fn build_config_isolation(
+    res: &Value,
+    spec: &SessionSpec,
+    mcp_ok: bool,
+    disabled_mcps: &[String],
+    skills_result: Option<Vec<String>>,
+) -> ConfigIsolationReport {
+    let inst_sources = json_str_vec(res, &["instructionSources", "instruction_sources"]);
+    let g2_observed = inst_sources.is_some() && skills_result.is_some();
+    let g1 = ConfigIsolationGroup1 {
+        isolated: mcp_ok,
+        hooks_removed: true,
+        plugins_removed: true,
+        user_mcp_servers_removed: mcp_ok,
+        disabled_plugin_ids: json_str_vec(res, &["disabledPluginIds", "disabled_plugin_ids"])
+            .unwrap_or_default(),
+        disabled_user_mcp_servers: disabled_mcps.to_vec(),
+    };
+    let g2 = ConfigIsolationGroup2 {
+        isolated: false,
+        instructions_removed: false,
+        memory_removed: true,
+        skills_removed: false,
+        loaded_instruction_sources: inst_sources.unwrap_or_default(),
+        remaining_skills: skills_result.unwrap_or_default(),
+    };
+    ConfigIsolationReport::build(
+        spec.constraints.config_isolation,
+        g1,
+        mcp_ok,
+        g2,
+        g2_observed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_effective(
     res: &Value,
     spec: &SessionSpec,
     auth_mode: EffectiveAuthMode,
     bin_id: DriverBinaryIdentity,
     effort: Option<&str>,
+    mcp_ok: bool,
+    disabled_mcps: &[String],
+    remaining_mcps: &[String],
+    skills_result: Option<Vec<String>>,
 ) -> EffectiveSettings {
-    let res_cwd = jso(res, &["cwd"]);
+    let res_cwd = json_str_owned(res, &["cwd"]);
     let (write_scope, network_access) = parse_sandbox(res.get("sandbox"), res_cwd.as_deref());
-    let ap = spec.approval_policy;
-    let approval_behavior = match jso(res, &["approvalPolicy", "approval_policy"]) {
-        Some(p) => EffectiveSetting::provider_reported(ApprovalBehaviorValue::new(ap, Some(p))),
-        None => EffectiveSetting::unverified(Some(ApprovalBehaviorValue::new(ap, None))),
-    };
+    let web_search = parse_web_search(res, spec.constraints.desired_web_search());
+    let tool_surface = build_tool_surface(spec, &write_scope, &web_search, remaining_mcps, mcp_ok);
+    let config_isolation = build_config_isolation(res, spec, mcp_ok, disabled_mcps, skills_result);
     let eph = res
         .get("thread")
-        .and_then(|t| jb(t, &["ephemeral"]))
-        .or_else(|| jb(res, &["ephemeral"]));
-    let rep = EffectiveSetting::reported_or_unverified;
-    let eff_setting = match spec.effort.as_deref() {
-        Some(req) if effort == Some(req) => EffectiveSetting::provider_reported(req.to_owned()),
-        Some(req) => EffectiveSetting::unverified(Some(req.to_owned())),
-        None => rep(effort.map(str::to_owned), None),
-    };
+        .and_then(|t| json_opt_bool(t, &["ephemeral"]))
+        .or_else(|| json_opt_bool(res, &["ephemeral"]));
+    let ap_raw = json_str_owned(res, &["approvalPolicy", "approval_policy"]);
+    let model_raw = json_str_owned(res, &["model"]);
     EffectiveSettings {
-        working_directory: rep(res_cwd, None),
+        working_directory: EffectiveSetting::reported_or_unverified(res_cwd, None),
         write_scope,
         read_scope: EffectiveSetting::unverified_null(),
         network_access,
-        model: rep(jso(res, &["model"]), spec.model.clone()),
-        effort: eff_setting,
+        model: EffectiveSetting::reported_or_unverified(model_raw, spec.model.clone()),
+        effort: EffectiveSetting::for_effort(spec.effort.as_deref(), effort),
         auth_mode,
-        approval_behavior,
+        tool_surface,
+        web_search,
+        config_isolation,
+        approval_behavior: EffectiveSetting::for_approval(spec.approval_policy, ap_raw),
         non_persistent_history: EffectiveSetting::reported_or_unverified(eph, None),
         driver_binary: binary_identity_setting(bin_id),
         output_schema: OutputSchemaReport::effective(spec.output_schema.is_some(), true),
@@ -136,67 +288,79 @@ pub(crate) async fn launch_session(
         submitting: AtomicBool::new(false),
     });
 
-    let (mut tasks, is_resume) = (Vec::new(), resume_id.is_some());
+    let mut tasks = Vec::new();
     if let Some(stderr) = stdio.stderr {
         tasks.push(stderr_tail.spawn_drain(stderr, DRIVER_ID));
     }
-    let sh_r = Arc::clone(&shared);
-    tasks.push(tokio::spawn(run_stdout_reader(stdio.stdout, sh_r)));
+    tasks.push(tokio::spawn(run_stdout_reader(
+        stdio.stdout,
+        Arc::clone(&shared),
+    )));
 
-    let hs: Result<(String, Option<String>, EffectiveSettings), DriverError> = async {
+    let handshake: Result<(String, Option<String>, EffectiveSettings), DriverError> = async {
         let init = shared
             .send_rpc("initialize", build_initialize_params())
             .await?;
         shared
             .write_frame(&json!({ "method": "initialized" }))
             .await?;
-        let (auth, native) = match shared.send_rpc("account/read", json!({})).await {
+        let (auth, native_code) = match shared.send_rpc("account/read", json!({})).await {
             Ok(acct) => parse_auth(&acct),
-            Err(e) if e.native_code() == Some("-32601") => (EffectiveAuthMode::unknown(), None),
-            Err(e) => return Err(e),
+            Err(err) if err.native_code() == Some("-32601") => (EffectiveAuthMode::unknown(), None),
+            Err(err) => return Err(err),
         };
-        enforce_required_auth(&auth, native)?;
-        let m = if is_resume {
+        enforce_required_auth(&auth, native_code)?;
+        let (mcp_ok, disabled_mcps, remaining_mcps) = discover_ambient_mcps(&shared, &spec).await?;
+        let method = if resume_id.is_some() {
             "thread/resume"
         } else {
             "thread/start"
         };
-        let tp = build_thread_params(resume_id.as_deref(), &spec);
-        let res = shared.send_rpc(m, tp).await?;
-        let effort = jso(&res, &["reasoningEffort", "reasoning_effort"]);
-        let raw_tid = res
+        let params = build_thread_params(resume_id.as_deref(), &spec, &disabled_mcps);
+        let res = shared.send_rpc(method, params).await?;
+        let skills = if spec.constraints.isolates_config() {
+            list_skills_best_effort(&shared, &spec.workspace).await
+        } else {
+            None
+        };
+        let effort = json_str_owned(&res, &["reasoningEffort", "reasoning_effort"]);
+        let thread_id = res
             .get("thread")
-            .and_then(|t| js(t, &["id"]))
-            .or_else(|| js(&res, &["threadId"]));
-        let tid = raw_tid
+            .and_then(|t| json_str(t, &["id"]))
+            .or_else(|| json_str(&res, &["threadId"]))
             .map(str::to_owned)
             .or(resume_id)
             .ok_or_else(|| DriverError::Protocol("thread response missing id".into()))?;
-        let ver = cached_version.or_else(|| jso(&init, &["userAgent", "user_agent"]));
-        let bin_id = binary_identity_for_path(binary, ver, QUALIFIED_VERSIONS).await;
-        let mut eff = build_effective(&res, &spec, auth, bin_id, effort.as_deref());
+        let version =
+            cached_version.or_else(|| json_str_owned(&init, &["userAgent", "user_agent"]));
+        let bin_id = binary_identity_for_path(binary, version, QUALIFIED_VERSIONS).await;
+        let mut eff = build_effective(
+            &res,
+            &spec,
+            auth,
+            bin_id,
+            effort.as_deref(),
+            mcp_ok,
+            &disabled_mcps,
+            &remaining_mcps,
+            skills,
+        );
         validate_constraints(&spec.constraints, &mut eff)?;
-        Ok((tid, effort, eff))
+        Ok((thread_id, effort, eff))
     }
     .await;
 
-    let (provider_session_id, default_effort, effective_settings) = match hs {
-        Ok(v) => v,
+    let (provider_session_id, default_effort, effective_settings) = match handshake {
+        Ok(val) => val,
         Err(err) => {
             shared.writer.try_close();
             let _ = process.shutdown(CLOSE_GRACE).await;
-            tasks.into_iter().for_each(|t| t.abort());
+            tasks.into_iter().for_each(|task| task.abort());
             return Err(err);
         }
     };
-    let session_caps = SessionCapabilities {
-        resume: Some(effective_settings.non_persistent_history.value != Some(true)),
-        model_scope: SettingScope::PerTurn,
-        effort_scope: SettingScope::PerTurn,
-        output_schema: OutputSchemaSupport::NativePerTurn,
-        default_effort,
-        ..SessionCapabilities::default()
-    };
+    let resumable = effective_settings.non_persistent_history.value != Some(true);
+    let session_caps = SessionCapabilities::per_turn_native(resumable, default_effort);
     Ok(CodexSession {
         provider_session_id,
         session_caps,

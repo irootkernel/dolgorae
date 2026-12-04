@@ -1233,7 +1233,7 @@ async fn constraints_effective_settings_and_qualified_versions_http_contract() {
         "workspace": ws.path(),
         "driver": "mock-drv",
         "constraints": {
-            "web_search": { "value": false, "required": true }
+            "unknown_constraint": { "value": false, "required": true }
         }
     }))
     .unwrap();
@@ -1493,6 +1493,285 @@ async fn constraints_effective_settings_and_qualified_versions_http_contract() {
     assert_eq!(
         res_auth_err["error"]["details"]["driver_error_kind"],
         "auth"
+    );
+
+    // 8. TASK-125 wire HTTP contract: tool_surface, config_isolation (Group 1 + partial Group 2),
+    //    and 3-way web_search decoupling over HTTP.
+    use dolgorae_spi::{
+        ConfigIsolationGroup1, ConfigIsolationGroup2, ConfigIsolationReport, NativeToolGroup,
+        ToolSurfaceEnforcer, ToolSurfaceForm, ToolSurfaceReport,
+    };
+
+    // 8a. Unknown nested field inside tool_surface.value -> 400 BAD_REQUEST.
+    let bad_ts_nested = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "tool_surface": {
+                "value": { "native_tools": "workspace_files", "extra_field": true },
+                "required": true
+            }
+        }
+    }))
+    .unwrap();
+    let (s_bad_ts, e_bad_ts) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_ts_nested.len(),
+            bad_ts_nested
+        ),
+    )
+    .await;
+    assert_eq!(s_bad_ts, 400);
+    assert_eq!(e_bad_ts["error"]["code"], "BAD_REQUEST");
+
+    // 8b. Empty server name in allowed_mcp_servers -> 400 BAD_REQUEST.
+    let empty_mcp = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "tool_surface": {
+                "value": { "native_tools": "workspace_files", "allowed_mcp_servers": [""] },
+                "required": true
+            }
+        }
+    }))
+    .unwrap();
+    let (s_empty, e_empty) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            empty_mcp.len(),
+            empty_mcp
+        ),
+    )
+    .await;
+    assert_eq!(s_empty, 400);
+    assert_eq!(e_empty["error"]["code"], "BAD_REQUEST");
+
+    // 8c. Configure driver with Group 1 isolated + partial Group 2 + unremovable web_search.
+    let t125_eff = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        network_access: EffectiveSetting::provider_reported(false),
+        tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+            native_tools: Some(NativeToolGroup::WorkspaceFiles),
+            allowed_mcp_servers: vec![],
+            form: ToolSurfaceForm::Contained,
+            enforcer: ToolSurfaceEnforcer::Provider,
+            remaining_native_tools: vec!["apply_patch".into(), "search_web".into()],
+        }),
+        web_search: EffectiveSetting::provider_reported(true),
+        config_isolation: ConfigIsolationReport {
+            group_1: EffectiveSetting::dolgorae_enforced(ConfigIsolationGroup1 {
+                isolated: true,
+                hooks_removed: true,
+                plugins_removed: true,
+                user_mcp_servers_removed: true,
+                disabled_plugin_ids: vec![],
+                disabled_user_mcp_servers: vec!["ambient".into()],
+            }),
+            group_2: EffectiveSetting::provider_reported(ConfigIsolationGroup2 {
+                isolated: false,
+                instructions_removed: false,
+                memory_removed: true,
+                skills_removed: false,
+                loaded_instruction_sources: vec!["/home/u/.codex/AGENTS.md".into()],
+                remaining_skills: vec!["sk1".into()],
+            }),
+        },
+        ..EffectiveSettings::default()
+    };
+
+    // Path (c): web_search required: true -> wire 501 DRIVER_UNSUPPORTED.
+    drv_ref.set_next_effective(t125_eff.clone());
+    let req_ws_c = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": { "web_search": { "value": false, "required": true } }
+    }))
+    .unwrap();
+    let (s_c, e_c) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_ws_c.len(),
+            req_ws_c
+        ),
+    )
+    .await;
+    assert_eq!(s_c, 501);
+    assert_eq!(e_c["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    // Path (a): restricted tool_surface required: true + web_search omitted -> wire 501.
+    drv_ref.set_next_effective(t125_eff.clone());
+    let req_ws_a = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "tool_surface": {
+                "value": { "native_tools": "workspace_files", "allowed_mcp_servers": [] },
+                "required": true
+            }
+        }
+    }))
+    .unwrap();
+    let (s_a, e_a) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_ws_a.len(),
+            req_ws_a
+        ),
+    )
+    .await;
+    assert_eq!(s_a, 501);
+    assert_eq!(e_a["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    // Path (b): web_search: { value: false, required: false } decouples cleanly + Group 1 enforced
+    // while Group 2 stays partial -> wire 201 Created.
+    drv_ref.set_next_effective(t125_eff);
+    let req_ws_b = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "network_access": { "value": false, "required": true },
+            "tool_surface": {
+                "value": { "native_tools": "workspace_files", "allowed_mcp_servers": [] },
+                "required": true
+            },
+            "config_isolation": { "value": true, "required": true },
+            "web_search": { "value": false, "required": false }
+        }
+    }))
+    .unwrap();
+    let (s_b, snap_b) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_ws_b.len(),
+            req_ws_b
+        ),
+    )
+    .await;
+    assert_eq!(s_b, 201);
+    assert_eq!(
+        snap_b["effective_settings"]["web_search"],
+        json!({ "value": true, "evidence": "unverified" })
+    );
+    assert_eq!(
+        snap_b["effective_settings"]["tool_surface"]["evidence"],
+        "dolgorae_enforced"
+    );
+    assert_eq!(
+        snap_b["effective_settings"]["tool_surface"]["value"]["form"],
+        "contained"
+    );
+    assert_eq!(
+        snap_b["effective_settings"]["network_access"]["evidence"],
+        "provider_reported"
+    );
+    assert_eq!(
+        snap_b["effective_settings"]["config_isolation"]["group_1"]["evidence"],
+        "dolgorae_enforced"
+    );
+    assert_eq!(
+        snap_b["effective_settings"]["config_isolation"]["group_2"]["evidence"],
+        "provider_reported"
+    );
+    assert_eq!(
+        snap_b["effective_settings"]["config_isolation"]["group_2"]["value"]["loaded_instruction_sources"],
+        json!(["/home/u/.codex/AGENTS.md"])
+    );
+
+    // 8d. tool_surface native_tools: "none" (removed) and "full" (unrestricted) over raw HTTP -> 201.
+    let none_eff = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+            native_tools: Some(NativeToolGroup::None),
+            allowed_mcp_servers: vec![],
+            form: ToolSurfaceForm::Removed,
+            enforcer: ToolSurfaceEnforcer::Provider,
+            remaining_native_tools: vec![],
+        }),
+        ..EffectiveSettings::default()
+    };
+    drv_ref.set_next_effective(none_eff);
+    let req_ts_none = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "access": "read_only",
+        "constraints": {
+            "tool_surface": {
+                "value": { "native_tools": "none", "allowed_mcp_servers": [] },
+                "required": true
+            }
+        }
+    }))
+    .unwrap();
+    let (s_none, snap_none) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_ts_none.len(),
+            req_ts_none
+        ),
+    )
+    .await;
+    assert_eq!(s_none, 201);
+    assert_eq!(
+        snap_none["effective_settings"]["tool_surface"]["value"]["form"],
+        "removed"
+    );
+    assert_eq!(
+        snap_none["effective_settings"]["tool_surface"]["value"]["native_tools"],
+        "none"
+    );
+
+    let full_eff = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+            native_tools: Some(NativeToolGroup::Full),
+            allowed_mcp_servers: vec!["docs".into()],
+            form: ToolSurfaceForm::Unrestricted,
+            enforcer: ToolSurfaceEnforcer::Provider,
+            remaining_native_tools: vec!["shell".into(), "web_search".into()],
+        }),
+        ..EffectiveSettings::default()
+    };
+    drv_ref.set_next_effective(full_eff);
+    let req_ts_full = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "tool_surface": {
+                "value": { "native_tools": "full", "allowed_mcp_servers": ["docs"] },
+                "required": true
+            }
+        }
+    }))
+    .unwrap();
+    let (s_full, snap_full) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_ts_full.len(),
+            req_ts_full
+        ),
+    )
+    .await;
+    assert_eq!(s_full, 201);
+    assert_eq!(
+        snap_full["effective_settings"]["tool_surface"]["value"]["form"],
+        "unrestricted"
+    );
+    assert_eq!(
+        snap_full["effective_settings"]["tool_surface"]["value"]["native_tools"],
+        "full"
+    );
+    assert_eq!(
+        snap_full["effective_settings"]["tool_surface"]["value"]["allowed_mcp_servers"],
+        json!(["docs"])
     );
 
     srv.stop().await;

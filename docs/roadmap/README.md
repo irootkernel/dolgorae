@@ -486,25 +486,35 @@ verified with SPI, runtime, core, API, MCP, and Codex tests plus `make test`.
 
 ### TASK-125: Add Tool Surface Control and Configuration Isolation
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-124`.
 
-Add the tool surface request (the native tool group and the allowed MCP
-servers), the configuration isolation option, and the web search option, each
-with its report in the effective settings. Report isolation per group with an
-evidence level; `config_isolation` `required: true` enforces Group 1 only while
-Group 2 is best-effort removed and reported, and an unremovable `web_search`
-tool is decoupled from `tool_surface` and `network_access` when
-`web_search: { value: false, required: false }`. In `driver-codex-app`, apply the per-thread isolation settings,
-remove the shell, web, and sub-agent tools as requested, and report the form
-(removed or contained), the enforcer, the remaining native tools, and the
-instruction files the provider loaded. Codex isolation stays partial: the
-user's global instruction file and skill list remain and are reported.
-Synchronize `docs/protocol/openapi-v2.yaml` and `docs/protocol/drivers-v2.md`.
-
-Verification: core and API tests cover each request and its report; tests
-against the Codex fake cover each option; a session that requests none of them
-sends the same parameters as before; `make test` passes.
+Added `tool_surface` (`native_tools` group `none`, `workspace_files`, or `full`
+plus `allowed_mcp_servers`), two-group `config_isolation`, and `web_search`
+constraints and effective settings reports across `dolgorae-spi`,
+`dolgorae-core`, `dolgorae-api`, `dolgorae-mcp` (`dolgorae_session_start`), and
+`driver-codex-app` while preserving SQLite `SCHEMA_VERSION = 3` compatibility
+for existing rows. Enforced Group 1 only (user hooks, plugin/connector tools,
+user MCP servers) on `config_isolation: { value: true, required: true }` while
+reporting Group 2 (loaded `instructionSources`, memory, remaining skills)
+independently, and implemented three-way `web_search` decoupling so an
+unremovable `web_search` tool does not downgrade `tool_surface` or
+`network_access` when `web_search: { value: false, required: false }`. Applied
+`ADR-002` Amendment 4 (`dolgorae-driver-runtime <= 2,000`, each `driver-* <=
+2,200`, keeping `dolgorae-spi` pure), wired per-thread `features`,
+`agents.enabled`, `apps._default`, `web_search`, and `mcp_servers` overrides
+(backed by `mcpServerStatus/list` and best-effort `skills/list` only when
+constrained) on `thread/start` and `thread/resume`, kept unconstrained
+parameters unchanged, excluded Dolgorae's internal `"dolgorae"` mailbox server
+from `allowed_mcp_servers` filtering without downgrading `tool_surface` for
+caller-declared MCP attachments, and failed closed to `unverified` on MCP
+listing RPC errors or 16-page truncation or `native_tools: none` under
+`workspace_write`. Synchronized
+`docs/protocol/openapi-v2.yaml`, `docs/protocol/drivers-v2.md`,
+`docs/protocol/mcp-v2.md`, `docs/specs/README.md`, `docs/architecture/README.md`,
+`docs/architecture-decision-records/README.md`, `skills/use-dolgorae/SKILL.md`,
+and `CHANGELOG.md`, and verified with SPI, runtime, core, API, MCP, guard, and
+Codex fake tests plus `make test`.
 
 ### TASK-126: Accept Caller-Supplied MCP Servers and the Allow Rule
 

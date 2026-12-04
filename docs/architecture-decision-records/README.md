@@ -116,6 +116,24 @@ structured activity status, and optional dedicated daemon instances.
    isolation is achieved via a dedicated daemon instance. `TASK-107` aligns
    `docs/specs/README.md` §4, `docs/architecture/README.md` §4, and `AGENTS.md`
    to this rule.
+4. **Amendment 4: Amends `ADR-002` Amendment 1 (Driver Runtime and Provider
+   Driver Line Budgets)**:
+   Master approved raising the shared driver runtime and per-driver physical
+   production line budgets enforced by `tools/check_v2_guards.py` so `EPIC-034`
+   constraint enforcement, configuration isolation, caller-supplied MCP allow
+   rules, read roots, and extended tool activity remain readable inside their
+   owning layers without pushing driver mechanics or wire parsing into
+   `dolgorae-spi`:
+   - Core group (`dolgorae-spi` + `dolgorae-core` + `dolgorae-api` +
+     `dolgorae-mcp` + `dolgorae-cli`): remains `<= 22,000` lines.
+   - Shared driver runtime (`dolgorae-driver-runtime`): raised from `1,500` to
+     `<= 2,000` lines.
+   - Each provider driver (`driver-codex-app`, `driver-claude-wire`,
+     `driver-agy-acp`): raised from `1,500` to `<= 2,200` lines.
+   All other `ADR-002` mechanical invariants remain unchanged: the 9-crate
+   workspace membership, transitive crate isolation, `BANNED_TERM_PATTERNS`,
+   `test-support` feature containment, and the trailing `#[cfg(test)] mod`
+   anti-evasion rule.
 
 ### Decision
 
@@ -183,7 +201,7 @@ classes:
   boundaries across drivers separates CLI spawn and environment setup, wire
   schemas, event normalization, and session lifecycle consistently, which makes
   cross-driver audits predictable and keeps each adapter maintainable under its
-  1,500-line budget.
+  line budget (initially `1,500` lines; raised to `2,200` lines by Amendment 4).
 - **Shared mock driver and conformance suite placement**: Because
   `tools/check_v2_guards.py` checks transitive workspace dependency isolation
   across `dev-dependencies` as well as `normal` dependencies:
@@ -195,8 +213,9 @@ classes:
     `driver-*` integration suites reuse one contract test harness.
   - Line-budget accounting (`TASK-108`): `tools/check_v2_guards.py` excludes
     dedicated `test-support` modules gated by `#[cfg(feature = "test-support")]`
-    from physical production line budgets (`22,000` Core group and `1,500`
-    `dolgorae-driver-runtime`), and enforces that no non-dev workspace
+    from physical production line budgets (`22,000` Core group and `2,000`
+    `dolgorae-driver-runtime` per Amendment 4, raised from `1,500`), and
+    enforces that no non-dev workspace
     dependency enables `test-support` so production binaries never include test
     harnesses.
 - **Core persistence repositories**: The repository pattern applies only to

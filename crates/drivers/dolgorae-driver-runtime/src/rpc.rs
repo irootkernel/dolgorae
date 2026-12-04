@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dolgorae_spi::DriverError;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
 /// Canonical correlation key for a JSON-RPC `id` (integer or string).
@@ -107,6 +107,68 @@ pub fn json_arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// Returns owned strings from the first array field matching any key in `keys`, or `None` if absent.
+pub fn json_str_vec(v: &Value, keys: &[&str]) -> Option<Vec<String>> {
+    let arr = keys
+        .iter()
+        .find_map(|k| v.as_object()?.get(*k)?.as_array())?;
+    Some(
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Inserts a key/value pair into a JSON object map.
+pub fn json_insert(map: &mut Map<String, Value>, key: &str, value: impl Into<Value>) {
+    map.insert(key.to_owned(), value.into());
+}
+
+/// Inserts an optional JSON value into a map when `Some`.
+pub fn json_put_opt(map: &mut Map<String, Value>, key: &str, value: Option<Value>) {
+    if let Some(val) = value {
+        map.insert(key.to_owned(), val);
+    }
+}
+
+/// Streams bounded NDJSON JSON-RPC lines from `reader`, skipping empty/malformed/oversize lines.
+pub async fn read_jsonrpc_stream<R, F, Fut>(
+    reader: R,
+    max_line_bytes: usize,
+    driver_id: &str,
+    mut on_frame: F,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(JsonRpcFrame) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut lines = crate::framing::NdjsonReader::with_max_line_bytes(reader, max_line_bytes);
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(DriverError::Protocol(err)) => {
+                tracing::warn!(driver = driver_id, error = %err, "stdout framing error");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(driver = driver_id, error = %err, "stdout io error");
+                break;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(frame) = parse_jsonrpc_line(trimmed) else {
+            tracing::warn!(driver = driver_id, "malformed json line");
+            continue;
+        };
+        on_frame(frame).await;
+    }
 }
 
 type WaiterTx = oneshot::Sender<Result<Value, Value>>;

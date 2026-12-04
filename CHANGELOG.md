@@ -60,9 +60,33 @@ development commits.
   `ephemeral: true` when constrained while keeping unconstrained `thread/start`
   parameters unchanged, and read `sandbox` and `thread.ephemeral` from provider
   responses.
+- Add `tool_surface` (`native_tools` group `none | workspace_files | full` plus
+  `allowed_mcp_servers`), two-group `config_isolation`, and `web_search`
+  constraints and effective settings reports across SPI, core, HTTP API, MCP
+  `dolgorae_session_start`, and `driver-codex-app` (preserving SQLite
+  `SCHEMA_VERSION = 3` compatibility with existing rows). Enforce Group 1 only
+  (user hooks, plugin/connector tools, user MCP servers) when
+  `config_isolation: { value: true, required: true }`, report Group 2
+  (loaded `instructionSources`, memory, remaining skills) independently so
+  Codex's partial Group 2 isolation does not fail creation, and decouple an
+  unremovable `web_search` tool from `tool_surface` and `network_access` when
+  `web_search: { value: false, required: false }`. Wire `driver-codex-app` to
+  query `mcpServerStatus/list` and best-effort `skills/list` only when
+  constrained, merge per-thread `features`, `agents.enabled`, `apps._default`,
+  `web_search`, and `mcp_servers` overrides into a single `config` object on
+  `thread/start` and `thread/resume`, keep unconstrained requests unchanged,
+  exclude Dolgorae's auto-injected internal `"dolgorae"` mailbox server from
+  `allowed_mcp_servers` filtering, keep caller-declared MCP attachments from
+  downgrading `tool_surface`, and fail closed to `unverified` on MCP listing
+  RPC errors or 16-page truncation or `native_tools: none` under
+  `workspace_write`.
 
 ### Changed
 
+- Raise physical production line budgets in `ADR-002` Amendment 4
+  (`dolgorae-driver-runtime <= 2,000`, each `driver-* <= 2,200`, keeping the
+  core group at `<= 22,000` and `dolgorae-spi` strictly pure) in
+  `tools/check_v2_guards.py` and architecture documentation.
 - Return HTTP `501` (`DRIVER_UNSUPPORTED`) instead of `400` (`BAD_REQUEST`) for
   unsupported driver operations (`DriverError::Unsupported`), including
   `POST /v2/sessions` and `POST /v2/sessions/{session_id}/resume`.

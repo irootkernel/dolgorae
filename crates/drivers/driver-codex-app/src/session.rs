@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dolgorae_driver_runtime::{json_str as js, *};
-use dolgorae_spi::{NormalizedEvent as Ev, *};
+use dolgorae_driver_runtime::{
+    DEFAULT_MAX_LINE_BYTES, JsonRpcFrame, PendingInteractionTable, RpcCorrelator,
+    SharedNdjsonWriter, StderrTail, SupervisedProcess, TurnLifecycleState, join_or_abort_tasks,
+    json_str, read_jsonrpc_stream, rpc_id_key,
+};
+use dolgorae_spi::*;
 use serde_json::{Value, json};
 use tokio::io::AsyncRead;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -18,9 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::DRIVER_ID;
 use crate::launch::CLOSE_GRACE;
-use crate::protocol::{
-    NativePendingKind, PendingInteraction, build_reply, build_turn_start_params,
-};
+use crate::protocol::{NativePendingKind, PendingState, build_reply, build_turn_start_params};
 use crate::translate::{
     classify_rpc_error, extract_changes, map_notification, map_server_request,
     requests_filesystem_write,
@@ -31,12 +33,9 @@ const TASK_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(crate) struct SessionState {
-    pub(crate) pending: HashMap<String, PendingInteraction>,
+    pub(crate) pending: PendingInteractionTable<PendingState>,
     pub(crate) cached_changes: HashMap<String, Vec<FileChangeEntry>>,
-    pub(crate) active_turn: Option<String>,
-    pub(crate) last_completed_turn: Option<String>,
-    pub(crate) in_flight_turn_start: Option<String>,
-    pub(crate) reader_closed: bool,
+    pub(crate) turns: TurnLifecycleState,
 }
 
 pub(crate) struct SharedState {
@@ -59,10 +58,11 @@ impl Drop for SubmitGuard<'_> {
     }
 }
 
-fn turn_id_from(res: &Value) -> Option<String> {
-    res.get("turn")
-        .and_then(|t| js(t, &["id"]))
-        .or_else(|| js(res, &["turnId"]))
+fn turn_id_from(value: &Value) -> Option<String> {
+    value
+        .get("turn")
+        .and_then(|t| json_str(t, &["id"]))
+        .or_else(|| json_str(value, &["turnId"]))
         .map(str::to_owned)
 }
 
@@ -73,15 +73,15 @@ impl SharedState {
 
     pub(crate) async fn send_rpc(&self, method: &str, params: Value) -> Result<Value, DriverError> {
         let req = |id| async move {
-            self.write_frame(&json!({ "id": id, "method": method, "params": params }))
-                .await
+            let frame = json!({ "id": id, "method": method, "params": params });
+            self.write_frame(&frame).await
         };
         let raw = self.rpc.call_raw(method, RPC_TIMEOUT, req).await?;
-        raw.map_err(|e| classify_rpc_error(method, &e))
+        raw.map_err(|err| classify_rpc_error(method, &err))
     }
 
-    async fn emit(&self, ev: Ev) {
-        let _ = self.event_tx.send(ev).await;
+    async fn emit(&self, event: NormalizedEvent) {
+        let _ = self.event_tx.send(event).await;
     }
 }
 
@@ -97,6 +97,14 @@ pub struct CodexSession {
     pub(crate) process: SupervisedProcess,
     pub(crate) closed: AtomicBool,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl CodexSession {
+    fn close_stdin(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.shared.writer.try_close();
+        }
+    }
 }
 
 #[async_trait]
@@ -122,49 +130,48 @@ impl DriverSession for CodexSession {
             return Err(DriverError::ProcessExited("codex session closed".into()));
         }
         let effort_applied = input.effort.as_ref().map(|_| true);
-        let eff = input.effort.as_deref().or(self.session_effort.as_deref());
+        let effort = input.effort.as_deref().or(self.session_effort.as_deref());
         let schema = input
             .output_schema_override
             .as_ref()
             .or(self.session_schema.as_ref());
         let (rpc_id, pending) = {
             let mut st = self.shared.state.lock().await;
-            if st.reader_closed || self.shared.rpc.is_closed() {
+            if st.turns.reader_closed || self.shared.rpc.is_closed() {
                 return Err(DriverError::ProcessExited("codex stdout closed".into()));
             }
-            if st.active_turn.is_some() || self.shared.submitting.swap(true, Ordering::SeqCst) {
+            if st.turns.active_turn.is_some() || self.shared.submitting.swap(true, Ordering::SeqCst)
+            {
                 return Err(DriverError::Cancelled);
             }
-            let (id, p) = self.shared.rpc.register_id();
-            st.in_flight_turn_start = Some(p.key().to_owned());
+            let (id, wait) = self.shared.rpc.register_id();
+            st.turns.in_flight_start = Some(wait.key().to_owned());
             self.shared
                 .expect_schema
                 .store(schema.is_some(), Ordering::SeqCst);
-            (id, p)
+            (id, wait)
         };
         let _guard = SubmitGuard(&self.shared.submitting);
-        let params = build_turn_start_params(&self.provider_session_id, &input, eff, schema);
+        let params = build_turn_start_params(&self.provider_session_id, &input, effort, schema);
         let frame = json!({ "id": rpc_id, "method": "turn/start", "params": params });
         let rpc_res = match self.shared.write_frame(&frame).await {
             Ok(()) => pending
                 .wait_raw("turn/start", RPC_TIMEOUT)
                 .await
-                .and_then(|r| r.map_err(|e| classify_rpc_error("turn/start", &e))),
-            Err(e) => Err(e),
+                .and_then(|res| res.map_err(|err| classify_rpc_error("turn/start", &err))),
+            Err(err) => Err(err),
         };
         let res = match rpc_res {
-            Ok(v) => v,
-            Err(e) => {
-                self.shared.state.lock().await.in_flight_turn_start = None;
-                return Err(e);
+            Ok(val) => val,
+            Err(err) => {
+                self.shared.state.lock().await.turns.in_flight_start = None;
+                return Err(err);
             }
         };
         let turn_id = turn_id_from(&res)
             .ok_or_else(|| DriverError::Protocol("turn/start missing turn id".into()))?;
         let mut st = self.shared.state.lock().await;
-        if st.active_turn.is_none() && st.last_completed_turn.as_deref() != Some(turn_id.as_str()) {
-            st.active_turn = Some(turn_id.clone());
-        }
+        st.turns.activate_if_open(turn_id.clone());
         Ok(TurnAck {
             turn_id,
             effort_applied,
@@ -172,35 +179,35 @@ impl DriverSession for CodexSession {
     }
 
     async fn interrupt_turn(&self, turn_id: &str) -> Result<(), DriverError> {
-        let p = json!({ "threadId": self.provider_session_id, "turnId": turn_id });
-        self.shared.send_rpc("turn/interrupt", p).await?;
+        let params = json!({ "threadId": self.provider_session_id, "turnId": turn_id });
+        self.shared.send_rpc("turn/interrupt", params).await?;
         Ok(())
     }
 
-    async fn answer_interaction(&self, a: InteractionAnswer) -> Result<(), DriverError> {
+    async fn answer_interaction(&self, answer: InteractionAnswer) -> Result<(), DriverError> {
         let pending = {
             let mut st = self.shared.state.lock().await;
-            let Some(e) = st.pending.get(&a.interaction_id) else {
-                let m = format!("interaction '{}' not pending", a.interaction_id);
-                return Err(DriverError::InvalidConfig(m));
-            };
-            if !e.allowed.contains(&a.decision_id) {
-                let m = format!("invalid decision '{}'", a.decision_id);
-                return Err(DriverError::InvalidConfig(m));
-            }
-            st.pending.remove(&a.interaction_id).expect("checked")
+            st.pending
+                .take_valid(&answer.interaction_id, &answer.decision_id)?
         };
-        let reply = build_reply(&pending, &a.decision_id, &a.answers, a.payload.as_ref());
+        let reply = build_reply(
+            &pending.state,
+            &answer.decision_id,
+            &answer.answers,
+            answer.payload.as_ref(),
+        );
         self.shared.write_frame(&reply).await?;
-        let ev = Ev::interaction_resolved(a.interaction_id, pending.turn_id, Some(a.decision_id));
+        let ev = NormalizedEvent::interaction_resolved(
+            answer.interaction_id,
+            pending.turn_id,
+            Some(answer.decision_id),
+        );
         self.shared.emit(ev).await;
         Ok(())
     }
 
     async fn close(&self) -> Result<ExitProof, DriverError> {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            self.shared.writer.try_close();
-        }
+        self.close_stdin();
         let proof = self.process.shutdown(CLOSE_GRACE).await;
         let mut tasks = self.tasks.lock().await;
         if !tasks.is_empty() {
@@ -212,11 +219,9 @@ impl DriverSession for CodexSession {
 
 impl Drop for CodexSession {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            self.shared.writer.try_close();
-        }
+        self.close_stdin();
         if let Ok(mut tasks) = self.tasks.try_lock() {
-            tasks.drain(..).for_each(|h| h.abort());
+            tasks.drain(..).for_each(|handle| handle.abort());
         }
     }
 }
@@ -230,85 +235,56 @@ async fn run_stdout_reader_with_limit<R: AsyncRead + Unpin>(
     shared: Arc<SharedState>,
     max_line_bytes: usize,
 ) {
-    let mut reader = NdjsonReader::with_max_line_bytes(stdout, max_line_bytes);
-    loop {
-        let line = match reader.next_line().await {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err(DriverError::Protocol(m)) => {
-                tracing::warn!(driver = DRIVER_ID, error = %m, "stdout framing error");
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(driver = DRIVER_ID, error = %e, "stdout io error");
-                break;
-            }
-        };
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let Ok(frame) = parse_jsonrpc_line(t) else {
-            tracing::warn!(driver = DRIVER_ID, "malformed json line");
-            continue;
-        };
-        match frame {
-            JsonRpcFrame::Response { id, result } => {
-                let mut st = shared.state.lock().await;
-                if st.in_flight_turn_start.as_deref() == Some(id.as_str()) {
-                    st.in_flight_turn_start = None;
-                    if let Ok(ref v) = result
-                        && let Some(tid) = turn_id_from(v)
-                        && st.last_completed_turn.as_deref() != Some(tid.as_str())
-                    {
-                        st.active_turn = Some(tid);
-                    }
-                }
-                drop(st);
-                shared.rpc.resolve(&id, result);
-            }
-            JsonRpcFrame::ServerRequest {
-                raw_id,
-                key,
-                method,
-                params,
-            } => {
-                handle_server_request(&shared, raw_id, key, &method, &params).await;
-            }
-            JsonRpcFrame::Notification { method, params } => {
-                handle_notification(&shared, &method, &params).await;
-            }
-            JsonRpcFrame::Unrecognized(v) => {
-                shared
-                    .emit(Ev::unknown("unrecognized_frame", Some(v)))
-                    .await;
-            }
-        }
-    }
+    read_jsonrpc_stream(stdout, max_line_bytes, DRIVER_ID, |frame| {
+        let shared = Arc::clone(&shared);
+        async move { dispatch_frame(&shared, frame).await }
+    })
+    .await;
+
     shared.rpc.fail_all();
-    let open = {
+    let open_turn = {
         let mut st = shared.state.lock().await;
-        (st.reader_closed, st.in_flight_turn_start) = (true, None);
         st.pending.clear();
         st.cached_changes.clear();
-        let open = st.active_turn.take();
-        if let Some(ref tid) = open {
-            st.last_completed_turn = Some(tid.clone());
-        }
-        open
+        st.turns.on_reader_closed()
     };
-    let tail = shared.stderr_tail.last_line();
-    let reason = tail.or_else(|| Some("codex stdout closed".into()));
-    if let Some(tid) = open {
-        shared
-            .emit(Ev::turn_completed(
-                tid,
-                TurnTerminalStatus::Failed,
-                reason.clone(),
-            ))
-            .await;
+    let reason = shared
+        .stderr_tail
+        .last_line()
+        .or_else(|| Some("codex stdout closed".into()));
+    if let Some(tid) = open_turn {
+        let ev = NormalizedEvent::turn_completed(tid, TurnTerminalStatus::Failed, reason.clone());
+        shared.emit(ev).await;
     }
-    shared.emit(Ev::SessionClosed { reason }).await;
+    shared.emit(NormalizedEvent::SessionClosed { reason }).await;
+}
+
+async fn dispatch_frame(shared: &SharedState, frame: JsonRpcFrame) {
+    match frame {
+        JsonRpcFrame::Response { id, result } => {
+            let tid = result.as_ref().ok().and_then(turn_id_from);
+            let mut st = shared.state.lock().await;
+            st.turns.record_start_response(&id, tid);
+            drop(st);
+            shared.rpc.resolve(&id, result);
+        }
+        JsonRpcFrame::ServerRequest {
+            raw_id,
+            key,
+            method,
+            params,
+        } => {
+            handle_server_request(shared, raw_id, key, &method, &params).await;
+        }
+        JsonRpcFrame::Notification { method, params } => {
+            handle_notification(shared, &method, &params).await;
+        }
+        JsonRpcFrame::Unrecognized(val) => {
+            shared
+                .emit(NormalizedEvent::unknown("unrecognized_frame", Some(val)))
+                .await;
+        }
+    }
 }
 
 async fn handle_server_request(
@@ -320,32 +296,33 @@ async fn handle_server_request(
 ) {
     let (active, cached) = {
         let st = shared.state.lock().await;
-        let id = (method == "item/fileChange/requestApproval")
-            .then(|| js(params, &["itemId", "item_id"]))
+        let item_id = (method == "item/fileChange/requestApproval")
+            .then(|| json_str(params, &["itemId", "item_id"]))
             .flatten();
         (
-            st.active_turn.clone(),
-            id.and_then(|i| st.cached_changes.get(i).cloned()),
+            st.turns.active_turn.clone(),
+            item_id.and_then(|id| st.cached_changes.get(id).cloned()),
         )
     };
-    let mapped = map_server_request(
+    let Some((req, pending)) = map_server_request(
         raw_id.clone(),
         key,
         method,
         params,
         active.as_deref(),
         cached,
-    );
-    let Some((req, pending)) = mapped else {
+    ) else {
         let err = json!({ "id": raw_id, "error": { "code": -32601, "message": "unsupported" } });
         let _ = shared.write_frame(&err).await;
-        shared.emit(Ev::unknown(method, Some(params.clone()))).await;
+        shared
+            .emit(NormalizedEvent::unknown(method, Some(params.clone())))
+            .await;
         return;
     };
     let (iid, tid) = (req.interaction_id.clone(), req.turn_id.clone());
     let ro_perm = shared.access == AccessMode::ReadOnly
-        && matches!(pending.native_kind, NativePendingKind::Permissions(ref p) if requests_filesystem_write(p));
-    let mut dec = if ro_perm {
+        && matches!(pending.state.native_kind, NativePendingKind::Permissions(ref p) if requests_filesystem_write(p));
+    let mut decision = if ro_perm {
         AutoDecision::Deny {
             reason: "workspace access is read_only".into(),
         }
@@ -358,33 +335,41 @@ async fn handle_server_request(
             false,
         )
     };
-    if matches!(dec, AutoDecision::Allow)
-        && let Some(rt) = js(params, &["grantRoot", "grant_root"])
+    if matches!(decision, AutoDecision::Allow)
+        && let Some(root) = json_str(params, &["grantRoot", "grant_root"])
     {
-        let entry = FileChangeEntry::new(rt, None, "grant_root", None);
-        let chk = InteractionKind::FileChangeApproval {
-            changes: vec![entry],
+        let check = InteractionKind::FileChangeApproval {
+            changes: vec![FileChangeEntry::new(root, None, "grant_root", None)],
             reason: None,
         };
-        dec = evaluate_interaction(&chk, shared.access, shared.policy, &shared.workspace, false);
+        decision = evaluate_interaction(
+            &check,
+            shared.access,
+            shared.policy,
+            &shared.workspace,
+            false,
+        );
     }
-    match dec {
+    match decision {
         AutoDecision::Allow | AutoDecision::Deny { .. } => {
-            let did = if matches!(dec, AutoDecision::Allow) {
+            let did = if matches!(decision, AutoDecision::Allow) {
                 "allow_once"
             } else {
                 "deny_once"
             };
-            shared.emit(Ev::InteractionRequested { request: req }).await;
-            let reply = build_reply(&pending, did, &BTreeMap::new(), None);
-            let _ = shared.write_frame(&reply).await;
             shared
-                .emit(Ev::interaction_resolved(iid, tid, Some(did.into())))
+                .emit(NormalizedEvent::InteractionRequested { request: req })
                 .await;
+            let reply = build_reply(&pending.state, did, &BTreeMap::new(), None);
+            let _ = shared.write_frame(&reply).await;
+            let ev = NormalizedEvent::interaction_resolved(iid, tid, Some(did.into()));
+            shared.emit(ev).await;
         }
         AutoDecision::Ask => {
             shared.state.lock().await.pending.insert(iid, pending);
-            shared.emit(Ev::InteractionRequested { request: req }).await;
+            shared
+                .emit(NormalizedEvent::InteractionRequested { request: req })
+                .await;
         }
     }
 }
@@ -396,23 +381,14 @@ async fn handle_notification(shared: &SharedState, method: &str, params: &Value)
             .or_else(|| params.get("id"))
             .and_then(rpc_id_key);
         if let Some(key) = key {
+            let fallback = json_str(params, &["turnId", "turn_id"]).unwrap_or("unknown");
             let mut st = shared.state.lock().await;
-            let iid = st
-                .pending
-                .iter()
-                .find(|(_, p)| p.key == key)
-                .map(|(k, _)| k.clone());
-            let resolved = iid.map(|id| {
-                let fb = js(params, &["turnId", "turn_id"]).unwrap_or("unknown");
-                let tid = st
-                    .pending
-                    .remove(&id)
-                    .map_or_else(|| fb.into(), |p| p.turn_id);
-                (id, tid)
-            });
+            let resolved = st.pending.resolve_by_wire_key(&key, fallback);
             drop(st);
             if let Some((iid, tid)) = resolved {
-                shared.emit(Ev::interaction_resolved(iid, tid, None)).await;
+                shared
+                    .emit(NormalizedEvent::interaction_resolved(iid, tid, None))
+                    .await;
             }
         }
         return;
@@ -420,12 +396,12 @@ async fn handle_notification(shared: &SharedState, method: &str, params: &Value)
     let active = {
         let mut st = shared.state.lock().await;
         let item = params.get("item").unwrap_or(params);
-        let id = js(item, &["id", "itemId", "item_id"]);
-        if method == "item/started" && js(item, &["type"]) == Some("fileChange") {
+        let id = json_str(item, &["id", "itemId", "item_id"]);
+        if method == "item/started" && json_str(item, &["type"]) == Some("fileChange") {
             if let Some(id) = id {
-                let ch = extract_changes(item);
-                if !ch.is_empty() {
-                    st.cached_changes.insert(id.into(), ch);
+                let changes = extract_changes(item);
+                if !changes.is_empty() {
+                    st.cached_changes.insert(id.into(), changes);
                 }
             }
         } else if method == "item/completed" {
@@ -433,23 +409,20 @@ async fn handle_notification(shared: &SharedState, method: &str, params: &Value)
                 st.cached_changes.remove(id);
             }
         } else if method == "turn/started"
-            && let Some(t) = turn_id_from(params)
+            && let Some(tid) = turn_id_from(params)
         {
-            st.active_turn = Some(t);
+            st.turns.active_turn = Some(tid);
         }
-        st.active_turn.clone()
+        st.turns.active_turn.clone()
     };
-    let expect = shared.expect_schema.load(Ordering::SeqCst);
-    if let Some(ev) = map_notification(method, params, active.as_deref(), expect) {
-        if let Ev::TurnCompleted { ref turn_id, .. } = ev {
+    let expect_schema = shared.expect_schema.load(Ordering::SeqCst);
+    if let Some(event) = map_notification(method, params, active.as_deref(), expect_schema) {
+        if let NormalizedEvent::TurnCompleted { ref turn_id, .. } = event {
             let mut st = shared.state.lock().await;
-            st.last_completed_turn = Some(turn_id.clone());
-            if st.active_turn.as_deref() == Some(turn_id.as_str()) {
-                st.active_turn = None;
-            }
+            st.turns.on_turn_completed(turn_id);
             st.cached_changes.clear();
         }
-        shared.emit(ev).await;
+        shared.emit(event).await;
     }
 }
 
@@ -483,8 +456,11 @@ mod tests {
         }
         assert!(events.iter().any(|e| matches!(
             e,
-            Ev::TextDelta { turn_id, delta, .. } if turn_id == "t1" && delta == "recovered"
+            NormalizedEvent::TextDelta { turn_id, delta, .. } if turn_id == "t1" && delta == "recovered"
         )));
-        assert!(matches!(events.last(), Some(Ev::SessionClosed { .. })));
+        assert!(matches!(
+            events.last(),
+            Some(NormalizedEvent::SessionClosed { .. })
+        ));
     }
 }

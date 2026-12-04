@@ -138,6 +138,16 @@ def main() -> int:
                 )
             elif auth_mode == "unknown":
                 emit({"id": req_id, "result": {}})
+            elif auth_mode == "unrecognized":
+                emit(
+                    {
+                        "id": req_id,
+                        "result": {
+                            "account": {"type": "enterprise_future"},
+                            "requiresOpenaiAuth": False,
+                        },
+                    }
+                )
             else:
                 emit(
                     {
@@ -148,6 +158,78 @@ def main() -> int:
                         },
                     }
                 )
+            continue
+
+        if method == "mcpServerStatus/list":
+            if os.environ.get("FAKE_CODEX_MCP_STATUS_UNSUPPORTED") == "1":
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "method not found"},
+                    }
+                )
+                continue
+            if os.environ.get("FAKE_CODEX_MCP_STATUS_RPC_ERROR") == "1":
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "mcp status backend error"},
+                    }
+                )
+                continue
+            if os.environ.get("FAKE_CODEX_MCP_STATUS_INFINITE_PAGES") == "1":
+                cursor = params.get("cursor") or "0"
+                nxt = str(int(cursor) + 1)
+                emit(
+                    {
+                        "id": req_id,
+                        "result": {
+                            "data": [{"name": f"paged_srv_{cursor}", "authStatus": "unsupported"}],
+                            "nextCursor": nxt,
+                        },
+                    }
+                )
+                continue
+            raw_mcps = os.environ.get("FAKE_CODEX_USER_MCPS", "")
+            names = [n.strip() for n in raw_mcps.split(",") if n.strip()]
+            emit(
+                {
+                    "id": req_id,
+                    "result": {
+                        "data": [{"name": n, "authStatus": "unsupported"} for n in names],
+                        "nextCursor": None,
+                    },
+                }
+            )
+            continue
+
+        if method == "skills/list":
+            if os.environ.get("FAKE_CODEX_SKILLS_UNSUPPORTED") == "1":
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "method not found"},
+                    }
+                )
+                continue
+            raw_skills = os.environ.get("FAKE_CODEX_SKILLS", "shared-skill")
+            skill_names = [s.strip() for s in raw_skills.split(",") if s.strip()]
+            emit(
+                {
+                    "id": req_id,
+                    "result": {
+                        "data": [
+                            {
+                                "cwd": workspace,
+                                "skills": [
+                                    {"name": s, "path": f"/home/fake/.agents/skills/{s}", "enabled": True}
+                                    for s in skill_names
+                                ],
+                            }
+                        ]
+                    },
+                }
+            )
             continue
 
         if method == "thread/start":
@@ -188,6 +270,12 @@ def main() -> int:
                 "sandbox": sandbox_res,
                 "approvalPolicy": params.get("approvalPolicy", "on-request"),
             }
+            if os.environ.get("FAKE_CODEX_OMIT_INSTRUCTION_SOURCES") != "1":
+                res_obj["instructionSources"] = ["/home/fake/.codex/AGENTS.md"]
+            raw_plugins = os.environ.get("FAKE_CODEX_DISABLED_PLUGINS", "")
+            res_obj["disabledPluginIds"] = [p.strip() for p in raw_plugins.split(",") if p.strip()]
+            if os.environ.get("FAKE_CODEX_UNREMOVABLE_WEB_SEARCH") == "1":
+                res_obj["webSearch"] = "live"
             emit({"id": req_id, "result": res_obj})
             continue
 
@@ -222,18 +310,20 @@ def main() -> int:
             thread_obj = {"id": thread_id}
             if not omit_eph:
                 thread_obj["ephemeral"] = False
-            emit(
-                {
-                    "id": req_id,
-                    "result": {
-                        "thread": thread_obj,
-                        "cwd": workspace,
-                        "model": params.get("model", "codex-fake-model"),
-                        "sandbox": sandbox_res,
-                        "approvalPolicy": params.get("approvalPolicy", "on-request"),
-                    },
-                }
-            )
+            res_obj = {
+                "thread": thread_obj,
+                "cwd": workspace,
+                "model": params.get("model", "codex-fake-model"),
+                "sandbox": sandbox_res,
+                "approvalPolicy": params.get("approvalPolicy", "on-request"),
+            }
+            if os.environ.get("FAKE_CODEX_OMIT_INSTRUCTION_SOURCES") != "1":
+                res_obj["instructionSources"] = ["/home/fake/.codex/AGENTS.md"]
+            raw_plugins = os.environ.get("FAKE_CODEX_DISABLED_PLUGINS", "")
+            res_obj["disabledPluginIds"] = [p.strip() for p in raw_plugins.split(",") if p.strip()]
+            if os.environ.get("FAKE_CODEX_UNREMOVABLE_WEB_SEARCH") == "1":
+                res_obj["webSearch"] = "live"
+            emit({"id": req_id, "result": res_obj})
             continue
 
         if method == "turn/interrupt":

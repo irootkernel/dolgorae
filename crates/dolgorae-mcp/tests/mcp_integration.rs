@@ -1065,12 +1065,20 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
         "read_scope",
         "network_access",
         "non_persistent_history",
+        "tool_surface",
+        "config_isolation",
+        "web_search",
     ] {
-        assert!(
-            c_props.get(field).is_some(),
-            "dolgorae_session_start inputSchema missing constraints.{field}"
-        );
+        let prop = c_props.get(field).unwrap_or_else(|| {
+            panic!("dolgorae_session_start inputSchema missing constraints.{field}")
+        });
+        assert_eq!(prop["type"], json!(["object", "null"]));
+        assert_eq!(prop["additionalProperties"], json!(false));
     }
+    assert_eq!(
+        c_props["tool_surface"]["properties"]["value"]["additionalProperties"],
+        json!(false)
+    );
 
     // 2. Optional unenforceable constraint succeeds with unverified evidence and omits context_refs.
     let (is_err, ok_body) = ext
@@ -1112,7 +1120,7 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
     assert!(is_err, "required unenforceable constraint must fail");
     assert_eq!(err_body["error"]["code"], "DRIVER_UNSUPPORTED");
 
-    // 4. Unknown constraint key fails closed with 400 BAD_REQUEST.
+    // 4. Unknown constraint key and unknown nested tool_surface field fail closed with 400 BAD_REQUEST.
     let (is_err, bad_body) = ext
         .call_tool(
             "dolgorae_session_start",
@@ -1120,13 +1128,130 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
                 "workspace": ws.path().to_str().unwrap(),
                 "driver": "mock-drv",
                 "constraints": {
-                    "web_search": { "value": false, "required": true }
+                    "unknown_constraint": { "value": false, "required": true }
                 }
             }),
         )
         .await;
     assert!(is_err, "unknown constraint key must fail closed");
     assert_eq!(bad_body["error"]["code"], "BAD_REQUEST");
+
+    let (is_err, bad_nested) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "tool_surface": {
+                        "value": { "native_tools": "workspace_files", "bogus": 1 },
+                        "required": true
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(is_err, "unknown nested tool_surface field must fail closed");
+    assert_eq!(bad_nested["error"]["code"], "BAD_REQUEST");
+
+    // 5. Required unenforceable TASK-125 constraints fail with 501 DRIVER_UNSUPPORTED,
+    //    while optional ones succeed with unverified reports.
+    let (is_err, req_iso_err) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "config_isolation": { "value": true, "required": true }
+                }
+            }),
+        )
+        .await;
+    assert!(is_err && req_iso_err["error"]["code"] == "DRIVER_UNSUPPORTED");
+
+    let (is_err, opt_t125) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "tool_surface": {
+                        "value": { "native_tools": "workspace_files", "allowed_mcp_servers": [] },
+                        "required": false
+                    },
+                    "config_isolation": { "value": true, "required": false },
+                    "web_search": { "value": false, "required": false }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !is_err,
+        "optional TASK-125 constraints should succeed: {opt_t125}"
+    );
+    assert_eq!(
+        opt_t125["effective_settings"]["tool_surface"]["evidence"],
+        "unverified"
+    );
+    assert_eq!(
+        opt_t125["effective_settings"]["web_search"]["evidence"],
+        "unverified"
+    );
+    assert_eq!(
+        opt_t125["effective_settings"]["config_isolation"]["group_1"]["evidence"],
+        "unverified"
+    );
+
+    // 6. MCP rejects empty and whitespace-only allowed_mcp_servers entries with BAD_REQUEST,
+    //    and accepts optional tool_surface `none` and `full`.
+    for bad_srv in ["", "   "] {
+        let (is_err, bad_mcp) = ext
+            .call_tool(
+                "dolgorae_session_start",
+                json!({
+                    "workspace": ws.path().to_str().unwrap(),
+                    "driver": "mock-drv",
+                    "constraints": {
+                        "tool_surface": {
+                            "value": { "native_tools": "workspace_files", "allowed_mcp_servers": [bad_srv] },
+                            "required": true
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert!(
+            is_err && bad_mcp["error"]["code"] == "BAD_REQUEST",
+            "expected BAD_REQUEST for allowed_mcp_servers=[{bad_srv:?}], got {bad_mcp}"
+        );
+    }
+    for group in ["none", "full"] {
+        let (is_err, snap) = ext
+            .call_tool(
+                "dolgorae_session_start",
+                json!({
+                    "workspace": ws.path().to_str().unwrap(),
+                    "driver": "mock-drv",
+                    "constraints": {
+                        "tool_surface": {
+                            "value": { "native_tools": group, "allowed_mcp_servers": [] },
+                            "required": false
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert!(
+            !is_err,
+            "optional tool_surface={group} should succeed: {snap}"
+        );
+        assert_eq!(
+            snap["effective_settings"]["tool_surface"]["evidence"],
+            "unverified"
+        );
+    }
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

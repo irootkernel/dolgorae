@@ -58,6 +58,11 @@ pub const AQUARIUM_CONTEXT_ENV: &str = "AQUARIUM_CONTEXT";
 /// Environment variable carrying the scoped actor bearer token (never passed to providers).
 pub const ACTOR_TOKEN_ENV: &str = "DOLGORAE_ACTOR_TOKEN";
 
+/// Canonical MCP server name for Dolgorae's auto-injected scoped mailbox/delegation server.
+///
+/// Governed by session delegation policy rather than `tool_surface.allowed_mcp_servers`.
+pub const INTERNAL_MAILBOX_MCP_SERVER: &str = "dolgorae";
+
 /// Filters a provider process environment map so no `DOLGORAE_*` variable is ever added.
 pub fn sanitized_provider_env(env: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
     env.iter()
@@ -108,6 +113,149 @@ pub enum ReadScope {
     Unrestricted,
 }
 
+/// Requested native tool group for `tool_surface` constraints (`specs` §13.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeToolGroup {
+    None,
+    WorkspaceFiles,
+    Full,
+}
+
+/// Requested tool surface constraint: native tool group plus allowed MCP server names (`specs` §13.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolSurfaceConstraint {
+    pub native_tools: NativeToolGroup,
+    #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
+}
+
+/// How native tools outside the requested surface are controlled (`specs` §13.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSurfaceForm {
+    Removed,
+    Contained,
+    Unrestricted,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Component enforcing the reported tool surface (`specs` §13.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSurfaceEnforcer {
+    Provider,
+    Dolgorae,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Effective tool surface report surfaced on session snapshots (`specs` §13.1, §13.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSurfaceReport {
+    #[serde(default)]
+    pub native_tools: Option<NativeToolGroup>,
+    #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub form: ToolSurfaceForm,
+    #[serde(default)]
+    pub enforcer: ToolSurfaceEnforcer,
+    #[serde(default)]
+    pub remaining_native_tools: Vec<String>,
+}
+
+impl ToolSurfaceReport {
+    /// Returns `true` when `web_search: { value: false, required: false }` decouples
+    /// an unremovable provider web search tool from `tool_surface` and `network_access`.
+    pub fn web_search_decoupled(constraints: &SessionConstraints) -> bool {
+        constraints.web_search == Some(Constraint::optional(false))
+    }
+}
+
+/// Group 1 configuration isolation status: user hooks, plugin/connector tools, and user MCP servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigIsolationGroup1 {
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default)]
+    pub hooks_removed: bool,
+    #[serde(default)]
+    pub plugins_removed: bool,
+    #[serde(default)]
+    pub user_mcp_servers_removed: bool,
+    #[serde(default)]
+    pub disabled_plugin_ids: Vec<String>,
+    #[serde(default)]
+    pub disabled_user_mcp_servers: Vec<String>,
+}
+
+/// Group 2 configuration isolation status: instruction files, memory, and skill lists (best-effort).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigIsolationGroup2 {
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default)]
+    pub instructions_removed: bool,
+    #[serde(default)]
+    pub memory_removed: bool,
+    #[serde(default)]
+    pub skills_removed: bool,
+    #[serde(default)]
+    pub loaded_instruction_sources: Vec<String>,
+    #[serde(default)]
+    pub remaining_skills: Vec<String>,
+}
+
+/// Independent two-group configuration isolation report (`specs` §13.1 item 10).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigIsolationReport {
+    #[serde(default)]
+    pub group_1: EffectiveSetting<ConfigIsolationGroup1>,
+    #[serde(default)]
+    pub group_2: EffectiveSetting<ConfigIsolationGroup2>,
+}
+
+impl ConfigIsolationReport {
+    /// Builds a two-group configuration isolation report from observed provider state.
+    pub fn build(
+        requested: Option<Constraint<bool>>,
+        group_1: ConfigIsolationGroup1,
+        group_1_enforced: bool,
+        group_2: ConfigIsolationGroup2,
+        group_2_provider_reported: bool,
+    ) -> Self {
+        let Some(req) = requested else {
+            return Self::default();
+        };
+        if !req.value {
+            return Self {
+                group_1: EffectiveSetting::dolgorae_enforced(ConfigIsolationGroup1 {
+                    isolated: false,
+                    ..ConfigIsolationGroup1::default()
+                }),
+                group_2: EffectiveSetting::unverified_null(),
+            };
+        }
+        Self {
+            group_1: if group_1_enforced {
+                EffectiveSetting::dolgorae_enforced(group_1)
+            } else {
+                EffectiveSetting::unverified(Some(group_1))
+            },
+            group_2: if group_2_provider_reported {
+                EffectiveSetting::provider_reported(group_2)
+            } else {
+                EffectiveSetting::unverified(Some(group_2))
+            },
+        }
+    }
+}
+
 /// Opt-in constraints requested at session creation (`specs` §13.1–§13.5).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +268,12 @@ pub struct SessionConstraints {
     pub network_access: Option<Constraint<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_persistent_history: Option<Constraint<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_surface: Option<Constraint<ToolSurfaceConstraint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_isolation: Option<Constraint<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<Constraint<bool>>,
 }
 
 impl SessionConstraints {
@@ -129,6 +283,40 @@ impl SessionConstraints {
             && self.read_scope.is_none()
             && self.network_access.is_none()
             && self.non_persistent_history.is_none()
+            && self.tool_surface.is_none()
+            && self.config_isolation.is_none()
+            && self.web_search.is_none()
+    }
+
+    /// Returns `true` when read-only mode applies via access mode or `write_scope: none`.
+    pub fn is_read_only(&self, access: AccessMode) -> bool {
+        access == AccessMode::ReadOnly
+            || self
+                .write_scope
+                .is_some_and(|w| w.value == WriteScope::None)
+    }
+
+    /// Returns `true` when `tool_surface` requests a restricted native tool group.
+    pub fn is_restricted_surface(&self) -> bool {
+        self.tool_surface
+            .as_ref()
+            .is_some_and(|ts| ts.value.native_tools != NativeToolGroup::Full)
+    }
+
+    /// Returns `true` when `config_isolation` requests isolating provider configuration.
+    pub fn isolates_config(&self) -> bool {
+        self.config_isolation.is_some_and(|ci| ci.value)
+    }
+
+    /// Resolves the desired per-session `web_search` state (`specs` §13.3).
+    pub fn desired_web_search(&self) -> Option<bool> {
+        if let Some(ws) = self.web_search {
+            Some(ws.value)
+        } else if self.is_restricted_surface() {
+            Some(false)
+        } else {
+            None
+        }
     }
 }
 
@@ -152,6 +340,87 @@ pub fn enforce_constraint<T: PartialEq + std::fmt::Debug>(
     Ok(())
 }
 
+/// Evaluates a requested `tool_surface` constraint against [`EffectiveSettings`].
+///
+/// A restricted native tool group (`none` or `workspace_files`) requires web search to be
+/// off unless explicitly requested or decoupled via `web_search: { value: false, required: false }`.
+pub fn enforce_tool_surface(
+    c: &SessionConstraints,
+    e: &mut EffectiveSettings,
+) -> Result<(), DriverError> {
+    let Some(req) = c.tool_surface.as_ref() else {
+        return Ok(());
+    };
+    let restricted = req.value.native_tools != NativeToolGroup::Full;
+    let web_search_allowed =
+        c.web_search.is_some_and(|w| w.value) || ToolSurfaceReport::web_search_decoupled(c);
+    let web_search_violation =
+        restricted && !web_search_allowed && e.web_search.value == Some(true);
+    let satisfied = !web_search_violation
+        && e.tool_surface.evidence != SettingEvidence::Unverified
+        && e.tool_surface.value.as_ref().is_some_and(|rep| {
+            let form_ok = if restricted {
+                matches!(
+                    rep.form,
+                    ToolSurfaceForm::Removed | ToolSurfaceForm::Contained
+                )
+            } else {
+                rep.form != ToolSurfaceForm::Unknown
+            };
+            let mcp_ok = rep
+                .allowed_mcp_servers
+                .iter()
+                .all(|srv| req.value.allowed_mcp_servers.iter().any(|a| a == srv));
+            rep.native_tools == Some(req.value.native_tools)
+                && form_ok
+                && rep.enforcer != ToolSurfaceEnforcer::Unknown
+                && mcp_ok
+        });
+    if satisfied {
+        return Ok(());
+    }
+    if req.required {
+        return Err(DriverError::Unsupported(format!(
+            "required constraint 'tool_surface' ({:?}) cannot be enforced (effective: {:?}, {:?})",
+            req.value, e.tool_surface.value, e.tool_surface.evidence
+        )));
+    }
+    e.tool_surface.evidence = SettingEvidence::Unverified;
+    Ok(())
+}
+
+/// Evaluates `config_isolation` against Group 1 only (`specs` §13.1 item 10).
+///
+/// Group 2 is best-effort removed and reported independently without failing creation.
+pub fn enforce_config_isolation(
+    c: &SessionConstraints,
+    e: &mut EffectiveSettings,
+) -> Result<(), DriverError> {
+    let Some(req) = c.config_isolation.as_ref() else {
+        return Ok(());
+    };
+    let g1 = &mut e.config_isolation.group_1;
+    let satisfied = g1.evidence != SettingEvidence::Unverified
+        && g1.value.as_ref().is_some_and(|v| {
+            if req.value {
+                v.isolated && v.hooks_removed && v.plugins_removed && v.user_mcp_servers_removed
+            } else {
+                !v.isolated
+            }
+        });
+    if satisfied {
+        return Ok(());
+    }
+    if req.required {
+        return Err(DriverError::Unsupported(format!(
+            "required constraint 'config_isolation' ({}) cannot be enforced on Group 1 (effective: {:?}, {:?})",
+            req.value, g1.value, g1.evidence
+        )));
+    }
+    g1.evidence = SettingEvidence::Unverified;
+    Ok(())
+}
+
 /// Validates all requested [`SessionConstraints`] against [`EffectiveSettings`].
 pub fn validate_session_constraints(
     c: &SessionConstraints,
@@ -168,7 +437,10 @@ pub fn validate_session_constraints(
         "non_persistent_history",
         c.non_persistent_history.as_ref(),
         &mut e.non_persistent_history,
-    )
+    )?;
+    enforce_constraint("web_search", c.web_search.as_ref(), &mut e.web_search)?;
+    enforce_tool_surface(c, e)?;
+    enforce_config_isolation(c, e)
 }
 
 /// Evidence level for a reported effective setting (`specs` §13.1).
@@ -235,6 +507,27 @@ impl<T> EffectiveSetting<T> {
         match observed {
             Some(v) => Self::provider_reported(v),
             None => Self::unverified(fallback),
+        }
+    }
+}
+
+impl EffectiveSetting<String> {
+    /// Reports effective per-turn effort honestly when session effort may differ from provider default.
+    pub fn for_effort(requested: Option<&str>, observed: Option<&str>) -> Self {
+        match requested {
+            Some(req) if observed == Some(req) => Self::provider_reported(req.to_owned()),
+            Some(req) => Self::unverified(Some(req.to_owned())),
+            None => Self::reported_or_unverified(observed.map(str::to_owned), None),
+        }
+    }
+}
+
+impl EffectiveSetting<ApprovalBehaviorValue> {
+    /// Reports effective approval behavior with optional provider-reported policy string.
+    pub fn for_approval(policy: ApprovalPolicy, provider_policy: Option<String>) -> Self {
+        match provider_policy {
+            Some(raw) => Self::provider_reported(ApprovalBehaviorValue::new(policy, Some(raw))),
+            None => Self::unverified(Some(ApprovalBehaviorValue::new(policy, None))),
         }
     }
 }
@@ -365,6 +658,12 @@ pub struct EffectiveSettings {
     pub effort: EffectiveSetting<String>,
     #[serde(default)]
     pub auth_mode: EffectiveAuthMode,
+    #[serde(default)]
+    pub tool_surface: EffectiveSetting<ToolSurfaceReport>,
+    #[serde(default)]
+    pub web_search: EffectiveSetting<bool>,
+    #[serde(default)]
+    pub config_isolation: ConfigIsolationReport,
     #[serde(default)]
     pub approval_behavior: EffectiveSetting<ApprovalBehaviorValue>,
     #[serde(default)]
@@ -541,6 +840,20 @@ pub struct SessionCapabilities {
     pub default_effort: Option<String>,
 }
 
+impl SessionCapabilities {
+    /// Capabilities for a driver with per-turn model/effort scope and native per-turn output schema.
+    pub fn per_turn_native(resume: bool, default_effort: Option<String>) -> Self {
+        Self {
+            resume: Some(resume),
+            model_scope: SettingScope::PerTurn,
+            effort_scope: SettingScope::PerTurn,
+            output_schema: OutputSchemaSupport::NativePerTurn,
+            default_effort,
+            ..Self::default()
+        }
+    }
+}
+
 /// Model advertised by a runtime driver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDescriptor {
@@ -600,6 +913,40 @@ pub struct DriverCapabilities {
 
 #[allow(deprecated)]
 impl DriverCapabilities {
+    /// Builds [`DriverCapabilities`] from structured [`DriverFeatures`], automatically
+    /// mirroring the deprecated compatibility booleans until their removal condition is met.
+    pub fn from_features(
+        driver_id: impl Into<String>,
+        cli_version: Option<String>,
+        available: bool,
+        unavailable_reason: Option<String>,
+        qualified_versions: &[&str],
+        features: DriverFeatures,
+    ) -> Self {
+        let supports_effort = matches!(
+            features.effort_scope,
+            SettingScope::PerTurn | SettingScope::Session
+        );
+        let native_output_schema = matches!(
+            features.output_schema,
+            OutputSchemaSupport::NativePerTurn | OutputSchemaSupport::NativeSessionOnly
+        );
+        Self {
+            driver_id: driver_id.into(),
+            cli_version,
+            available,
+            unavailable_reason,
+            models: Vec::new(),
+            qualified_versions: qualified_versions.iter().map(|v| (*v).to_owned()).collect(),
+            supports_effort,
+            supports_interactive_approval: features.interactive_approval.unwrap_or(false),
+            native_output_schema,
+            supports_mcp_injection: features.mcp_injection.unwrap_or(false),
+            supports_resume: features.resume.unwrap_or(false),
+            features,
+        }
+    }
+
     /// Returns whether the driver advertises session resume support,
     /// consulting structured `features.resume` before the deprecated boolean.
     pub fn resume_supported(&self) -> bool {
@@ -2307,6 +2654,12 @@ mod tests {
             read_scope: Some(Constraint::optional(ReadScope::WorkspaceOnly)),
             network_access: Some(Constraint::required(false)),
             non_persistent_history: Some(Constraint::optional(true)),
+            tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+                native_tools: NativeToolGroup::WorkspaceFiles,
+                allowed_mcp_servers: vec!["dolgorae".to_owned()],
+            })),
+            config_isolation: Some(Constraint::required(true)),
+            web_search: Some(Constraint::optional(false)),
         };
         assert!(!constraints.is_empty());
         assert!(SessionConstraints::default().is_empty());
@@ -2327,19 +2680,46 @@ mod tests {
             c_val["non_persistent_history"],
             json!({ "value": true, "required": false })
         );
+        assert_eq!(
+            c_val["tool_surface"],
+            json!({
+                "value": {
+                    "native_tools": "workspace_files",
+                    "allowed_mcp_servers": ["dolgorae"]
+                },
+                "required": true
+            })
+        );
+        assert_eq!(
+            c_val["config_isolation"],
+            json!({ "value": true, "required": true })
+        );
+        assert_eq!(
+            c_val["web_search"],
+            json!({ "value": false, "required": false })
+        );
         let c_back: SessionConstraints = serde_json::from_value(c_val).expect("round-trip");
         assert_eq!(c_back, constraints);
 
         // Unknown constraint keys or unknown Constraint<T> fields MUST fail closed.
         assert!(
             serde_json::from_value::<SessionConstraints>(json!({
-                "web_search": { "value": false, "required": true }
+                "unknown_constraint": { "value": false, "required": true }
             }))
             .is_err()
         );
         assert!(
             serde_json::from_value::<SessionConstraints>(json!({
                 "network": { "value": false, "required": true }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SessionConstraints>(json!({
+                "tool_surface": {
+                    "value": { "native_tools": "workspace_files", "extra": 1 },
+                    "required": true
+                }
             }))
             .is_err()
         );
@@ -2437,6 +2817,202 @@ mod tests {
         }))
         .expect("legacy DriverCapabilities");
         assert!(legacy_caps.qualified_versions.is_empty());
+    }
+
+    #[test]
+    fn tool_surface_web_search_three_way_decoupling_and_config_isolation_groups() {
+        // Group 1 enforced on required: true while partial Group 2 does not fail creation.
+        let eff = EffectiveSettings {
+            network_access: EffectiveSetting::provider_reported(false),
+            tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+                native_tools: Some(NativeToolGroup::WorkspaceFiles),
+                allowed_mcp_servers: vec!["srv_b".to_owned(), "srv_a".to_owned()],
+                form: ToolSurfaceForm::Contained,
+                enforcer: ToolSurfaceEnforcer::Provider,
+                remaining_native_tools: vec!["apply_patch".to_owned(), "search_web".to_owned()],
+            }),
+            web_search: EffectiveSetting::provider_reported(true),
+            config_isolation: ConfigIsolationReport {
+                group_1: EffectiveSetting::dolgorae_enforced(ConfigIsolationGroup1 {
+                    isolated: true,
+                    hooks_removed: true,
+                    plugins_removed: true,
+                    user_mcp_servers_removed: true,
+                    disabled_plugin_ids: vec![],
+                    disabled_user_mcp_servers: vec!["ambient".to_owned()],
+                }),
+                group_2: EffectiveSetting::provider_reported(ConfigIsolationGroup2 {
+                    isolated: false,
+                    instructions_removed: false,
+                    memory_removed: true,
+                    skills_removed: false,
+                    loaded_instruction_sources: vec!["/home/user/.config/AGENTS.md".to_owned()],
+                    remaining_skills: vec!["skill-a".to_owned()],
+                }),
+            },
+            ..EffectiveSettings::default()
+        };
+
+        // Path (b): web_search: { value: false, required: false } decouples unremovable web_search
+        // from tool_surface and network_access; order/duplicate-insensitive allowed_mcp_servers passes.
+        let decoupled_req = SessionConstraints {
+            network_access: Some(Constraint::required(false)),
+            tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+                native_tools: NativeToolGroup::WorkspaceFiles,
+                allowed_mcp_servers: vec![
+                    "srv_a".to_owned(),
+                    "srv_b".to_owned(),
+                    "srv_a".to_owned(),
+                ],
+            })),
+            config_isolation: Some(Constraint::required(true)),
+            web_search: Some(Constraint::optional(false)),
+            ..SessionConstraints::default()
+        };
+        assert!(ToolSurfaceReport::web_search_decoupled(&decoupled_req));
+        let mut eff_b = eff.clone();
+        validate_session_constraints(&decoupled_req, &mut eff_b)
+            .expect("decoupled web_search keeps tool_surface, network_access, and Group 1 valid");
+        assert_eq!(eff_b.web_search, EffectiveSetting::unverified(Some(true)));
+        assert_eq!(
+            eff_b.tool_surface.evidence,
+            SettingEvidence::DolgoraeEnforced
+        );
+        assert_eq!(
+            eff_b.network_access.evidence,
+            SettingEvidence::ProviderReported
+        );
+        assert_eq!(
+            eff_b.config_isolation.group_1.evidence,
+            SettingEvidence::DolgoraeEnforced
+        );
+        assert_eq!(
+            eff_b.config_isolation.group_2.evidence,
+            SettingEvidence::ProviderReported
+        );
+        assert!(
+            !eff_b
+                .config_isolation
+                .group_2
+                .value
+                .as_ref()
+                .expect("group_2")
+                .isolated
+        );
+
+        // Path (c): web_search: { value: false, required: true } fails with Unsupported.
+        let req_ws_off = SessionConstraints {
+            web_search: Some(Constraint::required(false)),
+            ..decoupled_req.clone()
+        };
+        assert!(!ToolSurfaceReport::web_search_decoupled(&req_ws_off));
+        assert!(matches!(
+            validate_session_constraints(&req_ws_off, &mut eff.clone()),
+            Err(DriverError::Unsupported(_))
+        ));
+
+        // Path (a): restricted tool_surface + web_search: None + effective web_search == Some(true)
+        // violates tool_surface (required -> Unsupported, optional -> tool_surface unverified).
+        let req_implicit_ws_off = SessionConstraints {
+            tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+                native_tools: NativeToolGroup::WorkspaceFiles,
+                allowed_mcp_servers: vec!["srv_a".to_owned(), "srv_b".to_owned()],
+            })),
+            web_search: None,
+            ..SessionConstraints::default()
+        };
+        assert!(matches!(
+            validate_session_constraints(&req_implicit_ws_off, &mut eff.clone()),
+            Err(DriverError::Unsupported(_))
+        ));
+        let opt_implicit_ws_off = SessionConstraints {
+            tool_surface: Some(Constraint::optional(ToolSurfaceConstraint {
+                native_tools: NativeToolGroup::WorkspaceFiles,
+                allowed_mcp_servers: vec!["srv_a".to_owned(), "srv_b".to_owned()],
+            })),
+            web_search: None,
+            ..SessionConstraints::default()
+        };
+        let mut eff_a_opt = eff.clone();
+        validate_session_constraints(&opt_implicit_ws_off, &mut eff_a_opt)
+            .expect("optional tool_surface mismatch proceeds");
+        assert_eq!(eff_a_opt.tool_surface.evidence, SettingEvidence::Unverified);
+
+        // Unallowed MCP server in effective tool_surface fails required tool_surface.
+        let strict_mcp = SessionConstraints {
+            tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+                native_tools: NativeToolGroup::WorkspaceFiles,
+                allowed_mcp_servers: vec!["srv_a".to_owned()],
+            })),
+            web_search: Some(Constraint::optional(false)),
+            ..SessionConstraints::default()
+        };
+        assert!(matches!(
+            validate_session_constraints(&strict_mcp, &mut eff.clone()),
+            Err(DriverError::Unsupported(_))
+        ));
+
+        // Full tool_surface accepts ToolSurfaceForm::Unrestricted.
+        let mut eff_full = EffectiveSettings {
+            tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+                native_tools: Some(NativeToolGroup::Full),
+                allowed_mcp_servers: vec![],
+                form: ToolSurfaceForm::Unrestricted,
+                enforcer: ToolSurfaceEnforcer::Provider,
+                remaining_native_tools: vec!["shell".to_owned()],
+            }),
+            ..EffectiveSettings::default()
+        };
+        let req_full = SessionConstraints {
+            tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+                native_tools: NativeToolGroup::Full,
+                allowed_mcp_servers: vec![],
+            })),
+            ..SessionConstraints::default()
+        };
+        validate_session_constraints(&req_full, &mut eff_full)
+            .expect("full tool_surface accepts Unrestricted form");
+
+        // config_isolation: { value: false, required: true } succeeds when Group 1 is verified non-isolated
+        // and fails when Group 1 is isolated or unverified.
+        let req_no_iso = SessionConstraints {
+            config_isolation: Some(Constraint::required(false)),
+            ..SessionConstraints::default()
+        };
+        assert!(matches!(
+            validate_session_constraints(&req_no_iso, &mut eff.clone()),
+            Err(DriverError::Unsupported(_))
+        ));
+        let mut eff_not_iso = EffectiveSettings {
+            config_isolation: ConfigIsolationReport {
+                group_1: EffectiveSetting::dolgorae_enforced(ConfigIsolationGroup1 {
+                    isolated: false,
+                    ..ConfigIsolationGroup1::default()
+                }),
+                group_2: EffectiveSetting::unverified_null(),
+            },
+            ..EffectiveSettings::default()
+        };
+        validate_session_constraints(&req_no_iso, &mut eff_not_iso)
+            .expect("config_isolation=false succeeds when Group 1 verified non-isolated");
+
+        // Incomplete Group 1 (user_mcp_servers_removed=false) fails config_isolation=true required.
+        let mut eff_partial_g1 = eff;
+        eff_partial_g1
+            .config_isolation
+            .group_1
+            .value
+            .as_mut()
+            .expect("g1")
+            .user_mcp_servers_removed = false;
+        let req_iso = SessionConstraints {
+            config_isolation: Some(Constraint::required(true)),
+            ..SessionConstraints::default()
+        };
+        assert!(matches!(
+            validate_session_constraints(&req_iso, &mut eff_partial_g1),
+            Err(DriverError::Unsupported(_))
+        ));
     }
 
     #[test]

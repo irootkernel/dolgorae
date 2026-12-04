@@ -15,8 +15,12 @@ pub mod framing;
 pub mod probe;
 pub mod process;
 pub mod rpc;
+pub mod session;
 
-pub use constraints::{enforce_constraint, enforce_required_auth, validate_constraints};
+pub use constraints::{
+    enforce_config_isolation, enforce_constraint, enforce_required_auth, enforce_tool_surface,
+    partition_ambient_mcps, validate_constraints, writable_roots_within_cwd,
+};
 pub use env::{ChildEnvPolicy, DENIED_API_KEY_ENV_VARS, is_denied_api_key_env, split_resume_spec};
 pub use framing::{DEFAULT_MAX_LINE_BYTES, NdjsonReader, NdjsonWriter, SharedNdjsonWriter};
 pub use probe::{
@@ -29,6 +33,8 @@ pub use process::{
     StderrTail, SupervisedProcess, join_or_abort_tasks, spawn_process_group,
 };
 pub use rpc::{
-    JsonRpcFrame, PendingRpc, RpcCorrelator, json_arr, json_bool, json_f64, json_i64,
-    json_opt_bool, json_str, json_str_owned, json_u64, parse_jsonrpc_line, rpc_id_key,
+    JsonRpcFrame, PendingRpc, RpcCorrelator, json_arr, json_bool, json_f64, json_i64, json_insert,
+    json_opt_bool, json_put_opt, json_str, json_str_owned, json_str_vec, json_u64,
+    parse_jsonrpc_line, read_jsonrpc_stream, rpc_id_key,
 };
+pub use session::{PendingInteractionEntry, PendingInteractionTable, TurnLifecycleState};

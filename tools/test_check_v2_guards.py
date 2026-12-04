@@ -131,8 +131,8 @@ def _write_minimal_workspace(
 class TestCheckV2Guards(unittest.TestCase):
     def test_real_repository_passes_offline(self) -> None:
         self.assertEqual(guards.CORE_GROUP_BUDGET, 22_000)
-        self.assertEqual(guards.DRIVER_RUNTIME_BUDGET, 1_500)
-        self.assertEqual(guards.DRIVER_BUDGET, 1_500)
+        self.assertEqual(guards.DRIVER_RUNTIME_BUDGET, 2_000)
+        self.assertEqual(guards.DRIVER_BUDGET, 2_200)
         self.assertEqual(len(guards.EXPECTED_WORKSPACE_CRATES), 9)
 
         report = guards.check_workspace_guards(REPO_ROOT / "Cargo.toml", offline=True)
@@ -578,25 +578,25 @@ pub fn snuck_after_tests() -> u32 { 2 }
 
     def test_rejects_line_budget_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            oversized_driver = "\n".join(f"// line {i}" for i in range(1_505)) + "\n"
+            oversized_driver = "\n".join(f"// line {i}" for i in range(2_205)) + "\n"
             manifest = _write_minimal_workspace(Path(tmp), driver_src=oversized_driver)
             report = guards.check_workspace_guards(manifest, offline=True)
             joined = "\n".join(report.violations)
             self.assertIn("line budget exceeded: driver-codex-app", joined)
 
         with tempfile.TemporaryDirectory() as tmp:
-            exact_runtime = "\n".join(f"// line {i}" for i in range(1_500)) + "\n"
+            exact_runtime = "\n".join(f"// line {i}" for i in range(2_000)) + "\n"
             manifest = _write_minimal_workspace(Path(tmp), runtime_src=exact_runtime)
             report = guards.check_workspace_guards(manifest, offline=True)
             self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
-            self.assertEqual(report.driver_runtime_lines, 1_500)
+            self.assertEqual(report.driver_runtime_lines, 2_000)
 
         with tempfile.TemporaryDirectory() as tmp:
-            oversized_runtime = "\n".join(f"// line {i}" for i in range(1_501)) + "\n"
+            oversized_runtime = "\n".join(f"// line {i}" for i in range(2_001)) + "\n"
             manifest = _write_minimal_workspace(Path(tmp), runtime_src=oversized_runtime)
             report = guards.check_workspace_guards(manifest, offline=True)
             joined = "\n".join(report.violations)
-            self.assertIn("line budget exceeded: dolgorae-driver-runtime = 1501 > 1500", joined)
+            self.assertIn("line budget exceeded: dolgorae-driver-runtime = 2001 > 2000", joined)
             # Runtime crate must not be double-counted into core_group_lines
             self.assertLess(report.core_group_lines, 50)
 

@@ -65,23 +65,21 @@ impl AgentDriver for CodexAppDriver {
         DRIVER_ID
     }
 
-    #[allow(deprecated)]
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let p = probe_version(&self.binary, PROBE_TIMEOUT).await;
-        if let Some(ref v) = p.cli_version {
+        let probe = probe_version(&self.binary, PROBE_TIMEOUT).await;
+        if let Some(ref version) = probe.cli_version {
             *self
                 .probed_version
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
+                .unwrap_or_else(|e| e.into_inner()) = Some(version.clone());
         }
-        Ok(DriverCapabilities {
-            driver_id: DRIVER_ID.into(),
-            cli_version: p.cli_version,
-            available: p.available,
-            unavailable_reason: p.unavailable_reason,
-            models: Vec::new(),
-            qualified_versions: QUALIFIED_VERSIONS.iter().map(|s| (*s).into()).collect(),
-            features: DriverFeatures {
+        Ok(DriverCapabilities::from_features(
+            DRIVER_ID,
+            probe.cli_version,
+            probe.available,
+            probe.unavailable_reason,
+            QUALIFIED_VERSIONS,
+            DriverFeatures {
                 output_schema: OutputSchemaSupport::NativePerTurn,
                 model_scope: SettingScope::PerTurn,
                 effort_scope: SettingScope::PerTurn,
@@ -93,29 +91,27 @@ impl AgentDriver for CodexAppDriver {
                 web_tool_mode: WebToolMode::Unknown,
                 workspace_file_deletion: Some(true),
             },
-            supports_effort: true,
-            supports_interactive_approval: true,
-            native_output_schema: true,
-            supports_mcp_injection: true,
-            supports_resume: true,
-        })
+        ))
     }
 
     async fn start_session(
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn DriverSession>, DriverError> {
-        let ver = self.cached_version();
+        let version = self.cached_version();
         Ok(Box::new(
-            launch::launch_session(&self.binary, None, ver, spec).await?,
+            launch::launch_session(&self.binary, None, version, spec).await?,
         ))
     }
 
-    async fn resume_session(&self, r: ResumeSpec) -> Result<Box<dyn DriverSession>, DriverError> {
-        let (id, spec) = split_resume_spec(r);
-        let ver = self.cached_version();
+    async fn resume_session(
+        &self,
+        resume: ResumeSpec,
+    ) -> Result<Box<dyn DriverSession>, DriverError> {
+        let (id, spec) = split_resume_spec(resume);
+        let version = self.cached_version();
         Ok(Box::new(
-            launch::launch_session(&self.binary, Some(id), ver, spec).await?,
+            launch::launch_session(&self.binary, Some(id), version, spec).await?,
         ))
     }
 }

@@ -36,6 +36,45 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
     })
 }
 
+fn constraint_schema(value_schema: Value) -> Value {
+    json!({
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "required": ["value", "required"],
+        "properties": {
+            "value": value_schema,
+            "required": { "type": "boolean" }
+        }
+    })
+}
+
+fn session_constraints_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "write_scope": constraint_schema(json!({ "type": "string", "enum": ["none", "workspace_only"] })),
+            "read_scope": constraint_schema(json!({ "type": "string", "enum": ["workspace_only", "unrestricted"] })),
+            "network_access": constraint_schema(json!({ "type": "boolean" })),
+            "non_persistent_history": constraint_schema(json!({ "type": "boolean" })),
+            "tool_surface": constraint_schema(json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["native_tools"],
+                "properties": {
+                    "native_tools": { "type": "string", "enum": ["none", "workspace_files", "full"] },
+                    "allowed_mcp_servers": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1, "pattern": ".*\\S.*" }
+                    }
+                }
+            })),
+            "config_isolation": constraint_schema(json!({ "type": "boolean" })),
+            "web_search": constraint_schema(json!({ "type": "boolean" }))
+        }
+    })
+}
+
 fn external_host_tools() -> Vec<Value> {
     vec![
         tool(
@@ -74,48 +113,7 @@ fn external_host_tools() -> Vec<Value> {
                         "items": { "type": "string" },
                         "maxItems": 16
                     },
-                    "constraints": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": {
-                            "write_scope": {
-                                "type": ["object", "null"],
-                                "additionalProperties": false,
-                                "required": ["value", "required"],
-                                "properties": {
-                                    "value": { "type": "string", "enum": ["none", "workspace_only"] },
-                                    "required": { "type": "boolean" }
-                                }
-                            },
-                            "read_scope": {
-                                "type": ["object", "null"],
-                                "additionalProperties": false,
-                                "required": ["value", "required"],
-                                "properties": {
-                                    "value": { "type": "string", "enum": ["workspace_only", "unrestricted"] },
-                                    "required": { "type": "boolean" }
-                                }
-                            },
-                            "network_access": {
-                                "type": ["object", "null"],
-                                "additionalProperties": false,
-                                "required": ["value", "required"],
-                                "properties": {
-                                    "value": { "type": "boolean" },
-                                    "required": { "type": "boolean" }
-                                }
-                            },
-                            "non_persistent_history": {
-                                "type": ["object", "null"],
-                                "additionalProperties": false,
-                                "required": ["value", "required"],
-                                "properties": {
-                                    "value": { "type": "boolean" },
-                                    "required": { "type": "boolean" }
-                                }
-                            }
-                        }
-                    }
+                    "constraints": session_constraints_schema()
                 }
             }),
         ),

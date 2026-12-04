@@ -2,45 +2,46 @@
 //! provider-neutral `dolgorae-spi` events and interactive requests.
 
 use dolgorae_driver_runtime::{
-    json_arr as arr, json_bool as b, json_f64 as f, json_i64 as i, json_str as s,
-    json_str_owned as so, json_u64 as u,
+    PendingInteractionEntry, json_arr, json_bool, json_f64, json_i64, json_str, json_str_owned,
+    json_u64,
 };
-use dolgorae_spi::{
-    DecisionKind as Dk, DriverErrorKind as Ek, InteractionKind as Ik, NormalizedEvent as Ev,
-    ToolActivityStatus as Ts, TurnTerminalStatus as Tts, *,
-};
+use dolgorae_spi::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::protocol::{NativePendingKind as Npk, PendingInteraction};
+use crate::protocol::{NativePendingKind, PendingState};
 
-const PERM_OPTS: &[(&str, &str, Dk)] = &[
-    ("allow_once", "Allow for turn", Dk::AllowOnce),
-    ("allow_session", "Allow for session", Dk::AllowSession),
-    ("deny_once", "Deny", Dk::DenyOnce),
+const PERM_OPTS: &[(&str, &str, DecisionKind)] = &[
+    ("allow_once", "Allow for turn", DecisionKind::AllowOnce),
+    (
+        "allow_session",
+        "Allow for session",
+        DecisionKind::AllowSession,
+    ),
+    ("deny_once", "Deny", DecisionKind::DenyOnce),
 ];
-const Q_OPTS: &[(&str, &str, Dk)] = &[
-    ("submit", "Submit", Dk::Submit),
-    ("cancel", "Cancel", Dk::Cancel),
+const QUESTION_OPTS: &[(&str, &str, DecisionKind)] = &[
+    ("submit", "Submit", DecisionKind::Submit),
+    ("cancel", "Cancel", DecisionKind::Cancel),
 ];
-const ELICIT_OPTS: &[(&str, &str, Dk)] = &[
-    ("allow_once", "Accept", Dk::AllowOnce),
-    ("deny_once", "Decline", Dk::DenyOnce),
-    ("cancel", "Cancel", Dk::Cancel),
+const ELICIT_OPTS: &[(&str, &str, DecisionKind)] = &[
+    ("allow_once", "Accept", DecisionKind::AllowOnce),
+    ("deny_once", "Decline", DecisionKind::DenyOnce),
+    ("cancel", "Cancel", DecisionKind::Cancel),
 ];
 
-fn std_opts(sl: &str) -> Vec<DecisionOption> {
+fn standard_approval_opts(session_label: &str) -> Vec<DecisionOption> {
     DecisionOption::list(&[
-        ("allow_once", "Allow once", Dk::AllowOnce),
-        ("allow_session", sl, Dk::AllowSession),
-        ("deny_once", "Decline", Dk::DenyOnce),
-        ("cancel", "Cancel", Dk::Cancel),
+        ("allow_once", "Allow once", DecisionKind::AllowOnce),
+        ("allow_session", session_label, DecisionKind::AllowSession),
+        ("deny_once", "Decline", DecisionKind::DenyOnce),
+        ("cancel", "Cancel", DecisionKind::Cancel),
     ])
 }
 
-fn extract_argv(p: &Value) -> Vec<String> {
-    for k in ["command", "argv"] {
-        let out: Vec<_> = arr(p, k)
+fn extract_argv(params: &Value) -> Vec<String> {
+    for key in ["command", "argv"] {
+        let out: Vec<String> = json_arr(params, key)
             .iter()
             .filter_map(Value::as_str)
             .map(String::from)
@@ -49,42 +50,41 @@ fn extract_argv(p: &Value) -> Vec<String> {
             return out;
         }
     }
-    s(p, &["command"])
-        .map(|c| vec![c.into()])
+    json_str(params, &["command"])
+        .map(|cmd| vec![cmd.into()])
         .unwrap_or_default()
 }
 
-fn file_entry(path: String, it: &Value) -> FileChangeEntry {
-    let (kind, nm) = match it.get("kind") {
-        Some(o) if o.is_object() => (
-            s(o, &["type", "kind"]).unwrap_or("modify"),
-            so(o, &["move_path", "movePath"]),
+fn parse_file_entry(path: String, item: &Value) -> FileChangeEntry {
+    let (kind, nested_move) = match item.get("kind") {
+        Some(obj) if obj.is_object() => (
+            json_str(obj, &["type", "kind"]).unwrap_or("modify"),
+            json_str_owned(obj, &["move_path", "movePath"]),
         ),
-        _ => (s(it, &["kind", "type"]).unwrap_or("modify"), None),
+        _ => (json_str(item, &["kind", "type"]).unwrap_or("modify"), None),
     };
-    let mv = nm.or_else(|| so(it, &["movePath", "move_path"]));
-    FileChangeEntry::new(
-        path,
-        mv,
-        kind,
-        so(it, &["unifiedDiff", "unified_diff", "diff"]),
-    )
+    let move_path = nested_move.or_else(|| json_str_owned(item, &["movePath", "move_path"]));
+    let diff = json_str_owned(item, &["unifiedDiff", "unified_diff", "diff"]);
+    FileChangeEntry::new(path, move_path, kind, diff)
 }
 
-pub(crate) fn extract_changes(p: &Value) -> Vec<FileChangeEntry> {
-    let pk = &["path", "filePath", "file_path"];
-    match p.get("changes") {
-        Some(Value::Array(xs)) => xs
+pub(crate) fn extract_changes(params: &Value) -> Vec<FileChangeEntry> {
+    const PATH_KEYS: &[&str] = &["path", "filePath", "file_path"];
+    match params.get("changes") {
+        Some(Value::Array(items)) => items
             .iter()
             .filter_map(|x| {
-                s(x, pk)
-                    .filter(|v| !v.is_empty())
-                    .map(|v| file_entry(v.into(), x))
+                json_str(x, PATH_KEYS)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| parse_file_entry(p.into(), x))
             })
             .collect(),
-        Some(Value::Object(m)) => m.iter().map(|(k, v)| file_entry(k.clone(), v)).collect(),
-        _ => s(p, pk)
-            .map(|v| vec![file_entry(v.into(), p)])
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(k, v)| parse_file_entry(k.clone(), v))
+            .collect(),
+        _ => json_str(params, PATH_KEYS)
+            .map(|p| vec![parse_file_entry(p.into(), params)])
             .unwrap_or_default(),
     }
 }
@@ -93,33 +93,37 @@ pub(crate) fn requests_filesystem_write(perms: &Value) -> bool {
     let Some(fs) = perms.get("fileSystem").or_else(|| perms.get("file_system")) else {
         return false;
     };
-    let w = fs.get("write");
-    if w.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
-        || w.and_then(Value::as_bool) == Some(true)
+    let write = fs.get("write");
+    if write
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        || write.and_then(Value::as_bool) == Some(true)
     {
         return true;
     }
-    let hw = |e: &Value| {
-        b(e, &["write"])
-            || s(e, &["access", "mode", "permission"])
+    let has_write = |entry: &Value| {
+        json_bool(entry, &["write"])
+            || json_str(entry, &["access", "mode", "permission"])
                 .is_some_and(|v| v.to_ascii_lowercase().contains("write"))
     };
     match fs.get("entries") {
-        Some(Value::Array(a)) => a.iter().any(hw),
-        Some(Value::Object(m)) => m.values().any(hw),
+        Some(Value::Array(arr)) => arr.iter().any(has_write),
+        Some(Value::Object(map)) => map.values().any(has_write),
         _ => false,
     }
 }
 
 fn summarize_permissions(val: &Value) -> Vec<String> {
-    let ks = &["label", "scope", "kind", "name"];
     match val {
-        Value::Array(a) => a
+        Value::Array(arr) => arr
             .iter()
-            .filter_map(|v| v.as_str().or_else(|| s(v, ks)))
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| json_str(v, &["label", "scope", "kind", "name"]))
+            })
             .map(Into::into)
             .collect(),
-        Value::Object(m) => m
+        Value::Object(map) => map
             .iter()
             .flat_map(|(k, v)| match v.as_object() {
                 Some(sub) => sub.keys().map(|sk| format!("{k}:{sk}")).collect(),
@@ -127,177 +131,199 @@ fn summarize_permissions(val: &Value) -> Vec<String> {
                 None => Vec::new(),
             })
             .collect(),
-        Value::String(st) => vec![st.clone()],
+        Value::String(text) => vec![text.clone()],
         _ => Vec::new(),
     }
 }
 
-fn extract_questions(p: &Value) -> (Vec<UserQuestionItem>, bool) {
-    let mut sec = false;
-    let items = arr(p, "questions")
+fn extract_questions(params: &Value) -> (Vec<UserQuestionItem>, bool) {
+    let mut has_secret = false;
+    let items = json_arr(params, "questions")
         .iter()
         .map(|q| {
-            let is_secret = b(q, &["isSecret", "is_secret"]);
-            sec |= is_secret;
-            let options = arr(q, "options")
+            let is_secret = json_bool(q, &["isSecret", "is_secret"]);
+            has_secret |= is_secret;
+            let options = json_arr(q, "options")
                 .iter()
-                .filter_map(|o| {
-                    let label = o.as_str().or_else(|| s(o, &["label", "value"]))?.into();
+                .filter_map(|opt| {
+                    let label = opt
+                        .as_str()
+                        .or_else(|| json_str(opt, &["label", "value"]))?
+                        .into();
                     Some(QuestionOption {
                         label,
-                        description: so(o, &["description"]),
+                        description: json_str_owned(opt, &["description"]),
                     })
                 })
                 .collect();
             UserQuestionItem {
-                id: s(q, &["id"]).unwrap_or("q0").into(),
-                header: so(q, &["header"]),
-                question: s(q, &["question"]).unwrap_or_default().into(),
+                id: json_str(q, &["id"]).unwrap_or("q0").into(),
+                header: json_str_owned(q, &["header"]),
+                question: json_str(q, &["question"]).unwrap_or_default().into(),
                 options,
-                allows_other: b(q, &["isOther", "allowsOther", "allows_other"]),
+                allows_other: json_bool(q, &["isOther", "allowsOther", "allows_other"]),
                 is_secret,
             }
         })
         .collect();
-    (items, sec)
+    (items, has_secret)
+}
+
+fn extract_usage(params: &Value) -> UsageMetrics {
+    let usage = params
+        .get("tokenUsage")
+        .and_then(|t| t.get("total").or(Some(t)))
+        .or_else(|| params.get("usage"))
+        .unwrap_or(params);
+    UsageMetrics {
+        input_tokens: json_u64(usage, &["inputTokens", "input_tokens"]),
+        output_tokens: json_u64(usage, &["outputTokens", "output_tokens"]),
+        cached_input_tokens: json_u64(usage, &["cachedInputTokens", "cached_input_tokens"]),
+        reasoning_tokens: json_u64(
+            usage,
+            &[
+                "reasoningOutputTokens",
+                "reasoningTokens",
+                "reasoning_tokens",
+            ],
+        ),
+        total_cost_usd: json_f64(usage, &["totalCostUsd", "total_cost_usd"]),
+    }
 }
 
 pub(crate) fn map_server_request(
     raw_id: Value,
     key: String,
     method: &str,
-    p: &Value,
+    params: &Value,
     active: Option<&str>,
     cached: Option<Vec<FileChangeEntry>>,
-) -> Option<(InteractionRequest, PendingInteraction)> {
-    let tid = s(p, &["turnId", "turn_id"])
+) -> Option<(InteractionRequest, PendingInteractionEntry<PendingState>)> {
+    let id = Uuid::now_v7().to_string();
+    let tid = json_str(params, &["turnId", "turn_id"])
         .or(active)
         .unwrap_or("unknown")
         .to_owned();
-    let reason = so(p, &["reason"]);
-    let (mut prot, mut schema) = (false, None);
-    let (kind, title, ds, nk) = match method {
+    let reason = json_str_owned(params, &["reason"]);
+    let (mut protected, mut response_schema) = (false, None);
+    let (kind, title, decisions, native_kind) = match method {
         "item/commandExecution/requestApproval" => {
-            let cmd = extract_argv(p);
-            let t = if cmd.is_empty() {
+            let command = extract_argv(params);
+            let title = if command.is_empty() {
                 "Command execution approval".into()
             } else {
-                format!("Run command: {}", cmd.join(" "))
+                format!("Run command: {}", command.join(" "))
             };
-            let k = Ik::CommandApproval {
-                command: cmd,
-                cwd: so(p, &["cwd"]),
-                reason,
-            };
-            (k, t, std_opts("Allow for session"), Npk::CommandApproval)
+            (
+                InteractionKind::CommandApproval {
+                    command,
+                    cwd: json_str_owned(params, &["cwd"]),
+                    reason,
+                },
+                title,
+                standard_approval_opts("Allow for session"),
+                NativePendingKind::CommandApproval,
+            )
         }
         "item/fileChange/requestApproval" => {
-            let mut ch = extract_changes(p);
-            if ch.is_empty() {
-                ch = cached.unwrap_or_default();
+            let mut changes = extract_changes(params);
+            if changes.is_empty() {
+                changes = cached.unwrap_or_default();
             }
-            let (n, gr) = (ch.len(), s(p, &["grantRoot", "grant_root"]));
-            let suf = gr.map(|r| format!(" (grantRoot={r})")).unwrap_or_default();
-            let r = match (reason, gr) {
+            let grant = json_str(params, &["grantRoot", "grant_root"]);
+            let suffix = grant
+                .map(|r| format!(" (grantRoot={r})"))
+                .unwrap_or_default();
+            let merged_reason = match (reason, grant) {
                 (Some(r), Some(g)) => Some(format!("{r} (grantRoot={g})")),
                 (None, Some(g)) => Some(format!("grantRoot={g}")),
                 (r, None) => r,
             };
-            let k = Ik::FileChangeApproval {
-                changes: ch,
-                reason: r,
-            };
-            let (t, sl) = (
-                format!("Approve {n} file change(s){suf}"),
-                format!("Allow for session{suf}"),
-            );
-            (k, t, std_opts(&sl), Npk::FileChangeApproval)
+            let title = format!("Approve {} file change(s){suffix}", changes.len());
+            (
+                InteractionKind::FileChangeApproval {
+                    changes,
+                    reason: merged_reason,
+                },
+                title,
+                standard_approval_opts(&format!("Allow for session{suffix}")),
+                NativePendingKind::FileChangeApproval,
+            )
         }
         "item/permissions/requestApproval" => {
-            prot = true;
-            let nat = p.get("permissions").cloned().unwrap_or_else(|| json!({}));
-            let k = Ik::PermissionRequest {
-                permissions: summarize_permissions(&nat),
-                reason,
-            };
+            protected = true;
+            let native = params
+                .get("permissions")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             (
-                k,
+                InteractionKind::PermissionRequest {
+                    permissions: summarize_permissions(&native),
+                    reason,
+                },
                 "Permission grant requested".into(),
                 DecisionOption::list(PERM_OPTS),
-                Npk::Permissions(nat),
+                NativePendingKind::Permissions(native),
             )
         }
         "item/tool/requestUserInput" => {
-            let (qs, sec) = extract_questions(p);
-            prot = sec;
-            let t = qs
+            let (questions, secret) = extract_questions(params);
+            protected = secret;
+            let title = questions
                 .first()
                 .and_then(|q| q.header.clone())
                 .unwrap_or_else(|| "User input requested".into());
             (
-                Ik::UserQuestion { questions: qs },
-                t,
-                DecisionOption::list(Q_OPTS),
-                Npk::UserInput,
+                InteractionKind::UserQuestion { questions },
+                title,
+                DecisionOption::list(QUESTION_OPTS),
+                NativePendingKind::UserInput,
             )
         }
         "mcpServer/elicitation/request" => {
-            prot = true;
-            let srv = s(p, &["serverName", "server_name"])
+            protected = true;
+            let server_name = json_str(params, &["serverName", "server_name"])
                 .unwrap_or("mcp")
                 .to_owned();
-            let sc = p
+            response_schema = params
                 .get("requestedSchema")
-                .or_else(|| p.get("requested_schema"));
-            schema = sc.cloned().filter(|v| !v.is_null());
-            let k = Ik::McpElicitation {
-                server_name: srv.clone(),
-                message: s(p, &["message"]).unwrap_or_default().into(),
-                requested_schema: schema.clone(),
-            };
+                .or_else(|| params.get("requested_schema"))
+                .cloned()
+                .filter(|v| !v.is_null());
             (
-                k,
-                format!("MCP elicitation from {srv}"),
+                InteractionKind::McpElicitation {
+                    server_name: server_name.clone(),
+                    message: json_str(params, &["message"]).unwrap_or_default().into(),
+                    requested_schema: response_schema.clone(),
+                },
+                format!("MCP elicitation from {server_name}"),
                 DecisionOption::list(ELICIT_OPTS),
-                Npk::McpElicitation,
+                NativePendingKind::McpElicitation,
             )
         }
         _ => return None,
     };
-    let allowed = ds.iter().map(|d| d.decision_id.clone()).collect();
-    let id = Uuid::now_v7().to_string();
-    let mut req = InteractionRequest::new(id, tid.clone(), kind, method, title, ds);
-    req.protected = prot;
-    req.response_schema = schema;
-    Some((
-        req,
-        PendingInteraction {
+    let allowed_decisions = decisions.iter().map(|d| d.decision_id.clone()).collect();
+    let mut req = InteractionRequest::new(id, &tid, kind, method, title, decisions);
+    req.protected = protected;
+    req.response_schema = response_schema;
+    let entry = PendingInteractionEntry {
+        wire_key: key,
+        turn_id: tid,
+        allowed_decisions,
+        state: PendingState {
             raw_id,
-            key,
-            turn_id: tid,
-            native_kind: nk,
-            allowed,
+            native_kind,
         },
-    ))
+    };
+    Some((req, entry))
 }
 
-fn err_str(v: &Value, fb: &Value) -> Option<String> {
-    let e = v
-        .get("error")
-        .and_then(|x| x.as_str().or_else(|| s(x, &["message"])));
-    e.or_else(|| s(fb, &["error", "message"]))
+fn error_message(val: &Value, fallback: &Value) -> Option<String> {
+    val.get("error")
+        .and_then(|err| err.as_str().or_else(|| json_str(err, &["message"])))
+        .or_else(|| json_str(fallback, &["error", "message"]))
         .map(str::to_owned)
-}
-
-fn info_code(val: &Value) -> Option<String> {
-    match val {
-        Value::String(c) if !c.is_empty() => Some(c.clone()),
-        Value::Object(m) => s(val, &["type"])
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .or_else(|| m.keys().next().cloned()),
-        _ => None,
-    }
 }
 
 fn extract_native_code(val: &Value) -> Option<String> {
@@ -306,108 +332,128 @@ fn extract_native_code(val: &Value) -> Option<String> {
         .get("codexErrorInfo")
         .or_else(|| err.get("data").and_then(|d| d.get("codexErrorInfo")))
         .or_else(|| val.get("codexErrorInfo"));
-    info.and_then(info_code).or_else(|| match err.get("code") {
-        Some(Value::String(c)) if !c.is_empty() => Some(c.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
+    let from_info = info.and_then(|node| match node {
+        Value::String(code) if !code.is_empty() => Some(code.clone()),
+        Value::Object(map) => json_str(node, &["type"])
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| map.keys().next().cloned()),
+        _ => None,
+    });
+    from_info.or_else(|| match err.get("code") {
+        Some(Value::String(code)) if !code.is_empty() => Some(code.clone()),
+        Some(Value::Number(num)) => Some(num.to_string()),
         _ => None,
     })
 }
 
-pub(crate) fn classify_error_code(code: Option<&str>) -> Ek {
+pub(crate) fn classify_error_code(code: Option<&str>) -> DriverErrorKind {
     match code {
-        Some("unauthorized") => Ek::Auth,
+        Some("unauthorized") => DriverErrorKind::Auth,
         Some("usageLimitExceeded" | "sessionBudgetExceeded" | "apiKeySpendLimitExceeded") => {
-            Ek::Quota
+            DriverErrorKind::Quota
         }
-        Some("rateLimitExceeded") => Ek::RateLimit,
-        Some("-32602") => Ek::InvalidConfig,
-        Some("-32600" | "-32601" | "-32700") => Ek::Protocol,
-        _ => Ek::ProviderErrorUnknown,
+        Some("rateLimitExceeded") => DriverErrorKind::RateLimit,
+        Some("-32602") => DriverErrorKind::InvalidConfig,
+        Some("-32600" | "-32601" | "-32700") => DriverErrorKind::Protocol,
+        _ => DriverErrorKind::ProviderErrorUnknown,
     }
 }
 
 pub(crate) fn classify_rpc_error(method: &str, err: &Value) -> DriverError {
-    let nc = extract_native_code(err);
-    let kind = classify_error_code(nc.as_deref());
+    let native_code = extract_native_code(err);
+    let kind = classify_error_code(native_code.as_deref());
     let detail = err
         .as_str()
         .map(str::to_owned)
-        .or_else(|| so(err, &["message"]))
+        .or_else(|| json_str_owned(err, &["message"]))
         .unwrap_or_else(|| err.to_string());
-    DriverError::classified(kind, format!("rpc '{method}': {detail}"), nc)
+    DriverError::classified(kind, format!("rpc '{method}': {detail}"), native_code)
 }
 
-fn map_item(p: &Value, done: bool, active: Option<&str>, schema: bool) -> Option<Ev> {
-    let it = p.get("item").unwrap_or(p);
-    let tk = &["turnId", "turn_id"];
-    let tid: String = s(p, tk)
-        .or_else(|| s(it, tk))
+fn item_status(done: bool, failed: bool) -> ToolActivityStatus {
+    match (done, failed) {
+        (false, _) => ToolActivityStatus::Started,
+        (true, true) => ToolActivityStatus::Failed,
+        (true, false) => ToolActivityStatus::Completed,
+    }
+}
+
+fn map_item(
+    params: &Value,
+    done: bool,
+    active: Option<&str>,
+    schema: bool,
+) -> Option<NormalizedEvent> {
+    let item = params.get("item").unwrap_or(params);
+    let tid: String = json_str(params, &["turnId", "turn_id"])
+        .or_else(|| json_str(item, &["turnId", "turn_id"]))
         .or(active)
         .unwrap_or("unknown")
         .into();
-    let iid: String = s(it, &["id", "itemId", "item_id"])
-        .or_else(|| s(p, &["itemId", "item_id"]))
+    let iid: String = json_str(item, &["id", "itemId", "item_id"])
+        .or_else(|| json_str(params, &["itemId", "item_id"]))
         .unwrap_or("item")
         .into();
-    let failed = s(it, &["status"]) == Some("failed");
-    let st = |fl: bool| match (done, fl) {
-        (false, _) => Ts::Started,
-        (true, true) => Ts::Failed,
-        (true, false) => Ts::Completed,
-    };
-    let sum = so(it, &["summary"]);
-    match s(it, &["type"]).unwrap_or_default() {
+    let failed = json_str(item, &["status"]) == Some("failed");
+    let summary = json_str_owned(item, &["summary"]);
+    match json_str(item, &["type"]).unwrap_or_default() {
         "agentMessage" if done => {
-            let txt = so(it, &["text"]).unwrap_or_else(|| {
-                arr(it, "content")
+            let text = json_str_owned(item, &["text"]).unwrap_or_else(|| {
+                json_arr(item, "content")
                     .iter()
-                    .filter_map(|x| s(x, &["text"]))
+                    .filter_map(|p| json_str(p, &["text"]))
                     .collect()
             });
-            let sv = schema
-                .then(|| serde_json::from_str::<Value>(&txt).ok())
+            let structured = schema
+                .then(|| serde_json::from_str::<Value>(&text).ok())
                 .flatten();
-            Some(Ev::assistant_message(tid, Some(iid), txt, sv))
+            Some(NormalizedEvent::assistant_message(
+                tid,
+                Some(iid),
+                text,
+                structured,
+            ))
         }
         "commandExecution" => {
-            let argv = extract_argv(it);
-            let ex =
-                i(it, &["exitCode", "exit_code", "exitStatus"]).and_then(|v| i32::try_from(v).ok());
-            let cs = so(it, &["aggregatedOutput", "output", "summary"]);
+            let argv = extract_argv(item);
+            let exit = json_i64(item, &["exitCode", "exit_code", "exitStatus"])
+                .and_then(|v| i32::try_from(v).ok());
+            let cmd_sum = json_str_owned(item, &["aggregatedOutput", "output", "summary"]);
             let cmd = (!argv.is_empty()).then(|| argv.join(" "));
-            let s0 = st(failed || ex.is_some_and(|c| c != 0));
-            Some(Ev::tool_activity(
+            let st = item_status(done, failed || exit.is_some_and(|c| c != 0));
+            Some(NormalizedEvent::tool_activity(
                 tid,
                 iid,
                 "command_execution",
-                s0,
-                cs,
+                st,
+                cmd_sum,
                 cmd,
-                ex,
+                exit,
                 Vec::new(),
             ))
         }
         "fileChange" => {
-            let ps = extract_changes(it).into_iter().map(|c| c.path).collect();
-            Some(Ev::tool_activity(
+            let paths = extract_changes(item).into_iter().map(|c| c.path).collect();
+            Some(NormalizedEvent::tool_activity(
                 tid,
                 iid,
                 "file_change",
-                st(failed),
-                sum,
+                item_status(done, failed),
+                summary,
                 None,
                 None,
-                ps,
+                paths,
             ))
         }
         "mcpToolCall" => {
-            let n = s(it, &["tool", "toolName", "name"]).unwrap_or("mcp_tool");
-            Some(Ev::tool_activity(
+            let name = json_str(item, &["tool", "toolName", "name"]).unwrap_or("mcp_tool");
+            Some(NormalizedEvent::tool_activity(
                 tid,
                 iid,
-                n,
-                st(failed),
-                sum,
+                name,
+                item_status(done, failed),
+                summary,
                 None,
                 None,
                 Vec::new(),
@@ -419,94 +465,88 @@ fn map_item(p: &Value, done: bool, active: Option<&str>, schema: bool) -> Option
 
 pub(crate) fn map_notification(
     method: &str,
-    p: &Value,
+    params: &Value,
     active: Option<&str>,
     schema: bool,
-) -> Option<Ev> {
-    let opt_t = s(p, &["turnId", "turn_id"]).or(active).map(str::to_owned);
-    let tid = opt_t.clone().unwrap_or_else(|| "unknown".into());
+) -> Option<NormalizedEvent> {
+    let opt_turn = json_str(params, &["turnId", "turn_id"])
+        .or(active)
+        .map(str::to_owned);
+    let tid = opt_turn.clone().unwrap_or_else(|| "unknown".into());
     match method {
         "turn/started" => {
-            let turn_id = p.get("turn").and_then(|t| so(t, &["id"])).unwrap_or(tid);
-            Some(Ev::TurnStarted { turn_id })
+            let turn_id = params
+                .get("turn")
+                .and_then(|t| json_str_owned(t, &["id"]))
+                .unwrap_or(tid);
+            Some(NormalizedEvent::TurnStarted { turn_id })
         }
         "item/agentMessage/delta" => {
-            let d = s(p, &["delta"]).unwrap_or_default().into();
-            Some(Ev::text_delta(tid, so(p, &["itemId", "item_id"]), d))
+            let iid = json_str_owned(params, &["itemId", "item_id"]);
+            let delta = json_str(params, &["delta"]).unwrap_or_default().into();
+            Some(NormalizedEvent::text_delta(tid, iid, delta))
         }
-        "item/started" => map_item(p, false, active, schema),
-        "item/completed" => map_item(p, true, active, schema),
+        "item/started" => map_item(params, false, active, schema),
+        "item/completed" => map_item(params, true, active, schema),
         "item/commandExecution/outputDelta"
         | "item/fileChange/outputDelta"
         | "item/fileChange/patchUpdated" => {
-            let cmd = method.starts_with("item/command");
-            let (di, nm) = if cmd {
+            let is_cmd = method.starts_with("item/command");
+            let (def_id, name) = if is_cmd {
                 ("cmd", "command_execution")
             } else {
                 ("file_change", "file_change")
             };
-            let iid = s(p, &["itemId", "item_id"]).unwrap_or(di).into();
-            let ps = if cmd {
+            let iid = json_str(params, &["itemId", "item_id"])
+                .unwrap_or(def_id)
+                .into();
+            let paths = if is_cmd {
                 Vec::new()
             } else {
-                extract_changes(p).into_iter().map(|c| c.path).collect()
+                extract_changes(params)
+                    .into_iter()
+                    .map(|c| c.path)
+                    .collect()
             };
-            let sm = so(p, &["delta", "patch"]);
-            Some(Ev::tool_activity(
+            let delta = json_str_owned(params, &["delta", "patch"]);
+            Some(NormalizedEvent::tool_activity(
                 tid,
                 iid,
-                nm,
-                Ts::Delta,
-                sm,
+                name,
+                ToolActivityStatus::Delta,
+                delta,
                 None,
                 None,
-                ps,
+                paths,
             ))
         }
-        "thread/tokenUsage/updated" => {
-            let ug = p
-                .get("tokenUsage")
-                .and_then(|t| t.get("total").or(Some(t)))
-                .or_else(|| p.get("usage"))
-                .unwrap_or(p);
-            let rk = &[
-                "reasoningOutputTokens",
-                "reasoningTokens",
-                "reasoning_tokens",
-            ];
-            let metrics = UsageMetrics {
-                input_tokens: u(ug, &["inputTokens", "input_tokens"]),
-                output_tokens: u(ug, &["outputTokens", "output_tokens"]),
-                cached_input_tokens: u(ug, &["cachedInputTokens", "cached_input_tokens"]),
-                reasoning_tokens: u(ug, rk),
-                total_cost_usd: f(ug, &["totalCostUsd", "total_cost_usd"]),
-            };
-            Some(Ev::Usage {
-                turn_id: opt_t,
-                metrics,
-            })
-        }
+        "thread/tokenUsage/updated" => Some(NormalizedEvent::Usage {
+            turn_id: opt_turn,
+            metrics: extract_usage(params),
+        }),
         "turn/completed" => {
-            let t = p.get("turn").unwrap_or(p);
-            let st = match s(t, &["status"]).unwrap_or("completed") {
-                "completed" | "success" => Tts::Completed,
-                "interrupted" | "cancelled" | "canceled" => Tts::Interrupted,
-                "failed" | "error" => Tts::Failed,
-                _ => Tts::Unknown,
+            let turn = params.get("turn").unwrap_or(params);
+            let status = match json_str(turn, &["status"]).unwrap_or("completed") {
+                "completed" | "success" => TurnTerminalStatus::Completed,
+                "interrupted" | "cancelled" | "canceled" => TurnTerminalStatus::Interrupted,
+                "failed" | "error" => TurnTerminalStatus::Failed,
+                _ => TurnTerminalStatus::Unknown,
             };
-            Some(Ev::turn_completed(
-                so(t, &["id"]).unwrap_or(tid),
-                st,
-                err_str(t, p),
+            let turn_id = json_str_owned(turn, &["id"]).unwrap_or(tid);
+            Some(NormalizedEvent::turn_completed(
+                turn_id,
+                status,
+                error_message(turn, params),
             ))
         }
         "error" => {
-            let nc = extract_native_code(p);
-            let ek = classify_error_code(nc.as_deref());
-            let msg = err_str(p, p).unwrap_or_else(|| "codex error notification".into());
-            let r = b(p, &["willRetry", "will_retry"]);
-            Some(Ev::error(opt_t, msg, r, ek, nc))
+            let native = extract_native_code(params);
+            let kind = classify_error_code(native.as_deref());
+            let msg =
+                error_message(params, params).unwrap_or_else(|| "codex error notification".into());
+            let retry = json_bool(params, &["willRetry", "will_retry"]);
+            Some(NormalizedEvent::error(opt_turn, msg, retry, kind, native))
         }
-        _ => Some(Ev::unknown(method, Some(p.clone()))),
+        _ => Some(NormalizedEvent::unknown(method, Some(params.clone()))),
     }
 }

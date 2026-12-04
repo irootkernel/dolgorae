@@ -51,13 +51,13 @@ across all dependency kinds (`normal`, `dev`, and `build`):
 
 ## 3. Production Line Budgets
 
-Enforced mechanically by `tools/check_v2_guards.py` (`ADR-002` Amendment 1):
+Enforced mechanically by `tools/check_v2_guards.py` (`ADR-002` Amendments 1 and 4):
 
 | Scope | Budget (physical production lines) |
 | --- | --- |
 | `dolgorae-spi + dolgorae-core + dolgorae-api + dolgorae-mcp + dolgorae-cli` | `<= 22,000` lines |
-| `dolgorae-driver-runtime` | `<= 1,500` lines |
-| Each individual `driver-*` crate | `<= 1,500` lines |
+| `dolgorae-driver-runtime` | `<= 2,000` lines |
+| Each individual `driver-*` crate | `<= 2,200` lines |
 
 Counting rules:
 - Scans `src/**/*.rs`, `build.rs`, `examples/**/*.rs`, and `benches/**/*.rs` for each workspace crate.

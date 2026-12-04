@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use dolgorae_spi::{AccessMode, ApprovalPolicy, SessionSpec, TurnInput, WriteScope};
+use dolgorae_driver_runtime::{json_insert, json_put_opt};
+use dolgorae_spi::{ApprovalPolicy, McpServerInjection, SessionSpec, TurnInput, WriteScope};
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone)]
@@ -15,17 +16,14 @@ pub(crate) enum NativePendingKind {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PendingInteraction {
+pub(crate) struct PendingState {
     pub(crate) raw_id: Value,
-    pub(crate) key: String,
-    pub(crate) turn_id: String,
     pub(crate) native_kind: NativePendingKind,
-    pub(crate) allowed: Vec<String>,
 }
 
 /// Strictest native approval policy mapping (never `"never"`).
-pub(crate) fn approval_policy_wire_value(p: ApprovalPolicy) -> &'static str {
-    match p {
+pub(crate) fn approval_policy_wire_value(policy: ApprovalPolicy) -> &'static str {
+    match policy {
         ApprovalPolicy::Interactive | ApprovalPolicy::AutoDeny => "untrusted",
         ApprovalPolicy::AutoApproveScoped => "on-request",
     }
@@ -38,65 +36,136 @@ pub(crate) fn build_initialize_params() -> Value {
     })
 }
 
-fn ins(m: &mut Map<String, Value>, k: &str, v: impl Into<Value>) {
-    m.insert(k.into(), v.into());
+fn codex_mcp_entry(server: &McpServerInjection) -> Value {
+    let mut entry = Map::new();
+    json_insert(
+        &mut entry,
+        "command",
+        server.command.to_string_lossy().into_owned(),
+    );
+    json_put_opt(
+        &mut entry,
+        "args",
+        (!server.args.is_empty()).then(|| json!(server.args)),
+    );
+    json_put_opt(
+        &mut entry,
+        "env",
+        (!server.env.is_empty()).then(|| json!(server.env)),
+    );
+    Value::Object(entry)
 }
 
-fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
-    if let Some(val) = v {
-        m.insert(k.into(), val);
+fn build_thread_config(
+    spec: &SessionSpec,
+    read_only: bool,
+    disabled_mcps: &[String],
+) -> Map<String, Value> {
+    let constraints = &spec.constraints;
+    let mut config = Map::new();
+    let mut mcp_map = Map::new();
+    for name in disabled_mcps {
+        mcp_map.insert(name.clone(), json!({ "enabled": false }));
     }
-}
-
-pub(crate) fn build_thread_params(thread_id: Option<&str>, spec: &SessionSpec) -> Value {
-    let (mut m, c) = (Map::new(), &spec.constraints);
-    let ro = spec.access == AccessMode::ReadOnly
-        || c.write_scope.is_some_and(|w| w.value == WriteScope::None);
-    let sb = if ro { "read-only" } else { "workspace-write" };
-    let ap = approval_policy_wire_value(spec.approval_policy);
-    put(&mut m, "threadId", thread_id.map(Into::into));
-    ins(&mut m, "cwd", spec.workspace.to_string_lossy().into_owned());
-    ins(&mut m, "sandbox", sb);
-    ins(&mut m, "approvalPolicy", ap);
-    put(&mut m, "model", spec.model.as_deref().map(Into::into));
-    let di = spec.role_instructions.as_deref().map(Into::into);
-    put(&mut m, "developerInstructions", di);
-    if thread_id.is_none() && c.non_persistent_history.is_some_and(|n| n.value) {
-        ins(&mut m, "ephemeral", true);
+    for server in &spec.mcp_servers {
+        mcp_map.insert(server.name.clone(), codex_mcp_entry(server));
     }
-    let mut cfg = Map::new();
-    if !spec.mcp_servers.is_empty() {
-        let mut mcp = Map::new();
-        for s in &spec.mcp_servers {
-            let mut e = Map::new();
-            ins(&mut e, "command", s.command.to_string_lossy().into_owned());
-            put(&mut e, "args", (!s.args.is_empty()).then(|| json!(s.args)));
-            put(&mut e, "env", (!s.env.is_empty()).then(|| json!(s.env)));
-            mcp.insert(s.name.clone(), Value::Object(e));
-        }
-        ins(&mut cfg, "mcp_servers", Value::Object(mcp));
+    if !mcp_map.is_empty() {
+        json_insert(&mut config, "mcp_servers", Value::Object(mcp_map));
     }
-    if !ro {
+    if !read_only {
         let mut sw = Map::new();
-        let ws_only = c
+        if constraints
             .write_scope
-            .is_some_and(|w| w.value == WriteScope::WorkspaceOnly);
-        if ws_only {
-            ins(&mut sw, "writable_roots", json!([]));
-            ins(&mut sw, "exclude_slash_tmp", true);
-            ins(&mut sw, "exclude_tmpdir_env_var", true);
+            .is_some_and(|w| w.value == WriteScope::WorkspaceOnly)
+        {
+            json_insert(&mut sw, "writable_roots", json!([]));
+            json_insert(&mut sw, "exclude_slash_tmp", true);
+            json_insert(&mut sw, "exclude_tmpdir_env_var", true);
         }
-        if let Some(net) = c.network_access {
-            ins(&mut sw, "network_access", net.value);
+        if let Some(net) = constraints.network_access {
+            json_insert(&mut sw, "network_access", net.value);
         }
         if !sw.is_empty() {
-            ins(&mut cfg, "sandbox_workspace_write", Value::Object(sw));
+            json_insert(&mut config, "sandbox_workspace_write", Value::Object(sw));
         }
     }
-    if !cfg.is_empty() {
-        ins(&mut m, "config", Value::Object(cfg));
+    let mut features = Map::new();
+    if constraints.is_restricted_surface() {
+        for flag in ["shell_tool", "unified_exec", "shell_snapshot"] {
+            json_insert(&mut features, flag, false);
+        }
+        json_insert(&mut config, "agents", json!({ "enabled": false }));
     }
-    Value::Object(m)
+    if constraints.isolates_config() {
+        for flag in ["hooks", "plugins", "apps", "memories"] {
+            json_insert(&mut features, flag, false);
+        }
+        json_insert(
+            &mut config,
+            "apps",
+            json!({ "_default": { "enabled": false } }),
+        );
+    }
+    if !features.is_empty() {
+        json_insert(&mut config, "features", Value::Object(features));
+    }
+    if let Some(enabled) = constraints.desired_web_search() {
+        json_insert(
+            &mut config,
+            "web_search",
+            if enabled { "live" } else { "disabled" },
+        );
+    }
+    config
+}
+
+pub(crate) fn build_thread_params(
+    thread_id: Option<&str>,
+    spec: &SessionSpec,
+    disabled_user_mcps: &[String],
+) -> Value {
+    let read_only = spec.constraints.is_read_only(spec.access);
+    let mut params = Map::new();
+    json_put_opt(&mut params, "threadId", thread_id.map(Into::into));
+    json_insert(
+        &mut params,
+        "cwd",
+        spec.workspace.to_string_lossy().into_owned(),
+    );
+    json_insert(
+        &mut params,
+        "sandbox",
+        if read_only {
+            "read-only"
+        } else {
+            "workspace-write"
+        },
+    );
+    json_insert(
+        &mut params,
+        "approvalPolicy",
+        approval_policy_wire_value(spec.approval_policy),
+    );
+    json_put_opt(&mut params, "model", spec.model.as_deref().map(Into::into));
+    json_put_opt(
+        &mut params,
+        "developerInstructions",
+        spec.role_instructions.as_deref().map(Into::into),
+    );
+    if thread_id.is_none()
+        && spec
+            .constraints
+            .non_persistent_history
+            .is_some_and(|n| n.value)
+    {
+        json_insert(&mut params, "ephemeral", true);
+    }
+    let config = build_thread_config(spec, read_only, disabled_user_mcps);
+    if !config.is_empty() {
+        json_insert(&mut params, "config", Value::Object(config));
+    }
+    Value::Object(params)
 }
 
 pub(crate) fn build_turn_start_params(
@@ -107,69 +176,72 @@ pub(crate) fn build_turn_start_params(
 ) -> Value {
     let mut items = vec![json!({ "type": "text", "text": input.text })];
     for att in &input.attachments {
-        let p = att.path.to_string_lossy().into_owned();
-        let img = att
+        let path = att.path.to_string_lossy().into_owned();
+        let is_img = att
             .media_type
             .as_deref()
-            .is_some_and(|t| t.starts_with("image/"));
-        items.push(if img {
-            json!({ "type": "localImage", "path": p })
+            .is_some_and(|mime| mime.starts_with("image/"));
+        items.push(if is_img {
+            json!({ "type": "localImage", "path": path })
         } else {
-            json!({ "type": "text", "text": format!("[attachment: {p}]") })
+            json!({ "type": "text", "text": format!("[attachment: {path}]") })
         });
     }
-    let mut m = Map::new();
-    ins(&mut m, "threadId", thread_id);
-    ins(&mut m, "input", Value::Array(items));
-    put(&mut m, "effort", effort.map(Into::into));
-    put(&mut m, "outputSchema", schema.cloned());
-    Value::Object(m)
+    let mut params = Map::new();
+    json_insert(&mut params, "threadId", thread_id);
+    json_insert(&mut params, "input", Value::Array(items));
+    json_put_opt(&mut params, "effort", effort.map(Into::into));
+    json_put_opt(&mut params, "outputSchema", schema.cloned());
+    Value::Object(params)
 }
 
 pub(crate) fn build_reply(
-    p: &PendingInteraction,
+    pending: &PendingState,
     decision_id: &str,
     answers: &BTreeMap<String, Vec<String>>,
     payload: Option<&Value>,
 ) -> Value {
-    let result = match &p.native_kind {
+    let result = match &pending.native_kind {
         NativePendingKind::CommandApproval | NativePendingKind::FileChangeApproval => {
-            let d = match decision_id {
+            let decision = match decision_id {
                 "allow_once" => "accept",
                 "allow_session" => "acceptForSession",
                 "cancel" => "cancel",
                 _ => "decline",
             };
-            json!({ "decision": d })
+            json!({ "decision": decision })
         }
-        NativePendingKind::Permissions(nat) => match decision_id {
-            "allow_once" => json!({ "permissions": nat, "scope": "turn" }),
-            "allow_session" => json!({ "permissions": nat, "scope": "session" }),
+        NativePendingKind::Permissions(native) => match decision_id {
+            "allow_once" => json!({ "permissions": native, "scope": "turn" }),
+            "allow_session" => json!({ "permissions": native, "scope": "session" }),
             _ => json!({ "permissions": {}, "scope": "turn" }),
         },
         NativePendingKind::UserInput => {
             let mut mapped = Map::new();
             if matches!(decision_id, "submit" | "allow_once") {
-                for (q, v) in answers {
-                    mapped.insert(q.clone(), json!({ "answers": v }));
+                for (qid, values) in answers {
+                    mapped.insert(qid.clone(), json!({ "answers": values }));
                 }
             }
             json!({ "answers": Value::Object(mapped) })
         }
         NativePendingKind::McpElicitation => {
-            let act = match decision_id {
+            let action = match decision_id {
                 "allow_once" | "submit" => "accept",
                 "cancel" => "cancel",
                 _ => "decline",
             };
             let mut res = Map::new();
-            ins(&mut res, "action", act);
-            let content = (act == "accept").then_some(payload).flatten().cloned();
-            put(&mut res, "content", content);
+            json_insert(&mut res, "action", action);
+            json_put_opt(
+                &mut res,
+                "content",
+                (action == "accept").then_some(payload).flatten().cloned(),
+            );
             Value::Object(res)
         }
     };
-    json!({ "id": p.raw_id, "result": result })
+    json!({ "id": pending.raw_id, "result": result })
 }
 
 #[cfg(test)]

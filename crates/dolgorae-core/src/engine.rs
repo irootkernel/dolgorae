@@ -575,7 +575,7 @@ impl CoreEngine {
             }
         }
 
-        validate_access_write_scope(access, &req.constraints)?;
+        validate_session_request_constraints(access, &req.constraints)?;
 
         // Optional single-writer lease conflict check.
         if access == AccessMode::WorkspaceWrite {
@@ -841,7 +841,7 @@ impl CoreEngine {
         }
 
         let access = req.access.unwrap_or(rec.snapshot.access);
-        validate_access_write_scope(access, &rec.constraints)?;
+        validate_session_request_constraints(access, &rec.constraints)?;
         if let CallerContext::ScopedActor(scope) = caller
             && scope.access == AccessMode::ReadOnly
             && access == AccessMode::WorkspaceWrite
@@ -2471,7 +2471,7 @@ async fn close_driver_on_abort(
     }
 }
 
-fn validate_access_write_scope(
+fn validate_session_request_constraints(
     access: AccessMode,
     constraints: &SessionConstraints,
 ) -> Result<(), CoreError> {
@@ -2486,6 +2486,17 @@ fn validate_access_write_scope(
                 "write_scope 'none' conflicts with workspace_write access",
             ));
         }
+    }
+    if let Some(ref ts) = constraints.tool_surface
+        && ts
+            .value
+            .allowed_mcp_servers
+            .iter()
+            .any(|name| name.trim().is_empty())
+    {
+        return Err(CoreError::bad_request(
+            "tool_surface.allowed_mcp_servers must not contain empty server names",
+        ));
     }
     Ok(())
 }

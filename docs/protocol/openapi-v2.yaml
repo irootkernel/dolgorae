@@ -151,11 +151,21 @@ paths:
         body order precedes header order). Delegated children inherit non-Dolgorae parent
         references from SQLite after explicit child references, capped at 16.
         Optional `constraints` (`{value, required}`) control write scope, read scope,
-        network access, and non-persistent provider history; contradictory `access` and
-        `constraints.write_scope` fail with `400 BAD_REQUEST`, unenforceable `required: true`
-        constraints fail with `501 DRIVER_UNSUPPORTED`, and unenforceable optional constraints
-        proceed with `evidence: "unverified"`. Authentication mode is checked before session
-        creation returns, rejecting `usage_billed` authentication with a classified `auth`
+        network access, non-persistent provider history, tool surface (`native_tools`
+        plus `allowed_mcp_servers`), configuration isolation, and web search;
+        contradictory `access` and `constraints.write_scope` or empty/whitespace-only
+        `allowed_mcp_servers` entries fail with `400 BAD_REQUEST`, unenforceable
+        `required: true` constraints fail with `501 DRIVER_UNSUPPORTED`, and
+        unenforceable optional constraints proceed with `evidence: "unverified"`.
+        Dolgorae's auto-injected internal `"dolgorae"` mailbox MCP server is governed
+        by delegation policy rather than `allowed_mcp_servers`.
+        `config_isolation: { value: true, required: true }` enforces Group 1
+        (hooks, plugins/connectors, user MCP servers) only while Group 2
+        (instructions, memory, skills) is best-effort removed and reported
+        independently. `web_search: { value: false, required: false }` decouples
+        an unremovable provider web search tool from `tool_surface` and
+        `network_access`. Authentication mode is checked before session creation
+        returns, rejecting `usage_billed` authentication with a classified `auth`
         driver error (`details.driver_error_kind = "auth"`).
       parameters:
         - name: Aquarium-Context
@@ -926,6 +936,88 @@ components:
       type: string
       enum: [workspace_only, unrestricted]
 
+    NativeToolGroup:
+      type: string
+      enum: [none, workspace_files, full]
+
+    ToolSurfaceConstraint:
+      type: object
+      additionalProperties: false
+      required: [native_tools]
+      properties:
+        native_tools: { $ref: "#/components/schemas/NativeToolGroup" }
+        allowed_mcp_servers:
+          type: array
+          default: []
+          items: { type: string, minLength: 1, pattern: ".*\\S.*" }
+
+    ToolSurfaceForm:
+      type: string
+      enum: [removed, contained, unrestricted, unknown]
+
+    ToolSurfaceEnforcer:
+      type: string
+      enum: [provider, dolgorae, unknown]
+
+    ToolSurfaceReport:
+      type: object
+      required: [allowed_mcp_servers, form, enforcer, remaining_native_tools]
+      properties:
+        native_tools:
+          oneOf:
+            - $ref: "#/components/schemas/NativeToolGroup"
+            - type: "null"
+        allowed_mcp_servers:
+          type: array
+          items: { type: string }
+        form: { $ref: "#/components/schemas/ToolSurfaceForm" }
+        enforcer: { $ref: "#/components/schemas/ToolSurfaceEnforcer" }
+        remaining_native_tools:
+          type: array
+          items: { type: string }
+
+    ConfigIsolationGroup1:
+      type: object
+      required:
+        - isolated
+        - hooks_removed
+        - plugins_removed
+        - user_mcp_servers_removed
+        - disabled_plugin_ids
+        - disabled_user_mcp_servers
+      properties:
+        isolated: { type: boolean }
+        hooks_removed: { type: boolean }
+        plugins_removed: { type: boolean }
+        user_mcp_servers_removed: { type: boolean }
+        disabled_plugin_ids:
+          type: array
+          items: { type: string }
+        disabled_user_mcp_servers:
+          type: array
+          items: { type: string }
+
+    ConfigIsolationGroup2:
+      type: object
+      required:
+        - isolated
+        - instructions_removed
+        - memory_removed
+        - skills_removed
+        - loaded_instruction_sources
+        - remaining_skills
+      properties:
+        isolated: { type: boolean }
+        instructions_removed: { type: boolean }
+        memory_removed: { type: boolean }
+        skills_removed: { type: boolean }
+        loaded_instruction_sources:
+          type: array
+          items: { type: string }
+        remaining_skills:
+          type: array
+          items: { type: string }
+
     SettingEvidence:
       type: string
       enum: [provider_reported, dolgorae_enforced, unverified]
@@ -958,6 +1050,14 @@ components:
         value: { type: boolean }
         required: { type: boolean }
 
+    ConstraintToolSurface:
+      type: object
+      additionalProperties: false
+      required: [value, required]
+      properties:
+        value: { $ref: "#/components/schemas/ToolSurfaceConstraint" }
+        required: { type: boolean }
+
     SessionConstraints:
       type: object
       additionalProperties: false
@@ -975,6 +1075,18 @@ components:
             - $ref: "#/components/schemas/ConstraintBool"
             - type: "null"
         non_persistent_history:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintBool"
+            - type: "null"
+        tool_surface:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintToolSurface"
+            - type: "null"
+        config_isolation:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintBool"
+            - type: "null"
+        web_search:
           oneOf:
             - $ref: "#/components/schemas/ConstraintBool"
             - type: "null"
@@ -1076,6 +1188,43 @@ components:
             - type: "null"
         evidence: { $ref: "#/components/schemas/SettingEvidence" }
 
+    EffectiveSettingToolSurface:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/ToolSurfaceReport"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingConfigIsolationGroup1:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/ConfigIsolationGroup1"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingConfigIsolationGroup2:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/ConfigIsolationGroup2"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    ConfigIsolationReport:
+      type: object
+      required: [group_1, group_2]
+      properties:
+        group_1: { $ref: "#/components/schemas/EffectiveSettingConfigIsolationGroup1" }
+        group_2: { $ref: "#/components/schemas/EffectiveSettingConfigIsolationGroup2" }
+
     EffectiveSettings:
       type: object
       required:
@@ -1086,6 +1235,9 @@ components:
         - model
         - effort
         - auth_mode
+        - tool_surface
+        - web_search
+        - config_isolation
         - approval_behavior
         - non_persistent_history
         - driver_binary
@@ -1098,6 +1250,9 @@ components:
         model: { $ref: "#/components/schemas/EffectiveSettingString" }
         effort: { $ref: "#/components/schemas/EffectiveSettingString" }
         auth_mode: { $ref: "#/components/schemas/EffectiveAuthMode" }
+        tool_surface: { $ref: "#/components/schemas/EffectiveSettingToolSurface" }
+        web_search: { $ref: "#/components/schemas/EffectiveSettingBool" }
+        config_isolation: { $ref: "#/components/schemas/ConfigIsolationReport" }
         approval_behavior: { $ref: "#/components/schemas/EffectiveSettingApprovalBehavior" }
         non_persistent_history: { $ref: "#/components/schemas/EffectiveSettingBool" }
         driver_binary: { $ref: "#/components/schemas/EffectiveSettingDriverBinary" }

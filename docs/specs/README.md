@@ -267,7 +267,7 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` fields, invalid cursor, empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid cursor, empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, or disallowed sibling mailbox delivery |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
@@ -539,24 +539,26 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
   5. `model` (`TASK-124`, `TASK-133`, `TASK-134`)
   6. `effort` (`TASK-124`, `TASK-133`, `TASK-134`)
   7. `auth_mode` (`TASK-124`, `TASK-133`, `TASK-134`)
-  8. `tool_surface` (form `removed` vs `contained`, enforcer, and remaining
-     native tools, evaluated against the provider's built-in tools and sandbox
-     boundaries; `TASK-125`, `TASK-133`, `TASK-134`)
-  9. `web_search` (`TASK-125`, `TASK-133`, `TASK-134`)
-  10. `config_isolation` reported independently in two groups, each with its
-      own applied result and evidence level (`TASK-125`, `TASK-133`,
+  8. `tool_surface` (request `{ native_tools: "none" | "workspace_files" | "full", allowed_mcp_servers: string[] }`; report `{ native_tools, allowed_mcp_servers, form: "removed" | "contained" | "unrestricted" | "unknown", enforcer: "provider" | "dolgorae" | "unknown", remaining_native_tools }`, evaluated against the provider's built-in tools and sandbox boundaries; `TASK-125`, `TASK-133`, `TASK-134`)
+  9. `web_search` (`bool`; `TASK-125`, `TASK-133`, `TASK-134`)
+  10. `config_isolation` reported independently in two groups (`group_1` and
+      `group_2`), each as `{ value, evidence }` (`TASK-125`, `TASK-133`,
       `TASK-134`). Requesting `config_isolation: { value: true, required: true }`
       enforces **Group 1 only**; Group 2 is best-effort removed where the
       provider allows and reported independently so accepted Group 2 partial
       isolation (such as Codex's `~/.codex/AGENTS.md` and skills) does not fail
       creation:
       - **Group 1 (must remove when requested)**: user hooks, plugin/connector
-        tools, and user-level MCP servers.
+        tools, and user-level MCP servers (`isolated`, `hooks_removed`,
+        `plugins_removed`, `user_mcp_servers_removed`, `disabled_plugin_ids`,
+        `disabled_user_mcp_servers`).
       - **Group 2 (remove where provider allows, report where it does not)**:
         instruction text (including loaded `instructionSources`), memory text,
-        and skill lists (`TASK-125` on Codex applies per-thread config
-        overrides that remove Group 1 and memory while leaving global
-        instructions and skills present and reported in Group 2).
+        and skill lists (`isolated`, `instructions_removed`, `memory_removed`,
+        `skills_removed`, `loaded_instruction_sources`, `remaining_skills`;
+        `TASK-125` on Codex applies per-thread config overrides that remove
+        Group 1 and memory while leaving global instructions and skills present
+        and reported in Group 2).
   11. `mcp_servers` (attached servers, tool counts, and separate factual
       metadata noting that external caller-declared MCP servers execute outside
       the provider sandbox; `TASK-126`, `TASK-133`, `TASK-134`)
@@ -630,7 +632,10 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   run commands, or use the network. `tool_surface`, `write_scope`, and
   `network_access` evaluate the provider's built-in tools and sandbox
   boundaries; attaching a caller-declared MCP server does not downgrade them
-  (Section 13.6).
+  (Section 13.6). Dolgorae's auto-injected internal `"dolgorae"` mailbox MCP
+  server is governed by delegation policy (`allow_delegation` /
+  `parent_session_id`) rather than `tool_surface.allowed_mcp_servers`, so a
+  delegated session requesting `allowed_mcp_servers: []` still succeeds.
   - On Claude, `--restricted` removes shell/code-running tools and `WebFetch`
     by default unless `--tools` re-adds them (and leaves `WebSearch` and
     sub-agents unless `--tools` omits them); satisfaction is evaluated against
