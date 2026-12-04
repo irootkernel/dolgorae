@@ -38,9 +38,12 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
 - `codex-app`: offline fake-stdio tests, bounded opt-in live smoke verification
   (`TASK-103`, `TASK-109`, and `EPIC-028` validation), direct live CLI
   protocol characterization (`TASK-105`), shared runtime port, revised SPI/core/driver contract
-  conformance, and shared base conformance verification (`EPIC-028` / `TASK-108`
-  through `TASK-111`); session constraints and live version qualification remain
-  scheduled in `EPIC-034` (`TASK-124` through `TASK-127`).
+  conformance, shared base conformance verification (`EPIC-028` / `TASK-108`
+  through `TASK-111`), and base session constraints, effective settings report,
+  pre-creation `account/read` authentication checks, and binary identity
+  (`TASK-124`); tool-surface and config isolation, caller MCP allow rules, and
+  live version qualification remain scheduled in `EPIC-034` (`TASK-125` through
+  `TASK-127`).
 - `agy-acp` and `claude-wire`: offline fake-stdio tests, opt-in live `probe()`
   tests, and direct live CLI protocol characterization (`TASK-105`); full
   contract conformance and end-to-end live driver verification with qualified

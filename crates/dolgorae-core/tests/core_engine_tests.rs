@@ -384,6 +384,7 @@ impl AgentDriver for MockDriver {
                     Some("mock driver disabled".to_owned())
                 },
                 models: Vec::new(),
+                qualified_versions: Vec::new(),
                 features: self.features.clone(),
                 supports_effort: true,
                 supports_interactive_approval: true,
@@ -520,6 +521,7 @@ fn base_create_req(workspace: &Path, driver: &str) -> CreateSessionRequest {
         allow_delegation: false,
         policy: None,
         context_refs: Vec::new(),
+        constraints: Default::default(),
     }
 }
 
@@ -3298,7 +3300,7 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 2);
+    assert_eq!(ver, 3);
 }
 
 #[tokio::test]

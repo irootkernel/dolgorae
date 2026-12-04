@@ -40,6 +40,7 @@ fn base_spec(
         output_schema: None,
         mcp_servers: Vec::new(),
         env: BTreeMap::new(),
+        constraints: Default::default(),
     }
 }
 
@@ -772,6 +773,7 @@ async fn interrupt_turn_resume_session_and_crash_emits_session_closed() {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: BTreeMap::new(),
+            constraints: Default::default(),
         })
         .await
         .expect("resume_session");
@@ -961,6 +963,7 @@ async fn provider_env_hygiene_probe_start_and_resume() {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: resume_env,
+            constraints: Default::default(),
         })
         .await
         .expect("resume s3");
@@ -1021,6 +1024,7 @@ async fn live_codex_smoke_opt_in() {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: BTreeMap::new(),
+            constraints: Default::default(),
         })
         .await
         .expect("start live session");

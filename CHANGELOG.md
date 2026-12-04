@@ -40,6 +40,26 @@ development commits.
   non-failing `effort_applied` reporting for unapplied per-turn effort, and
   `driver-codex-app` base contract conformance including closing open turns with
   `TurnCompleted(Failed)` before `SessionClosed` on unexpected process exit.
+- Add session constraints (`write_scope`, `read_scope`, `network_access`,
+  `non_persistent_history`, each `{value, required}`) to HTTP `POST /v2/sessions`
+  and External Host MCP `dolgorae_session_start`, the `effective_settings` report
+  on `SessionSnapshot` (with `provider_reported`, `dolgorae_enforced`, and
+  `unverified` evidence levels, non-nullable `auth_mode`, live session-wide
+  `denied_interactions_count`, and streaming SHA-256 `driver_binary` identity
+  from `dolgorae-driver-runtime`), and `qualified_versions` on
+  `DriverCapabilities` (empty until live qualification). Reject contradictory
+  `access`/`write_scope` combinations on creation or resume with `400
+  BAD_REQUEST`, unenforceable `required: true` constraints and ephemeral session
+  resume with `501 DRIVER_UNSUPPORTED`, and `usage_billed` authentication before
+  creation or resume returns (`500 INTERNAL_ERROR`, `details.driver_error_kind =
+  "auth"`). Persist constraints, effective settings, and backfilled interaction
+  denial flags via an atomic, idempotent SQLite `v2 -> v3` migration
+  (`SCHEMA_VERSION = 3`). Wire `driver-codex-app` to call `account/read` before
+  every `thread/start` and `thread/resume`, send `config.sandbox_workspace_write`
+  (`exclude_slash_tmp`, `exclude_tmpdir_env_var`, `network_access`) and
+  `ephemeral: true` when constrained while keeping unconstrained `thread/start`
+  parameters unchanged, and read `sandbox` and `thread.ephemeral` from provider
+  responses.
 
 ### Changed
 

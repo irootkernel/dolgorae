@@ -1,6 +1,6 @@
 //! Durable interaction lifecycle, optimistic concurrency validation, and expiry.
 
-use dolgorae_spi::{DecisionOption, InteractionKind, InteractionRequest};
+use dolgorae_spi::{DecisionKind, DecisionOption, InteractionKind, InteractionRequest};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
@@ -15,6 +15,18 @@ use super::events::append_event_tx;
 use super::helpers::{db_err, de_err, ser_err};
 use super::sessions::load_session_record_tx;
 use super::{NewDurableEvent, Store};
+
+pub(super) fn decision_is_denied(decisions_json: &str, decision_id: Option<&str>) -> bool {
+    let Some(did) = decision_id else {
+        return false;
+    };
+    if let Ok(options) = serde_json::from_str::<Vec<DecisionOption>>(decisions_json)
+        && let Some(opt) = options.iter().find(|o| o.decision_id == did)
+    {
+        return matches!(opt.kind, DecisionKind::DenyOnce | DecisionKind::DenySession);
+    }
+    matches!(did, "deny_once" | "deny_session" | "deny" | "decline")
+}
 
 impl Store {
     pub(crate) async fn record_interaction_requested(
@@ -125,24 +137,31 @@ impl Store {
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let now = now_rfc3339();
-            let current_status: Option<String> = tx
+            let current: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT status FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
+                    "SELECT status, decisions_json FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
                     params![sid, iid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(db_err)?;
 
-            if current_status.as_deref() != Some("pending") {
+            let Some((status_str, decisions_json)) = current else {
+                return Ok(None);
+            };
+            if status_str != "pending" {
                 return Ok(None);
             }
 
+            let is_denied = i64::from(decision_is_denied(&decisions_json, decision_id.as_deref()));
             tx.execute(
                 "UPDATE interactions
-                 SET status = 'resolved', decision_id = COALESCE(?1, decision_id), resolved_at = ?2
-                 WHERE session_id = ?3 AND interaction_id = ?4",
-                params![decision_id, now, sid, iid],
+                 SET status = 'resolved',
+                     decision_id = COALESCE(?1, decision_id),
+                     is_denied = CASE WHEN ?2 = 1 THEN 1 ELSE is_denied END,
+                     resolved_at = ?3
+                 WHERE session_id = ?4 AND interaction_id = ?5",
+                params![decision_id, is_denied, now, sid, iid],
             )
             .map_err(db_err)?;
 
@@ -195,30 +214,34 @@ impl Store {
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let session = load_session_record_tx(tx, &sid)?;
-            let current_status: Option<String> = tx
+            let current: Option<(String, String, Option<String>)> = tx
                 .query_row(
-                    "SELECT status FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
+                    "SELECT status, decisions_json, decision_id FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
                     params![sid, iid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(db_err)?;
 
-            let Some(status_str) = current_status else {
+            let Some((status_str, decisions_json, existing_decision_id)) = current else {
                 return Err(CoreError::not_found(format!(
                     "interaction '{iid}' not found on session '{sid}'"
                 )));
             };
             let status = InteractionStatus::parse_str(&status_str)?;
+            let is_denied = i64::from(decision_is_denied(
+                &decisions_json,
+                Some(req.decision_id.as_str()),
+            ));
             let now = now_rfc3339();
 
             match status {
                 InteractionStatus::Pending => {
                     tx.execute(
                         "UPDATE interactions
-                         SET status = 'resolved', decision_id = ?1, answer_json = ?2, resolved_at = ?3
-                         WHERE session_id = ?4 AND interaction_id = ?5",
-                        params![req.decision_id, answer_json, now, sid, iid],
+                         SET status = 'resolved', decision_id = ?1, is_denied = ?2, answer_json = ?3, resolved_at = ?4
+                         WHERE session_id = ?5 AND interaction_id = ?6",
+                        params![req.decision_id, is_denied, answer_json, now, sid, iid],
                     )
                     .map_err(db_err)?;
 
@@ -250,13 +273,15 @@ impl Store {
                 }
                 InteractionStatus::Resolved => {
                     // Driver emitted `InteractionResolved` concurrently while `answer_interaction`
-                    // returned Ok(()): record answer_json if missing without double-emitting.
+                    // returned Ok(()): record answer_json and denial status if missing without double-emitting.
+                    let update_denied = i64::from(existing_decision_id.is_none() && is_denied == 1);
                     tx.execute(
                         "UPDATE interactions
                          SET decision_id = COALESCE(decision_id, ?1),
-                             answer_json = COALESCE(answer_json, ?2)
-                         WHERE session_id = ?3 AND interaction_id = ?4",
-                        params![req.decision_id, answer_json, sid, iid],
+                             is_denied = CASE WHEN ?2 = 1 THEN 1 ELSE is_denied END,
+                             answer_json = COALESCE(answer_json, ?3)
+                         WHERE session_id = ?4 AND interaction_id = ?5",
+                        params![req.decision_id, update_denied, answer_json, sid, iid],
                     )
                     .map_err(db_err)?;
                     Ok((

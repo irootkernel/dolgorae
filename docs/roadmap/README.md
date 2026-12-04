@@ -453,36 +453,36 @@ and v2 line-budget guards pass.
 
 ### TASK-124: Add Session Constraints and the Effective Settings Report
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-118`.
 
-Implement the constraint and evidence model from `TASK-107` in the SPI, core,
-and API. Accept constraints at session creation, each with `required`. Fail
-creation when a required one cannot be enforced, and report an optional one
-that cannot be enforced as unverified. Report the effective settings in the
-session snapshot, each value with its evidence level or `null`: working
-directory, write scope, read scope, network access, model, effort,
-authentication mode, approval behavior with a session-wide count of denied
-interactions, non-persistent provider history, and driver binary identity
-(path, SHA-256, version, and qualified flag). Compute the path and SHA-256 in
-the shared driver crate, so that the Agy and Claude ports inherit them. Add
-the qualified version list to each driver's capabilities, empty until a live
-verification Task enters a version. Determine the authentication mode before
-session creation returns, and fail creation when the provider reports
-usage-billed authentication.
-
-In `driver-codex-app`, read the sandbox, network, and approval values that
-`thread/start` returns, request the temporary directory exclusions, report the
-authentication mode from the account report by the mechanism `TASK-105`
-confirmed to be available before creation returns, and request a
-non-persistent thread when asked. Synchronize `docs/protocol/openapi-v2.yaml`
-and `docs/protocol/drivers-v2.md`.
-
-Verification: SPI, engine, and API tests cover the new types, the creation
-failure for a required constraint, the unverified report for an optional one,
-the usage-billed failure, and the binary identity; a session that requests no
-constraint sends the same `thread/start` parameters as before; existing API
-responses keep every current field; `make test` passes.
+Implemented the session constraint and evidence model in `dolgorae-spi`,
+`dolgorae-driver-runtime`, `dolgorae-core`, `dolgorae-mcp`, and
+`driver-codex-app`, with HTTP and MCP contract tests in `dolgorae-api` and
+`dolgorae-mcp`. Session creation accepts optional `constraints` (`write_scope`,
+`read_scope`, `network_access`, `non_persistent_history`, each `{value,
+required}`). Contradictory `access` and `write_scope` values fail with
+`400 BAD_REQUEST` on creation or resume, unenforceable `required: true`
+constraints fail with `501 DRIVER_UNSUPPORTED`, and unenforceable optional
+constraints proceed with `evidence: "unverified"` while keeping observed
+values. `SessionSnapshot.effective_settings` reports all 11 settings with
+evidence levels (`provider_reported`, `dolgorae_enforced`, `unverified`),
+non-nullable `auth_mode`, a live session-wide `denied_interactions_count`
+backed by an atomic, idempotent SQLite `v2 -> v3` migration with pre-v3
+denial backfill (`SCHEMA_VERSION = 3`), and streaming SHA-256 `driver_binary`
+identity from `dolgorae-driver-runtime`. Added empty `qualified_versions` lists
+to `DriverCapabilities` on all three drivers, pre-creation and resume rejection
+of `usage_billed` authentication (`500 INTERNAL_ERROR`,
+`details.driver_error_kind = "auth"`), and `501 DRIVER_UNSUPPORTED` gating for
+resuming persisted ephemeral sessions. Updated `driver-codex-app` to call
+`account/read` before every `thread/start` and `thread/resume`, send
+`config.sandbox_workspace_write` (`exclude_slash_tmp`, `exclude_tmpdir_env_var`,
+`network_access`) and `ephemeral: true` when constrained while keeping
+unconstrained `thread/start` parameters unchanged, and extract `sandbox` and
+`thread.ephemeral` from provider responses. Synchronized
+`docs/protocol/openapi-v2.yaml`, `docs/protocol/drivers-v2.md`,
+`docs/protocol/mcp-v2.md`, `docs/specs/README.md`, and `CHANGELOG.md`, and
+verified with SPI, runtime, core, API, MCP, and Codex tests plus `make test`.
 
 ### TASK-125: Add Tool Surface Control and Configuration Isolation
 

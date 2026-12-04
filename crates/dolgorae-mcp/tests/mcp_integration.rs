@@ -170,6 +170,7 @@ impl AgentDriver for MockDriver {
                 available: true,
                 unavailable_reason: None,
                 models: Vec::new(),
+                qualified_versions: Vec::new(),
                 features: Default::default(),
                 supports_effort: true,
                 supports_interactive_approval: true,
@@ -669,6 +670,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
                     allow_actor_collaboration: false,
                 }),
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             },
         )
         .await
@@ -1027,6 +1029,104 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
             );
         }
     }
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn external_host_session_start_advertises_and_enforces_constraints() {
+    let home = TempDir::new("mcp-c124-home");
+    let ws = TempDir::new("mcp-c124-ws");
+    let drv = MockDriver::new();
+    let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv).await;
+
+    let mut ext = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ExternalHost,
+            socket_path: sock,
+            actor_token: None,
+            self_session_id: None,
+        })
+        .unwrap(),
+    );
+
+    // 1. tools/list advertises `constraints` on `dolgorae_session_start`.
+    let list = ext.rpc("tools/list", json!({})).await;
+    let start_tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "dolgorae_session_start")
+        .expect("dolgorae_session_start tool");
+    let c_props = &start_tool["inputSchema"]["properties"]["constraints"]["properties"];
+    for field in [
+        "write_scope",
+        "read_scope",
+        "network_access",
+        "non_persistent_history",
+    ] {
+        assert!(
+            c_props.get(field).is_some(),
+            "dolgorae_session_start inputSchema missing constraints.{field}"
+        );
+    }
+
+    // 2. Optional unenforceable constraint succeeds with unverified evidence and omits context_refs.
+    let (is_err, ok_body) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "read_scope": { "value": "workspace_only", "required": false }
+                }
+            }),
+        )
+        .await;
+    assert!(!is_err, "optional constraint should succeed: {ok_body}");
+    assert_eq!(
+        ok_body["effective_settings"]["read_scope"]["evidence"],
+        "unverified"
+    );
+    assert_eq!(
+        ok_body["effective_settings"]["auth_mode"]["value"],
+        "unknown"
+    );
+    assert!(ok_body.get("context_refs").is_none());
+
+    // 3. Required unenforceable constraint returns MCP tool error with 501 DRIVER_UNSUPPORTED.
+    let (is_err, err_body) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "network_access": { "value": false, "required": true }
+                }
+            }),
+        )
+        .await;
+    assert!(is_err, "required unenforceable constraint must fail");
+    assert_eq!(err_body["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    // 4. Unknown constraint key fails closed with 400 BAD_REQUEST.
+    let (is_err, bad_body) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "web_search": { "value": false, "required": true }
+                }
+            }),
+        )
+        .await;
+    assert!(is_err, "unknown constraint key must fail closed");
+    assert_eq!(bad_body["error"]["code"], "BAD_REQUEST");
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

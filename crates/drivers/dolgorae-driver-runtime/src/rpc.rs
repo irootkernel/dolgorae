@@ -69,8 +69,7 @@ pub fn parse_jsonrpc_line(line: &str) -> Result<JsonRpcFrame, serde_json::Error>
 
 /// First string value matching any key in `keys` on JSON object `v`.
 pub fn json_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    let o = v.as_object()?;
-    keys.iter().find_map(|k| o.get(*k).and_then(Value::as_str))
+    keys.iter().find_map(|k| v.as_object()?.get(*k)?.as_str())
 }
 
 /// Owned variant of [`json_str`].
@@ -78,17 +77,36 @@ pub fn json_str_owned(v: &Value, keys: &[&str]) -> Option<String> {
     json_str(v, keys).map(str::to_owned)
 }
 
+/// First boolean matching any key in `keys` on JSON object `v`.
+pub fn json_opt_bool(v: &Value, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| v.as_object()?.get(*k)?.as_bool())
+}
+
 /// First boolean matching any key in `keys` on JSON object `v`, defaulting to `false`.
 pub fn json_bool(v: &Value, keys: &[&str]) -> bool {
-    v.as_object()
-        .and_then(|o| keys.iter().find_map(|k| o.get(*k).and_then(Value::as_bool)))
-        .unwrap_or(false)
+    json_opt_bool(v, keys).unwrap_or(false)
 }
 
 /// First unsigned integer matching any key in `keys` on JSON object `v`.
 pub fn json_u64(v: &Value, keys: &[&str]) -> Option<u64> {
-    let o = v.as_object()?;
-    keys.iter().find_map(|k| o.get(*k).and_then(Value::as_u64))
+    keys.iter().find_map(|k| v.as_object()?.get(*k)?.as_u64())
+}
+
+/// First signed integer matching any key in `keys` on JSON object `v`.
+pub fn json_i64(v: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|k| v.as_object()?.get(*k)?.as_i64())
+}
+
+/// First float matching any key in `keys` on JSON object `v`.
+pub fn json_f64(v: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|k| v.as_object()?.get(*k)?.as_f64())
+}
+
+/// Returns the JSON array slice for `key` on `v`, or an empty slice.
+pub fn json_arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 type WaiterTx = oneshot::Sender<Result<Value, Value>>;
@@ -163,11 +181,6 @@ impl RpcCorrelator {
         F: FnOnce(u64) -> Fut,
         Fut: Future<Output = Result<(), DriverError>>,
     {
-        if self.is_closed() {
-            return Err(DriverError::ProcessExited(format!(
-                "exited awaiting '{method}'"
-            )));
-        }
         let (id, pending) = self.register_id();
         if !pending.active {
             return Err(DriverError::ProcessExited(format!(

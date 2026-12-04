@@ -607,6 +607,8 @@ mod tests {
                 output_schema: None,
                 actor_token_hash: None,
                 context_refs: Vec::new(),
+                constraints: dolgorae_spi::SessionConstraints::default(),
+                effective_settings: dolgorae_spi::EffectiveSettings::default(),
             })
             .await
             .expect("insert session");

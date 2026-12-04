@@ -21,7 +21,14 @@ grant mappings private, and exposes only opaque `String` IDs and
   2. Notification `initialized`: `{"method":"initialized"}`.
   3. Account and MCP status RPCs (`account/read`, `account/rateLimits/read`,
      `mcpServerStatus/list`) succeed immediately after `initialized`, before
-     `thread/start`.
+     `thread/start`. `driver-codex-app` calls `account/read` (`{}`)
+     before `thread/start` and `thread/resume`, mapping `chatgpt` and
+     `chatgptAuthTokens` to `AuthMode::Subscription`, rejecting explicit
+     `apiKey` (`AuthMode::UsageBilled`) with `DriverErrorKind::Auth`
+     (`native_code = "apiKey"`), reporting `account: null` with
+     `requiresOpenaiAuth: true` as `AuthMode::LoginRequired`, falling back to
+     `AuthMode::Unknown` (`unverified`) on unrecognized `account.type` values or
+     JSON-RPC `-32601`, and failing closed on other RPC or transport errors.
 - **Session lifecycle**:
   - `thread/start`: accepts `model`, `cwd`, `sandbox` (`"read-only" | "workspace-write" | "danger-full-access"`),
     `approvalPolicy` (`"untrusted" | "on-request" | "never"` or
@@ -33,6 +40,29 @@ grant mappings private, and exposes only opaque `String` IDs and
     `{type: "readOnly" | "workspaceWrite" | "dangerFullAccess" | "externalSandbox", ...}`),
     `instructionSources`, `runtimeWorkspaceRoots`, `disabledPluginIds`, and
     `multiAgentMode`.
+  - **Constraints and effective settings (`TASK-124`)**: when `SessionConstraints`
+    is empty, `driver-codex-app` emits the exact legacy `thread/start` parameters
+    (no `ephemeral` key and no `config.sandbox_workspace_write` block). When
+    constraints are requested under `workspace-write`, `driver-codex-app` merges
+    `sandbox_workspace_write` (`writable_roots: []`, `exclude_slash_tmp`,
+    `exclude_tmpdir_env_var`, `network_access`) with `mcp_servers` inside one
+    `config` object, and passes `ephemeral: true` on `thread/start` when
+    `non_persistent_history` is requested. It parses the returned `cwd`, `model`,
+    `reasoningEffort`, `approvalPolicy`, `sandbox` (requiring `writableRoots` to
+    be empty or equal to `cwd` before reporting `write_scope = workspace_only`),
+    and `thread.ephemeral` (declared on Codex `0.172.0` `ThreadStartResponse`
+    and `ThreadResumeResponse` schemas; live binary verification runs in
+    `TASK-127`) into `EffectiveSettings`, reporting `value: null` with
+    `unverified` when `thread.ephemeral` is omitted so `required: true` fails
+    closed. When a session requests a specific per-turn `effort` that differs
+    from `thread/start`'s default `reasoningEffort`, `effective_settings.effort`
+    reports the requested value as `unverified` for turns (turns read the
+    session spec). It computes `driver_binary` (`path`, streaming `sha256`,
+    `version`, `qualified`)
+    via `dolgorae-driver-runtime` without extra subprocess spawns, validates
+    requested constraints (failing `required: true` mismatches with
+    `DriverError::Unsupported` and marking optional mismatches `unverified`),
+    and advertises `qualified_versions: []` until live qualification (`TASK-127`).
   - `thread/resume`: requires `threadId`; accepts `model`, `cwd`, `sandbox`,
     `approvalPolicy`, `approvalsReviewer`, `developerInstructions`,
     `baseInstructions`, `config`, and `excludeTurns`. Resuming an ephemeral
@@ -273,7 +303,7 @@ driver behavior.
 | 11. Inherited `HC_TERMINAL_ID` | `0.172.0` | `observed` | Inheriting `HC_TERMINAL_ID` emits zero terminal escape or OSC 7501 sequences on stdout (`STDOUT_ESC = False`); stderr contains only standard ANSI log colors. |
 | 12. Provider configuration isolation | `0.172.0` | `observed (partial)` | Live-observed: per-thread `config` in `thread/start` removes hooks, memory, plugin/connector tools, and user MCP servers (by setting each server `enabled: false`), while keeping `~/.codex/AGENTS.md` and skills (2026-11-28). Using a separate `CODEX_HOME` containing only `auth.json` keeps the ChatGPT subscription login and removes `~/.codex/AGENTS.md` (`instructionSources: []`), user `config.toml`, hooks, and user MCP servers, while shared `~/.agents/skills/` still appear in `skills/list` (2026-11-30). Unobserved: whether separate `CODEX_HOME` alone suppresses cloud connectors/plugins without per-thread overrides. |
 | 13. Native tool removal and containment | `0.172.0` | `observed (partial)` | Live-observed: `agents.enabled = false` removes sub-agent tools; `web_search = "disabled"` removes web search; disabling `features.shell_tool`, `features.unified_exec`, and `features.shell_snapshot` removes shell tools. Without the shell, no native file-read tool exists; `apply_patch` creates, modifies, and deletes workspace files without approval and prompts outside the workspace (2026-11-28). `functions.exec` remains declared after shell removal and runs JavaScript in a V8 isolate with no direct filesystem, shell, or network access (only host tool handles exposed in `tools`). On a non-ephemeral thread, sub-agents inherit a read-only sandbox, route `item/commandExecution/requestApproval` over the parent stdio stream with the child `threadId`, and respect host `decline`; on an ephemeral thread, sub-agent startup fails (`thread context could not be loaded`) (2026-11-30). Unobserved: what `functions.exec` can reach through `tools` when additional host/MCP tools are attached, and whether a parent-denied approval is inherited silently by a sub-agent without re-prompting. |
-| 14. Auth mode reporting and API key override | `0.172.0` | `observed (partial)` | Live-observed (2026-11-28 and 2026-11-30): `account/read` is callable immediately after `initialized`, before `thread/start` (and `account/updated` notifies changes), returning `account.type: "chatgpt"` + `planType` for subscription login, or `account: null` with `requiresOpenaiAuth: true` when logged out. Setting `OPENAI_API_KEY` in the subprocess environment did not override an existing ChatGPT `auth.json` (`account/read` stayed `"chatgpt"`) and returned `account: null` in an empty `CODEX_HOME`. `driver-codex-app` strips provider API-key variables from child environments via `dolgorae-driver-runtime` (`TASK-109`), while enforcing subscription-only mode remains scheduled for `TASK-124`. Unobserved live: schema-declared `account.type: "apiKey"` response under live API-key authentication. |
+| 14. Auth mode reporting and API key override | `0.172.0` | `observed (partial)` | Live-observed (2026-11-28 and 2026-11-30): `account/read` is callable immediately after `initialized`, before `thread/start` (and `account/updated` notifies changes), returning `account.type: "chatgpt"` + `planType` for subscription login, or `account: null` with `requiresOpenaiAuth: true` when logged out. Setting `OPENAI_API_KEY` in the subprocess environment did not override an existing ChatGPT `auth.json` (`account/read` stayed `"chatgpt"`) and returned `account: null` in an empty `CODEX_HOME`. `driver-codex-app` strips provider API-key variables from child environments via `dolgorae-driver-runtime` (`TASK-109`), and in `TASK-124` calls `account/read` before `thread/start` and `thread/resume`, rejecting explicit `apiKey` (`usage_billed`) with `DriverErrorKind::Auth`, falling back to `unknown`/`unverified` on JSON-RPC `-32601` or unrecognized `account.type` values, and failing closed on other RPC or transport errors. Unobserved live: schema-declared `account.type: "apiKey"` response under live API-key authentication. |
 | 15. Access-mode read and write scope | `0.172.0` | `observed (partial)` | Live-observed: `workspace-write` writes to `/tmp` without approval by default; setting `sandbox_workspace_write.exclude_slash_tmp = true`, `exclude_tmpdir_env_var = true`, and `network_access = false` excludes both temporary directories and disables network access, reflected in `thread/start` response `sandbox` and verified by live denial of `/tmp` writes. `read-only` reports `{type: "readOnly", networkAccess: false}` and prevents writes. Unobserved: live read-outside-workspace and `/tmp`-read boundaries across `read-only` and `workspace-write`. |
 | 16. Caller-supplied MCP server | `0.172.0` | `observed` | Runs outside the provider sandbox (2026-11-28). Tool calls prompt for approval per call, so current `auto_deny` and `auto_approve_scoped` deny every MCP tool call until `TASK-126` adds the `allow` rule. `mcpServerStatus/list` reports per-server connection status and tool catalog. |
 | 17. Turn end after denied request | `0.172.0` | `observed` | Replying `{"decision": "decline"}` returns "rejected by user" to the model, lets the model finish with a final `agentMessage`, and emits `turn/completed` with `status: "completed"`. Replying `{"decision": "cancel"}` interrupts immediately and emits `turn/completed` with `status: "interrupted"` and no final answer. |
@@ -346,17 +376,18 @@ for protocol drift.
    exact argv `["app-server", "--stdio"]` and exits with code 2 on any other
    flag (real Codex also accepts `-c`, `--enable`, `--disable`, `--strict-config`,
    and `--listen`).
-2. **`thread/start` and `thread/resume` response fields and hardcoded sandbox**:
-   The fake returns only `thread`, `cwd`, `reasoningEffort`, hardcoded
-   `sandbox: {"type": "workspaceWrite"}` (regardless of the requested `sandbox`
-   parameter on `thread/start`), and `approvalPolicy` on `thread/start` (and
-   only `thread` and `cwd` on `thread/resume`). Real Codex `0.172.0` reflects
-   the requested sandbox policy and also returns `model`, `modelProvider`,
-   `approvalsReviewer`, `runtimeWorkspaceRoots`,
-   `instructionSources`, `disabledPluginIds`, `multiAgentMode`, and full
-   `SandboxPolicy` fields (`writableRoots`, `networkAccess`,
-   `excludeTmpdirEnvVar`, `excludeSlashTmp`). The fake also ignores
-   `config.mcp_servers`, `outputSchema`, `effort`, and `ephemeral` (producing
+2. **`thread/start` and `thread/resume` response fields**:
+   The fake now reflects the requested `sandbox` mode, `config.sandbox_workspace_write`
+   (`writableRoots` defaulting to `[]`, `networkAccess`, `excludeSlashTmp`,
+   `excludeTmpdirEnvVar`), `model`, `approvalPolicy`, and `thread.ephemeral`
+   (`bool(params.get("ephemeral", False))` on `thread/start` and `False` on
+   `thread/resume`, matching Codex `0.172.0` response schemas, with
+   `FAKE_CODEX_IGNORE_SANDBOX_CONFIG`, `FAKE_CODEX_OMIT_EPHEMERAL`,
+   `FAKE_CODEX_EXTRA_WRITABLE_ROOT`, `FAKE_CODEX_WRITABLE_ROOTS_CWD`, and
+   `FAKE_CODEX_OMIT_WRITABLE_ROOTS` test hooks), while still omitting
+   `modelProvider`, `approvalsReviewer`, `runtimeWorkspaceRoots`,
+   `instructionSources`, `disabledPluginIds`, and `multiAgentMode` and ignoring
+   `config.mcp_servers`, `outputSchema`, and `effort` during turns (producing
    hardcoded JSON text in `basic_stream`).
 3. **`command` type in command items and approvals**: The fake sends `command`
    as a JSON array (`["cargo", "check"]`, `["echo", "hello"]`) in both
@@ -371,9 +402,11 @@ for protocol drift.
    `account/updated`, `account/rateLimits/updated`, and `turn.status: "inProgress"`
    on `turn/started`.
 6. **Missing RPCs, items, MCP approval flow, and synthetic JSON-RPC error shape**:
-   The fake does not implement `account/read`, `account/rateLimits/read`,
-   `mcpServerStatus/list`, `ephemeral: true` resume rejection (`-32600`),
-   `webSearch` items (`action`, `query`, `results`),
+   The fake now implements `account/read` (controlled by `FAKE_CODEX_AUTH_MODE`,
+   defaulting to `chatgpt` and supporting `apiKey`, `login_required`, `unknown`,
+   `-32601` `unsupported`, and `-32000` `rpc_error`), but still does not implement
+   `account/rateLimits/read`, `mcpServerStatus/list`, `ephemeral: true` resume
+   rejection (`-32600`), `webSearch` items (`action`, `query`, `results`),
    `collabAgentToolCall`/`subAgentActivity`, or live per-call MCP tool approval
    prompting (its synthetic `mcpServer/elicitation/request` scenario does not
    reproduce per-call MCP tool approval). `fake_codex.py` emits
@@ -582,7 +615,22 @@ their existing behavior and report unobserved signals as unknown or unverified:
   `dolgorae-core` accepts the turn without failing, returns
   `effort_applied: false` on `TurnAccepted`, and records `requested_effort` and
   `effort_applied` on the durable `turn_started` event.
-- **Resume capability gate**: `CoreEngine::resume_session` checks driver and live
-  session resume support before closing a live handle or invoking
-  `AgentDriver::resume_session`, failing with HTTP `501` (`DRIVER_UNSUPPORTED`)
-  when resume is unsupported.
+- **Resume capability gate**: `CoreEngine::resume_session` checks driver, live
+  session, and persisted `non_persistent_history` resume support before closing
+  a live handle or invoking `AgentDriver::resume_session`, failing with HTTP
+  `501` (`DRIVER_UNSUPPORTED`) when resume is unsupported.
+- **Session constraints, effective settings, and qualified versions (`TASK-124`)**:
+  `SessionSpec.constraints` and `ResumeSpec.constraints` carry optional
+  `SessionConstraints` (`write_scope`, `read_scope`, `network_access`,
+  `non_persistent_history`, each `{value, required}`). `DriverSession::effective_settings()`
+  defaults to `EffectiveSettings::default()` (all settings `unverified` and
+  `auth_mode.value = "unknown"`, never `null`) so unported drivers stay truthful
+  with zero glue. `CoreEngine` merges core-owned fields, rejects `usage_billed`
+  before session creation returns, enforces required constraints (`501
+  DRIVER_UNSUPPORTED`), persists `constraints` and `effective_settings` in
+  SQLite (`SCHEMA_VERSION = 3`), and overlays the live session-wide
+  `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
+  driver advertises `DriverCapabilities.qualified_versions: Vec<String>` (empty
+  until live qualification tasks populate it), and `dolgorae-driver-runtime`
+  provides shared streaming SHA-256 binary identity and constraint validation
+  helpers.

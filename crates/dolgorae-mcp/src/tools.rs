@@ -73,6 +73,48 @@ fn external_host_tools() -> Vec<Value> {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": 16
+                    },
+                    "constraints": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "write_scope": {
+                                "type": ["object", "null"],
+                                "additionalProperties": false,
+                                "required": ["value", "required"],
+                                "properties": {
+                                    "value": { "type": "string", "enum": ["none", "workspace_only"] },
+                                    "required": { "type": "boolean" }
+                                }
+                            },
+                            "read_scope": {
+                                "type": ["object", "null"],
+                                "additionalProperties": false,
+                                "required": ["value", "required"],
+                                "properties": {
+                                    "value": { "type": "string", "enum": ["workspace_only", "unrestricted"] },
+                                    "required": { "type": "boolean" }
+                                }
+                            },
+                            "network_access": {
+                                "type": ["object", "null"],
+                                "additionalProperties": false,
+                                "required": ["value", "required"],
+                                "properties": {
+                                    "value": { "type": "boolean" },
+                                    "required": { "type": "boolean" }
+                                }
+                            },
+                            "non_persistent_history": {
+                                "type": ["object", "null"],
+                                "additionalProperties": false,
+                                "required": ["value", "required"],
+                                "properties": {
+                                    "value": { "type": "boolean" },
+                                    "required": { "type": "boolean" }
+                                }
+                            }
+                        }
                     }
                 }
             }),
@@ -387,6 +429,8 @@ async fn dispatch_external_tool(
                     .unwrap_or(false),
                 policy: opt_deser::<SessionPolicy>(&args, "policy")?,
                 context_refs: opt_deser::<Vec<String>>(&args, "context_refs")?.unwrap_or_default(),
+                constraints: opt_deser::<dolgorae_core::SessionConstraints>(&args, "constraints")?
+                    .unwrap_or_default(),
             };
             let snap: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
             snapshot_to_mcp_val(snap)
@@ -588,6 +632,7 @@ async fn dispatch_scoped_tool(
                 allow_delegation: false,
                 policy: None,
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             };
             let child: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
             let turn_req = SubmitTurnRequest {

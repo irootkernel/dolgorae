@@ -150,6 +150,13 @@ paths:
         at most one `Aquarium-Context` header (combined raw count <= 16 before deduplication;
         body order precedes header order). Delegated children inherit non-Dolgorae parent
         references from SQLite after explicit child references, capped at 16.
+        Optional `constraints` (`{value, required}`) control write scope, read scope,
+        network access, and non-persistent provider history; contradictory `access` and
+        `constraints.write_scope` fail with `400 BAD_REQUEST`, unenforceable `required: true`
+        constraints fail with `501 DRIVER_UNSUPPORTED`, and unenforceable optional constraints
+        proceed with `evidence: "unverified"`. Authentication mode is checked before session
+        creation returns, rejecting `usage_billed` authentication with a classified `auth`
+        driver error (`details.driver_error_kind = "auth"`).
       parameters:
         - name: Aquarium-Context
           in: header
@@ -177,6 +184,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
         "413":
+          $ref: "#/components/responses/ErrorResponse"
+        "500":
           $ref: "#/components/responses/ErrorResponse"
         "501":
           $ref: "#/components/responses/ErrorResponse"
@@ -213,6 +222,14 @@ paths:
     post:
       operationId: resumeSession
       summary: Resume an idle or detached session, incrementing session_generation
+      description: |
+        Resumes a detached or live session with optional model, effort, access,
+        or approval policy overrides. Supplying an `access` override that
+        contradicts persisted `constraints.write_scope` fails with `400 BAD_REQUEST`.
+        Resuming when the driver or session does not support resume, or when the
+        session was created with `non_persistent_history = true`, fails with
+        `501 DRIVER_UNSUPPORTED`. Detecting `usage_billed` authentication during
+        resume fails with `500 INTERNAL_ERROR` (`details.driver_error_kind = "auth"`).
       parameters:
         - $ref: "#/components/parameters/SessionId"
       requestBody:
@@ -232,9 +249,13 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionSnapshot" }
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
         "409":
+          $ref: "#/components/responses/ErrorResponse"
+        "500":
           $ref: "#/components/responses/ErrorResponse"
         "501":
           $ref: "#/components/responses/ErrorResponse"
@@ -825,6 +846,7 @@ components:
       required:
         - driver_id
         - available
+        - qualified_versions
         - features
         - supports_effort
         - supports_interactive_approval
@@ -847,6 +869,11 @@ components:
               efforts:
                 type: array
                 items: { type: string }
+        qualified_versions:
+          type: array
+          items: { type: string }
+          default: []
+          description: Provider CLI versions verified by a live qualification task (empty until qualified).
         features: { $ref: "#/components/schemas/DriverFeatures" }
         supports_effort:
           type: boolean
@@ -891,6 +918,191 @@ components:
             instructions: { type: string }
             output_schema: { type: [object, "null"] }
 
+    WriteScope:
+      type: string
+      enum: [none, workspace_only]
+
+    ReadScope:
+      type: string
+      enum: [workspace_only, unrestricted]
+
+    SettingEvidence:
+      type: string
+      enum: [provider_reported, dolgorae_enforced, unverified]
+
+    AuthMode:
+      type: string
+      enum: [subscription, usage_billed, login_required, unknown]
+
+    ConstraintWriteScope:
+      type: object
+      additionalProperties: false
+      required: [value, required]
+      properties:
+        value: { $ref: "#/components/schemas/WriteScope" }
+        required: { type: boolean }
+
+    ConstraintReadScope:
+      type: object
+      additionalProperties: false
+      required: [value, required]
+      properties:
+        value: { $ref: "#/components/schemas/ReadScope" }
+        required: { type: boolean }
+
+    ConstraintBool:
+      type: object
+      additionalProperties: false
+      required: [value, required]
+      properties:
+        value: { type: boolean }
+        required: { type: boolean }
+
+    SessionConstraints:
+      type: object
+      additionalProperties: false
+      properties:
+        write_scope:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintWriteScope"
+            - type: "null"
+        read_scope:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintReadScope"
+            - type: "null"
+        network_access:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintBool"
+            - type: "null"
+        non_persistent_history:
+          oneOf:
+            - $ref: "#/components/schemas/ConstraintBool"
+            - type: "null"
+
+    ApprovalBehaviorValue:
+      type: object
+      required: [policy, denied_interactions_count]
+      properties:
+        policy: { $ref: "#/components/schemas/ApprovalPolicy" }
+        provider_policy: { type: [string, "null"] }
+        denied_interactions_count: { type: integer, minimum: 0 }
+
+    DriverBinaryIdentity:
+      type: object
+      required: [qualified]
+      properties:
+        path: { type: [string, "null"] }
+        sha256:
+          type: [string, "null"]
+          pattern: "^[0-9a-f]{64}$"
+        version: { type: [string, "null"] }
+        qualified: { type: boolean }
+
+    OutputSchemaReport:
+      type: object
+      required: [configured, native_enforcement]
+      properties:
+        configured: { type: boolean }
+        native_enforcement: { type: boolean }
+
+    EffectiveSettingString:
+      type: object
+      required: [value, evidence]
+      properties:
+        value: { type: [string, "null"] }
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingWriteScope:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/WriteScope"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingReadScope:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/ReadScope"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingBool:
+      type: object
+      required: [value, evidence]
+      properties:
+        value: { type: [boolean, "null"] }
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveAuthMode:
+      type: object
+      required: [value, evidence]
+      properties:
+        value: { $ref: "#/components/schemas/AuthMode" }
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingApprovalBehavior:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/ApprovalBehaviorValue"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingDriverBinary:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/DriverBinaryIdentity"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettingOutputSchema:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - $ref: "#/components/schemas/OutputSchemaReport"
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
+    EffectiveSettings:
+      type: object
+      required:
+        - working_directory
+        - write_scope
+        - read_scope
+        - network_access
+        - model
+        - effort
+        - auth_mode
+        - approval_behavior
+        - non_persistent_history
+        - driver_binary
+        - output_schema
+      properties:
+        working_directory: { $ref: "#/components/schemas/EffectiveSettingString" }
+        write_scope: { $ref: "#/components/schemas/EffectiveSettingWriteScope" }
+        read_scope: { $ref: "#/components/schemas/EffectiveSettingReadScope" }
+        network_access: { $ref: "#/components/schemas/EffectiveSettingBool" }
+        model: { $ref: "#/components/schemas/EffectiveSettingString" }
+        effort: { $ref: "#/components/schemas/EffectiveSettingString" }
+        auth_mode: { $ref: "#/components/schemas/EffectiveAuthMode" }
+        approval_behavior: { $ref: "#/components/schemas/EffectiveSettingApprovalBehavior" }
+        non_persistent_history: { $ref: "#/components/schemas/EffectiveSettingBool" }
+        driver_binary: { $ref: "#/components/schemas/EffectiveSettingDriverBinary" }
+        output_schema: { $ref: "#/components/schemas/EffectiveSettingOutputSchema" }
+
     CreateSessionRequest:
       type: object
       required: [workspace]
@@ -917,6 +1129,8 @@ components:
             type: string
             maxLength: 256
             pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
+        constraints:
+          $ref: "#/components/schemas/SessionConstraints"
 
     SessionSnapshot:
       type: object
@@ -935,6 +1149,7 @@ components:
         - head_cursor
         - interaction_revision
         - context_refs
+        - effective_settings
       properties:
         session_id: { type: string }
         root_session_id: { type: string }
@@ -962,6 +1177,7 @@ components:
             type: string
             maxLength: 256
             pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
+        effective_settings: { $ref: "#/components/schemas/EffectiveSettings" }
 
     SubmitTurnRequest:
       type: object

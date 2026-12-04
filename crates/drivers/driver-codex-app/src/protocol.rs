@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use dolgorae_spi::{AccessMode, ApprovalPolicy, SessionSpec, TurnInput};
+use dolgorae_spi::{AccessMode, ApprovalPolicy, SessionSpec, TurnInput, WriteScope};
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone)]
@@ -38,6 +38,10 @@ pub(crate) fn build_initialize_params() -> Value {
     })
 }
 
+fn ins(m: &mut Map<String, Value>, k: &str, v: impl Into<Value>) {
+    m.insert(k.into(), v.into());
+}
+
 fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
     if let Some(val) = v {
         m.insert(k.into(), val);
@@ -45,45 +49,52 @@ fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
 }
 
 pub(crate) fn build_thread_params(thread_id: Option<&str>, spec: &SessionSpec) -> Value {
-    let sb = if spec.access == AccessMode::ReadOnly {
-        "read-only"
-    } else {
-        "workspace-write"
-    };
-    let mut m = Map::new();
+    let (mut m, c) = (Map::new(), &spec.constraints);
+    let ro = spec.access == AccessMode::ReadOnly
+        || c.write_scope.is_some_and(|w| w.value == WriteScope::None);
+    let sb = if ro { "read-only" } else { "workspace-write" };
+    let ap = approval_policy_wire_value(spec.approval_policy);
     put(&mut m, "threadId", thread_id.map(Into::into));
-    m.insert(
-        "cwd".into(),
-        spec.workspace.to_string_lossy().into_owned().into(),
-    );
-    m.insert("sandbox".into(), sb.into());
-    m.insert(
-        "approvalPolicy".into(),
-        approval_policy_wire_value(spec.approval_policy).into(),
-    );
+    ins(&mut m, "cwd", spec.workspace.to_string_lossy().into_owned());
+    ins(&mut m, "sandbox", sb);
+    ins(&mut m, "approvalPolicy", ap);
     put(&mut m, "model", spec.model.as_deref().map(Into::into));
-    put(
-        &mut m,
-        "developerInstructions",
-        spec.role_instructions.as_deref().map(Into::into),
-    );
+    let di = spec.role_instructions.as_deref().map(Into::into);
+    put(&mut m, "developerInstructions", di);
+    if thread_id.is_none() && c.non_persistent_history.is_some_and(|n| n.value) {
+        ins(&mut m, "ephemeral", true);
+    }
+    let mut cfg = Map::new();
     if !spec.mcp_servers.is_empty() {
         let mut mcp = Map::new();
-        for srv in &spec.mcp_servers {
+        for s in &spec.mcp_servers {
             let mut e = Map::new();
-            e.insert(
-                "command".into(),
-                srv.command.to_string_lossy().into_owned().into(),
-            );
-            put(
-                &mut e,
-                "args",
-                (!srv.args.is_empty()).then(|| json!(srv.args)),
-            );
-            put(&mut e, "env", (!srv.env.is_empty()).then(|| json!(srv.env)));
-            mcp.insert(srv.name.clone(), Value::Object(e));
+            ins(&mut e, "command", s.command.to_string_lossy().into_owned());
+            put(&mut e, "args", (!s.args.is_empty()).then(|| json!(s.args)));
+            put(&mut e, "env", (!s.env.is_empty()).then(|| json!(s.env)));
+            mcp.insert(s.name.clone(), Value::Object(e));
         }
-        m.insert("config".into(), json!({ "mcp_servers": mcp }));
+        ins(&mut cfg, "mcp_servers", Value::Object(mcp));
+    }
+    if !ro {
+        let mut sw = Map::new();
+        let ws_only = c
+            .write_scope
+            .is_some_and(|w| w.value == WriteScope::WorkspaceOnly);
+        if ws_only {
+            ins(&mut sw, "writable_roots", json!([]));
+            ins(&mut sw, "exclude_slash_tmp", true);
+            ins(&mut sw, "exclude_tmpdir_env_var", true);
+        }
+        if let Some(net) = c.network_access {
+            ins(&mut sw, "network_access", net.value);
+        }
+        if !sw.is_empty() {
+            ins(&mut cfg, "sandbox_workspace_write", Value::Object(sw));
+        }
+    }
+    if !cfg.is_empty() {
+        ins(&mut m, "config", Value::Object(cfg));
     }
     Value::Object(m)
 }
@@ -97,19 +108,19 @@ pub(crate) fn build_turn_start_params(
     let mut items = vec![json!({ "type": "text", "text": input.text })];
     for att in &input.attachments {
         let p = att.path.to_string_lossy().into_owned();
-        if att
+        let img = att
             .media_type
             .as_deref()
-            .is_some_and(|mt| mt.starts_with("image/"))
-        {
-            items.push(json!({ "type": "localImage", "path": p }));
+            .is_some_and(|t| t.starts_with("image/"));
+        items.push(if img {
+            json!({ "type": "localImage", "path": p })
         } else {
-            items.push(json!({ "type": "text", "text": format!("[attachment: {p}]") }));
-        }
+            json!({ "type": "text", "text": format!("[attachment: {p}]") })
+        });
     }
     let mut m = Map::new();
-    m.insert("threadId".into(), thread_id.into());
-    m.insert("input".into(), Value::Array(items));
+    ins(&mut m, "threadId", thread_id);
+    ins(&mut m, "input", Value::Array(items));
     put(&mut m, "effort", effort.map(Into::into));
     put(&mut m, "outputSchema", schema.cloned());
     Value::Object(m)
@@ -131,33 +142,30 @@ pub(crate) fn build_reply(
             };
             json!({ "decision": d })
         }
-        NativePendingKind::Permissions(native) => match decision_id {
-            "allow_once" => json!({ "permissions": native, "scope": "turn" }),
-            "allow_session" => json!({ "permissions": native, "scope": "session" }),
+        NativePendingKind::Permissions(nat) => match decision_id {
+            "allow_once" => json!({ "permissions": nat, "scope": "turn" }),
+            "allow_session" => json!({ "permissions": nat, "scope": "session" }),
             _ => json!({ "permissions": {}, "scope": "turn" }),
         },
         NativePendingKind::UserInput => {
             let mut mapped = Map::new();
             if matches!(decision_id, "submit" | "allow_once") {
-                for (q_id, vals) in answers {
-                    mapped.insert(q_id.clone(), json!({ "answers": vals }));
+                for (q, v) in answers {
+                    mapped.insert(q.clone(), json!({ "answers": v }));
                 }
             }
             json!({ "answers": Value::Object(mapped) })
         }
         NativePendingKind::McpElicitation => {
-            let action = match decision_id {
+            let act = match decision_id {
                 "allow_once" | "submit" => "accept",
                 "cancel" => "cancel",
                 _ => "decline",
             };
             let mut res = Map::new();
-            res.insert("action".into(), action.into());
-            put(
-                &mut res,
-                "content",
-                (action == "accept").then_some(payload).flatten().cloned(),
-            );
+            ins(&mut res, "action", act);
+            let content = (act == "accept").then_some(payload).flatten().cloned();
+            put(&mut res, "content", content);
             Value::Object(res)
         }
     };

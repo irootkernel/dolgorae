@@ -44,6 +44,7 @@ fn base_spec(workspace: PathBuf) -> SessionSpec {
         output_schema: None,
         mcp_servers: Vec::new(),
         env: BTreeMap::new(),
+        constraints: Default::default(),
     }
 }
 
@@ -176,6 +177,7 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
             output_schema: None,
             mcp_servers: Vec::new(),
             env: resume_env,
+            constraints: Default::default(),
         })
         .await
         .expect("resume s3");
@@ -194,6 +196,7 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
             output_schema: None,
             mcp_servers: Vec::new(),
             env: BTreeMap::new(),
+            constraints: Default::default(),
         })
         .await
         .expect("resume s4");

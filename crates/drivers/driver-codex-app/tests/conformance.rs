@@ -58,6 +58,7 @@ impl ConformanceDriverFactory for CodexConformanceFactory {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: BTreeMap::new(),
+            constraints: Default::default(),
         }
     }
 

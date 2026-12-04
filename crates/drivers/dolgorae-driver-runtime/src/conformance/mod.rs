@@ -19,7 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dolgorae_spi::{
     ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy,
-    DriverErrorKind, DriverFeatures, ResumeSpec, SessionCapabilities, SessionSpec,
+    DriverErrorKind, DriverFeatures, ResumeSpec, SessionCapabilities, SessionConstraints,
+    SessionSpec,
 };
 use serde_json::Value;
 
@@ -217,6 +218,7 @@ pub trait ConformanceDriverFactory: Send + Sync {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: BTreeMap::new(),
+            constraints: SessionConstraints::default(),
         }
     }
 
@@ -239,6 +241,7 @@ pub trait ConformanceDriverFactory: Send + Sync {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: BTreeMap::new(),
+            constraints: SessionConstraints::default(),
         }
     }
 

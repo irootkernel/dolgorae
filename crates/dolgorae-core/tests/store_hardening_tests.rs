@@ -284,6 +284,7 @@ impl AgentDriver for ScriptedDriver {
                 available: true,
                 unavailable_reason: None,
                 models: Vec::new(),
+                qualified_versions: Vec::new(),
                 features: DriverFeatures::default(),
                 supports_effort: true,
                 supports_interactive_approval: true,
@@ -361,6 +362,7 @@ async fn active_session_resume_failure_rolls_back_to_idle_and_allows_retry() {
                 approval_policy: Some(ApprovalPolicy::Interactive),
                 output_schema: None,
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             },
         )
         .await
@@ -531,6 +533,7 @@ async fn idle_and_failed_session_resume_failure_preserves_status_without_spuriou
                 approval_policy: Some(ApprovalPolicy::Interactive),
                 output_schema: None,
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             },
         )
         .await
@@ -583,6 +586,7 @@ async fn idle_and_failed_session_resume_failure_preserves_status_without_spuriou
                 approval_policy: Some(ApprovalPolicy::Interactive),
                 output_schema: None,
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             },
         )
         .await
@@ -650,6 +654,7 @@ async fn concurrent_close_during_resume_closes_new_driver_and_preserves_closed_s
                 approval_policy: Some(ApprovalPolicy::Interactive),
                 output_schema: None,
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             },
         )
         .await
@@ -721,6 +726,7 @@ async fn turn_placeholder_clearing_is_exact_across_fast_complete_and_duplicate_e
                 approval_policy: Some(ApprovalPolicy::Interactive),
                 output_schema: None,
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             },
         )
         .await
@@ -962,6 +968,7 @@ async fn finalize_turn_start_error_releases_placeholder_and_unblocks_next_turn()
                 approval_policy: Some(ApprovalPolicy::Interactive),
                 output_schema: None,
                 context_refs: Vec::new(),
+                constraints: Default::default(),
             },
         )
         .await

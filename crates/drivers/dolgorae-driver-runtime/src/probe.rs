@@ -1,13 +1,20 @@
 //! Binary resolution (`PATH` lookup / environment override) and version probing.
 
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use dolgorae_spi::{DriverBinaryIdentity, EffectiveSetting};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::env::ChildEnvPolicy;
+
+const SHA256_BUF_LEN: usize = 64 * 1024;
 
 /// Outcome of probing a local CLI binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,22 +76,21 @@ pub async fn probe_binary(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     env_policy.apply_to_tokio(&mut cmd);
-
     let (available, cli_version, unavailable_reason) =
         match tokio::time::timeout(timeout, cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => (
+            Ok(Ok(o)) if o.status.success() => (
                 true,
-                first_non_empty(&out.stdout).or_else(|| first_non_empty(&out.stderr)),
+                first_non_empty(&o.stdout).or_else(|| first_non_empty(&o.stderr)),
                 None,
             ),
-            Ok(Ok(out)) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                let reason = if err.is_empty() {
-                    format!("exit {}", out.status)
+            Ok(Ok(o)) => {
+                let e = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                let r = if e.is_empty() {
+                    format!("exit {}", o.status)
                 } else {
-                    err
+                    e
                 };
-                (false, None, Some(reason))
+                (false, None, Some(r))
             }
             Ok(Err(e)) => (
                 false,
@@ -105,8 +111,99 @@ fn first_non_empty(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes)
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|l| !l.is_empty())
         .map(str::to_owned)
+}
+
+/// Computes the streaming lowercase hex SHA-256 digest of a file using a 64 KiB buffer.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let (mut file, mut hasher, mut buf) = (File::open(path)?, Sha256::new(), [0u8; SHA256_BUF_LEN]);
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in hasher.finalize() {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn extract_version_token(raw: &str) -> Option<&str> {
+    raw.split(|c: char| c.is_whitespace() || c == '/')
+        .find_map(|tok| {
+            let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
+            let trimmed = clean.strip_prefix(['v', 'V']).unwrap_or(clean);
+            let starts_digit = trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            (starts_digit && trimmed.contains('.')).then_some(trimmed)
+        })
+}
+
+/// Returns `true` when `version` matches an entry in `qualified_versions` by exact string
+/// or by extracted version token (for example, `"sample-cli 0.172.0"` matches `"0.172.0"`).
+pub fn is_version_qualified(version: &str, qualified_versions: &[&str]) -> bool {
+    let v = version.trim();
+    let v_tok = extract_version_token(v);
+    qualified_versions.iter().any(|q| {
+        let q = q.trim();
+        if q.is_empty() {
+            return false;
+        }
+        if q == v {
+            return true;
+        }
+        let q_norm = q.strip_prefix(['v', 'V']).unwrap_or(q);
+        v_tok.is_some_and(|t| t == q_norm)
+    })
+}
+
+/// Computes resolved path, streaming SHA-256, version, and `qualified` without spawning a process.
+pub async fn binary_identity_for_path(
+    binary: &Path,
+    version: Option<String>,
+    qualified_versions: &[&str],
+) -> DriverBinaryIdentity {
+    let canon = locate_binary_in_path(binary).map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let sha256 = match canon.clone() {
+        Some(p) => tokio::task::spawn_blocking(move || sha256_file(&p).ok())
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let qualified = version
+        .as_deref()
+        .is_some_and(|v| is_version_qualified(v, qualified_versions));
+    let path = canon.map(|p| p.to_string_lossy().into_owned());
+    DriverBinaryIdentity {
+        path,
+        sha256,
+        version,
+        qualified,
+    }
+}
+
+/// Probes `binary --version` and computes resolved path, streaming SHA-256, version, and `qualified`.
+pub async fn probe_binary_identity(
+    binary: &Path,
+    timeout: Duration,
+    qualified_versions: &[&str],
+) -> (ProbeResult, DriverBinaryIdentity) {
+    let probed = probe_version(binary, timeout).await;
+    let id = binary_identity_for_path(binary, probed.cli_version.clone(), qualified_versions).await;
+    (probed, id)
+}
+
+/// Wraps a [`DriverBinaryIdentity`] into an [`EffectiveSetting`].
+pub fn binary_identity_setting(id: DriverBinaryIdentity) -> EffectiveSetting<DriverBinaryIdentity> {
+    if id.path.is_some() && id.sha256.is_some() {
+        EffectiveSetting::dolgorae_enforced(id)
+    } else {
+        EffectiveSetting::unverified(Some(id))
+    }
 }
 
 #[cfg(test)]
@@ -168,5 +265,95 @@ mod tests {
         .await;
         assert!(!slow.available);
         assert_eq!(slow.unavailable_reason.as_deref(), Some("probe timed out"));
+    }
+
+    #[tokio::test]
+    async fn sha256_and_probe_binary_identity_verify_digest_and_qualification() {
+        let dir = std::env::temp_dir().join(format!("dolgorae-probe-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script = dir.join("sample-bin.sh");
+        let content = "#!/bin/sh\necho 'sample-cli 2.3.4'\n";
+        std::fs::write(&script, content).expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let expected_sha = {
+            let mut h = Sha256::new();
+            h.update(content.as_bytes());
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(sha256_file(&script).expect("sha256"), expected_sha);
+
+        let (probed, unqual) = probe_binary_identity(&script, Duration::from_secs(2), &[]).await;
+        assert!(probed.available);
+        assert_eq!(unqual.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(unqual.version.as_deref(), Some("sample-cli 2.3.4"));
+        assert!(!unqual.qualified);
+        assert!(
+            unqual
+                .path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("sample-bin.sh"))
+        );
+        assert_eq!(
+            binary_identity_setting(unqual).evidence,
+            dolgorae_spi::SettingEvidence::DolgoraeEnforced
+        );
+
+        let (_, qual) =
+            probe_binary_identity(&script, Duration::from_secs(2), &["sample-cli 2.3.4"]).await;
+        assert!(qual.qualified);
+        let (_, qual_semver) =
+            probe_binary_identity(&script, Duration::from_secs(2), &["2.3.4"]).await;
+        assert!(qual_semver.qualified);
+
+        // Version qualification token matching across CLI & userAgent formats without false positives.
+        assert!(is_version_qualified("codex-cli 0.172.0", &["0.172.0"]));
+        assert!(is_version_qualified(
+            "codex-cli 0.172.0",
+            &["codex-cli 0.172.0"]
+        ));
+        assert!(is_version_qualified("2.1.332 (Claude Code)", &["2.1.332"]));
+        assert!(is_version_qualified("agy 1.5.20", &["1.5.20"]));
+        assert!(is_version_qualified("tool v0.172.0", &["0.172.0"]));
+        assert!(is_version_qualified(
+            "codex_cli_rs/0.172.0 (Mac OS 26.1.0)",
+            &["0.172.0"]
+        ));
+        assert!(!is_version_qualified(
+            "codex_cli_rs/0.172.0 (Mac OS 26.1.0)",
+            &["26.1.0"]
+        ));
+        assert!(!is_version_qualified(
+            "codex-cli 0.172.0-fake",
+            &["0.172.0"]
+        ));
+        assert!(!is_version_qualified(
+            "codex-cli 0.172.0-beta",
+            &["0.172.0"]
+        ));
+        assert!(!is_version_qualified("codex-cli 0.172.1", &["0.172.0"]));
+        assert!(!is_version_qualified("codex-cli 10.172.0", &["0.172.0"]));
+        assert!(!is_version_qualified("codex-cli 0.172.01", &["0.172.0"]));
+        assert!(!is_version_qualified("codex-cli 0.1720.0", &["0.172.0"]));
+        assert!(!is_version_qualified("codex-cli 0.172.0", &[]));
+
+        // Multi-chunk streaming verification (> 64 KiB buffer boundary).
+        let big = dir.join("big.bin");
+        let big_bytes: Vec<u8> = (0..200_001usize).map(|i| ((i * 31) % 251) as u8).collect();
+        std::fs::write(&big, &big_bytes).expect("write big file");
+        let expected_big = {
+            let mut h = Sha256::new();
+            h.update(&big_bytes);
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(sha256_file(&big).expect("streaming sha256"), expected_big);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

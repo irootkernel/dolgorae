@@ -9,20 +9,26 @@
 
 #[cfg(feature = "test-support")]
 pub mod conformance;
+pub mod constraints;
 pub mod env;
 pub mod framing;
 pub mod probe;
 pub mod process;
 pub mod rpc;
 
+pub use constraints::{enforce_constraint, enforce_required_auth, validate_constraints};
 pub use env::{ChildEnvPolicy, DENIED_API_KEY_ENV_VARS, is_denied_api_key_env, split_resume_spec};
 pub use framing::{DEFAULT_MAX_LINE_BYTES, NdjsonReader, NdjsonWriter, SharedNdjsonWriter};
-pub use probe::{ProbeResult, locate_binary_in_path, probe_binary, probe_version, resolve_binary};
+pub use probe::{
+    ProbeResult, binary_identity_for_path, binary_identity_setting, is_version_qualified,
+    locate_binary_in_path, probe_binary, probe_binary_identity, probe_version, resolve_binary,
+    sha256_file,
+};
 pub use process::{
     ChildStdio, DEFAULT_DROP_GRACE, LeaderExitStatus, PgidEmptyStatus, RecordedExitProof,
     StderrTail, SupervisedProcess, join_or_abort_tasks, spawn_process_group,
 };
 pub use rpc::{
-    JsonRpcFrame, PendingRpc, RpcCorrelator, json_bool, json_str, json_str_owned, json_u64,
-    parse_jsonrpc_line, rpc_id_key,
+    JsonRpcFrame, PendingRpc, RpcCorrelator, json_arr, json_bool, json_f64, json_i64,
+    json_opt_bool, json_str, json_str_owned, json_u64, parse_jsonrpc_line, rpc_id_key,
 };

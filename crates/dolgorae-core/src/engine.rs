@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, DriverErrorKind, DriverFeatures, DriverSession,
-    EventReceiver, InteractionAnswer, McpServerInjection, NormalizedEvent, ResumeSpec, SessionSpec,
-    SettingScope, ToolActivityStatus, TurnInput,
+    AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AuthMode, DriverError,
+    DriverErrorKind, DriverFeatures, DriverSession, EffectiveSetting, EffectiveSettings,
+    EventReceiver, InteractionAnswer, McpServerInjection, NormalizedEvent, OutputSchemaReport,
+    ResumeSpec, SessionConstraints, SessionSpec, SettingScope, ToolActivityStatus, TurnInput,
+    WriteScope,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -371,6 +373,7 @@ impl CoreEngine {
                     available: false,
                     unavailable_reason: Some(err.to_string()),
                     models: Vec::new(),
+                    qualified_versions: Vec::new(),
                     features: DriverFeatures::default(),
                     supports_effort: false,
                     supports_interactive_approval: false,
@@ -572,6 +575,8 @@ impl CoreEngine {
             }
         }
 
+        validate_access_write_scope(access, &req.constraints)?;
+
         // Optional single-writer lease conflict check.
         if access == AccessMode::WorkspaceWrite {
             self.inner
@@ -671,6 +676,7 @@ impl CoreEngine {
             },
             mcp_servers,
             env: spec_env,
+            constraints: req.constraints.clone(),
         };
 
         let driver_session = driver.start_session(spec).await?;
@@ -680,6 +686,24 @@ impl CoreEngine {
             session_caps.effort_scope
         } else {
             caps.effort_scope()
+        };
+
+        let effective_settings = match assemble_and_verify_effective_settings(
+            driver_session.effective_settings(),
+            &req.constraints,
+            &canon_ws_str,
+            model.as_deref(),
+            effort.as_deref(),
+            approval_policy,
+            output_schema.is_some(),
+            native_output_schema,
+        ) {
+            Ok(eff) => eff,
+            Err(err) => {
+                close_driver_on_abort(&session_id, driver_session, "constraint/auth rejection")
+                    .await;
+                return Err(err);
+            }
         };
 
         let (snapshot, created_ev) = match self
@@ -705,23 +729,14 @@ impl CoreEngine {
                 output_schema,
                 actor_token_hash,
                 context_refs: stored_context_refs,
+                constraints: req.constraints,
+                effective_settings,
             })
             .await
         {
             Ok(pair) => pair,
             Err(err) => {
-                match driver_session.close().await {
-                    Ok(proof) => tracing::debug!(
-                        session_id = %session_id,
-                        ?proof,
-                        "closed driver session after insert failure"
-                    ),
-                    Err(close_err) => tracing::warn!(
-                        session_id = %session_id,
-                        error = %close_err,
-                        "failed closing driver session after insert failure"
-                    ),
-                }
+                close_driver_on_abort(&session_id, driver_session, "insert failure").await;
                 return Err(err);
             }
         };
@@ -812,14 +827,21 @@ impl CoreEngine {
             .inner
             .get_live_driver(session_id)
             .is_some_and(|(drv, _)| drv.session_capabilities().resume == Some(false));
-        if !caps.resume_supported() || live_resume_unsupported {
+        let persisted_ephemeral = rec.snapshot.effective_settings.non_persistent_history.value
+            == Some(true)
+            || rec
+                .constraints
+                .non_persistent_history
+                .is_some_and(|c| c.value);
+        if !caps.resume_supported() || live_resume_unsupported || persisted_ephemeral {
             return Err(CoreError::driver_unsupported(format!(
-                "driver '{}' does not support session resume",
+                "driver '{}' does not support resuming this session",
                 rec.snapshot.driver
             )));
         }
 
         let access = req.access.unwrap_or(rec.snapshot.access);
+        validate_access_write_scope(access, &rec.constraints)?;
         if let CallerContext::ScopedActor(scope) = caller
             && scope.access == AccessMode::ReadOnly
             && access == AccessMode::WorkspaceWrite
@@ -901,6 +923,7 @@ impl CoreEngine {
             },
             mcp_servers,
             env: spec_env,
+            constraints: rec.constraints.clone(),
         };
 
         // If the session is currently live, cleanly close the old driver handle before resuming.
@@ -950,6 +973,30 @@ impl CoreEngine {
         } else {
             caps.effort_scope()
         };
+        let effective_settings = match assemble_and_verify_effective_settings(
+            driver_session.effective_settings(),
+            &rec.constraints,
+            &rec.snapshot.workspace,
+            model.as_deref(),
+            effort.as_deref(),
+            approval_policy,
+            rec.output_schema.is_some(),
+            native_output_schema,
+        ) {
+            Ok(eff) => eff,
+            Err(err) => {
+                close_driver_on_abort(
+                    session_id,
+                    driver_session,
+                    "resume constraint/auth rejection",
+                )
+                .await;
+                if let Some(old_gen) = closed_live_generation {
+                    self.rollback_failed_resume(session_id, old_gen).await;
+                }
+                return Err(err);
+            }
+        };
 
         let (snapshot, resumed_evs) = match self
             .inner
@@ -962,23 +1009,14 @@ impl CoreEngine {
                 access,
                 approval_policy,
                 new_actor_token_hash,
+                effective_settings,
             })
             .await
         {
             Ok(pair) => pair,
             Err(err) => {
-                match driver_session.close().await {
-                    Ok(proof) => tracing::debug!(
-                        session_id = %session_id,
-                        ?proof,
-                        "closed resumed driver session after store update failure"
-                    ),
-                    Err(close_err) => tracing::warn!(
-                        session_id = %session_id,
-                        error = %close_err,
-                        "failed closing resumed driver session after store update failure"
-                    ),
-                }
+                close_driver_on_abort(session_id, driver_session, "resume store update failure")
+                    .await;
                 if let Some(old_gen) = closed_live_generation {
                     self.rollback_failed_resume(session_id, old_gen).await;
                 }
@@ -2410,4 +2448,85 @@ fn build_scoped_mcp_injection(
         args,
         env,
     }
+}
+
+async fn close_driver_on_abort(
+    session_id: &str,
+    driver_session: Box<dyn DriverSession>,
+    reason: &str,
+) {
+    match driver_session.close().await {
+        Ok(proof) => tracing::debug!(
+            session_id = %session_id,
+            ?proof,
+            reason,
+            "closed driver session on abort"
+        ),
+        Err(close_err) => tracing::warn!(
+            session_id = %session_id,
+            error = %close_err,
+            reason,
+            "failed closing driver session on abort"
+        ),
+    }
+}
+
+fn validate_access_write_scope(
+    access: AccessMode,
+    constraints: &SessionConstraints,
+) -> Result<(), CoreError> {
+    if let Some(ws) = constraints.write_scope {
+        if access == AccessMode::ReadOnly && ws.value == WriteScope::WorkspaceOnly {
+            return Err(CoreError::bad_request(
+                "write_scope 'workspace_only' conflicts with read_only access",
+            ));
+        }
+        if access == AccessMode::WorkspaceWrite && ws.value == WriteScope::None {
+            return Err(CoreError::bad_request(
+                "write_scope 'none' conflicts with workspace_write access",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_and_verify_effective_settings(
+    mut effective: EffectiveSettings,
+    constraints: &SessionConstraints,
+    workspace: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    approval_policy: ApprovalPolicy,
+    has_output_schema: bool,
+    native_output_schema: bool,
+) -> Result<EffectiveSettings, CoreError> {
+    if effective.auth_mode.value == AuthMode::UsageBilled {
+        return Err(CoreError::from(DriverError::classified(
+            DriverErrorKind::Auth,
+            "usage-billed authentication is not permitted; Dolgorae supports subscription logins only",
+            Some("usage_billed".to_owned()),
+        )));
+    }
+
+    if effective.working_directory.value.is_none() {
+        effective.working_directory = EffectiveSetting::unverified(Some(workspace.to_owned()));
+    }
+    if effective.model.value.is_none() {
+        effective.model = EffectiveSetting::unverified(model.map(str::to_owned));
+    }
+    if effective.effort.value.is_none() {
+        effective.effort = EffectiveSetting::unverified(effort.map(str::to_owned));
+    }
+    if effective.approval_behavior.value.is_none() {
+        effective.approval_behavior = EffectiveSetting::unverified(Some(ApprovalBehaviorValue {
+            policy: approval_policy,
+            provider_policy: None,
+            denied_interactions_count: 0,
+        }));
+    }
+    effective.output_schema =
+        OutputSchemaReport::effective(has_output_schema, native_output_schema);
+    dolgorae_spi::validate_session_constraints(constraints, &mut effective)?;
+    Ok(effective)
 }

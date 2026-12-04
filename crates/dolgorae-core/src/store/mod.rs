@@ -23,7 +23,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use dolgorae_spi::{AccessMode, ApprovalPolicy};
+use dolgorae_spi::{AccessMode, ApprovalPolicy, EffectiveSettings, SessionConstraints};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -36,7 +36,7 @@ use self::helpers::db_err;
 
 pub(crate) use self::tokens::generate_actor_token;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const DB_CHANNEL_CAPACITY: usize = 1024;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -50,6 +50,7 @@ pub(crate) struct SessionRecord {
     pub role_instructions: Option<String>,
     pub output_schema: Option<Value>,
     pub earliest_retained_cursor: u64,
+    pub constraints: SessionConstraints,
 }
 
 /// Input bundle for inserting a new durable session row.
@@ -74,6 +75,8 @@ pub(crate) struct NewSessionRow {
     pub output_schema: Option<Value>,
     pub actor_token_hash: Option<String>,
     pub context_refs: Vec<String>,
+    pub constraints: SessionConstraints,
+    pub effective_settings: EffectiveSettings,
 }
 
 /// Input bundle for updating a resumed session row.
@@ -86,6 +89,7 @@ pub(crate) struct ResumeSessionUpdate {
     pub access: AccessMode,
     pub approval_policy: ApprovalPolicy,
     pub new_actor_token_hash: Option<String>,
+    pub effective_settings: EffectiveSettings,
 }
 
 /// Input bundle for inserting a durable mailbox message.
@@ -273,7 +277,7 @@ impl Store {
 }
 
 fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
-    let conn = Connection::open(db_path).map_err(db_err)?;
+    let mut conn = Connection::open(db_path).map_err(db_err)?;
     chmod_0600_if_exists(db_path)?;
 
     conn.execute_batch(
@@ -294,21 +298,103 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(db_err)?;
 
-    if version == 0 {
-        conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(db_err)?;
-    } else if version == 1 {
-        conn.execute_batch(MIGRATION_V1_TO_V2_SQL).map_err(db_err)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(db_err)?;
-    } else if version > SCHEMA_VERSION {
+    if version > SCHEMA_VERSION {
         return Err(CoreError::internal(format!(
             "unsupported state.db schema version {version} (max supported {SCHEMA_VERSION})"
         )));
     }
 
+    if version < SCHEMA_VERSION {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        match version {
+            0 => tx.execute_batch(SCHEMA_SQL).map_err(db_err)?,
+            1 => {
+                tx.execute_batch(MIGRATION_V1_TO_V2_SQL).map_err(db_err)?;
+                migrate_v2_to_v3(&tx)?;
+            }
+            2 => migrate_v2_to_v3(&tx)?,
+            _ => {}
+        }
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+    }
+
     Ok(conn)
+}
+
+fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, CoreError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            rusqlite::params![table, column],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(exists != 0)
+}
+
+fn migrate_v2_to_v3(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    if !has_column(tx, "sessions", "effective_settings_json")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN effective_settings_json TEXT;")
+            .map_err(db_err)?;
+    }
+    if !has_column(tx, "sessions", "constraints_json")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN constraints_json TEXT;")
+            .map_err(db_err)?;
+    }
+    if !has_column(tx, "interactions", "is_denied")? {
+        tx.execute_batch(
+            "ALTER TABLE interactions ADD COLUMN is_denied INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(db_err)?;
+    }
+    if !has_column(tx, "interactions", "decisions_json")?
+        || !has_column(tx, "interactions", "decision_id")?
+    {
+        return Ok(());
+    }
+    let to_backfill: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT session_id, interaction_id, decisions_json, decision_id
+                 FROM interactions
+                 WHERE decision_id IS NOT NULL AND is_denied = 0",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut denied = Vec::new();
+        for row in rows {
+            let (sid, iid, decisions_json, decision_id) = row.map_err(db_err)?;
+            if interactions::decision_is_denied(&decisions_json, Some(&decision_id)) {
+                denied.push((sid, iid));
+            }
+        }
+        denied
+    };
+    if !to_backfill.is_empty() {
+        let mut upd = tx
+            .prepare(
+                "UPDATE interactions SET is_denied = 1
+                 WHERE session_id = ?1 AND interaction_id = ?2",
+            )
+            .map_err(db_err)?;
+        for (sid, iid) in to_backfill {
+            upd.execute(rusqlite::params![sid, iid]).map_err(db_err)?;
+        }
+    }
+    Ok(())
 }
 
 fn chmod_0600_if_exists(path: &Path) -> Result<(), CoreError> {
@@ -353,6 +439,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     access TEXT NOT NULL,
     approval_policy TEXT NOT NULL,
     output_schema_json TEXT,
+    constraints_json TEXT,
+    effective_settings_json TEXT,
     session_generation INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     interaction_revision INTEGER NOT NULL,
@@ -420,6 +508,7 @@ CREATE TABLE IF NOT EXISTS interactions (
     max_response_bytes INTEGER,
     status TEXT NOT NULL,
     decision_id TEXT,
+    is_denied INTEGER NOT NULL DEFAULT 0,
     answer_json TEXT,
     created_at TEXT NOT NULL,
     resolved_at TEXT,

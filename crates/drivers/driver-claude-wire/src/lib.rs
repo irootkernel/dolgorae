@@ -98,6 +98,7 @@ impl ClaudeWireDriver {
             available,
             unavailable_reason,
             models: Vec::new(),
+            qualified_versions: Vec::new(),
             features: Default::default(),
             supports_effort: true,
             supports_interactive_approval: true,

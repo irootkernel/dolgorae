@@ -14,12 +14,15 @@ pub mod store;
 pub mod types;
 
 pub use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, AttachmentRef, DecisionKind, DecisionOption,
-    DriverCapabilities, DriverError, DriverErrorKind, DriverFeatures, DriverSession, ExitProof,
-    InteractionAnswer, InteractionKind, InteractionRequest, LeaderExitStatus, McpServerInjection,
-    ModelDescriptor, NormalizedEvent, OutputSchemaSupport, PgidEmptyStatus, ResumeSpec,
-    SessionCapabilities, SessionSpec, SettingScope, ToolActivityStatus, TurnAck, TurnInput,
-    TurnTerminalStatus, UsageMetrics, WebToolMode,
+    AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AttachmentRef, AuthMode,
+    Constraint, DecisionKind, DecisionOption, DriverBinaryIdentity, DriverCapabilities,
+    DriverError, DriverErrorKind, DriverFeatures, DriverSession, EffectiveAuthMode,
+    EffectiveSetting, EffectiveSettings, ExitProof, InteractionAnswer, InteractionKind,
+    InteractionRequest, LeaderExitStatus, McpServerInjection, ModelDescriptor, NormalizedEvent,
+    OutputSchemaReport, OutputSchemaSupport, PgidEmptyStatus, ReadScope, ResumeSpec,
+    SessionCapabilities, SessionConstraints, SessionSpec, SettingEvidence, SettingScope,
+    ToolActivityStatus, TurnAck, TurnInput, TurnTerminalStatus, UsageMetrics, WebToolMode,
+    WriteScope,
 };
 
 pub use artifacts::ArtifactStore;

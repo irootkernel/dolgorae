@@ -20,6 +20,7 @@ pub fn split_resume_spec(r: ResumeSpec) -> (String, SessionSpec) {
             output_schema: r.output_schema,
             mcp_servers: r.mcp_servers,
             env: r.env,
+            constraints: r.constraints,
         },
     )
 }
@@ -86,22 +87,22 @@ impl ChildEnvPolicy {
 
     /// Applies this policy to a `tokio::process::Command`.
     pub fn apply_to_tokio(&self, cmd: &mut tokio::process::Command) {
-        for key in self.keys_to_remove() {
-            cmd.env_remove(key);
-        }
-        for (k, v) in self.effective_overrides() {
+        self.keys_to_remove().into_iter().for_each(|k| {
+            cmd.env_remove(k);
+        });
+        self.effective_overrides().into_iter().for_each(|(k, v)| {
             cmd.env(k, v);
-        }
+        });
     }
 
     /// Applies this policy to a `std::process::Command`.
     pub fn apply_to_std(&self, cmd: &mut std::process::Command) {
-        for key in self.keys_to_remove() {
-            cmd.env_remove(key);
-        }
-        for (k, v) in self.effective_overrides() {
+        self.keys_to_remove().into_iter().for_each(|k| {
+            cmd.env_remove(k);
+        });
+        self.effective_overrides().into_iter().for_each(|(k, v)| {
             cmd.env(k, v);
-        }
+        });
     }
 
     /// Keys unconditionally removed prior to applying overrides.

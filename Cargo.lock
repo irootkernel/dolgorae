@@ -319,6 +319,7 @@ dependencies = [
  "async-trait",
  "dolgorae-spi",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

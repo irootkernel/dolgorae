@@ -86,6 +86,7 @@ fn base_spec(ws: &Path, access: AccessMode, approval_policy: ApprovalPolicy) -> 
         })),
         mcp_servers: Vec::new(),
         env: BTreeMap::new(),
+        constraints: Default::default(),
     }
 }
 
@@ -841,6 +842,7 @@ async fn interrupt_turn_resume_session_and_unexpected_crash_emit_expected_events
             output_schema: None,
             mcp_servers: Vec::new(),
             env: BTreeMap::new(),
+            constraints: Default::default(),
         })
         .await
         .expect("resume session");
@@ -1080,6 +1082,7 @@ async fn provider_env_hygiene_probe_start_and_resume() {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: resume_env,
+            constraints: Default::default(),
         })
         .await
         .expect("resume s3");

@@ -100,31 +100,137 @@ def main() -> int:
         if method == "initialized":
             continue
 
+        if method == "account/read":
+            auth_mode = os.environ.get("FAKE_CODEX_AUTH_MODE", "chatgpt")
+            if auth_mode == "unsupported":
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "method not found"},
+                    }
+                )
+            elif auth_mode == "rpc_error":
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "backend account error"},
+                    }
+                )
+            elif auth_mode == "apiKey":
+                emit(
+                    {
+                        "id": req_id,
+                        "result": {
+                            "account": {"type": "apiKey"},
+                            "requiresOpenaiAuth": False,
+                        },
+                    }
+                )
+            elif auth_mode == "login_required":
+                emit(
+                    {
+                        "id": req_id,
+                        "result": {
+                            "account": None,
+                            "requiresOpenaiAuth": True,
+                        },
+                    }
+                )
+            elif auth_mode == "unknown":
+                emit({"id": req_id, "result": {}})
+            else:
+                emit(
+                    {
+                        "id": req_id,
+                        "result": {
+                            "account": {"type": "chatgpt", "planType": "pro"},
+                            "requiresOpenaiAuth": False,
+                        },
+                    }
+                )
+            continue
+
         if method == "thread/start":
             workspace = params.get("cwd", workspace)
-            emit(
-                {
-                    "id": req_id,
-                    "result": {
-                        "thread": {"id": thread_id},
-                        "cwd": workspace,
-                        "reasoningEffort": "medium",
-                        "sandbox": {"type": "workspaceWrite"},
-                        "approvalPolicy": params.get("approvalPolicy", "on-request"),
-                    },
+            req_sandbox = params.get("sandbox", "workspace-write")
+            cfg = params.get("config") or {}
+            sw = cfg.get("sandbox_workspace_write") or {}
+            ignore_cfg = os.environ.get("FAKE_CODEX_IGNORE_SANDBOX_CONFIG") == "1"
+            extra_root = os.environ.get("FAKE_CODEX_EXTRA_WRITABLE_ROOT")
+            omit_roots = os.environ.get("FAKE_CODEX_OMIT_WRITABLE_ROOTS") == "1"
+            cwd_root = os.environ.get("FAKE_CODEX_WRITABLE_ROOTS_CWD") == "1"
+            if req_sandbox == "read-only":
+                sandbox_res = {"type": "readOnly", "networkAccess": False}
+            else:
+                sandbox_res = {
+                    "type": "workspaceWrite",
+                    "excludeSlashTmp": False if ignore_cfg else bool(sw.get("exclude_slash_tmp", False)),
+                    "excludeTmpdirEnvVar": False if ignore_cfg else bool(sw.get("exclude_tmpdir_env_var", False)),
+                    "networkAccess": True if ignore_cfg else bool(sw.get("network_access", False)),
                 }
-            )
+                if not omit_roots:
+                    if extra_root:
+                        roots = [extra_root]
+                    elif cwd_root:
+                        roots = [workspace]
+                    else:
+                        roots = list(sw.get("writable_roots", []))
+                    sandbox_res["writableRoots"] = roots
+            omit_eph = os.environ.get("FAKE_CODEX_OMIT_EPHEMERAL") == "1"
+            thread_obj = {"id": thread_id}
+            if not omit_eph:
+                thread_obj["ephemeral"] = bool(params.get("ephemeral", False))
+            res_obj = {
+                "thread": thread_obj,
+                "cwd": workspace,
+                "model": params.get("model", "codex-fake-model"),
+                "reasoningEffort": "medium",
+                "sandbox": sandbox_res,
+                "approvalPolicy": params.get("approvalPolicy", "on-request"),
+            }
+            emit({"id": req_id, "result": res_obj})
             continue
 
         if method == "thread/resume":
             thread_id = params.get("threadId", thread_id)
             workspace = params.get("cwd", workspace)
+            req_sandbox = params.get("sandbox", "workspace-write")
+            cfg = params.get("config") or {}
+            sw = cfg.get("sandbox_workspace_write") or {}
+            ignore_cfg = os.environ.get("FAKE_CODEX_IGNORE_SANDBOX_CONFIG") == "1"
+            extra_root = os.environ.get("FAKE_CODEX_EXTRA_WRITABLE_ROOT")
+            omit_roots = os.environ.get("FAKE_CODEX_OMIT_WRITABLE_ROOTS") == "1"
+            cwd_root = os.environ.get("FAKE_CODEX_WRITABLE_ROOTS_CWD") == "1"
+            if req_sandbox == "read-only":
+                sandbox_res = {"type": "readOnly", "networkAccess": False}
+            else:
+                sandbox_res = {
+                    "type": "workspaceWrite",
+                    "excludeSlashTmp": False if ignore_cfg else bool(sw.get("exclude_slash_tmp", False)),
+                    "excludeTmpdirEnvVar": False if ignore_cfg else bool(sw.get("exclude_tmpdir_env_var", False)),
+                    "networkAccess": True if ignore_cfg else bool(sw.get("network_access", False)),
+                }
+                if not omit_roots:
+                    if extra_root:
+                        roots = [extra_root]
+                    elif cwd_root:
+                        roots = [workspace]
+                    else:
+                        roots = list(sw.get("writable_roots", []))
+                    sandbox_res["writableRoots"] = roots
+            omit_eph = os.environ.get("FAKE_CODEX_OMIT_EPHEMERAL") == "1"
+            thread_obj = {"id": thread_id}
+            if not omit_eph:
+                thread_obj["ephemeral"] = False
             emit(
                 {
                     "id": req_id,
                     "result": {
-                        "thread": {"id": thread_id},
+                        "thread": thread_obj,
                         "cwd": workspace,
+                        "model": params.get("model", "codex-fake-model"),
+                        "sandbox": sandbox_res,
+                        "approvalPolicy": params.get("approvalPolicy", "on-request"),
                     },
                 }
             )

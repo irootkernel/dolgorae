@@ -186,10 +186,13 @@ Pending driver interactions carry structured, provider-neutral payloads inside
 - `unsupported`: `{ original_kind, reason?, payload }`
 
 **Tolerant Reader Policy**: SPI and API deserializers ignore unrecognized fields
-and are **strict on known tags, tolerant on unknown tags**. Unrecognized
-`InteractionKind` or `NormalizedEvent` tags deserialize cleanly to
-`unsupported` / `unknown` without failing, whereas a recognized tag with
-missing or malformed required fields fails deserialization explicitly.
+and are **strict on known tags, tolerant on unknown tags**, with one deliberate
+fail-closed exception: `SessionConstraints` and `Constraint<T>` reject unknown
+fields with `400 BAD_REQUEST` so unrecognized or misspelled constraint names are
+never silently accepted (Section 13.1). Unrecognized `InteractionKind` or
+`NormalizedEvent` tags deserialize cleanly to `unsupported` / `unknown` without
+failing, whereas a recognized tag with missing or malformed required fields
+fails deserialization explicitly.
 
 Persisted interaction records additionally carry:
 
@@ -264,7 +267,7 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, invalid cursor, empty `turn_id`, or `session_generation == 0` |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` fields, invalid cursor, empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, or disallowed sibling mailbox delivery |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
@@ -273,8 +276,8 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 | `DELEGATION_CYCLE` | `409` | Ancestor `(role, workspace)` delegation re-entry or cyclic delegation wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB` or artifact `> 64 MiB` |
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
-| `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume) |
-| `INTERNAL_ERROR` | `500` | Unexpected local daemon or storage error |
+| `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume, resuming a non-persistent session, or enforcing a `required: true` constraint) |
+| `INTERNAL_ERROR` | `500` | Unexpected local daemon/storage error or classified driver failure (such as `usage_billed` rejection with `details.driver_error_kind = "auth"`) |
 
 ## 11. Unified Driver Contract, Capabilities, Invariants, and Errors
 
@@ -495,7 +498,10 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
 (`read_roots`), `TASK-133` (Agy), `TASK-134` (Claude).*
 
 - **Request wire shape**: Each requested constraint uses
-  `{ "value": <T>, "required": <bool> }`.
+  `{ "value": <T>, "required": <bool> }`. Both `SessionConstraints` and each
+  constraint object reject unrecognized fields (`additionalProperties: false`)
+  with `400 BAD_REQUEST`, so an unsupported or misspelled constraint name is
+  never silently dropped.
   - `required: true`: session creation fails before any turn runs if the active
     driver or provider cannot enforce the constraint.
   - `required: false`: if the active driver or provider cannot enforce the
@@ -506,20 +512,28 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
 - **Effective settings report wire shape**: Every reported setting in the
   session snapshot uses
   `{ "value": <T | null>, "evidence": "provider_reported" | "dolgorae_enforced" | "unverified" }`.
-  Unobservable fields report `"value": null` with `"evidence": "unverified"`,
-  except `auth_mode`, which uses its explicit enum value `"unknown"` with
-  `"evidence": "unverified"` (`{ "value": "unknown", "evidence": "unverified" }`)
-  whenever the provider cannot distinguish authentication modes (Section 13.2).
+  Unobservable capability and sandbox fields (`write_scope`, `read_scope`,
+  `network_access`, `non_persistent_history`) report `"value": null` with
+  `"evidence": "unverified"`, whereas configured session parameters
+  (`working_directory`, `model`, `effort`, `approval_behavior`) report the
+  configured value (or `null` when unset) with `"evidence": "unverified"` when
+  the provider does not confirm them. `output_schema` reports
+  `{ "configured": <bool>, "native_enforcement": <bool> }` with
+  `provider_reported` or `dolgorae_enforced` (or `unverified` for legacy pre-v3
+  rows that stored a schema without effective settings). `auth_mode` uses its
+  explicit enum value `"unknown"` with `"evidence": "unverified"`
+  (`{ "value": "unknown", "evidence": "unverified" }`) whenever the provider
+  cannot distinguish authentication modes (Section 13.2).
 - **Reported effective settings fields**:
   1. `working_directory` (`TASK-124`, `TASK-133`, `TASK-134`)
   2. `write_scope` (`"none"` for read-only / Judgment / Manager sessions, or
      `"workspace_only"` including temporary directory exclusion; evaluated
      against the provider's built-in tools and sandbox boundaries; `TASK-124`,
      `TASK-133`, `TASK-134`)
-  3. `read_scope` (effective read scope reported with its actual evidence level,
-     or `"value": null` with `"evidence": "unverified"` when the provider
-     cannot enforce or observe a bounded read scope; `TASK-124`, `TASK-135`,
-     `TASK-133`, `TASK-134`)
+  3. `read_scope` (request values `"workspace_only"` or `"unrestricted"`;
+     reported with its actual evidence level, or `"value": null` with
+     `"evidence": "unverified"` when the provider cannot enforce or observe a
+     bounded read scope; `TASK-124`, `TASK-135`, `TASK-133`, `TASK-134`)
   4. `network_access` (evaluated against the provider's built-in tools and
      sandbox boundaries; `TASK-124`, `TASK-133`, `TASK-134`)
   5. `model` (`TASK-124`, `TASK-133`, `TASK-134`)
@@ -576,10 +590,11 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   `DOLGORAE_ACTOR_TOKEN` from the child process environment while preserving
   OS/`HOME`/`PATH`/keychain variables needed for OAuth logins.
 - **Pre-creation check vs post-creation detection**:
-  - Drivers determine `auth_mode` before session creation returns (`codex` via
-    `account/read`, `claude` via `claude auth status --json`, `agy` via
-    `session/new` `_meta.antigravity.tier`) and **fail session creation** before
-    returning whenever the provider explicitly reports `usage_billed`.
+  - Drivers determine `auth_mode` before session creation or resume returns
+    (`codex` via `account/read`, `claude` via `claude auth status --json`,
+    `agy` via `session/new` `_meta.antigravity.tier`) and fail with a classified
+    `auth` error (`INTERNAL_ERROR` / HTTP `500`, `details.driver_error_kind = "auth"`)
+    whenever the provider reports `usage_billed`.
   - On Claude (`TASK-134`), `system/init` arrives only after the first turn is
     submitted. The driver re-checks `apiKeySource` on `system/init`: if
     `usage_billed` is detected after session creation has already returned (for
@@ -723,10 +738,15 @@ workspace-editing verification).*
 `TASK-134` (Claude).*
 
 - Optional per-session constraint requesting that the provider persist no
-  native conversation rollout on disk.
+  native conversation rollout on disk. Constraints apply to the requested
+  session and are not implicitly inherited by delegated child actors.
 - Enforced natively on Codex (`ephemeral: true`, noting sub-agent startup fails
   on ephemeral threads) and Claude (`--no-session-persistence`), and absent on
   Agy (following the `required` / `"evidence": "unverified"` rule).
+- Resuming a session with persisted `non_persistent_history = true` fails with
+  `501 DRIVER_UNSUPPORTED`. Resuming a session with an `access` override that
+  contradicts its persisted `constraints.write_scope` fails with
+  `400 BAD_REQUEST`.
 
 ### 13.6 Caller-Supplied MCP Servers, `allow` Rule, and Secret Protection
 

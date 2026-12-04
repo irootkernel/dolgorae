@@ -14,7 +14,7 @@ local account. Authenticated to `dolgorae serve` via same-user `LOCAL_PEERCRED`.
 | --- | --- | --- |
 | `dolgorae_capabilities` | _(none)_ | Probe registered drivers, models, and normative size bounds. |
 | `dolgorae_role_list` | `workspace?` | List resolved Role / Persona definitions. |
-| `dolgorae_session_start` | `workspace`, `driver?`, `role?`, `parent_session_id?`, `model?`, `effort?`, `access?`, `approval_policy?`, `output_schema?`, `allow_delegation?`, `policy?`, `context_refs?` | Start a root session (`depth = 0`, or delegated child when `parent_session_id` is set) with optional `SessionPolicy { max_delegation_depth (default 3, max 8), allow_actor_collaboration (default true) }` and up to `16` explicit I5 `context_refs`; `driver` defaults from `role` when omitted. |
+| `dolgorae_session_start` | `workspace`, `driver?`, `role?`, `parent_session_id?`, `model?`, `effort?`, `access?`, `approval_policy?`, `output_schema?`, `allow_delegation?`, `policy?`, `context_refs?`, `constraints?` | Start a root session (`depth = 0`, or delegated child when `parent_session_id` is set) with optional `SessionPolicy { max_delegation_depth (default 3, max 8), allow_actor_collaboration (default true) }`, up to `16` explicit I5 `context_refs`, and optional `constraints` (`write_scope`, `read_scope`, `network_access`, `non_persistent_history`, each `{ value, required }`). Returns the `SessionSnapshot` including `effective_settings`; `driver` defaults from `role` when omitted. |
 | `dolgorae_session_get` | `session_id` | Return current session snapshot including `depth`, `policy`, `revision`, `head_cursor`, and `interaction_revision`. |
 | `dolgorae_session_wait` | `session_ids`, `mode?`, `timeout_ms?`, `waiter_session_id?` | Wait for `any` or `all` target sessions to finish a turn, transition status, or deliver mailbox output (rejects cyclic wait graphs with `DELEGATION_CYCLE`). |
 | `dolgorae_session_close` | `session_id` | Gracefully close a session and terminate its driver. |
@@ -92,7 +92,7 @@ MCP tool errors mirror the HTTP status and `error.code` contract from
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Invalid arguments, empty `turn_id`, or `session_generation == 0` |
+| `BAD_REQUEST` | `400` | Invalid arguments, unknown `constraints` fields, empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, cross-tree access, or disallowed sibling/peer delivery |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
@@ -101,5 +101,5 @@ MCP tool errors mirror the HTTP status and `error.code` contract from
 | `DELEGATION_CYCLE` | `409` | Ancestor delegation re-entry or cyclic wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | Request body `> 8 MiB` or artifact `> 64 MiB` |
 | `DRIVER_UNAVAILABLE` | `503` | Selected driver unavailable |
-| `DRIVER_UNSUPPORTED` | `501` | Selected driver or session does not support the requested operation |
-| `INTERNAL_ERROR` | `500` | Unexpected daemon error |
+| `DRIVER_UNSUPPORTED` | `501` | Selected driver or session does not support the requested operation (such as session resume, resuming a non-persistent session, or enforcing a `required: true` constraint) |
+| `INTERNAL_ERROR` | `500` | Unexpected daemon error or classified driver failure (such as `usage_billed` rejection with `details.driver_error_kind = "auth"`) |

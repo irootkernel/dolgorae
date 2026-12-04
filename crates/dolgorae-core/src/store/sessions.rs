@@ -1,6 +1,9 @@
 //! Durable session lifecycle, startup recovery, graceful detach, and resume rollback.
 
-use dolgorae_spi::{DriverErrorKind, TurnTerminalStatus};
+use dolgorae_spi::{
+    ApprovalBehaviorValue, DriverErrorKind, EffectiveSetting, EffectiveSettings,
+    OutputSchemaReport, SessionConstraints, TurnTerminalStatus,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
@@ -85,6 +88,9 @@ impl Store {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(ser_err)?;
+            let constraints_json = serde_json::to_string(&row.constraints).map_err(ser_err)?;
+            let effective_settings_json =
+                serde_json::to_string(&row.effective_settings).map_err(ser_err)?;
 
             tx.execute(
                 "INSERT INTO sessions (
@@ -93,6 +99,7 @@ impl Store {
                     role, role_snapshot_sha256, role_instructions,
                     driver, provider_session_id, model, effort, workspace,
                     status, access, approval_policy, output_schema_json,
+                    constraints_json, effective_settings_json,
                     session_generation, revision, interaction_revision,
                     earliest_retained_cursor, active_turn_id, created_at, updated_at
                  ) VALUES (
@@ -101,8 +108,9 @@ impl Store {
                     ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15,
                     'active', ?16, ?17, ?18,
+                    ?19, ?20,
                     1, 0, 0,
-                    0, NULL, ?19, ?19
+                    0, NULL, ?21, ?21
                  )",
                 params![
                     row.session_id,
@@ -127,6 +135,8 @@ impl Store {
                     access_to_str(row.access),
                     approval_to_str(row.approval_policy),
                     output_schema_json,
+                    constraints_json,
+                    effective_settings_json,
                     now,
                 ],
             )
@@ -297,6 +307,8 @@ impl Store {
                 "session_resumed",
             )?;
 
+            let effective_settings_json =
+                serde_json::to_string(&upd.effective_settings).map_err(ser_err)?;
             tx.execute(
                 "UPDATE sessions
                  SET provider_session_id = ?1,
@@ -304,17 +316,19 @@ impl Store {
                      effort = ?3,
                      access = ?4,
                      approval_policy = ?5,
+                     effective_settings_json = ?6,
                      status = 'active',
                      active_turn_id = NULL,
                      session_generation = session_generation + 1,
-                     updated_at = ?6
-                 WHERE session_id = ?7",
+                     updated_at = ?7
+                 WHERE session_id = ?8",
                 params![
                     upd.provider_session_id,
                     upd.model,
                     upd.effort,
                     access_to_str(upd.access),
                     approval_to_str(upd.approval_policy),
+                    effective_settings_json,
                     now,
                     upd.session_id,
                 ],
@@ -745,6 +759,8 @@ pub(super) fn load_session_record_tx(
         access_str: String,
         approval_str: String,
         output_schema_json: Option<String>,
+        constraints_json: Option<String>,
+        effective_settings_json: Option<String>,
         session_generation: i64,
         revision: i64,
         interaction_revision: i64,
@@ -758,7 +774,8 @@ pub(super) fn load_session_record_tx(
                     max_delegation_depth, allow_actor_collaboration, allow_delegation,
                     role, role_instructions, driver, provider_session_id,
                     model, effort, workspace, status, access, approval_policy,
-                    output_schema_json, session_generation, revision,
+                    output_schema_json, constraints_json, effective_settings_json,
+                    session_generation, revision,
                     interaction_revision, earliest_retained_cursor, active_turn_id
              FROM sessions WHERE session_id = ?1",
             params![session_id],
@@ -782,11 +799,13 @@ pub(super) fn load_session_record_tx(
                     access_str: r.get(15)?,
                     approval_str: r.get(16)?,
                     output_schema_json: r.get(17)?,
-                    session_generation: r.get(18)?,
-                    revision: r.get(19)?,
-                    interaction_revision: r.get(20)?,
-                    earliest_retained_cursor: r.get(21)?,
-                    active_turn_id: r.get(22)?,
+                    constraints_json: r.get(18)?,
+                    effective_settings_json: r.get(19)?,
+                    session_generation: r.get(20)?,
+                    revision: r.get(21)?,
+                    interaction_revision: r.get(22)?,
+                    earliest_retained_cursor: r.get(23)?,
+                    active_turn_id: r.get(24)?,
                 })
             },
         )
@@ -802,6 +821,14 @@ pub(super) fn load_session_record_tx(
     let pending_count: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM interactions WHERE session_id = ?1 AND status = 'pending'",
+            params![r.session_id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)?;
+
+    let denied_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM interactions WHERE session_id = ?1 AND is_denied = 1",
             params![r.session_id],
             |row| row.get(0),
         )
@@ -825,6 +852,41 @@ pub(super) fn load_session_record_tx(
         .output_schema_json
         .map(|s| serde_json::from_str(&s).map_err(de_err))
         .transpose()?;
+    let constraints: SessionConstraints = r
+        .constraints_json
+        .map(|s| serde_json::from_str(&s).map_err(de_err))
+        .transpose()?
+        .unwrap_or_default();
+    let approval_policy = parse_approval(&r.approval_str)?;
+    let mut effective_settings: EffectiveSettings = match r.effective_settings_json {
+        Some(s) => serde_json::from_str(&s).map_err(de_err)?,
+        None => EffectiveSettings {
+            working_directory: EffectiveSetting::unverified(Some(r.workspace.clone())),
+            model: EffectiveSetting::unverified(r.model.clone()),
+            effort: EffectiveSetting::unverified(r.effort.clone()),
+            output_schema: if output_schema.is_some() {
+                EffectiveSetting::unverified(Some(OutputSchemaReport {
+                    configured: true,
+                    native_enforcement: false,
+                }))
+            } else {
+                OutputSchemaReport::effective(false, false)
+            },
+            ..EffectiveSettings::default()
+        },
+    };
+    let denied_u64 = denied_count.max(0) as u64;
+    match effective_settings.approval_behavior.value {
+        Some(ref mut ab) => ab.denied_interactions_count = denied_u64,
+        None => {
+            effective_settings.approval_behavior =
+                EffectiveSetting::unverified(Some(ApprovalBehaviorValue {
+                    policy: approval_policy,
+                    provider_policy: None,
+                    denied_interactions_count: denied_u64,
+                }));
+        }
+    }
     let rev_u64 = r.revision as u64;
 
     Ok(SessionRecord {
@@ -844,7 +906,7 @@ pub(super) fn load_session_record_tx(
             workspace: r.workspace,
             status: SessionStatus::parse_str(&r.status_str)?,
             access: parse_access(&r.access_str)?,
-            approval_policy: parse_approval(&r.approval_str)?,
+            approval_policy,
             session_generation: r.session_generation as u64,
             revision: rev_u64,
             head_cursor: Cursor(rev_u64),
@@ -852,12 +914,14 @@ pub(super) fn load_session_record_tx(
             active_turn_id: r.active_turn_id,
             pending_interaction_count: pending_count as u64,
             context_refs,
+            effective_settings,
         },
         allow_delegation: r.allow_delegation != 0,
         provider_session_id: r.provider_session_id,
         role_instructions: r.role_instructions,
         output_schema,
         earliest_retained_cursor: r.earliest_retained_cursor as u64,
+        constraints,
     })
 }
 
@@ -909,6 +973,8 @@ mod tests {
             output_schema: None,
             actor_token_hash: None,
             context_refs: Vec::new(),
+            constraints: SessionConstraints::default(),
+            effective_settings: EffectiveSettings::default(),
         }
     }
 

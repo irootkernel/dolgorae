@@ -66,6 +66,315 @@ pub fn sanitized_provider_env(env: &BTreeMap<String, String>) -> Vec<(&str, &str
         .collect()
 }
 
+/// Caller-requested session constraint with explicit enforcement requirement (`specs` §13.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Constraint<T> {
+    pub value: T,
+    pub required: bool,
+}
+
+impl<T> Constraint<T> {
+    /// Creates a required constraint (`required: true`).
+    pub fn required(value: T) -> Self {
+        Self {
+            value,
+            required: true,
+        }
+    }
+
+    /// Creates an optional constraint (`required: false`).
+    pub fn optional(value: T) -> Self {
+        Self {
+            value,
+            required: false,
+        }
+    }
+}
+
+/// Requested or effective write scope for provider built-in tools (`specs` §13.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteScope {
+    None,
+    WorkspaceOnly,
+}
+
+/// Requested or effective read scope for provider built-in tools (`specs` §13.1, §13.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadScope {
+    WorkspaceOnly,
+    Unrestricted,
+}
+
+/// Opt-in constraints requested at session creation (`specs` §13.1–§13.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConstraints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<Constraint<WriteScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_scope: Option<Constraint<ReadScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<Constraint<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_persistent_history: Option<Constraint<bool>>,
+}
+
+impl SessionConstraints {
+    /// Returns `true` when no opt-in constraint was requested.
+    pub fn is_empty(&self) -> bool {
+        self.write_scope.is_none()
+            && self.read_scope.is_none()
+            && self.network_access.is_none()
+            && self.non_persistent_history.is_none()
+    }
+}
+
+/// Evaluates one requested constraint against an observed [`EffectiveSetting`].
+pub fn enforce_constraint<T: PartialEq + std::fmt::Debug>(
+    name: &str,
+    requested: Option<&Constraint<T>>,
+    actual: &mut EffectiveSetting<T>,
+) -> Result<(), DriverError> {
+    let Some(req) = requested else { return Ok(()) };
+    if actual.evidence != SettingEvidence::Unverified && actual.value.as_ref() == Some(&req.value) {
+        return Ok(());
+    }
+    if req.required {
+        return Err(DriverError::Unsupported(format!(
+            "required constraint '{name}' ({:?}) cannot be enforced (effective: {:?}, {:?})",
+            req.value, actual.value, actual.evidence
+        )));
+    }
+    actual.evidence = SettingEvidence::Unverified;
+    Ok(())
+}
+
+/// Validates all requested [`SessionConstraints`] against [`EffectiveSettings`].
+pub fn validate_session_constraints(
+    c: &SessionConstraints,
+    e: &mut EffectiveSettings,
+) -> Result<(), DriverError> {
+    enforce_constraint("write_scope", c.write_scope.as_ref(), &mut e.write_scope)?;
+    enforce_constraint("read_scope", c.read_scope.as_ref(), &mut e.read_scope)?;
+    enforce_constraint(
+        "network_access",
+        c.network_access.as_ref(),
+        &mut e.network_access,
+    )?;
+    enforce_constraint(
+        "non_persistent_history",
+        c.non_persistent_history.as_ref(),
+        &mut e.non_persistent_history,
+    )
+}
+
+/// Evidence level for a reported effective setting (`specs` §13.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingEvidence {
+    ProviderReported,
+    DolgoraeEnforced,
+    #[default]
+    #[serde(other)]
+    Unverified,
+}
+
+fn default_none<T>() -> Option<T> {
+    None
+}
+
+/// Uniform `{ "value": <T | null>, "evidence": ... }` effective setting report (`specs` §13.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveSetting<T> {
+    #[serde(default = "default_none")]
+    pub value: Option<T>,
+    #[serde(default)]
+    pub evidence: SettingEvidence,
+}
+
+impl<T> Default for EffectiveSetting<T> {
+    fn default() -> Self {
+        Self::unverified_null()
+    }
+}
+
+impl<T> EffectiveSetting<T> {
+    pub fn provider_reported(value: T) -> Self {
+        Self {
+            value: Some(value),
+            evidence: SettingEvidence::ProviderReported,
+        }
+    }
+
+    pub fn dolgorae_enforced(value: T) -> Self {
+        Self {
+            value: Some(value),
+            evidence: SettingEvidence::DolgoraeEnforced,
+        }
+    }
+
+    pub fn unverified(value: Option<T>) -> Self {
+        Self {
+            value,
+            evidence: SettingEvidence::Unverified,
+        }
+    }
+
+    pub fn unverified_null() -> Self {
+        Self {
+            value: None,
+            evidence: SettingEvidence::Unverified,
+        }
+    }
+
+    /// Maps an observed provider value to `ProviderReported`, or falls back to `Unverified(fallback)`.
+    pub fn reported_or_unverified(observed: Option<T>, fallback: Option<T>) -> Self {
+        match observed {
+            Some(v) => Self::provider_reported(v),
+            None => Self::unverified(fallback),
+        }
+    }
+}
+
+/// Provider authentication mode (`specs` §13.2). Dolgorae permits `subscription` only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Subscription,
+    UsageBilled,
+    LoginRequired,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Effective authentication mode report (`value` is never `null`; uses `"unknown"` when unobserved).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveAuthMode {
+    #[serde(default)]
+    pub value: AuthMode,
+    #[serde(default)]
+    pub evidence: SettingEvidence,
+}
+
+impl Default for EffectiveAuthMode {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+impl EffectiveAuthMode {
+    pub fn provider_reported(value: AuthMode) -> Self {
+        Self {
+            value,
+            evidence: SettingEvidence::ProviderReported,
+        }
+    }
+
+    pub fn dolgorae_enforced(value: AuthMode) -> Self {
+        Self {
+            value,
+            evidence: SettingEvidence::DolgoraeEnforced,
+        }
+    }
+
+    pub fn unknown() -> Self {
+        Self {
+            value: AuthMode::Unknown,
+            evidence: SettingEvidence::Unverified,
+        }
+    }
+}
+
+/// Effective approval policy summary and session-wide denied interaction counter (`specs` §13.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalBehaviorValue {
+    pub policy: ApprovalPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_policy: Option<String>,
+    #[serde(default)]
+    pub denied_interactions_count: u64,
+}
+
+impl ApprovalBehaviorValue {
+    pub fn new(policy: ApprovalPolicy, provider_policy: Option<String>) -> Self {
+        Self {
+            policy,
+            provider_policy,
+            denied_interactions_count: 0,
+        }
+    }
+}
+
+/// Resolved executable identity for the driver CLI binary (`specs` §13.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverBinaryIdentity {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub qualified: bool,
+}
+
+/// Effective JSON Schema output enforcement summary (`specs` §9, §13.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSchemaReport {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub native_enforcement: bool,
+}
+
+impl OutputSchemaReport {
+    /// Builds the effective setting report for session-level `output_schema` (`specs` §9, §13.1).
+    pub fn effective(configured: bool, native: bool) -> EffectiveSetting<Self> {
+        if configured && native {
+            EffectiveSetting::provider_reported(Self {
+                configured: true,
+                native_enforcement: true,
+            })
+        } else {
+            EffectiveSetting::dolgorae_enforced(Self {
+                configured,
+                native_enforcement: false,
+            })
+        }
+    }
+}
+
+/// Provider-neutral effective settings report surfaced on session snapshots (`specs` §13.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveSettings {
+    #[serde(default)]
+    pub working_directory: EffectiveSetting<String>,
+    #[serde(default)]
+    pub write_scope: EffectiveSetting<WriteScope>,
+    #[serde(default)]
+    pub read_scope: EffectiveSetting<ReadScope>,
+    #[serde(default)]
+    pub network_access: EffectiveSetting<bool>,
+    #[serde(default)]
+    pub model: EffectiveSetting<String>,
+    #[serde(default)]
+    pub effort: EffectiveSetting<String>,
+    #[serde(default)]
+    pub auth_mode: EffectiveAuthMode,
+    #[serde(default)]
+    pub approval_behavior: EffectiveSetting<ApprovalBehaviorValue>,
+    #[serde(default)]
+    pub non_persistent_history: EffectiveSetting<bool>,
+    #[serde(default)]
+    pub driver_binary: EffectiveSetting<DriverBinaryIdentity>,
+    #[serde(default)]
+    pub output_schema: EffectiveSetting<OutputSchemaReport>,
+}
+
 /// Configuration for starting a new provider session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSpec {
@@ -84,6 +393,8 @@ pub struct SessionSpec {
     pub mcp_servers: Vec<McpServerInjection>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub constraints: SessionConstraints,
 }
 
 /// Configuration for resuming an existing provider session.
@@ -105,6 +416,8 @@ pub struct ResumeSpec {
     pub mcp_servers: Vec<McpServerInjection>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub constraints: SessionConstraints,
 }
 
 /// File attachment referenced by a turn input.
@@ -250,6 +563,8 @@ pub struct DriverCapabilities {
     #[serde(default)]
     pub models: Vec<ModelDescriptor>,
     #[serde(default)]
+    pub qualified_versions: Vec<String>,
+    #[serde(default)]
     pub features: DriverFeatures,
     #[serde(default)]
     #[deprecated(
@@ -344,6 +659,24 @@ pub struct DecisionOption {
     pub kind: DecisionKind,
 }
 
+impl DecisionOption {
+    pub fn new(
+        decision_id: impl Into<String>,
+        label: impl Into<String>,
+        kind: DecisionKind,
+    ) -> Self {
+        Self {
+            decision_id: decision_id.into(),
+            label: label.into(),
+            kind,
+        }
+    }
+
+    pub fn list(items: &[(&str, &str, DecisionKind)]) -> Vec<Self> {
+        items.iter().map(|&(i, l, k)| Self::new(i, l, k)).collect()
+    }
+}
+
 /// Single proposed file mutation surfaced inside a `FileChangeApproval`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChangeEntry {
@@ -353,6 +686,22 @@ pub struct FileChangeEntry {
     pub kind: String,
     #[serde(default)]
     pub unified_diff: Option<String>,
+}
+
+impl FileChangeEntry {
+    pub fn new(
+        path: impl Into<String>,
+        move_path: Option<String>,
+        kind: impl Into<String>,
+        unified_diff: Option<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            move_path,
+            kind: kind.into(),
+            unified_diff,
+        }
+    }
 }
 
 /// Choice offered for a structured user question.
@@ -568,6 +917,29 @@ pub struct InteractionRequest {
     pub response_schema: Option<Value>,
     #[serde(default)]
     pub max_response_bytes: Option<usize>,
+}
+
+impl InteractionRequest {
+    pub fn new(
+        interaction_id: impl Into<String>,
+        turn_id: impl Into<String>,
+        kind: InteractionKind,
+        original_kind: impl Into<String>,
+        title: impl Into<String>,
+        decisions: Vec<DecisionOption>,
+    ) -> Self {
+        Self {
+            interaction_id: interaction_id.into(),
+            turn_id: turn_id.into(),
+            kind,
+            original_kind: original_kind.into(),
+            title: title.into(),
+            decisions,
+            protected: false,
+            response_schema: None,
+            max_response_bytes: None,
+        }
+    }
 }
 
 /// Caller answer routed back to a driver for a pending interaction.
@@ -789,6 +1161,100 @@ pub enum NormalizedEvent {
         #[serde(default)]
         payload: Option<Value>,
     },
+}
+
+impl NormalizedEvent {
+    pub fn text_delta(turn_id: String, item_id: Option<String>, delta: String) -> Self {
+        Self::TextDelta {
+            turn_id,
+            item_id,
+            delta,
+        }
+    }
+
+    pub fn assistant_message(
+        turn_id: String,
+        item_id: Option<String>,
+        text: String,
+        structured_output: Option<Value>,
+    ) -> Self {
+        Self::AssistantMessage {
+            turn_id,
+            item_id,
+            text,
+            structured_output,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_activity(
+        turn_id: String,
+        item_id: String,
+        tool_name: impl Into<String>,
+        status: ToolActivityStatus,
+        summary: Option<String>,
+        command: Option<String>,
+        exit_status: Option<i32>,
+        paths: Vec<String>,
+    ) -> Self {
+        Self::ToolActivity {
+            turn_id,
+            item_id,
+            tool_name: tool_name.into(),
+            status,
+            summary,
+            command,
+            exit_status,
+            paths,
+        }
+    }
+
+    pub fn interaction_resolved(
+        interaction_id: String,
+        turn_id: String,
+        decision_id: Option<String>,
+    ) -> Self {
+        Self::InteractionResolved {
+            interaction_id,
+            turn_id,
+            decision_id,
+        }
+    }
+
+    pub fn turn_completed(
+        turn_id: String,
+        status: TurnTerminalStatus,
+        error: Option<String>,
+    ) -> Self {
+        Self::TurnCompleted {
+            turn_id,
+            status,
+            error,
+        }
+    }
+
+    pub fn error(
+        turn_id: Option<String>,
+        message: String,
+        will_retry: bool,
+        error_kind: DriverErrorKind,
+        native_code: Option<String>,
+    ) -> Self {
+        Self::Error {
+            turn_id,
+            message,
+            will_retry,
+            error_kind,
+            native_code,
+        }
+    }
+
+    pub fn unknown(event_type: impl Into<String>, payload: Option<Value>) -> Self {
+        Self::Unknown {
+            event_type: event_type.into(),
+            payload,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1238,6 +1704,11 @@ pub trait DriverSession: Send + Sync {
         SessionCapabilities::default()
     }
 
+    /// Returns effective settings observed during handshake, start, or resume.
+    fn effective_settings(&self) -> EffectiveSettings {
+        EffectiveSettings::default()
+    }
+
     /// Takes ownership of the normalized event stream for this session.
     ///
     /// Callers MUST drain this receiver concurrently while issuing RPC methods
@@ -1294,6 +1765,7 @@ mod tests {
                 env,
             }],
             env: proc_env.clone(),
+            constraints: SessionConstraints::default(),
         };
 
         let encoded = serde_json::to_string(&spec).expect("serialize SessionSpec");
@@ -1337,6 +1809,7 @@ mod tests {
             output_schema: None,
             mcp_servers: spec.mcp_servers.clone(),
             env: proc_env,
+            constraints: SessionConstraints::default(),
         };
         let encoded_resume = serde_json::to_string(&resume).expect("serialize ResumeSpec");
         let decoded_resume: ResumeSpec =
@@ -1478,6 +1951,7 @@ mod tests {
                 display_name: "Model One".to_owned(),
                 efforts: vec!["low".to_owned(), "high".to_owned()],
             }],
+            qualified_versions: Vec::new(),
             features: DriverFeatures {
                 output_schema: OutputSchemaSupport::PromptValidated,
                 model_scope: SettingScope::Session,
@@ -1824,6 +2298,145 @@ mod tests {
         let ack_back: TurnAck =
             serde_json::from_str(&serde_json::to_string(&ack_applied).unwrap()).unwrap();
         assert_eq!(ack_back, ack_applied);
+    }
+
+    #[test]
+    fn constraints_and_effective_settings_wire_shapes_and_tolerant_reader() {
+        let constraints = SessionConstraints {
+            write_scope: Some(Constraint::required(WriteScope::WorkspaceOnly)),
+            read_scope: Some(Constraint::optional(ReadScope::WorkspaceOnly)),
+            network_access: Some(Constraint::required(false)),
+            non_persistent_history: Some(Constraint::optional(true)),
+        };
+        assert!(!constraints.is_empty());
+        assert!(SessionConstraints::default().is_empty());
+        let c_val = serde_json::to_value(&constraints).expect("serialize SessionConstraints");
+        assert_eq!(
+            c_val["write_scope"],
+            json!({ "value": "workspace_only", "required": true })
+        );
+        assert_eq!(
+            c_val["read_scope"],
+            json!({ "value": "workspace_only", "required": false })
+        );
+        assert_eq!(
+            c_val["network_access"],
+            json!({ "value": false, "required": true })
+        );
+        assert_eq!(
+            c_val["non_persistent_history"],
+            json!({ "value": true, "required": false })
+        );
+        let c_back: SessionConstraints = serde_json::from_value(c_val).expect("round-trip");
+        assert_eq!(c_back, constraints);
+
+        // Unknown constraint keys or unknown Constraint<T> fields MUST fail closed.
+        assert!(
+            serde_json::from_value::<SessionConstraints>(json!({
+                "web_search": { "value": false, "required": true }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SessionConstraints>(json!({
+                "network": { "value": false, "required": true }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Constraint<bool>>(json!({
+                "value": false,
+                "required": true,
+                "extra": 1
+            }))
+            .is_err()
+        );
+
+        // Default EffectiveSettings serializes explicit `"value": null` for unobserved fields
+        // and `"value": "unknown"` (never null) for `auth_mode`.
+        let default_eff = EffectiveSettings::default();
+        let eff_val = serde_json::to_value(&default_eff).expect("serialize EffectiveSettings");
+        assert_eq!(
+            eff_val["write_scope"],
+            json!({ "value": null, "evidence": "unverified" })
+        );
+        assert_eq!(
+            eff_val["read_scope"],
+            json!({ "value": null, "evidence": "unverified" })
+        );
+        assert_eq!(
+            eff_val["auth_mode"],
+            json!({ "value": "unknown", "evidence": "unverified" })
+        );
+        assert!(
+            !eff_val["auth_mode"]["value"].is_null(),
+            "auth_mode value must never be null"
+        );
+
+        // Tolerant reader maps unknown evidence/auth_mode variants cleanly and ignores extra fields.
+        let tolerant: EffectiveSettings = serde_json::from_value(json!({
+            "working_directory": { "value": "/work", "evidence": "future_evidence" },
+            "auth_mode": { "value": "future_billing_mode", "evidence": "provider_reported" },
+            "approval_behavior": {
+                "value": {
+                    "policy": "auto_deny",
+                    "provider_policy": "untrusted",
+                    "denied_interactions_count": 3,
+                    "future_field": true
+                },
+                "evidence": "provider_reported"
+            },
+            "driver_binary": {
+                "value": {
+                    "path": "/usr/local/bin/sample",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "version": "1.0.0",
+                    "qualified": false
+                },
+                "evidence": "dolgorae_enforced"
+            },
+            "output_schema": {
+                "value": { "configured": true, "native_enforcement": false },
+                "evidence": "dolgorae_enforced"
+            },
+            "future_setting": { "value": 1, "evidence": "unverified" }
+        }))
+        .expect("tolerant EffectiveSettings");
+        assert_eq!(
+            tolerant.working_directory,
+            EffectiveSetting::unverified(Some("/work".to_owned()))
+        );
+        assert_eq!(
+            tolerant.auth_mode,
+            EffectiveAuthMode::provider_reported(AuthMode::Unknown)
+        );
+        assert_eq!(
+            tolerant
+                .approval_behavior
+                .value
+                .as_ref()
+                .map(|v| v.denied_interactions_count),
+            Some(3)
+        );
+        assert_eq!(
+            tolerant.output_schema,
+            EffectiveSetting::dolgorae_enforced(OutputSchemaReport {
+                configured: true,
+                native_enforcement: false,
+            })
+        );
+        assert_eq!(
+            tolerant.driver_binary.value.as_ref().map(|b| b.qualified),
+            Some(false)
+        );
+
+        // Legacy DriverCapabilities without `qualified_versions` defaults to empty vec.
+        let legacy_caps: DriverCapabilities = serde_json::from_value(json!({
+            "driver_id": "sample",
+            "available": true
+        }))
+        .expect("legacy DriverCapabilities");
+        assert!(legacy_caps.qualified_versions.is_empty());
     }
 
     #[test]

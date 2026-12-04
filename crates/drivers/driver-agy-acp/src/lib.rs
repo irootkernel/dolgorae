@@ -120,6 +120,7 @@ impl AgentDriver for AgyAcpDriver {
             available,
             unavailable_reason,
             models: Vec::new(),
+            qualified_versions: Vec::new(),
             features: Default::default(),
             supports_effort: true,
             supports_interactive_approval: true,
@@ -151,6 +152,7 @@ impl AgentDriver for AgyAcpDriver {
             output_schema: spec.output_schema,
             mcp_servers: spec.mcp_servers,
             env: spec.env,
+            constraints: spec.constraints,
         };
         let sess = AgySession::start(&self.binary, session_spec, Some(resume_id)).await?;
         Ok(Box::new(sess))

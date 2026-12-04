@@ -19,13 +19,14 @@ use dolgorae_api::{
     ApiError, BoundUdsServer, DaemonLock, ServerConfig, UdsClient, verify_peer_uid,
 };
 use dolgorae_core::{
-    AccessMode, AgentDriver, AnswerInteractionRequest, ApprovalPolicy, CallerContext,
-    CapabilitiesSnapshot, CoreConfig, CoreEngine, CreateSessionRequest, Cursor, DecisionKind,
-    DecisionOption, DriverCapabilities, DriverError, DriverSession, ErrorCode, ExitProof,
+    AccessMode, AgentDriver, AnswerInteractionRequest, ApprovalBehaviorValue, ApprovalPolicy,
+    AuthMode, CallerContext, CapabilitiesSnapshot, CoreConfig, CoreEngine, CreateSessionRequest,
+    Cursor, DecisionKind, DecisionOption, DriverBinaryIdentity, DriverCapabilities, DriverError,
+    DriverSession, EffectiveAuthMode, EffectiveSetting, EffectiveSettings, ErrorCode, ExitProof,
     InteractionAnswer, InteractionKind, InteractionList, InteractionRequest, MAX_ARTIFACT_BYTES,
     MAX_RECEIVE_BYTES, MailboxMessage, MailboxPage, NormalizedEvent, PostMailboxRequest,
     ResumeSpec, RoleDetail, SessionSpec, SessionStatus, SubmitTurnRequest, TimelinePage, TurnAck,
-    TurnInput, TurnTerminalStatus, WaitMode, WaitSessionsRequest, WaitSessionsResponse,
+    TurnInput, TurnTerminalStatus, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriteScope,
     WriterLease,
 };
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
@@ -74,11 +75,16 @@ struct MockSession {
     prov_id: String,
     rx: Mutex<Option<EventReceiver>>,
     turn_seq: AtomicU64,
+    effective: EffectiveSettings,
 }
 
 impl DriverSession for MockSession {
     fn provider_session_id(&self) -> &str {
         &self.prov_id
+    }
+
+    fn effective_settings(&self) -> EffectiveSettings {
+        self.effective.clone()
     }
 
     fn take_events(&mut self) -> Option<EventReceiver> {
@@ -137,6 +143,7 @@ struct MockDriver {
     seq: AtomicU64,
     supports_resume: std::sync::atomic::AtomicBool,
     ctrls: Mutex<HashMap<u64, Arc<MockCtrl>>>,
+    next_effective: Mutex<Option<EffectiveSettings>>,
 }
 
 impl MockDriver {
@@ -145,7 +152,12 @@ impl MockDriver {
             seq: AtomicU64::new(0),
             supports_resume: std::sync::atomic::AtomicBool::new(true),
             ctrls: Mutex::new(HashMap::new()),
+            next_effective: Mutex::new(None),
         })
+    }
+
+    fn set_next_effective(&self, effective: EffectiveSettings) {
+        *self.next_effective.lock().unwrap() = Some(effective);
     }
 
     fn last_ctrl(&self) -> Arc<MockCtrl> {
@@ -174,6 +186,7 @@ impl AgentDriver for MockDriver {
                 available: true,
                 unavailable_reason: None,
                 models: Vec::new(),
+                qualified_versions: Vec::new(),
                 features: Default::default(),
                 supports_effort: true,
                 supports_interactive_approval: true,
@@ -201,10 +214,17 @@ impl AgentDriver for MockDriver {
                 .lock()
                 .unwrap()
                 .insert(n, Arc::new(MockCtrl { tx }));
+            let effective = self
+                .next_effective
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_default();
             Ok(Box::new(MockSession {
                 prov_id: format!("prov-{n}"),
                 rx: Mutex::new(Some(rx)),
                 turn_seq: AtomicU64::new(0),
+                effective,
             }) as Box<dyn DriverSession>)
         })
     }
@@ -226,10 +246,17 @@ impl AgentDriver for MockDriver {
                 .lock()
                 .unwrap()
                 .insert(n, Arc::new(MockCtrl { tx }));
+            let effective = self
+                .next_effective
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_default();
             Ok(Box::new(MockSession {
                 prov_id: spec.provider_session_id,
                 rx: Mutex::new(Some(rx)),
                 turn_seq: AtomicU64::new(0),
+                effective,
             }) as Box<dyn DriverSession>)
         })
     }
@@ -308,6 +335,7 @@ fn create_req(ws: &Path) -> CreateSessionRequest {
         allow_delegation: false,
         policy: None,
         context_refs: Vec::new(),
+        constraints: Default::default(),
     }
 }
 
@@ -998,31 +1026,31 @@ async fn sse_broadcast_lag_recovers_without_silent_gap() {
     srv2.stop().await;
 }
 
-#[tokio::test]
-async fn http_context_refs_header_merge_and_list_filters() {
+async fn raw_http(sock: &Path, req: &str) -> (u16, Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    async fn raw_http(sock: &Path, req: &str) -> (u16, Value) {
-        let mut stream = UnixStream::connect(sock).await.expect("connect uds");
-        stream.write_all(req.as_bytes()).await.expect("write");
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.expect("read");
-        let text = String::from_utf8(buf).expect("utf8");
-        let (head, body) = text.split_once("\r\n\r\n").expect("http split");
-        let status: u16 = head
-            .lines()
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let val: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
-        (status, val)
-    }
+    let mut stream = UnixStream::connect(sock).await.expect("connect uds");
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let text = String::from_utf8(buf).expect("utf8");
+    let (head, body) = text.split_once("\r\n\r\n").expect("http split");
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let val: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
+    (status, val)
+}
 
+#[tokio::test]
+async fn http_context_refs_header_merge_and_list_filters() {
     let home = TempDir::new("api-ctx-home");
     let ws = TempDir::new("api-ctx-ws");
     let drv = MockDriver::new();
@@ -1183,6 +1211,289 @@ async fn capabilities_and_turn_responses_preserve_legacy_fields_with_additive_co
         .expect_err("resume must fail with 501 DRIVER_UNSUPPORTED");
     assert_eq!(resume_err.code, ErrorCode::DriverUnsupported);
     assert_eq!(resume_err.code.http_status(), 501);
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn constraints_effective_settings_and_qualified_versions_http_contract() {
+    let home = TempDir::new("c124-home");
+    let ws = TempDir::new("c124-ws");
+    let drv = MockDriver::new();
+    let drv_ref = Arc::clone(&drv);
+    let srv = RunningServer::start(home.path(), drv, 64, 100, Duration::from_secs(30)).await;
+    let client = UdsClient::new(srv.socket_path.clone());
+
+    // 1. Capabilities expose qualified_versions (empty by default) alongside all legacy fields.
+    let caps: Value = client.get_json("/v2/capabilities").await.expect("caps");
+    assert_eq!(caps["drivers"][0]["qualified_versions"], json!([]));
+
+    // 2. Unknown constraint key and contradictory access / write_scope fail with wire HTTP 400 BAD_REQUEST.
+    let unknown_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "web_search": { "value": false, "required": true }
+        }
+    }))
+    .unwrap();
+    let (unk_status, unk_err) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            unknown_body.len(),
+            unknown_body
+        ),
+    )
+    .await;
+    assert_eq!(unk_status, 400);
+    assert_eq!(unk_err["error"]["code"], "BAD_REQUEST");
+
+    let bad_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "access": "read_only",
+        "constraints": {
+            "write_scope": { "value": "workspace_only", "required": true }
+        }
+    }))
+    .unwrap();
+    let (bad_status, bad_err) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        ),
+    )
+    .await;
+    assert_eq!(bad_status, 400);
+    assert_eq!(bad_err["error"]["code"], "BAD_REQUEST");
+
+    // 3. Unenforceable required constraint fails with wire HTTP 501 DRIVER_UNSUPPORTED.
+    let unsup_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "network_access": { "value": false, "required": true }
+        }
+    }))
+    .unwrap();
+    let (unsup_status, unsup_err) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            unsup_body.len(),
+            unsup_body
+        ),
+    )
+    .await;
+    assert_eq!(unsup_status, 501);
+    assert_eq!(unsup_err["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    // 4. Optional unenforceable constraint succeeds with unverified evidence and keeps every legacy field.
+    let opt_snap: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "constraints": {
+                    "read_scope": { "value": "workspace_only", "required": false }
+                }
+            }),
+        )
+        .await
+        .expect("optional constraint should succeed");
+    for legacy_field in [
+        "session_id",
+        "root_session_id",
+        "depth",
+        "policy",
+        "driver",
+        "workspace",
+        "status",
+        "access",
+        "approval_policy",
+        "session_generation",
+        "revision",
+        "head_cursor",
+        "interaction_revision",
+        "context_refs",
+        "effective_settings",
+    ] {
+        assert!(
+            opt_snap.get(legacy_field).is_some(),
+            "missing SessionSnapshot field '{legacy_field}': {opt_snap}"
+        );
+    }
+    assert_eq!(
+        opt_snap["effective_settings"]["read_scope"]["evidence"],
+        "unverified"
+    );
+    assert_eq!(
+        opt_snap["effective_settings"]["auth_mode"]["value"],
+        "unknown"
+    );
+    assert!(
+        opt_snap["effective_settings"]["auth_mode"]["value"].is_string(),
+        "auth_mode.value must never be null"
+    );
+
+    // 5. Usage-billed auth fails before session creation returns with wire HTTP 500 + classified auth error.
+    let billed = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::UsageBilled),
+        ..EffectiveSettings::default()
+    };
+    drv_ref.set_next_effective(billed);
+    let billed_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv"
+    }))
+    .unwrap();
+    let (auth_status, auth_err) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            billed_body.len(),
+            billed_body
+        ),
+    )
+    .await;
+    assert_eq!(auth_status, 500);
+    assert_eq!(auth_err["error"]["code"], "INTERNAL_ERROR");
+    assert_eq!(auth_err["error"]["details"]["driver_error_kind"], "auth");
+
+    // 6. Provider-confirmed constraints + binary_identity round-trip over HTTP and block resume on ephemeral.
+    let confirmed = EffectiveSettings {
+        write_scope: EffectiveSetting::provider_reported(WriteScope::WorkspaceOnly),
+        network_access: EffectiveSetting::provider_reported(false),
+        non_persistent_history: EffectiveSetting::provider_reported(true),
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        approval_behavior: EffectiveSetting::provider_reported(ApprovalBehaviorValue::new(
+            ApprovalPolicy::AutoDeny,
+            Some("never".to_owned()),
+        )),
+        driver_binary: EffectiveSetting::dolgorae_enforced(DriverBinaryIdentity {
+            path: Some("/usr/local/bin/mock-drv".to_owned()),
+            sha256: Some("a".repeat(64)),
+            version: Some("1.0.0".to_owned()),
+            qualified: false,
+        }),
+        ..EffectiveSettings::default()
+    };
+    drv_ref.set_next_effective(confirmed);
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "access": "workspace_write",
+                "approval_policy": "auto_deny",
+                "constraints": {
+                    "write_scope": { "value": "workspace_only", "required": true },
+                    "network_access": { "value": false, "required": true },
+                    "non_persistent_history": { "value": true, "required": true }
+                }
+            }),
+        )
+        .await
+        .expect("provider-confirmed constrained session");
+    let sid = created["session_id"].as_str().expect("sid");
+    assert_eq!(
+        created["effective_settings"]["write_scope"]["value"],
+        "workspace_only"
+    );
+    assert_eq!(
+        created["effective_settings"]["network_access"]["value"],
+        false
+    );
+    assert_eq!(
+        created["effective_settings"]["non_persistent_history"]["value"],
+        true
+    );
+    assert_eq!(
+        created["effective_settings"]["auth_mode"]["value"],
+        "subscription"
+    );
+    assert_eq!(
+        created["effective_settings"]["driver_binary"]["value"]["sha256"],
+        "a".repeat(64)
+    );
+    assert_eq!(
+        created["effective_settings"]["driver_binary"]["value"]["qualified"],
+        false
+    );
+
+    let fetched: Value = client
+        .get_json(&format!("/v2/sessions/{sid}"))
+        .await
+        .expect("get session");
+    assert_eq!(fetched["effective_settings"], created["effective_settings"]);
+
+    // Verify ephemeral resume returns wire HTTP 501 DRIVER_UNSUPPORTED.
+    let (eph_res_status, eph_res_err) = raw_http(
+        &srv.socket_path,
+        &format!("POST /v2/sessions/{sid}/resume HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(eph_res_status, 501);
+    assert_eq!(eph_res_err["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    // 7. Persistent constrained session: resume with contradictory access -> wire 400 BAD_REQUEST;
+    //    resume when driver reports usage_billed -> wire 500 INTERNAL_ERROR (driver_error_kind: auth).
+    drv_ref.set_next_effective(EffectiveSettings {
+        write_scope: EffectiveSetting::provider_reported(WriteScope::WorkspaceOnly),
+        non_persistent_history: EffectiveSetting::provider_reported(false),
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        ..EffectiveSettings::default()
+    });
+    let persist: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "access": "workspace_write",
+                "constraints": {
+                    "write_scope": { "value": "workspace_only", "required": true }
+                }
+            }),
+        )
+        .await
+        .expect("create persistent constrained session");
+    let persist_sid = persist["session_id"].as_str().expect("persist sid");
+
+    let bad_res_body = serde_json::to_string(&json!({ "access": "read_only" })).unwrap();
+    let (bad_res_status, bad_res_err) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions/{persist_sid}/resume HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_res_body.len(),
+            bad_res_body
+        ),
+    )
+    .await;
+    assert_eq!(bad_res_status, 400);
+    assert_eq!(bad_res_err["error"]["code"], "BAD_REQUEST");
+
+    drv_ref.set_next_effective(EffectiveSettings {
+        write_scope: EffectiveSetting::provider_reported(WriteScope::WorkspaceOnly),
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::UsageBilled),
+        ..EffectiveSettings::default()
+    });
+    let (res_auth_status, res_auth_err) = raw_http(
+        &srv.socket_path,
+        &format!("POST /v2/sessions/{persist_sid}/resume HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(res_auth_status, 500);
+    assert_eq!(res_auth_err["error"]["code"], "INTERNAL_ERROR");
+    assert_eq!(
+        res_auth_err["error"]["details"]["driver_error_kind"],
+        "auth"
+    );
 
     srv.stop().await;
 }

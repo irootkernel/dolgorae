@@ -114,6 +114,7 @@ fn base_spec(workspace: &Path) -> SessionSpec {
         output_schema: None,
         mcp_servers: Vec::new(),
         env: BTreeMap::new(),
+        constraints: Default::default(),
     }
 }
 
@@ -842,6 +843,7 @@ async fn readonly_enforces_set_mode_and_fails_closed_when_unadvertised() {
             output_schema: None,
             mcp_servers: vec![],
             env: BTreeMap::new(),
+            constraints: Default::default(),
         };
         let err = h
             .driver()
@@ -979,6 +981,7 @@ async fn conditional_resume_and_close_honor_advertised_session_capabilities() {
                 env,
             }],
             env: BTreeMap::new(),
+            constraints: Default::default(),
         };
 
         let session = h
@@ -1023,6 +1026,7 @@ async fn conditional_resume_and_close_honor_advertised_session_capabilities() {
             output_schema: None,
             mcp_servers: vec![],
             env: BTreeMap::new(),
+            constraints: Default::default(),
         };
         let err = h
             .driver()
@@ -1381,6 +1385,7 @@ async fn provider_env_hygiene_probe_start_and_resume() {
             output_schema: None,
             mcp_servers: Vec::new(),
             env: resume_env,
+            constraints: Default::default(),
         })
         .await
         .expect("resume s3");

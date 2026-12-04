@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dolgorae_spi::{
-    AccessMode, ApprovalPolicy, AttachmentRef, DecisionOption, DriverCapabilities, InteractionKind,
+    AccessMode, ApprovalPolicy, AttachmentRef, DecisionOption, DriverCapabilities,
+    EffectiveSettings, InteractionKind, SessionConstraints,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -268,6 +269,8 @@ pub struct CreateSessionRequest {
     pub policy: Option<SessionPolicy>,
     #[serde(default)]
     pub context_refs: Vec<String>,
+    #[serde(default)]
+    pub constraints: SessionConstraints,
 }
 
 /// Request to resume an idle/detached session.
@@ -312,6 +315,8 @@ pub struct SessionSnapshot {
     pub pending_interaction_count: u64,
     #[serde(default)]
     pub context_refs: Vec<String>,
+    #[serde(default)]
+    pub effective_settings: EffectiveSettings,
 }
 
 /// Filter for listing sessions.
