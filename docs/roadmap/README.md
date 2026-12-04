@@ -518,23 +518,37 @@ Codex fake tests plus `make test`.
 
 ### TASK-126: Accept Caller-Supplied MCP Servers and the Allow Rule
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-124`.
 
-Accept `mcp_servers` in the session creation request and pass them through the
-existing `McpServerInjection`. Keep `env` values out of argv, events, logs, and
-snapshots. Add the `allow` rule to interaction evaluation for servers the
-caller declared and for Dolgorae's own mailbox tools, and report whether the
-provider or Dolgorae enforces it. Report the attached servers and their tool
-counts, and fail creation when a declared server does not attach. In
-`driver-codex-app`, answer an allowed tool call request without an
-interaction. Synchronize `docs/protocol/openapi-v2.yaml`,
-`docs/protocol/mcp-v2.md`, and `docs/protocol/drivers-v2.md`.
-
-Verification: policy tests cover an allowed server, an undeclared server, and
-each approval policy; tests cover the creation failure for a server that does
-not attach and the reported tool counts; a test confirms that no `env` value
-reaches argv, an event, a log line, or a snapshot; `make test` passes.
+Accepted launch-time caller-supplied stdio `mcp_servers` on HTTP
+`POST /v2/sessions` and External Host MCP `dolgorae_session_start` via
+`McpServerInjection` (`#[serde(deny_unknown_fields)]`, redacted `Debug` masking
+`env` values, `400 BAD_REQUEST` on invalid/duplicate/reserved `"dolgorae"`
+entries, `403 FORBIDDEN_SCOPE` for scoped actors, and `501 DRIVER_UNSUPPORTED`
+when injection or pre-turn attachment fails), while keeping `env` values out of
+CLI `argv`, SQLite tables (`SCHEMA_VERSION = 3` unchanged), events, `tracing`
+logs, artifacts, and `SessionSnapshot`. Added `AttachedMcpServer` (`name`,
+`attached`, `tool_count`, `runs_outside_provider_sandbox`),
+`EffectiveSettings.mcp_servers`, `McpAllowEnforcer` on
+`ApprovalBehaviorValue.mcp_allow_enforcer`, and pure SPI `allow`-rule helpers
+(`mcp_allow_rule_servers`, `is_mcp_allow_rule_match`,
+`evaluate_interaction_with_mcp_allow`). Wired `driver-codex-app` to set
+`"enabled": true` on caller entries (preserving unconstrained `"dolgorae"`
+parity), verify caller MCP attachment and tool counts after `thread/start` and
+`thread/resume` via paginated `mcpServerStatus/list` (`threadId`), fail closed
+with child cleanup on attach failure, map missing wire `serverName` to `""` to
+prevent false-positive `allow` matches, answer allowed caller and `"dolgorae"`
+MCP requests silently without emitting interactions (`mcp_allow_enforcer:
+"dolgorae"`), and close the `TASK-125` follow-ups (unparseable `webSearch` ->
+`unverified`, `INTERNAL_MAILBOX_MCP_SERVER` constant reuse, non-classified
+`skills/list` error propagation, spec allowlist wording, `ADR-003` line-budget
+reference, and wire/mid-page/resume tests). Synchronized
+`docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`,
+`docs/protocol/drivers-v2.md`, `docs/specs/README.md`,
+`docs/architecture-decision-records/README.md`, `skills/use-dolgorae/SKILL.md`,
+and `CHANGELOG.md`, and verified with SPI, core, API, MCP, guard, and Codex
+fake tests plus `make test`.
 
 ### TASK-135: Attach Read-Only Roots
 

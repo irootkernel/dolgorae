@@ -671,6 +671,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
                 }),
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mcp_servers: Vec::new(),
             },
         )
         .await
@@ -1252,6 +1253,70 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
             "unverified"
         );
     }
+
+    // 7. TASK-126: dolgorae_session_start advertises and validates mcp_servers (400 on unknown/reserved, 501 when unattached).
+    let tools_list = ext.rpc("tools/list", json!({})).await;
+    let start_tool = tools_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "dolgorae_session_start")
+        .expect("dolgorae_session_start listed");
+    assert!(
+        start_tool["inputSchema"]["properties"]["mcp_servers"].is_object(),
+        "dolgorae_session_start schema must advertise mcp_servers"
+    );
+    let (is_err, unk_mcp) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "mcp_servers": [{ "name": "docs", "command": "/bin/echo", "extra": 1 }]
+            }),
+        )
+        .await;
+    assert!(
+        is_err && unk_mcp["error"]["code"] == "BAD_REQUEST",
+        "unknown mcp_servers field must fail BAD_REQUEST: {unk_mcp}"
+    );
+    let (is_err, res_mcp) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "mcp_servers": [{ "name": "dolgorae", "command": "/bin/echo" }]
+            }),
+        )
+        .await;
+    assert!(
+        is_err && res_mcp["error"]["code"] == "BAD_REQUEST",
+        "reserved dolgorae name must fail BAD_REQUEST: {res_mcp}"
+    );
+    let (is_err, unatt_mcp) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "mcp_servers": [{
+                    "name": "docs",
+                    "command": "/bin/echo",
+                    "env": { "TOK": "MCP_SECRET_NEVER_ECHOED_126" }
+                }]
+            }),
+        )
+        .await;
+    assert!(
+        is_err && unatt_mcp["error"]["code"] == "DRIVER_UNSUPPORTED",
+        "unverified mcp attach must fail DRIVER_UNSUPPORTED: {unatt_mcp}"
+    );
+    assert!(
+        !serde_json::to_string(&unatt_mcp)
+            .unwrap()
+            .contains("MCP_SECRET_NEVER_ECHOED_126")
+    );
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

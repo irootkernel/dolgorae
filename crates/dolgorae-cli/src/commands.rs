@@ -316,6 +316,7 @@ pub async fn run_session_start(
         policy,
         context_refs,
         constraints: Default::default(),
+        mcp_servers: Vec::new(),
     };
     let snap: SessionSnapshot = client
         .post_json("/v2/sessions", &req)

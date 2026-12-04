@@ -105,18 +105,40 @@ grant mappings private, and exposes only opaque `String` IDs and
       (`dolgorae_enforced` when `mcpServerStatus/list` completes without
       truncation or JSON-RPC error, or `unverified` otherwise). It reads
       `instructionSources` and `disabledPluginIds` from the thread response and
-      runs best-effort `skills/list` for Group 2, reporting `provider_reported`
-      only when both `instructionSources` and `skills/list` succeed (else
-      `unverified`) while leaving `~/.codex/AGENTS.md` and skills present
-      (`isolated: false`) without failing `required: true`. `value: false`
-      sends no isolation overrides and skips `skills/list`.
+      runs best-effort `skills/list` for Group 2 (swallowing only classified
+      JSON-RPC errors while propagating transport, exit, or timeout failures),
+      reporting `provider_reported` only when both `instructionSources` and
+      `skills/list` succeed (else `unverified`) while leaving
+      `~/.codex/AGENTS.md` and skills present (`isolated: false`) without
+      failing `required: true`. `value: false` sends no isolation overrides and
+      skips `skills/list`.
     - `web_search`: `false` sets `config.web_search = "disabled"` and `true`
-      sets `config.web_search = "live"`. If the response echoes `webSearch` or
-      `web_search`, that value is reported as `provider_reported`; otherwise an
-      applied per-thread override reports `dolgorae_enforced`. An unremovable
-      `web_search` tool follows the three-way decoupling rule (`web_search:
-      { value: false, required: false }` marks only `web_search` `unverified`
-      without downgrading `tool_surface` or `network_access`).
+      sets `config.web_search = "live"`. If the response echoes a recognized
+      `webSearch` or `web_search` value (`bool` or `"disabled" | "live" |
+      "cached" | "indexed"`), that value is reported as `provider_reported`; an
+      unrecognized non-null value fails closed to `unverified`; when absent or
+      `null`, an applied per-thread override reports `dolgorae_enforced`. An
+      unremovable `web_search` tool follows the three-way decoupling rule
+      (`web_search: { value: false, required: false }` marks only `web_search`
+      `unverified` without downgrading `tool_surface` or `network_access`).
+    - Caller-supplied `mcp_servers`: entries with `name != "dolgorae"` are
+      injected into `config.mcp_servers.<name>` with `"enabled": true` after
+      any ambient `{ "enabled": false }` disables so a caller server overrides
+      a disabled ambient server of the same name while keeping unconstrained
+      `"dolgorae"` payloads unchanged. When caller-declared servers exist, the
+      driver queries paginated `mcpServerStatus/list` with `{ "threadId":
+      thread_id }` immediately after `thread/start` or `thread/resume`, verifies
+      that every declared server is present with `toolsError == null`, a
+      `tools` object, and `runtimeStatus` absent/`null` or `"connected"`, and
+      records `{ name, attached: true, tool_count,
+      runs_outside_provider_sandbox: true }` in `effective_settings.mcp_servers`
+      (`provider_reported`). Any attach failure, classified JSON-RPC error
+      (such as `-32601` or `-32000`), or 16-page truncation shuts down the
+      child process and returns `DriverError::Unsupported` before a turn runs,
+      while transport, process exit, or timeout errors shut down the child and
+      propagate their underlying `DriverError`. When no caller-declared servers
+      are present, no post-start `mcpServerStatus/list` RPC is sent and
+      `effective_settings.mcp_servers` reports `dolgorae_enforced([])`.
   - `thread/resume`: requires `threadId`; accepts `model`, `cwd`, `sandbox`,
     `approvalPolicy`, `approvalsReviewer`, `developerInstructions`,
     `baseInstructions`, `config`, and `excludeTurns`. Resuming an ephemeral
@@ -178,7 +200,16 @@ grant mappings private, and exposes only opaque `String` IDs and
     `crates/drivers/driver-codex-app/src/protocol.rs` and was `unobserved` live).
   - `mcpServer/elicitation/request` -> `InteractionKind::McpElicitation`
     (schema-declared reply `{action: "accept" | "decline" | "cancel", content?}`;
-    `unobserved` live).
+    `unobserved` live). Missing wire `serverName` maps to `server_name: ""`
+    (display title `"MCP elicitation from mcp"`) so malformed requests never
+    match the `allow` rule. When `server_name` matches a caller-declared server
+    or Dolgorae's injected `"dolgorae"` mailbox server and the request is
+    approval-only (not `mode: "url"` and `requestedSchema` is absent or an
+    object with empty/absent `properties` and `required`), `driver-codex-app`
+    enforces the `allow` rule (`mcp_allow_enforcer: "dolgorae"`) by replying
+    `{action: "accept"}` directly without inserting a pending interaction or
+    emitting `InteractionRequested` / `InteractionResolved`. Form-input and URL
+    elicitations continue through normal `ApprovalPolicy` evaluation.
   - Additional schema-declared server requests (`unobserved` live):
     `item/tool/call`, `account/chatgptAuthTokens/refresh`,
     `attestation/generate`, and legacy `applyPatchApproval` /
@@ -441,11 +472,14 @@ for protocol drift.
    hooks `FAKE_CODEX_IGNORE_SANDBOX_CONFIG`, `FAKE_CODEX_OMIT_EPHEMERAL`,
    `FAKE_CODEX_EXTRA_WRITABLE_ROOT`, `FAKE_CODEX_WRITABLE_ROOTS_CWD`,
    `FAKE_CODEX_OMIT_WRITABLE_ROOTS`, `FAKE_CODEX_OMIT_INSTRUCTION_SOURCES`, and
-   `FAKE_CODEX_UNREMOVABLE_WEB_SEARCH` (which echoes `webSearch: "live"`). It
-   still omits `modelProvider`, `approvalsReviewer`, `runtimeWorkspaceRoots`,
-   and `multiAgentMode`, and ignores `config.mcp_servers`, `config.features`,
-   `config.agents`, `config.apps`, `config.web_search`, `outputSchema`, and
-   `effort` during turns (producing hardcoded JSON text in `basic_stream`).
+   `FAKE_CODEX_UNREMOVABLE_WEB_SEARCH` (which echoes `webSearch: "live"`), and
+   `FAKE_CODEX_RAW_WEB_SEARCH` (arbitrary JSON `webSearch` value). It still
+   omits `modelProvider`, `approvalsReviewer`, `runtimeWorkspaceRoots`, and
+   `multiAgentMode`; it records injected `config.mcp_servers` names for
+   post-start `mcpServerStatus/list` (`threadId`) reporting, while still
+   ignoring `config.features`, `config.agents`, `config.apps`,
+   `config.web_search`, `outputSchema`, and `effort` during turns (producing
+   hardcoded JSON text in `basic_stream`).
 3. **`command` type in command items and approvals**: The fake sends `command`
    as a JSON array (`["cargo", "check"]`, `["echo", "hello"]`) in both
    `item/commandExecution/requestApproval` and `item/started`/`item/completed`
@@ -463,14 +497,17 @@ for protocol drift.
    defaulting to `chatgpt` and supporting `apiKey`, `login_required`, `unknown`,
    `unrecognized`, `-32601` `unsupported`, and `-32000` `rpc_error`),
    `mcpServerStatus/list` (controlled by `FAKE_CODEX_USER_MCPS`,
-   `FAKE_CODEX_MCP_STATUS_UNSUPPORTED`, `FAKE_CODEX_MCP_STATUS_RPC_ERROR`, and
-   `FAKE_CODEX_MCP_STATUS_INFINITE_PAGES`), and `skills/list` (controlled by
-   `FAKE_CODEX_SKILLS` and `FAKE_CODEX_SKILLS_UNSUPPORTED`). It still does not
-   implement `account/rateLimits/read`, `ephemeral: true` resume rejection
-   (`-32600`), `webSearch` items (`action`, `query`, `results`),
+   `FAKE_CODEX_MCP_STATUS_UNSUPPORTED`, `FAKE_CODEX_MCP_STATUS_RPC_ERROR`,
+   `FAKE_CODEX_MCP_STATUS_MIDPAGE_ERROR`, `FAKE_CODEX_MCP_STATUS_INFINITE_PAGES`,
+   and post-start `threadId` hooks `FAKE_CODEX_ATTACH_*`), and `skills/list`
+   (controlled by `FAKE_CODEX_SKILLS`, `FAKE_CODEX_SKILLS_UNSUPPORTED`, and
+   `FAKE_CODEX_SKILLS_EXIT_CRASH`). It still does not implement
+   `account/rateLimits/read`, `ephemeral: true` resume rejection (`-32600`),
+   `webSearch` items (`action`, `query`, `results`),
    `collabAgentToolCall`/`subAgentActivity`, or live per-call MCP tool approval
-   prompting (its synthetic `mcpServer/elicitation/request` scenario does not
-   reproduce per-call MCP tool approval). `fake_codex.py` emits
+   prompting (its synthetic `mcpServer/elicitation/request` scenarios,
+   including `mcp_allow_mix` and `mcp_allow_named_mcp`, do not reproduce live
+   per-call MCP tool approval). `fake_codex.py` emits
    `codexErrorInfo` codes on `error` notifications and a synthetic JSON-RPC
    `error.data.codexErrorInfo` rejection in `reject_turn_quota`; placing
    `codexErrorInfo` inside JSON-RPC `error.data` is a fake-only, unobserved

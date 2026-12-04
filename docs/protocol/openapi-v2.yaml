@@ -159,6 +159,16 @@ paths:
         unenforceable optional constraints proceed with `evidence: "unverified"`.
         Dolgorae's auto-injected internal `"dolgorae"` mailbox MCP server is governed
         by delegation policy rather than `allowed_mcp_servers`.
+        External-host callers may also declare launch-time stdio `mcp_servers`
+        (unknown fields, empty/padded/duplicate names, reserved `"dolgorae"`,
+        empty commands, or invalid `env` keys fail with `400 BAD_REQUEST`; scoped
+        actors fail with `403 FORBIDDEN_SCOPE`; attachment failure before the
+        first turn fails with `501 DRIVER_UNSUPPORTED`). MCP `env` values are
+        never persisted in SQLite or returned in snapshots, events, or logs.
+        Attached servers, tool counts, and `runs_outside_provider_sandbox` are
+        reported in `effective_settings.mcp_servers`, and the MCP `allow` rule
+        enforcer (`provider` or `dolgorae`) is reported in
+        `effective_settings.approval_behavior.value.mcp_allow_enforcer`.
         `config_isolation: { value: true, required: true }` enforces Group 1
         (hooks, plugins/connectors, user MCP servers) only while Group 2
         (instructions, memory, skills) is best-effort removed and reported
@@ -1091,12 +1101,45 @@ components:
             - $ref: "#/components/schemas/ConstraintBool"
             - type: "null"
 
+    McpServerInjection:
+      type: object
+      additionalProperties: false
+      required: [name, command]
+      properties:
+        name: { type: string, minLength: 1, pattern: "^\\S(.*\\S)?$" }
+        command: { type: string, minLength: 1, pattern: "^\\S(.*\\S)?$" }
+        args:
+          type: array
+          default: []
+          items: { type: string }
+        env:
+          type: object
+          default: {}
+          additionalProperties: { type: string }
+
+    AttachedMcpServer:
+      type: object
+      required: [name, attached, tool_count, runs_outside_provider_sandbox]
+      properties:
+        name: { type: string }
+        attached: { type: boolean }
+        tool_count: { type: integer, minimum: 0 }
+        runs_outside_provider_sandbox: { type: boolean }
+
+    McpAllowEnforcer:
+      type: string
+      enum: [provider, dolgorae, unknown]
+
     ApprovalBehaviorValue:
       type: object
       required: [policy, denied_interactions_count]
       properties:
         policy: { $ref: "#/components/schemas/ApprovalPolicy" }
         provider_policy: { type: [string, "null"] }
+        mcp_allow_enforcer:
+          oneOf:
+            - $ref: "#/components/schemas/McpAllowEnforcer"
+            - type: "null"
         denied_interactions_count: { type: integer, minimum: 0 }
 
     DriverBinaryIdentity:
@@ -1225,6 +1268,17 @@ components:
         group_1: { $ref: "#/components/schemas/EffectiveSettingConfigIsolationGroup1" }
         group_2: { $ref: "#/components/schemas/EffectiveSettingConfigIsolationGroup2" }
 
+    EffectiveSettingMcpServers:
+      type: object
+      required: [value, evidence]
+      properties:
+        value:
+          oneOf:
+            - type: array
+              items: { $ref: "#/components/schemas/AttachedMcpServer" }
+            - type: "null"
+        evidence: { $ref: "#/components/schemas/SettingEvidence" }
+
     EffectiveSettings:
       type: object
       required:
@@ -1238,6 +1292,7 @@ components:
         - tool_surface
         - web_search
         - config_isolation
+        - mcp_servers
         - approval_behavior
         - non_persistent_history
         - driver_binary
@@ -1253,6 +1308,7 @@ components:
         tool_surface: { $ref: "#/components/schemas/EffectiveSettingToolSurface" }
         web_search: { $ref: "#/components/schemas/EffectiveSettingBool" }
         config_isolation: { $ref: "#/components/schemas/ConfigIsolationReport" }
+        mcp_servers: { $ref: "#/components/schemas/EffectiveSettingMcpServers" }
         approval_behavior: { $ref: "#/components/schemas/EffectiveSettingApprovalBehavior" }
         non_persistent_history: { $ref: "#/components/schemas/EffectiveSettingBool" }
         driver_binary: { $ref: "#/components/schemas/EffectiveSettingDriverBinary" }
@@ -1286,6 +1342,12 @@ components:
             pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
         constraints:
           $ref: "#/components/schemas/SessionConstraints"
+        mcp_servers:
+          type: array
+          default: []
+          description: Launch-time caller-supplied stdio MCP servers; env values are never persisted or echoed.
+          items:
+            $ref: "#/components/schemas/McpServerInjection"
 
     SessionSnapshot:
       type: object

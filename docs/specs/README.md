@@ -267,16 +267,16 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid cursor, empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
-| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, or disallowed sibling mailbox delivery |
+| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, or scoped actor attempting to attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
 | `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency mismatch on `turn_id`, `session_generation`, or revision stamps |
 | `DELEGATION_DEPTH_EXCEEDED` | `409` | Delegated child `depth = parent.depth + 1` exceeds `SessionPolicy.max_delegation_depth` |
 | `DELEGATION_CYCLE` | `409` | Ancestor `(role, workspace)` delegation re-entry or cyclic delegation wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB` or artifact `> 64 MiB` |
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
-| `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume, resuming a non-persistent session, or enforcing a `required: true` constraint) |
+| `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume, resuming a non-persistent session, enforcing a `required: true` constraint, MCP server injection, or attaching a caller-declared MCP server before the first turn) |
 | `INTERNAL_ERROR` | `500` | Unexpected local daemon/storage error or classified driver failure (such as `usage_billed` rejection with `details.driver_error_kind = "auth"`) |
 
 ## 11. Unified Driver Contract, Capabilities, Invariants, and Errors
@@ -631,11 +631,15 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   are either removed or contained so they cannot write outside the write scope,
   run commands, or use the network. `tool_surface`, `write_scope`, and
   `network_access` evaluate the provider's built-in tools and sandbox
-  boundaries; attaching a caller-declared MCP server does not downgrade them
-  (Section 13.6). Dolgorae's auto-injected internal `"dolgorae"` mailbox MCP
-  server is governed by delegation policy (`allow_delegation` /
-  `parent_session_id`) rather than `tool_surface.allowed_mcp_servers`, so a
-  delegated session requesting `allowed_mcp_servers: []` still succeeds.
+  boundaries. When a `tool_surface` constraint is requested, caller-declared
+  `mcp_servers` must be named in `tool_surface.allowed_mcp_servers`; once
+  permitted there (or when `tool_surface` is omitted), attaching a
+  caller-declared MCP server does not downgrade `tool_surface`, `write_scope`,
+  or `network_access` (Section 13.6). Dolgorae's auto-injected internal
+  `"dolgorae"` mailbox MCP server is governed by delegation policy
+  (`allow_delegation` / `parent_session_id`) rather than
+  `tool_surface.allowed_mcp_servers`, so a delegated session requesting
+  `allowed_mcp_servers: []` still succeeds.
   - On Claude, `--restricted` removes shell/code-running tools and `WebFetch`
     by default unless `--tools` re-adds them (and leaves `WebSearch` and
     sub-agents unless `--tools` omits them); satisfaction is evaluated against
@@ -758,27 +762,49 @@ workspace-editing verification).*
 *Implementing Tasks: `TASK-126` (SPI/core/API/MCP/Codex), `TASK-133` (Agy),
 `TASK-134` (Claude).*
 
-- Callers may declare stdio `mcp_servers` at session creation.
-- **Attachment failure and sandbox metadata**: If any caller-declared MCP
-  server fails to attach, session creation fails before a turn runs. Attached
-  servers, their tool counts, and separate factual metadata recording that
+- External-host callers may declare stdio `mcp_servers` (`name`, `command`,
+  optional `args`, optional `env`, rejecting unknown fields) at session
+  creation. Invalid entries (empty or surrounding-whitespace `name`, reserved
+  `"dolgorae"`, duplicate `name`, empty `command`, or invalid `env` keys) fail
+  with `400 BAD_REQUEST`. Scoped actors (`DOLGORAE_ACTOR_TOKEN`) cannot attach
+  caller-supplied `mcp_servers` (`403 FORBIDDEN_SCOPE`). Caller-supplied
+  `mcp_servers` are launch-time only and are never persisted to SQLite;
+  `ResumeSessionRequest` does not replay them, so a resumed session retains
+  only Dolgorae's internal `"dolgorae"` mailbox injection (when applicable) and
+  reports `effective_settings.mcp_servers.value = []`. Dolgorae injects the
+  session's composed `AQUARIUM_CONTEXT` into every `McpServerInjection.env`
+  entry (overwriting any caller-supplied `AQUARIUM_CONTEXT` key).
+- **Attachment failure and sandbox metadata**: If the driver does not support
+  MCP injection or any caller-declared MCP server fails to attach, session
+  creation fails before a turn runs (`501 DRIVER_UNSUPPORTED`). Attached
+  caller-declared servers, their tool counts (`tool_count`), and separate
+  factual metadata (`runs_outside_provider_sandbox: true`) recording that
   caller-declared external MCP servers execute outside the provider sandbox are
   reported in effective settings (`mcp_servers`).
 - **Provider-boundary constraint independence**: `write_scope`,
   `network_access`, and `tool_surface` evaluate the provider's built-in tools
-  and sandbox boundaries. Attaching a caller-declared MCP server does **not**
-  downgrade those effective settings to `"evidence": "unverified"` or fail
-  `required: true`.
-- **`allow` rule**: Allows tool calls to caller-declared MCP servers and
-  Dolgorae's own mailbox tools to execute under any approval policy without
-  surfacing an interaction, reporting who enforces it (`provider` on Claude via
-  `--allowedTools`, `dolgorae` on Codex and Agy). Because caller-supplied MCP
-  servers execute outside the provider sandbox on all three providers
-  (`docs/protocol/drivers-v2.md` row 16), `allow` governs approval bypass only
-  and makes no claim of provider sandbox enforcement over external MCP server
-  side effects.
+  and sandbox boundaries. When `tool_surface` is requested, caller-declared
+  `mcp_servers` must be listed in `tool_surface.allowed_mcp_servers` (only
+  Dolgorae's internal `"dolgorae"` mailbox server is excluded); once permitted
+  there (or when `tool_surface` is omitted), attaching a caller-declared MCP
+  server does **not** downgrade `write_scope`, `network_access`, or
+  `tool_surface` to `"evidence": "unverified"` or fail `required: true`.
+- **`allow` rule**: Allows approval-only tool-call requests to caller-declared
+  MCP servers and Dolgorae's own injected mailbox server (`"dolgorae"`) to
+  execute under any approval policy without surfacing an interaction, reporting
+  who enforces it in `effective_settings.approval_behavior.value.mcp_allow_enforcer`
+  (`provider` on Claude via `--allowedTools`, `dolgorae` on Codex and Agy).
+  Form-input elicitations (non-empty `properties` or `required` in
+  `requested_schema`) and URL elicitations (`mode: "url"`) are not bypassed and
+  continue through normal `approval_policy` evaluation. Undeclared ambient MCP
+  servers never match the `allow` rule and remain subject to the session's
+  `approval_policy`. Because caller-supplied MCP servers execute outside the
+  provider sandbox on all three providers (`docs/protocol/drivers-v2.md` row
+  16), `allow` governs approval bypass only and makes no claim of provider
+  sandbox enforcement over external MCP server side effects.
 - **Secret protection**: MCP `env` values MUST NEVER appear in CLI `argv`,
-  durable or ephemeral events, logs, or session snapshots (injected via stdin
+  durable or ephemeral events, logs (including `Debug` output and error
+  messages), SQLite tables, artifacts, or session snapshots (injected via stdin
   JSON-RPC on Codex/Agy and via `0600` files inside `0700` private temporary
   directories on Claude).
 

@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use dolgorae_core::{
     AccessMode, AgentDriver, AnswerInteractionRequest, ApprovalBehaviorValue, ApprovalPolicy,
-    AuthMode, CallerContext, Constraint, CoreConfig, CoreEngine, CreateSessionRequest,
-    DecisionKind, DecisionOption, DriverBinaryIdentity, DriverCapabilities, DriverError,
-    DriverFeatures, DriverSession, EffectiveAuthMode, EffectiveSetting, EffectiveSettings,
-    ErrorCode, ExitProof, InteractionAnswer, InteractionKind, InteractionRequest,
-    InteractionStatus, NormalizedEvent, OutputSchemaReport, ReadScope, ResumeSessionRequest,
-    ResumeSpec, SessionCapabilities, SessionConstraints, SessionFilter, SessionSpec,
-    SettingEvidence, TurnAck, TurnInput, WriteScope,
+    AttachedMcpServer, AuthMode, CallerContext, Constraint, CoreConfig, CoreEngine,
+    CreateSessionRequest, DecisionKind, DecisionOption, DriverBinaryIdentity, DriverCapabilities,
+    DriverError, DriverFeatures, DriverSession, EffectiveAuthMode, EffectiveSetting,
+    EffectiveSettings, ErrorCode, ExitProof, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer,
+    InteractionKind, InteractionRequest, InteractionStatus, McpAllowEnforcer, McpServerInjection,
+    NormalizedEvent, OutputSchemaReport, ReadScope, ResumeSessionRequest, ResumeSpec,
+    SessionCapabilities, SessionConstraints, SessionFilter, SessionSpec, SettingEvidence, TurnAck,
+    TurnInput, WriteScope,
 };
 use dolgorae_spi::{EventReceiver, EventSender, UserQuestionItem, event_channel};
 use serde_json::json;
@@ -41,11 +42,14 @@ impl Drop for TempDir {
 struct ConfigurableDriver {
     id: String,
     native_schema: bool,
+    mcp_injection: bool,
+    caller_mcp_attach_verification: bool,
     effective: Mutex<EffectiveSettings>,
     starts: Arc<AtomicUsize>,
     closes: Arc<AtomicUsize>,
     event_tx: Mutex<Option<EventSender>>,
     race_db_path: Mutex<Option<PathBuf>>,
+    last_spec: Mutex<Option<SessionSpec>>,
 }
 
 impl ConfigurableDriver {
@@ -53,11 +57,52 @@ impl ConfigurableDriver {
         Arc::new(Self {
             id: id.to_owned(),
             native_schema,
+            mcp_injection: true,
+            caller_mcp_attach_verification: true,
             effective: Mutex::new(effective),
             starts: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             event_tx: Mutex::new(None),
             race_db_path: Mutex::new(None),
+            last_spec: Mutex::new(None),
+        })
+    }
+
+    fn without_mcp_injection(
+        id: &str,
+        native_schema: bool,
+        effective: EffectiveSettings,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            native_schema,
+            mcp_injection: false,
+            caller_mcp_attach_verification: true,
+            effective: Mutex::new(effective),
+            starts: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+            event_tx: Mutex::new(None),
+            race_db_path: Mutex::new(None),
+            last_spec: Mutex::new(None),
+        })
+    }
+
+    fn without_caller_mcp_attach_verification(
+        id: &str,
+        native_schema: bool,
+        effective: EffectiveSettings,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            native_schema,
+            mcp_injection: true,
+            caller_mcp_attach_verification: false,
+            effective: Mutex::new(effective),
+            starts: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+            event_tx: Mutex::new(None),
+            race_db_path: Mutex::new(None),
+            last_spec: Mutex::new(None),
         })
     }
 
@@ -187,6 +232,10 @@ impl AgentDriver for ConfigurableDriver {
         Box::leak(self.id.clone().into_boxed_str())
     }
 
+    fn supports_caller_mcp_attach_verification(&self) -> bool {
+        self.caller_mcp_attach_verification
+    }
+
     #[allow(deprecated)]
     fn probe<'life0, 'async_trait>(
         &'life0 self,
@@ -197,6 +246,7 @@ impl AgentDriver for ConfigurableDriver {
     {
         let id = self.id.clone();
         let native_schema = self.native_schema;
+        let mcp_injection = self.mcp_injection;
         Box::pin(async move {
             Ok(DriverCapabilities {
                 driver_id: id,
@@ -209,7 +259,7 @@ impl AgentDriver for ConfigurableDriver {
                 supports_effort: true,
                 supports_interactive_approval: true,
                 native_output_schema: native_schema,
-                supports_mcp_injection: true,
+                supports_mcp_injection: mcp_injection,
                 supports_resume: true,
             })
         })
@@ -217,7 +267,7 @@ impl AgentDriver for ConfigurableDriver {
 
     fn start_session<'life0, 'async_trait>(
         &'life0 self,
-        _spec: SessionSpec,
+        spec: SessionSpec,
     ) -> Pin<
         Box<dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>> + Send + 'async_trait>,
     >
@@ -226,6 +276,7 @@ impl AgentDriver for ConfigurableDriver {
         Self: 'async_trait,
     {
         self.starts.fetch_add(1, Ordering::SeqCst);
+        *self.last_spec.lock().unwrap() = Some(spec);
         let eff = self.effective.lock().unwrap().clone();
         let closes = Arc::clone(&self.closes);
         let race_db_path = self.race_db_path.lock().unwrap().clone();
@@ -286,6 +337,7 @@ fn base_req(ws: &Path, driver: &str, access: AccessMode) -> CreateSessionRequest
         policy: None,
         context_refs: Vec::new(),
         constraints: SessionConstraints::default(),
+        mcp_servers: Vec::new(),
     }
 }
 
@@ -1233,4 +1285,347 @@ async fn task125_tool_surface_config_isolation_web_search_and_pre_task125_v3_com
             .form,
         ToolSurfaceForm::Unrestricted
     );
+}
+
+#[derive(Default)]
+struct LogCapture {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl tracing::field::Visit for LogCapture {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.lines
+            .lock()
+            .unwrap()
+            .push(format!("{}={value:?}", field.name()));
+    }
+}
+
+struct CaptureSubscriber {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = LogCapture {
+            lines: Arc::clone(&self.lines),
+        };
+        event.record(&mut visitor);
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn task126_core_caller_mcp_validation_attach_scoped_actor_and_zero_secret_leak() {
+    let home = TempDir::new("core-t126-home");
+    let ws = TempDir::new("core-t126-ws");
+    let secret = "CORE_MCP_ENV_SECRET_SENTINEL_9c4e1a";
+
+    let attached_eff = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        mcp_servers: EffectiveSetting::provider_reported(vec![AttachedMcpServer {
+            name: "docs".into(),
+            attached: true,
+            tool_count: 5,
+            runs_outside_provider_sandbox: true,
+        }]),
+        approval_behavior: EffectiveSetting::for_approval_with_mcp(
+            ApprovalPolicy::Interactive,
+            Some("untrusted".into()),
+            McpAllowEnforcer::Dolgorae,
+        ),
+        ..EffectiveSettings::default()
+    };
+    let drv_ok = ConfigurableDriver::new("drv-ok", true, attached_eff);
+    let drv_unverified = ConfigurableDriver::new(
+        "drv-unv",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+    let drv_no_mcp = ConfigurableDriver::without_mcp_injection(
+        "drv-nomcp",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+    let drv_no_attach_ver = ConfigurableDriver::without_caller_mcp_attach_verification(
+        "drv-noattach",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![
+            Arc::clone(&drv_ok) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_unverified) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_no_mcp) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_no_attach_ver) as Arc<dyn AgentDriver>,
+        ],
+    )
+    .await
+    .expect("engine");
+
+    // 1. Validation failures -> 400 BAD_REQUEST without echoing env secret.
+    let valid_entry = McpServerInjection {
+        name: "docs".into(),
+        command: PathBuf::from("/usr/local/bin/mcp-docs"),
+        args: vec!["--stdio".into()],
+        env: BTreeMap::from([("SECRET_KEY".into(), secret.into())]),
+    };
+    for bad_name in ["", "  ", " docs", INTERNAL_MAILBOX_MCP_SERVER] {
+        let mut r = base_req(ws.path(), "drv-ok", AccessMode::ReadOnly);
+        let mut e = valid_entry.clone();
+        e.name = bad_name.into();
+        r.mcp_servers = vec![e];
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("bad name");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(!err.message.contains(secret));
+    }
+    {
+        let mut r = base_req(ws.path(), "drv-ok", AccessMode::ReadOnly);
+        r.mcp_servers = vec![valid_entry.clone(), valid_entry.clone()];
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("duplicate");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+    {
+        let mut r = base_req(ws.path(), "drv-ok", AccessMode::ReadOnly);
+        let mut e = valid_entry.clone();
+        e.env.insert("BAD=KEY".into(), secret.into());
+        r.mcp_servers = vec![e];
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("bad env key");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(!err.message.contains(secret));
+    }
+
+    // 2. Driver without MCP injection support or without attach verification -> 501 DRIVER_UNSUPPORTED.
+    {
+        let mut r = base_req(ws.path(), "drv-nomcp", AccessMode::ReadOnly);
+        r.mcp_servers = vec![valid_entry.clone()];
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("no mcp injection");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported);
+        assert_eq!(drv_no_mcp.starts.load(Ordering::SeqCst), 0);
+    }
+    {
+        let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
+        r.mcp_servers = vec![valid_entry.clone()];
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("no attach verification");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported);
+        assert_eq!(
+            drv_no_attach_ver.starts.load(Ordering::SeqCst),
+            0,
+            "driver without caller MCP attach verification must fail 501 before spawning child"
+        );
+    }
+    {
+        let mut r = base_req(ws.path(), "drv-unv", AccessMode::ReadOnly);
+        r.mcp_servers = vec![valid_entry.clone()];
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("unverified attach");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported);
+        assert_eq!(drv_unverified.closes.load(Ordering::SeqCst), 1);
+    }
+
+    // 3. Happy path under captured tracing subscriber: check snapshot, events, logs, SQLite DB, resume & ScopedActor block.
+    let captured_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let subscriber = CaptureSubscriber {
+        lines: Arc::clone(&captured_logs),
+    };
+    let dispatch = tracing::Dispatch::new(subscriber);
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+
+    let mut ok_req = base_req(ws.path(), "drv-ok", AccessMode::WorkspaceWrite);
+    ok_req.allow_delegation = true;
+    ok_req.mcp_servers = vec![valid_entry.clone()];
+    let snap = engine
+        .create_session(&CallerContext::ExternalHost, ok_req)
+        .await
+        .expect("create session with caller mcp");
+    assert_eq!(
+        snap.effective_settings.mcp_servers,
+        EffectiveSetting::provider_reported(vec![AttachedMcpServer {
+            name: "docs".into(),
+            attached: true,
+            tool_count: 5,
+            runs_outside_provider_sandbox: true,
+        }])
+    );
+    assert_eq!(
+        snap.effective_settings
+            .approval_behavior
+            .value
+            .as_ref()
+            .expect("ab")
+            .mcp_allow_enforcer,
+        Some(McpAllowEnforcer::Dolgorae)
+    );
+    // Verify AQUARIUM_CONTEXT + caller env were delivered to launch-only SessionSpec.
+    let launched = drv_ok.last_spec.lock().unwrap().clone().expect("spec");
+    let launched_docs = launched
+        .mcp_servers
+        .iter()
+        .find(|s| s.name == "docs")
+        .expect("docs injected");
+    assert_eq!(
+        launched_docs.env.get("SECRET_KEY").map(String::as_str),
+        Some(secret)
+    );
+    assert!(
+        launched_docs
+            .env
+            .contains_key(dolgorae_core::AQUARIUM_CONTEXT_ENV)
+    );
+
+    // ScopedActor cannot attach caller-supplied mcp_servers (403 FORBIDDEN_SCOPE).
+    let tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &snap.session_id)
+        .await
+        .expect("mint token");
+    let actor_scope = engine
+        .authenticate_actor_token(&tok)
+        .await
+        .expect("auth actor");
+    let mut scoped_req = base_req(ws.path(), "drv-ok", AccessMode::ReadOnly);
+    scoped_req.parent_session_id = Some(snap.session_id.clone());
+    scoped_req.mcp_servers = vec![valid_entry.clone()];
+    let scoped_err = engine
+        .create_session(&CallerContext::ScopedActor(actor_scope), scoped_req)
+        .await
+        .expect_err("scoped actor cannot attach mcp_servers");
+    assert_eq!(scoped_err.code, ErrorCode::ForbiddenScope);
+
+    // Denied interaction preserves mcp_allow_enforcer on reload.
+    let tx = drv_ok.sender();
+    tx.send(NormalizedEvent::InteractionRequested {
+        request: InteractionRequest::new(
+            "int-126",
+            "turn-1",
+            InteractionKind::UserQuestion {
+                questions: vec![UserQuestionItem {
+                    id: "q1".into(),
+                    header: None,
+                    question: "Confirm?".into(),
+                    options: vec![],
+                    allows_other: false,
+                    is_secret: false,
+                }],
+            },
+            "item/tool/requestUserInput",
+            "Confirm?",
+            vec![DecisionOption::new(
+                "deny_once",
+                "Deny",
+                DecisionKind::DenyOnce,
+            )],
+        ),
+    })
+    .await
+    .expect("emit req");
+    tx.send(NormalizedEvent::interaction_resolved(
+        "int-126".to_owned(),
+        "turn-1".to_owned(),
+        Some("deny_once".into()),
+    ))
+    .await
+    .expect("emit res");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let reloaded = loop {
+        let snap_now = engine
+            .get_session(&CallerContext::ExternalHost, &snap.session_id)
+            .await
+            .expect("reload");
+        if snap_now
+            .effective_settings
+            .approval_behavior
+            .value
+            .as_ref()
+            .is_some_and(|ab| ab.denied_interactions_count == 1)
+        {
+            break snap_now;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for denied_interactions_count == 1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let ab = reloaded
+        .effective_settings
+        .approval_behavior
+        .value
+        .as_ref()
+        .expect("ab");
+    assert_eq!(ab.denied_interactions_count, 1);
+    assert_eq!(ab.mcp_allow_enforcer, Some(McpAllowEnforcer::Dolgorae));
+
+    // Resume succeeds with empty caller mcp_servers (launch-time only) and reports value = [].
+    let resumed = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resume succeeds");
+    assert_eq!(resumed.session_id, snap.session_id);
+    assert_eq!(
+        resumed.effective_settings.mcp_servers,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+
+    // Exhaustive secret redaction check across snapshot, events, logs, and SQLite DB files.
+    let snap_json = serde_json::to_string(&reloaded).unwrap();
+    assert!(!snap_json.contains(secret), "secret leaked in snapshot");
+    let timeline = engine
+        .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 100)
+        .await
+        .expect("timeline");
+    let timeline_json = serde_json::to_string(&timeline).unwrap();
+    assert!(!timeline_json.contains(secret), "secret leaked in events");
+    let all_logs = captured_logs.lock().unwrap().join("\n");
+    assert!(!all_logs.contains(secret), "secret leaked in tracing logs");
+    for entry in fs::read_dir(home.path()).expect("read home") {
+        let p = entry.expect("entry").path();
+        if p.is_file() {
+            let raw = fs::read(&p).expect("read db file");
+            assert!(
+                !raw.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "secret leaked into persisted file {}",
+                p.display()
+            );
+        }
+    }
 }

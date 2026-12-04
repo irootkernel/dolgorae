@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use dolgorae_driver_runtime::sha256_file;
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, AuthMode, ConfigIsolationGroup1,
+    AccessMode, AgentDriver, ApprovalPolicy, AttachedMcpServer, AuthMode, ConfigIsolationGroup1,
     ConfigIsolationReport, Constraint, DriverError, DriverErrorKind, EffectiveAuthMode,
-    EffectiveSetting, McpServerInjection, NativeToolGroup, OutputSchemaReport, ReadScope,
-    ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, ToolSurfaceConstraint,
-    ToolSurfaceEnforcer, ToolSurfaceForm, WriteScope,
+    EffectiveSetting, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer, InteractionKind,
+    McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent, OutputSchemaReport,
+    ReadScope, ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, ToolSurfaceConstraint,
+    ToolSurfaceEnforcer, ToolSurfaceForm, TurnInput, WriteScope,
 };
 use driver_codex_app::CodexDriver;
 use serde_json::{Value, json};
@@ -1343,4 +1344,672 @@ async fn task125_tool_surface_modes_functions_exec_boundary_and_web_search_decou
             .contains(&"web_search".to_owned())
     );
     s_b.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn task126_caller_mcp_attach_tool_counts_allow_rule_and_secret_redaction() {
+    let tmp = TempDir::new("t126-mcp");
+    let secret = "CODEX_MCP_SECRET_SENTINEL_7f3a9c";
+
+    // 1. Caller-declared MCP servers with config_isolation + ambient collision + paged post-start attach check.
+    let attach_log = tmp.path().join("attach.jsonl");
+    let attach_w = make_wrapper(
+        tmp.path(),
+        "codex-t126-attach.sh",
+        &[
+            ("FAKE_CODEX_LOG", attach_log.to_str().unwrap()),
+            ("FAKE_CODEX_USER_MCPS", "caller_mcp,ambient_other"),
+            ("FAKE_CODEX_ATTACH_PAGED", "1"),
+            (
+                "FAKE_CODEX_ATTACH_TOOL_COUNTS",
+                "caller_mcp=3,empty_tools_mcp=0",
+            ),
+        ],
+    );
+    let mut spec = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    spec.constraints = SessionConstraints {
+        write_scope: Some(Constraint::required(WriteScope::WorkspaceOnly)),
+        network_access: Some(Constraint::required(false)),
+        config_isolation: Some(Constraint::required(true)),
+        tool_surface: Some(Constraint::required(ToolSurfaceConstraint {
+            native_tools: NativeToolGroup::WorkspaceFiles,
+            allowed_mcp_servers: vec!["caller_mcp".into(), "empty_tools_mcp".into()],
+        })),
+        ..SessionConstraints::default()
+    };
+    spec.mcp_servers = vec![
+        McpServerInjection {
+            name: "caller_mcp".into(),
+            command: PathBuf::from("/usr/local/bin/caller-mcp"),
+            args: vec!["--stdio".into()],
+            env: BTreeMap::from([("API_TOKEN".into(), secret.into())]),
+        },
+        McpServerInjection {
+            name: "empty_tools_mcp".into(),
+            command: PathBuf::from("/usr/local/bin/empty-mcp"),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+    ];
+
+    // Debug formatting must never leak env secrets.
+    let spec_dbg = format!("{spec:?}");
+    assert!(
+        !spec_dbg.contains(secret),
+        "SessionSpec Debug leaked secret"
+    );
+
+    let session = CodexDriver::with_binary(attach_w)
+        .start_session(spec)
+        .await
+        .expect("caller mcp attach succeeds");
+    let eff = session.effective_settings();
+    assert_eq!(
+        eff.mcp_servers,
+        EffectiveSetting::provider_reported(vec![
+            AttachedMcpServer {
+                name: "caller_mcp".into(),
+                attached: true,
+                tool_count: 3,
+                runs_outside_provider_sandbox: true,
+            },
+            AttachedMcpServer {
+                name: "empty_tools_mcp".into(),
+                attached: true,
+                tool_count: 0,
+                runs_outside_provider_sandbox: true,
+            },
+        ])
+    );
+    assert_eq!(
+        eff.approval_behavior
+            .value
+            .as_ref()
+            .expect("ab")
+            .mcp_allow_enforcer,
+        Some(McpAllowEnforcer::Dolgorae)
+    );
+    assert_eq!(eff.write_scope.evidence, SettingEvidence::ProviderReported);
+    assert_eq!(
+        eff.network_access.evidence,
+        SettingEvidence::ProviderReported
+    );
+    assert_eq!(eff.tool_surface.evidence, SettingEvidence::DolgoraeEnforced);
+    assert_eq!(
+        eff.config_isolation.group_1.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert!(!serde_json::to_string(&eff).unwrap().contains(secret));
+
+    let raw_log = fs::read_to_string(&attach_log).expect("read attach log");
+    let frames: Vec<Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    let argv_frame = frames.iter().find(|f| f["dir"] == "argv").expect("argv");
+    assert!(
+        !serde_json::to_string(argv_frame).unwrap().contains(secret),
+        "secret must never appear in argv"
+    );
+    let ts_params = read_logged_thread_start(&attach_log);
+    assert_eq!(
+        ts_params["config"]["mcp_servers"]["caller_mcp"]["enabled"],
+        json!(true)
+    );
+    assert_eq!(
+        ts_params["config"]["mcp_servers"]["ambient_other"]["enabled"],
+        json!(false)
+    );
+    assert!(
+        frames.iter().any(|f| {
+            f["dir"] == "in"
+                && f["msg"]["method"] == "mcpServerStatus/list"
+                && f["msg"]["params"]["threadId"].is_string()
+        }),
+        "post-start mcpServerStatus/list must pass threadId"
+    );
+    session.close().await.expect("close");
+
+    // 2. Attach failure modes fail creation before a turn runs with Unsupported.
+    for (label, env_pair) in [
+        ("omit", ("FAKE_CODEX_ATTACH_OMIT", "caller_mcp")),
+        ("failed", ("FAKE_CODEX_ATTACH_FAILED", "caller_mcp")),
+        (
+            "tools_err",
+            (
+                "FAKE_CODEX_ATTACH_TOOLS_ERROR",
+                "caller_mcp=connect refused",
+            ),
+        ),
+        ("no_tools", ("FAKE_CODEX_ATTACH_NO_TOOLS_OBJ", "caller_mcp")),
+        ("rpc_err", ("FAKE_CODEX_ATTACH_STATUS_RPC_ERROR", "1")),
+        (
+            "truncated",
+            ("FAKE_CODEX_ATTACH_STATUS_INFINITE_PAGES", "1"),
+        ),
+    ] {
+        let pid_file = tmp.path().join(format!("fail-{label}.pid"));
+        let fail_w = make_wrapper(
+            tmp.path(),
+            &format!("codex-fail-{label}.sh"),
+            &[
+                env_pair,
+                ("FAKE_CODEX_PID_FILE", pid_file.to_str().unwrap()),
+            ],
+        );
+        let mut fail_spec = base_spec(tmp.path(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+        fail_spec.mcp_servers.push(McpServerInjection {
+            name: "caller_mcp".into(),
+            command: PathBuf::from("/usr/local/bin/caller-mcp"),
+            args: vec![],
+            env: BTreeMap::new(),
+        });
+        assert!(
+            matches!(
+                CodexDriver::with_binary(fail_w)
+                    .start_session(fail_spec)
+                    .await
+                    .err(),
+                Some(DriverError::Unsupported(_))
+            ),
+            "attach failure mode '{label}' must return DriverError::Unsupported"
+        );
+        let pid = fs::read_to_string(&pid_file)
+            .expect("pid recorded before attach failure")
+            .trim()
+            .to_owned();
+        assert!(!pid.is_empty());
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .expect("kill -0")
+            .success();
+        assert!(
+            !alive,
+            "attach failure '{label}' must shut down spawned child process (pid {pid})"
+        );
+    }
+
+    // 3. Silent `allow` rule across Interactive, AutoDeny, and AutoApproveScoped.
+    for (tag, policy) in [
+        ("interactive", ApprovalPolicy::Interactive),
+        ("auto_deny", ApprovalPolicy::AutoDeny),
+        ("auto_scoped", ApprovalPolicy::AutoApproveScoped),
+    ] {
+        let allow_log = tmp.path().join(format!("allow-{tag}.jsonl"));
+        let allow_w = make_wrapper(
+            tmp.path(),
+            &format!("codex-allow-{tag}.sh"),
+            &[("FAKE_CODEX_LOG", allow_log.to_str().unwrap())],
+        );
+        let mut s = base_spec(tmp.path(), AccessMode::ReadOnly, policy);
+        s.mcp_servers = vec![
+            McpServerInjection {
+                name: INTERNAL_MAILBOX_MCP_SERVER.into(),
+                command: PathBuf::from("dolgorae"),
+                args: vec!["mcp".into(), "--scoped".into()],
+                env: BTreeMap::new(),
+            },
+            McpServerInjection {
+                name: "caller_mcp".into(),
+                command: PathBuf::from("/usr/local/bin/caller-mcp"),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        ];
+        let mut sess = CodexDriver::with_binary(allow_w)
+            .start_session(s)
+            .await
+            .expect("start allow session");
+        let mut rx = sess.take_events().expect("events");
+        sess.send_turn(TurnInput {
+            text: "mcp_allow_mix".into(),
+            effort: None,
+            attachments: vec![],
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn");
+
+        let mut seen_requested = Vec::new();
+        let mut seen_resolved = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedEvent::InteractionRequested { request } => {
+                    let srv = match &request.kind {
+                        InteractionKind::McpElicitation { server_name, .. } => server_name.clone(),
+                        other => format!("{other:?}"),
+                    };
+                    seen_requested.push((request.interaction_id.clone(), srv));
+                    if policy == ApprovalPolicy::Interactive {
+                        sess.answer_interaction(InteractionAnswer {
+                            interaction_id: request.interaction_id,
+                            decision_id: "deny_once".into(),
+                            answers: BTreeMap::new(),
+                            payload: None,
+                        })
+                        .await
+                        .expect("answer ambient");
+                    }
+                }
+                NormalizedEvent::InteractionResolved { interaction_id, .. } => {
+                    seen_resolved.push(interaction_id);
+                }
+                NormalizedEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        sess.close().await.expect("close allow");
+
+        assert_eq!(seen_requested.len(), 1);
+        assert_eq!(
+            seen_requested[0].1, "ambient_mcp",
+            "policy {policy:?} must only surface ambient_mcp (never caller_mcp or dolgorae)"
+        );
+        assert_eq!(
+            seen_resolved,
+            vec![seen_requested[0].0.clone()],
+            "policy {policy:?} must emit zero InteractionResolved events for allowed MCP servers"
+        );
+        let log_frames: Vec<Value> = fs::read_to_string(&allow_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let reply_for = |id: i64| -> Value {
+            log_frames
+                .iter()
+                .find(|f| f["dir"] == "in" && f["msg"]["id"] == json!(id))
+                .expect("reply logged")["msg"]["result"]
+                .clone()
+        };
+        assert_eq!(reply_for(301), json!({ "action": "accept" }));
+        assert_eq!(reply_for(302), json!({ "action": "accept" }));
+        assert_eq!(reply_for(303), json!({ "action": "decline" }));
+    }
+
+    // 3b. Form-input and URL elicitations from an allowed caller MCP server are NOT bypassed.
+    for (tag, policy) in [
+        ("interactive", ApprovalPolicy::Interactive),
+        ("auto_deny", ApprovalPolicy::AutoDeny),
+        ("auto_scoped", ApprovalPolicy::AutoApproveScoped),
+    ] {
+        let fu_log = tmp.path().join(format!("form-url-{tag}.jsonl"));
+        let fu_w = make_wrapper(
+            tmp.path(),
+            &format!("codex-form-url-{tag}.sh"),
+            &[("FAKE_CODEX_LOG", fu_log.to_str().unwrap())],
+        );
+        let mut s = base_spec(tmp.path(), AccessMode::ReadOnly, policy);
+        s.mcp_servers.push(McpServerInjection {
+            name: "caller_mcp".into(),
+            command: PathBuf::from("/usr/local/bin/caller-mcp"),
+            args: vec![],
+            env: BTreeMap::new(),
+        });
+        let mut sess = CodexDriver::with_binary(fu_w)
+            .start_session(s)
+            .await
+            .expect("start form-url session");
+        let mut rx = sess.take_events().expect("events");
+        sess.send_turn(TurnInput {
+            text: "mcp_allow_form_and_url".into(),
+            effort: None,
+            attachments: vec![],
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn");
+
+        let mut surfaced_msgs = Vec::new();
+        let mut resolved_count = 0usize;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedEvent::InteractionRequested { request } => {
+                    if let InteractionKind::McpElicitation { message, .. } = &request.kind {
+                        surfaced_msgs.push(message.clone());
+                    }
+                    if policy == ApprovalPolicy::Interactive {
+                        sess.answer_interaction(InteractionAnswer {
+                            interaction_id: request.interaction_id,
+                            decision_id: "deny_once".into(),
+                            answers: BTreeMap::new(),
+                            payload: None,
+                        })
+                        .await
+                        .expect("answer form/url");
+                    }
+                }
+                NormalizedEvent::InteractionResolved { .. } => {
+                    resolved_count += 1;
+                }
+                NormalizedEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        sess.close().await.expect("close form-url");
+
+        assert_eq!(
+            surfaced_msgs,
+            vec![
+                "Enter secret token".to_owned(),
+                "Complete OAuth in browser".to_owned(),
+            ],
+            "policy {policy:?} must bypass approval-only 321 while surfacing form 322 & url 323"
+        );
+        assert_eq!(resolved_count, 2);
+        let frames: Vec<Value> = fs::read_to_string(&fu_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let reply_for = |id: i64| -> Value {
+            frames
+                .iter()
+                .find(|f| f["dir"] == "in" && f["msg"]["id"] == json!(id))
+                .expect("reply")["msg"]["result"]
+                .clone()
+        };
+        assert_eq!(reply_for(321), json!({ "action": "accept" }));
+        assert_eq!(reply_for(322), json!({ "action": "decline" }));
+        assert_eq!(reply_for(323), json!({ "action": "decline" }));
+    }
+
+    // 4. Missing wire serverName maps to "" and never falsely matches a caller server named "mcp".
+    let named_log = tmp.path().join("named-mcp.jsonl");
+    let named_w = make_wrapper(
+        tmp.path(),
+        "codex-named-mcp.sh",
+        &[("FAKE_CODEX_LOG", named_log.to_str().unwrap())],
+    );
+    let mut named_spec = base_spec(tmp.path(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    named_spec.mcp_servers.push(McpServerInjection {
+        name: "mcp".into(),
+        command: PathBuf::from("/usr/local/bin/mcp"),
+        args: vec![],
+        env: BTreeMap::new(),
+    });
+    let mut named_sess = CodexDriver::with_binary(named_w)
+        .start_session(named_spec)
+        .await
+        .expect("start named mcp");
+    let mut named_rx = named_sess.take_events().expect("events");
+    named_sess
+        .send_turn(TurnInput {
+            text: "mcp_allow_named_mcp".into(),
+            effort: None,
+            attachments: vec![],
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn");
+    let mut surfaced = Vec::new();
+    while let Some(ev) = named_rx.recv().await {
+        match ev {
+            NormalizedEvent::InteractionRequested { request } => {
+                surfaced.push((request.title, request.kind));
+            }
+            NormalizedEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    named_sess.close().await.expect("close named");
+    assert_eq!(surfaced.len(), 1);
+    assert_eq!(surfaced[0].0, "MCP elicitation from mcp");
+    assert!(matches!(
+        &surfaced[0].1,
+        InteractionKind::McpElicitation { server_name, .. } if server_name.is_empty()
+    ));
+
+    // 5. Unconstrained parity: internal "dolgorae" only sends zero mcpServerStatus/list calls.
+    let unc_log = tmp.path().join("unc-parity.jsonl");
+    let unc_w = make_wrapper(
+        tmp.path(),
+        "codex-unc-parity.sh",
+        &[("FAKE_CODEX_LOG", unc_log.to_str().unwrap())],
+    );
+    let mut unc_spec = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::Interactive,
+    );
+    unc_spec.mcp_servers.push(McpServerInjection {
+        name: INTERNAL_MAILBOX_MCP_SERVER.into(),
+        command: PathBuf::from("dolgorae"),
+        args: vec!["mcp".into(), "--scoped".into()],
+        env: BTreeMap::new(),
+    });
+    let unc_sess = CodexDriver::with_binary(unc_w)
+        .start_session(unc_spec)
+        .await
+        .expect("unconstrained start");
+    assert_eq!(
+        unc_sess.effective_settings().mcp_servers,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+    unc_sess.close().await.expect("close unc");
+    assert!(
+        !fs::read_to_string(&unc_log)
+            .unwrap()
+            .contains("mcpServerStatus/list"),
+        "unconstrained session without caller MCPs must skip mcpServerStatus/list"
+    );
+}
+
+#[tokio::test]
+async fn task126_carry_forwards_m1_m3_m6() {
+    let tmp = TempDir::new("t126-carry");
+
+    // m1: unparseable webSearch value fails closed to unverified_null (never dolgorae_enforced).
+    for (idx, raw_val) in ["\"bogus_mode\"", "123"].into_iter().enumerate() {
+        let w = make_wrapper(
+            tmp.path(),
+            &format!("codex-m1-{idx}.sh"),
+            &[("FAKE_CODEX_RAW_WEB_SEARCH", raw_val)],
+        );
+        let drv = CodexDriver::with_binary(w);
+        let mut opt = base_spec(
+            tmp.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoDeny,
+        );
+        opt.constraints.web_search = Some(Constraint::optional(false));
+        let s = drv
+            .start_session(opt)
+            .await
+            .expect("optional unparseable webSearch proceeds unverified");
+        assert_eq!(
+            s.effective_settings().web_search,
+            EffectiveSetting::unverified_null()
+        );
+        s.close().await.expect("close");
+
+        let mut req = base_spec(
+            tmp.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoDeny,
+        );
+        req.constraints.web_search = Some(Constraint::required(false));
+        assert!(matches!(
+            drv.start_session(req).await.err(),
+            Some(DriverError::Unsupported(_))
+        ));
+    }
+
+    // m3: non-Classified transport/exit error on skills/list propagates instead of returning Ok(None).
+    let crash_w = make_wrapper(
+        tmp.path(),
+        "codex-m3-crash.sh",
+        &[("FAKE_CODEX_SKILLS_EXIT_CRASH", "1")],
+    );
+    let mut ci_spec = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    ci_spec.constraints.config_isolation = Some(Constraint::optional(true));
+    let m3_err = CodexDriver::with_binary(crash_w)
+        .start_session(ci_spec)
+        .await
+        .err()
+        .expect("skills/list crash must propagate");
+    assert!(
+        matches!(
+            m3_err,
+            DriverError::ProcessExited(_) | DriverError::Io(_) | DriverError::Protocol(_)
+        ),
+        "expected transport/exit/protocol error on skills/list crash, got: {m3_err:?}"
+    );
+
+    // m6: mid-page mcpServerStatus/list RPC error preserves page-1 disables while failing closed.
+    let mid_log = tmp.path().join("midpage.jsonl");
+    let mid_w = make_wrapper(
+        tmp.path(),
+        "codex-m6-mid.sh",
+        &[
+            ("FAKE_CODEX_LOG", mid_log.to_str().unwrap()),
+            ("FAKE_CODEX_MCP_STATUS_MIDPAGE_ERROR", "1"),
+        ],
+    );
+    let mid_drv = CodexDriver::with_binary(mid_w);
+    let mut mid_opt = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    mid_opt.constraints.config_isolation = Some(Constraint::optional(true));
+    let s_mid = mid_drv
+        .start_session(mid_opt)
+        .await
+        .expect("optional mid-page error proceeds unverified");
+    let g1 = s_mid.effective_settings().config_isolation.group_1;
+    assert_eq!(g1.evidence, SettingEvidence::Unverified);
+    assert_eq!(
+        g1.value.expect("g1").disabled_user_mcp_servers,
+        vec!["page1_srv".to_owned()]
+    );
+    assert_eq!(
+        read_logged_thread_start(&mid_log)["config"]["mcp_servers"]["page1_srv"]["enabled"],
+        json!(false)
+    );
+    s_mid.close().await.expect("close mid");
+
+    // m6: tool_surface-only with -32601/-32000 fails closed to unverified (Unsupported if required).
+    for (tag, env_k) in [
+        ("unsub", "FAKE_CODEX_MCP_STATUS_UNSUPPORTED"),
+        ("rpc", "FAKE_CODEX_MCP_STATUS_RPC_ERROR"),
+    ] {
+        let w = make_wrapper(
+            tmp.path(),
+            &format!("codex-m6-ts-{tag}.sh"),
+            &[(env_k, "1")],
+        );
+        let mut ts = base_spec(
+            tmp.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoDeny,
+        );
+        ts.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+            native_tools: NativeToolGroup::WorkspaceFiles,
+            allowed_mcp_servers: vec![],
+        }));
+        assert!(matches!(
+            CodexDriver::with_binary(w).start_session(ts).await.err(),
+            Some(DriverError::Unsupported(_))
+        ));
+    }
+
+    // m6: resume_session with constraints + mcp_servers (caller + dolgorae) preserves overrides & silent allow.
+    let res_log = tmp.path().join("resume-mcp.jsonl");
+    let res_w = make_wrapper(
+        tmp.path(),
+        "codex-m6-resume.sh",
+        &[
+            ("FAKE_CODEX_LOG", res_log.to_str().unwrap()),
+            ("FAKE_CODEX_USER_MCPS", "ambient_user"),
+            ("FAKE_CODEX_ATTACH_TOOL_COUNTS", "caller_mcp=4"),
+        ],
+    );
+    let resume_spec = ResumeSpec {
+        provider_session_id: "thr-resume-126".into(),
+        workspace: tmp.path().to_path_buf(),
+        role_instructions: Some("Resume concise.".into()),
+        model: Some("gpt-5".into()),
+        effort: None,
+        access: AccessMode::ReadOnly,
+        approval_policy: ApprovalPolicy::AutoDeny,
+        output_schema: None,
+        mcp_servers: vec![
+            McpServerInjection {
+                name: INTERNAL_MAILBOX_MCP_SERVER.into(),
+                command: PathBuf::from("dolgorae"),
+                args: vec!["mcp".into(), "--scoped".into()],
+                env: BTreeMap::new(),
+            },
+            McpServerInjection {
+                name: "caller_mcp".into(),
+                command: PathBuf::from("/usr/local/bin/caller-mcp"),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        ],
+        env: BTreeMap::new(),
+        constraints: SessionConstraints {
+            config_isolation: Some(Constraint::required(true)),
+            ..SessionConstraints::default()
+        },
+    };
+    let mut resumed = CodexDriver::with_binary(res_w)
+        .resume_session(resume_spec)
+        .await
+        .expect("resume with constraints + mcp_servers succeeds");
+    assert_eq!(
+        resumed.effective_settings().mcp_servers,
+        EffectiveSetting::provider_reported(vec![AttachedMcpServer {
+            name: "caller_mcp".into(),
+            attached: true,
+            tool_count: 4,
+            runs_outside_provider_sandbox: true,
+        }])
+    );
+    assert_eq!(
+        resumed
+            .effective_settings()
+            .approval_behavior
+            .value
+            .expect("ab")
+            .mcp_allow_enforcer,
+        Some(McpAllowEnforcer::Dolgorae)
+    );
+    let mut rx = resumed.take_events().expect("events");
+    resumed
+        .send_turn(TurnInput {
+            text: "mcp_allow_mix".into(),
+            effort: None,
+            attachments: vec![],
+            output_schema_override: None,
+        })
+        .await
+        .expect("resumed turn");
+    let mut surfaced = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            NormalizedEvent::InteractionRequested { request } => {
+                if let InteractionKind::McpElicitation { server_name, .. } = request.kind {
+                    surfaced.push(server_name);
+                }
+            }
+            NormalizedEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    resumed.close().await.expect("close resumed");
+    assert_eq!(surfaced, vec!["ambient_mcp".to_owned()]);
 }

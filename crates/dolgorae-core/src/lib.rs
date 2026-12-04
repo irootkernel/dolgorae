@@ -14,15 +14,15 @@ pub mod store;
 pub mod types;
 
 pub use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AttachmentRef, AuthMode,
-    Constraint, DecisionKind, DecisionOption, DriverBinaryIdentity, DriverCapabilities,
-    DriverError, DriverErrorKind, DriverFeatures, DriverSession, EffectiveAuthMode,
-    EffectiveSetting, EffectiveSettings, ExitProof, InteractionAnswer, InteractionKind,
-    InteractionRequest, LeaderExitStatus, McpServerInjection, ModelDescriptor, NormalizedEvent,
-    OutputSchemaReport, OutputSchemaSupport, PgidEmptyStatus, ReadScope, ResumeSpec,
-    SessionCapabilities, SessionConstraints, SessionSpec, SettingEvidence, SettingScope,
-    ToolActivityStatus, TurnAck, TurnInput, TurnTerminalStatus, UsageMetrics, WebToolMode,
-    WriteScope,
+    AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AttachedMcpServer,
+    AttachmentRef, AuthMode, Constraint, DecisionKind, DecisionOption, DriverBinaryIdentity,
+    DriverCapabilities, DriverError, DriverErrorKind, DriverFeatures, DriverSession,
+    EffectiveAuthMode, EffectiveSetting, EffectiveSettings, ExitProof, INTERNAL_MAILBOX_MCP_SERVER,
+    InteractionAnswer, InteractionKind, InteractionRequest, LeaderExitStatus, McpAllowEnforcer,
+    McpServerInjection, ModelDescriptor, NormalizedEvent, OutputSchemaReport, OutputSchemaSupport,
+    PgidEmptyStatus, ReadScope, ResumeSpec, SessionCapabilities, SessionConstraints, SessionSpec,
+    SettingEvidence, SettingScope, ToolActivityStatus, TurnAck, TurnInput, TurnTerminalStatus,
+    UsageMetrics, WebToolMode, WriteScope,
 };
 
 pub use artifacts::ArtifactStore;

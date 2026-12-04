@@ -1,6 +1,6 @@
 //! Subprocess launch, child environment hygiene, and `codex app-server` handshake.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -69,19 +69,18 @@ fn parse_sandbox(
 }
 
 fn parse_web_search(res: &Value, desired: Option<bool>) -> EffectiveSetting<bool> {
-    let observed = match res.get("webSearch").or_else(|| res.get("web_search")) {
-        Some(Value::Bool(flag)) => Some(*flag),
-        Some(Value::String(mode)) => match mode.as_str() {
-            "disabled" => Some(false),
-            "live" | "cached" | "indexed" => Some(true),
-            _ => None,
+    match res.get("webSearch").or_else(|| res.get("web_search")) {
+        None | Some(Value::Null) => match desired {
+            Some(val) => EffectiveSetting::dolgorae_enforced(val),
+            None => EffectiveSetting::unverified_null(),
         },
-        _ => None,
-    };
-    match (observed, desired) {
-        (Some(val), _) => EffectiveSetting::provider_reported(val),
-        (None, Some(val)) => EffectiveSetting::dolgorae_enforced(val),
-        (None, None) => EffectiveSetting::unverified_null(),
+        Some(Value::Bool(flag)) => EffectiveSetting::provider_reported(*flag),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "disabled" => EffectiveSetting::provider_reported(false),
+            "live" | "cached" | "indexed" => EffectiveSetting::provider_reported(true),
+            _ => EffectiveSetting::unverified_null(),
+        },
+        Some(_) => EffectiveSetting::unverified_null(),
     }
 }
 
@@ -123,17 +122,130 @@ async fn discover_ambient_mcps(
     Ok((complete, disabled, remaining))
 }
 
-async fn list_skills_best_effort(shared: &SharedState, workspace: &Path) -> Option<Vec<String>> {
+async fn list_skills_best_effort(
+    shared: &SharedState,
+    workspace: &Path,
+) -> Result<Option<Vec<String>>, DriverError> {
     let params = json!({ "cwds": [workspace.to_string_lossy()] });
-    let res = shared.send_rpc("skills/list", params).await.ok()?;
-    let data = res.get("data").and_then(Value::as_array)?;
+    let res = match shared.send_rpc("skills/list", params).await {
+        Ok(val) => val,
+        Err(DriverError::Classified { .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Some(data) = res.get("data").and_then(Value::as_array) else {
+        return Ok(None);
+    };
     let skills: BTreeSet<String> = data
         .iter()
         .flat_map(|e| json_arr(e, "skills"))
         .filter(|s| json_opt_bool(s, &["enabled"]) != Some(false))
         .filter_map(|s| json_str(s, &["name", "path"]).map(str::to_owned))
         .collect();
-    Some(skills.into_iter().collect())
+    Ok(Some(skills.into_iter().collect()))
+}
+
+struct ObservedMcpStatus {
+    status: Option<String>,
+    tools_err: Option<String>,
+    tool_count: Option<usize>,
+}
+
+async fn verify_caller_mcps_attached(
+    shared: &SharedState,
+    thread_id: &str,
+    spec: &SessionSpec,
+) -> Result<EffectiveSetting<Vec<AttachedMcpServer>>, DriverError> {
+    let caller_names: Vec<&str> = spec
+        .mcp_servers
+        .iter()
+        .filter(|s| s.name != INTERNAL_MAILBOX_MCP_SERVER)
+        .map(|s| s.name.as_str())
+        .collect();
+    if caller_names.is_empty() {
+        return Ok(EffectiveSetting::dolgorae_enforced(Vec::new()));
+    }
+    let mut observed: BTreeMap<String, ObservedMcpStatus> = BTreeMap::new();
+    let mut cursor = None::<String>;
+    for page in 0..MAX_MCP_STATUS_PAGES {
+        let mut params = json!({ "threadId": thread_id });
+        if let Some(ref cur) = cursor {
+            params["cursor"] = json!(cur);
+        }
+        let res = match shared.send_rpc("mcpServerStatus/list", params).await {
+            Ok(val) => val,
+            Err(DriverError::Classified { message, .. }) => {
+                return Err(DriverError::Unsupported(format!(
+                    "failed to verify caller MCP server attachment via mcpServerStatus/list: {message}"
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+        for item in json_arr(&res, "data") {
+            if let Some(name) = json_str(item, &["name"]) {
+                let status = json_str_owned(item, &["runtimeStatus", "runtime_status"]);
+                let tools_err = item
+                    .get("toolsError")
+                    .or_else(|| item.get("tools_error"))
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    });
+                let tool_count = item
+                    .get("tools")
+                    .and_then(Value::as_object)
+                    .map(serde_json::Map::len);
+                observed.insert(
+                    name.to_owned(),
+                    ObservedMcpStatus {
+                        status,
+                        tools_err,
+                        tool_count,
+                    },
+                );
+            }
+        }
+        cursor = json_str_owned(&res, &["nextCursor", "next_cursor"]);
+        if cursor.is_none() || caller_names.iter().all(|n| observed.contains_key(*n)) {
+            break;
+        }
+        if page + 1 == MAX_MCP_STATUS_PAGES {
+            break;
+        }
+    }
+    let mut attached = Vec::with_capacity(caller_names.len());
+    for name in caller_names {
+        let Some(obs) = observed.get(name) else {
+            return Err(DriverError::Unsupported(format!(
+                "caller-declared MCP server '{name}' failed to attach to Codex thread"
+            )));
+        };
+        if let Some(err) = &obs.tools_err {
+            return Err(DriverError::Unsupported(format!(
+                "caller-declared MCP server '{name}' failed tool discovery: {err}"
+            )));
+        }
+        if let Some(st) = &obs.status
+            && st != "connected"
+        {
+            return Err(DriverError::Unsupported(format!(
+                "caller-declared MCP server '{name}' is not connected (status: {st})"
+            )));
+        }
+        let Some(count) = obs.tool_count else {
+            return Err(DriverError::Unsupported(format!(
+                "caller-declared MCP server '{name}' returned no tool catalog"
+            )));
+        };
+        attached.push(AttachedMcpServer {
+            name: name.to_owned(),
+            attached: true,
+            tool_count: count,
+            runs_outside_provider_sandbox: true,
+        });
+    }
+    Ok(EffectiveSetting::provider_reported(attached))
 }
 
 fn build_tool_surface(
@@ -232,6 +344,7 @@ fn build_effective(
     disabled_mcps: &[String],
     remaining_mcps: &[String],
     skills_result: Option<Vec<String>>,
+    mcp_servers: EffectiveSetting<Vec<AttachedMcpServer>>,
 ) -> EffectiveSettings {
     let res_cwd = json_str_owned(res, &["cwd"]);
     let (write_scope, network_access) = parse_sandbox(res.get("sandbox"), res_cwd.as_deref());
@@ -255,7 +368,12 @@ fn build_effective(
         tool_surface,
         web_search,
         config_isolation,
-        approval_behavior: EffectiveSetting::for_approval(spec.approval_policy, ap_raw),
+        mcp_servers,
+        approval_behavior: EffectiveSetting::for_approval_with_mcp(
+            spec.approval_policy,
+            ap_raw,
+            McpAllowEnforcer::Dolgorae,
+        ),
         non_persistent_history: EffectiveSetting::reported_or_unverified(eph, None),
         driver_binary: binary_identity_setting(bin_id),
         output_schema: OutputSchemaReport::effective(spec.output_schema.is_some(), true),
@@ -284,6 +402,7 @@ pub(crate) async fn launch_session(
         workspace: spec.workspace.clone(),
         access: spec.access,
         policy: spec.approval_policy,
+        allowed_mcp_servers: mcp_allow_rule_servers(&spec.mcp_servers),
         expect_schema: AtomicBool::new(spec.output_schema.is_some()),
         submitting: AtomicBool::new(false),
     });
@@ -319,7 +438,7 @@ pub(crate) async fn launch_session(
         let params = build_thread_params(resume_id.as_deref(), &spec, &disabled_mcps);
         let res = shared.send_rpc(method, params).await?;
         let skills = if spec.constraints.isolates_config() {
-            list_skills_best_effort(&shared, &spec.workspace).await
+            list_skills_best_effort(&shared, &spec.workspace).await?
         } else {
             None
         };
@@ -331,6 +450,7 @@ pub(crate) async fn launch_session(
             .map(str::to_owned)
             .or(resume_id)
             .ok_or_else(|| DriverError::Protocol("thread response missing id".into()))?;
+        let attached_mcps = verify_caller_mcps_attached(&shared, &thread_id, &spec).await?;
         let version =
             cached_version.or_else(|| json_str_owned(&init, &["userAgent", "user_agent"]));
         let bin_id = binary_identity_for_path(binary, version, QUALIFIED_VERSIONS).await;
@@ -344,6 +464,7 @@ pub(crate) async fn launch_session(
             &disabled_mcps,
             &remaining_mcps,
             skills,
+            attached_mcps,
         );
         validate_constraints(&spec.constraints, &mut eff)?;
         Ok((thread_id, effort, eff))

@@ -271,6 +271,8 @@ pub struct CreateSessionRequest {
     pub context_refs: Vec<String>,
     #[serde(default)]
     pub constraints: SessionConstraints,
+    #[serde(default)]
+    pub mcp_servers: Vec<dolgorae_spi::McpServerInjection>,
 }
 
 /// Request to resume an idle/detached session.

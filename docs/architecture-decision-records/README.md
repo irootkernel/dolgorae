@@ -548,6 +548,6 @@ Gul is becoming the single Aquarium cockpit frontend and links records across to
 
 - `ADR-003` is additive to `ADR-001` and aligns with `ADR-002` Decision 6 (which hands `AQUARIUM_CONTEXT` spawn ownership to `dolgorae-driver-runtime` once drivers are ported in `EPIC-028` through `EPIC-030`).
 - `TASK-138` implements core validation/storage/filters, HTTP/MCP/CLI surfaces, and updates `openapi-v2.yaml`, `mcp-v2.md`, and `skills/use-dolgorae/SKILL.md`.
-- `TASK-139` adds SPI `env`, core export composition, minimal driver spawn hygiene within each driver's 1,500-line budget, and updates `drivers-v2.md`.
+- `TASK-139` adds SPI `env`, core export composition, minimal driver spawn hygiene within each driver's 2,200-line budget, and updates `drivers-v2.md`.
 - `TASK-140` adds isolated black-box E2E coverage and records authorized live CLI propagation observations in `drivers-v2.md`.
 - Existing Gul v2 consumers require no change because all response additions are additive and only provider child environment scrubbing changes for sessions that supply no references.

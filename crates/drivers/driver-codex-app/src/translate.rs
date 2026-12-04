@@ -283,8 +283,13 @@ pub(crate) fn map_server_request(
         "mcpServer/elicitation/request" => {
             protected = true;
             let server_name = json_str(params, &["serverName", "server_name"])
-                .unwrap_or("mcp")
+                .unwrap_or("")
                 .to_owned();
+            let title = if server_name.is_empty() {
+                "MCP elicitation from mcp".to_owned()
+            } else {
+                format!("MCP elicitation from {server_name}")
+            };
             response_schema = params
                 .get("requestedSchema")
                 .or_else(|| params.get("requested_schema"))
@@ -292,11 +297,11 @@ pub(crate) fn map_server_request(
                 .filter(|v| !v.is_null());
             (
                 InteractionKind::McpElicitation {
-                    server_name: server_name.clone(),
+                    server_name,
                     message: json_str(params, &["message"]).unwrap_or_default().into(),
                     requested_schema: response_schema.clone(),
                 },
-                format!("MCP elicitation from {server_name}"),
+                title,
                 DecisionOption::list(ELICIT_OPTS),
                 NativePendingKind::McpElicitation,
             )

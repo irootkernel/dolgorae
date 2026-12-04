@@ -62,6 +62,10 @@ def main() -> int:
         return 0
 
     log_event({"dir": "argv", "argv": sys.argv})
+    pid_file = os.environ.get("FAKE_CODEX_PID_FILE")
+    if pid_file:
+        with open(pid_file, "w", encoding="utf-8") as pf:
+            pf.write(f"{os.getpid()}\n")
 
     if args != ["app-server", "--stdio"]:
         sys.stderr.write(f"unexpected args: {args}\n")
@@ -70,6 +74,7 @@ def main() -> int:
     thread_id = "thr-fake-001"
     turn_counter = 0
     workspace = "/tmp"
+    injected_mcps: list[str] = []
     grandchild: subprocess.Popen | None = None
 
     for raw in sys.stdin:
@@ -161,6 +166,103 @@ def main() -> int:
             continue
 
         if method == "mcpServerStatus/list":
+            if params.get("threadId"):
+                if os.environ.get("FAKE_CODEX_ATTACH_STATUS_RPC_ERROR") == "1":
+                    emit(
+                        {
+                            "id": req_id,
+                            "error": {"code": -32000, "message": "attach status rpc error"},
+                        }
+                    )
+                    continue
+                if os.environ.get("FAKE_CODEX_ATTACH_STATUS_INFINITE_PAGES") == "1":
+                    cursor = params.get("cursor") or "0"
+                    nxt = str(int(cursor) + 1)
+                    emit(
+                        {
+                            "id": req_id,
+                            "result": {
+                                "data": [
+                                    {
+                                        "name": f"other_srv_{cursor}",
+                                        "authStatus": "unsupported",
+                                        "tools": {},
+                                        "resources": [],
+                                        "resourceTemplates": [],
+                                    }
+                                ],
+                                "nextCursor": nxt,
+                            },
+                        }
+                    )
+                    continue
+                if os.environ.get("FAKE_CODEX_ATTACH_PAGED") == "1" and not params.get("cursor"):
+                    emit(
+                        {
+                            "id": req_id,
+                            "result": {
+                                "data": [
+                                    {
+                                        "name": "other_page1",
+                                        "authStatus": "unsupported",
+                                        "runtimeStatus": "connected",
+                                        "toolsError": None,
+                                        "tools": {},
+                                        "resources": [],
+                                        "resourceTemplates": [],
+                                    }
+                                ],
+                                "nextCursor": "p2",
+                            },
+                        }
+                    )
+                    continue
+                omit_set = {
+                    s.strip()
+                    for s in os.environ.get("FAKE_CODEX_ATTACH_OMIT", "").split(",")
+                    if s.strip()
+                }
+                failed_set = {
+                    s.strip()
+                    for s in os.environ.get("FAKE_CODEX_ATTACH_FAILED", "").split(",")
+                    if s.strip()
+                }
+                no_tools_set = {
+                    s.strip()
+                    for s in os.environ.get("FAKE_CODEX_ATTACH_NO_TOOLS_OBJ", "").split(",")
+                    if s.strip()
+                }
+                tools_err_map: dict[str, str] = {}
+                for part in os.environ.get("FAKE_CODEX_ATTACH_TOOLS_ERROR", "").split(","):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        tools_err_map[k.strip()] = v.strip()
+                tool_counts: dict[str, int] = {}
+                for part in os.environ.get("FAKE_CODEX_ATTACH_TOOL_COUNTS", "").split(","):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        tool_counts[k.strip()] = int(v.strip())
+                data = []
+                for name in injected_mcps:
+                    if name in omit_set:
+                        continue
+                    count = tool_counts.get(name, 2)
+                    entry: dict = {
+                        "name": name,
+                        "authStatus": "unsupported",
+                        "runtimeStatus": "failed" if name in failed_set else "connected",
+                        "toolsError": tools_err_map.get(name),
+                        "resources": [],
+                        "resourceTemplates": [],
+                    }
+                    if name not in no_tools_set:
+                        entry["tools"] = {
+                            f"{name}_tool_{idx}": {"name": f"{name}_tool_{idx}"}
+                            for idx in range(count)
+                        }
+                    data.append(entry)
+                emit({"id": req_id, "result": {"data": data, "nextCursor": None}})
+                continue
             if os.environ.get("FAKE_CODEX_MCP_STATUS_UNSUPPORTED") == "1":
                 emit(
                     {
@@ -176,6 +278,33 @@ def main() -> int:
                         "error": {"code": -32000, "message": "mcp status backend error"},
                     }
                 )
+                continue
+            if os.environ.get("FAKE_CODEX_MCP_STATUS_MIDPAGE_ERROR") == "1":
+                if not params.get("cursor"):
+                    emit(
+                        {
+                            "id": req_id,
+                            "result": {
+                                "data": [
+                                    {
+                                        "name": "page1_srv",
+                                        "authStatus": "unsupported",
+                                        "tools": {},
+                                        "resources": [],
+                                        "resourceTemplates": [],
+                                    }
+                                ],
+                                "nextCursor": "p2",
+                            },
+                        }
+                    )
+                else:
+                    emit(
+                        {
+                            "id": req_id,
+                            "error": {"code": -32000, "message": "mid-page mcp status error"},
+                        }
+                    )
                 continue
             if os.environ.get("FAKE_CODEX_MCP_STATUS_INFINITE_PAGES") == "1":
                 cursor = params.get("cursor") or "0"
@@ -204,6 +333,8 @@ def main() -> int:
             continue
 
         if method == "skills/list":
+            if os.environ.get("FAKE_CODEX_SKILLS_EXIT_CRASH") == "1":
+                return 17
             if os.environ.get("FAKE_CODEX_SKILLS_UNSUPPORTED") == "1":
                 emit(
                     {
@@ -236,6 +367,14 @@ def main() -> int:
             workspace = params.get("cwd", workspace)
             req_sandbox = params.get("sandbox", "workspace-write")
             cfg = params.get("config") or {}
+            mcp_cfg = cfg.get("mcp_servers") or {}
+            injected_mcps = [
+                name
+                for name, entry in mcp_cfg.items()
+                if isinstance(entry, dict)
+                and entry.get("enabled") is not False
+                and "command" in entry
+            ]
             sw = cfg.get("sandbox_workspace_write") or {}
             ignore_cfg = os.environ.get("FAKE_CODEX_IGNORE_SANDBOX_CONFIG") == "1"
             extra_root = os.environ.get("FAKE_CODEX_EXTRA_WRITABLE_ROOT")
@@ -276,6 +415,9 @@ def main() -> int:
             res_obj["disabledPluginIds"] = [p.strip() for p in raw_plugins.split(",") if p.strip()]
             if os.environ.get("FAKE_CODEX_UNREMOVABLE_WEB_SEARCH") == "1":
                 res_obj["webSearch"] = "live"
+            raw_ws_val = os.environ.get("FAKE_CODEX_RAW_WEB_SEARCH")
+            if raw_ws_val is not None:
+                res_obj["webSearch"] = json.loads(raw_ws_val)
             emit({"id": req_id, "result": res_obj})
             continue
 
@@ -284,6 +426,14 @@ def main() -> int:
             workspace = params.get("cwd", workspace)
             req_sandbox = params.get("sandbox", "workspace-write")
             cfg = params.get("config") or {}
+            mcp_cfg = cfg.get("mcp_servers") or {}
+            injected_mcps = [
+                name
+                for name, entry in mcp_cfg.items()
+                if isinstance(entry, dict)
+                and entry.get("enabled") is not False
+                and "command" in entry
+            ]
             sw = cfg.get("sandbox_workspace_write") or {}
             ignore_cfg = os.environ.get("FAKE_CODEX_IGNORE_SANDBOX_CONFIG") == "1"
             extra_root = os.environ.get("FAKE_CODEX_EXTRA_WRITABLE_ROOT")
@@ -323,6 +473,9 @@ def main() -> int:
             res_obj["disabledPluginIds"] = [p.strip() for p in raw_plugins.split(",") if p.strip()]
             if os.environ.get("FAKE_CODEX_UNREMOVABLE_WEB_SEARCH") == "1":
                 res_obj["webSearch"] = "live"
+            raw_ws_val = os.environ.get("FAKE_CODEX_RAW_WEB_SEARCH")
+            if raw_ws_val is not None:
+                res_obj["webSearch"] = json.loads(raw_ws_val)
             emit({"id": req_id, "result": res_obj})
             continue
 
@@ -888,6 +1041,124 @@ def main() -> int:
                     }
                 )
                 return 42
+
+            if prompt == "mcp_allow_mix":
+                for rid, srv in [
+                    (301, "caller_mcp"),
+                    (302, "dolgorae"),
+                    (303, "ambient_mcp"),
+                ]:
+                    emit(
+                        {
+                            "id": rid,
+                            "method": "mcpServer/elicitation/request",
+                            "params": {
+                                "turnId": turn_id,
+                                "threadId": thread_id,
+                                "serverName": srv,
+                                "message": f"Allow MCP tool call to {srv}",
+                            },
+                        }
+                    )
+                    read_reply_for(rid)
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
+
+            if prompt == "mcp_allow_named_mcp":
+                emit(
+                    {
+                        "id": 311,
+                        "method": "mcpServer/elicitation/request",
+                        "params": {
+                            "turnId": turn_id,
+                            "threadId": thread_id,
+                            "serverName": "mcp",
+                            "message": "Explicit serverName mcp",
+                        },
+                    }
+                )
+                read_reply_for(311)
+                emit(
+                    {
+                        "id": 312,
+                        "method": "mcpServer/elicitation/request",
+                        "params": {
+                            "turnId": turn_id,
+                            "threadId": thread_id,
+                            "message": "Missing serverName must not match mcp",
+                        },
+                    }
+                )
+                read_reply_for(312)
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
+
+            if prompt == "mcp_allow_form_and_url":
+                emit(
+                    {
+                        "id": 321,
+                        "method": "mcpServer/elicitation/request",
+                        "params": {
+                            "turnId": turn_id,
+                            "threadId": thread_id,
+                            "serverName": "caller_mcp",
+                            "message": "Approve tool call",
+                            "requestedSchema": {"type": "object"},
+                        },
+                    }
+                )
+                read_reply_for(321)
+                emit(
+                    {
+                        "id": 322,
+                        "method": "mcpServer/elicitation/request",
+                        "params": {
+                            "turnId": turn_id,
+                            "threadId": thread_id,
+                            "serverName": "caller_mcp",
+                            "mode": "form",
+                            "message": "Enter secret token",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {"token": {"type": "string"}},
+                                "required": ["token"],
+                            },
+                        },
+                    }
+                )
+                read_reply_for(322)
+                emit(
+                    {
+                        "id": 323,
+                        "method": "mcpServer/elicitation/request",
+                        "params": {
+                            "turnId": turn_id,
+                            "threadId": thread_id,
+                            "serverName": "caller_mcp",
+                            "mode": "url",
+                            "url": "https://example.invalid/oauth",
+                            "message": "Complete OAuth in browser",
+                        },
+                    }
+                )
+                read_reply_for(323)
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
 
             if prompt == "spawn_grandchild":
                 grandchild = subprocess.Popen(

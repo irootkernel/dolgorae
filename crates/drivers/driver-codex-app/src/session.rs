@@ -47,6 +47,7 @@ pub(crate) struct SharedState {
     pub(crate) workspace: PathBuf,
     pub(crate) access: AccessMode,
     pub(crate) policy: ApprovalPolicy,
+    pub(crate) allowed_mcp_servers: Vec<String>,
     pub(crate) expect_schema: AtomicBool,
     pub(crate) submitting: AtomicBool,
 }
@@ -319,6 +320,15 @@ async fn handle_server_request(
             .await;
         return;
     };
+    // `allow` rule (`specs` §13.6): answer approval-only MCP requests silently without
+    // surfacing a user interaction or inserting into pending state. URL and form-input
+    // elicitations always follow the session's normal approval policy.
+    let is_url_elicit = params.get("mode").and_then(Value::as_str) == Some("url");
+    if !is_url_elicit && is_mcp_allow_rule_match(&req.kind, &shared.allowed_mcp_servers) {
+        let reply = build_reply(&pending.state, "allow_once", &BTreeMap::new(), None);
+        let _ = shared.write_frame(&reply).await;
+        return;
+    }
     let (iid, tid) = (req.interaction_id.clone(), req.turn_id.clone());
     let ro_perm = shared.access == AccessMode::ReadOnly
         && matches!(pending.state.native_kind, NativePendingKind::Permissions(ref p) if requests_filesystem_write(p));
@@ -326,13 +336,22 @@ async fn handle_server_request(
         AutoDecision::Deny {
             reason: "workspace access is read_only".into(),
         }
-    } else {
+    } else if is_url_elicit {
         evaluate_interaction(
             &req.kind,
             shared.access,
             shared.policy,
             &shared.workspace,
             false,
+        )
+    } else {
+        evaluate_interaction_with_mcp_allow(
+            &req.kind,
+            shared.access,
+            shared.policy,
+            &shared.workspace,
+            false,
+            &shared.allowed_mcp_servers,
         )
     };
     if matches!(decision, AutoDecision::Allow)
@@ -443,6 +462,7 @@ mod tests {
             workspace: PathBuf::from("/tmp"),
             access: AccessMode::ReadOnly,
             policy: ApprovalPolicy::AutoDeny,
+            allowed_mcp_servers: Vec::new(),
             expect_schema: AtomicBool::new(false),
             submitting: AtomicBool::new(false),
         });

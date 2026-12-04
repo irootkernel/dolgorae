@@ -60,6 +60,22 @@ development commits.
   `ephemeral: true` when constrained while keeping unconstrained `thread/start`
   parameters unchanged, and read `sandbox` and `thread.ephemeral` from provider
   responses.
+- Add launch-time caller-supplied stdio `mcp_servers` to HTTP `POST /v2/sessions`
+  and External Host MCP `dolgorae_session_start` (`#[serde(deny_unknown_fields)]`,
+  redacted `Debug` on `McpServerInjection`, `400 BAD_REQUEST` on invalid/duplicate
+  or reserved `"dolgorae"` names, `403 FORBIDDEN_SCOPE` for scoped actors, and
+  `501 DRIVER_UNSUPPORTED` when a driver cannot inject or attach a declared
+  server before the first turn), keeping `env` values out of CLI `argv`, SQLite
+  tables, events, logs, artifacts, and `SessionSnapshot`. Report attached
+  caller-declared servers, tool counts, and `runs_outside_provider_sandbox` in
+  `effective_settings.mcp_servers`, add the MCP `allow` approval-bypass rule in
+  `dolgorae-spi` (`evaluate_interaction_with_mcp_allow`) and `driver-codex-app`
+  (silent auto-accept on caller-declared and `"dolgorae"` mailbox MCP requests
+  with `effective_settings.approval_behavior.value.mcp_allow_enforcer =
+  "dolgorae"`), verify post-start attachment via paginated `mcpServerStatus/list`
+  (`threadId`) on Codex while preserving unconstrained parity, and fail closed
+  on unparseable Codex `webSearch` values and non-classified `skills/list`
+  errors.
 - Add `tool_surface` (`native_tools` group `none | workspace_files | full` plus
   `allowed_mcp_servers`), two-group `config_isolation`, and `web_search`
   constraints and effective settings reports across SPI, core, HTTP API, MCP

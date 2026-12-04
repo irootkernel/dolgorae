@@ -73,6 +73,10 @@ impl AgentDriver for AgyAcpDriver {
         DRIVER_ID
     }
 
+    fn supports_caller_mcp_attach_verification(&self) -> bool {
+        false
+    }
+
     #[allow(deprecated)]
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let bin = self.binary.display();
@@ -167,6 +171,7 @@ mod tests {
     fn driver_id_and_alias_are_consistent() {
         let driver = AgyAcpDriver::with_binary(PathBuf::from("agy-custom"));
         assert_eq!(driver.driver_id(), "agy-acp");
+        assert!(!driver.supports_caller_mcp_attach_verification());
         let alias = AgyDriver::with_binary(PathBuf::from("agy-custom"));
         assert_eq!(alias.driver_id(), "agy-acp");
     }

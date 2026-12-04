@@ -113,7 +113,27 @@ fn external_host_tools() -> Vec<Value> {
                         "items": { "type": "string" },
                         "maxItems": 16
                     },
-                    "constraints": session_constraints_schema()
+                    "constraints": session_constraints_schema(),
+                    "mcp_servers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["name", "command"],
+                            "properties": {
+                                "name": { "type": "string", "minLength": 1, "pattern": "^\\S(.*\\S)?$" },
+                                "command": { "type": "string", "minLength": 1, "pattern": "^\\S(.*\\S)?$" },
+                                "args": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                },
+                                "env": {
+                                    "type": "object",
+                                    "additionalProperties": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
                 }
             }),
         ),
@@ -429,6 +449,11 @@ async fn dispatch_external_tool(
                 context_refs: opt_deser::<Vec<String>>(&args, "context_refs")?.unwrap_or_default(),
                 constraints: opt_deser::<dolgorae_core::SessionConstraints>(&args, "constraints")?
                     .unwrap_or_default(),
+                mcp_servers: opt_deser::<Vec<dolgorae_core::McpServerInjection>>(
+                    &args,
+                    "mcp_servers",
+                )?
+                .unwrap_or_default(),
             };
             let snap: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
             snapshot_to_mcp_val(snap)
@@ -631,6 +656,7 @@ async fn dispatch_scoped_tool(
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mcp_servers: Vec::new(),
             };
             let child: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
             let turn_req = SubmitTurnRequest {

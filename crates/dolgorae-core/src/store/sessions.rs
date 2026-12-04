@@ -879,12 +879,9 @@ pub(super) fn load_session_record_tx(
     match effective_settings.approval_behavior.value {
         Some(ref mut ab) => ab.denied_interactions_count = denied_u64,
         None => {
-            effective_settings.approval_behavior =
-                EffectiveSetting::unverified(Some(ApprovalBehaviorValue {
-                    policy: approval_policy,
-                    provider_policy: None,
-                    denied_interactions_count: denied_u64,
-                }));
+            let mut ab = ApprovalBehaviorValue::new(approval_policy, None);
+            ab.denied_interactions_count = denied_u64;
+            effective_settings.approval_behavior = EffectiveSetting::unverified(Some(ab));
         }
     }
     let rev_u64 = r.revision as u64;

@@ -41,12 +41,16 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   conformance, shared base conformance verification (`EPIC-028` / `TASK-108`
   through `TASK-111`), base session constraints, effective settings report,
   pre-creation `account/read` authentication checks, binary identity
-  (`TASK-124`), and tool surface control, two-group configuration isolation
+  (`TASK-124`), tool surface control, two-group configuration isolation
   (Group 1 enforced on `required: true` while Group 2 stays partial with global
-  instructions and skills reported), and decoupled web search (`TASK-125`);
-  caller MCP allow rules, read roots, extended tool activity, and live version
-  qualification remain scheduled in `EPIC-034` (`TASK-126`, `TASK-135`,
-  `TASK-136`, and `TASK-127`).
+  instructions and skills reported), decoupled web search (`TASK-125`), and
+  caller-supplied stdio `mcp_servers` (launch-time only; never persisted or
+  replayed across `resume`, which retains only Dolgorae's internal `"dolgorae"`
+  mailbox server and reports `effective_settings.mcp_servers.value = []`) with
+  pre-turn attach verification, tool count and sandbox-boundary reporting, the
+  MCP `allow` rule, and `env` secret redaction (`TASK-126`); read roots, extended tool activity, and live version
+  qualification remain scheduled in `EPIC-034` (`TASK-135`, `TASK-136`, and
+  `TASK-127`).
 - `agy-acp` and `claude-wire`: offline fake-stdio tests, opt-in live `probe()`
   tests, and direct live CLI protocol characterization (`TASK-105`); full
   contract conformance and end-to-end live driver verification with qualified

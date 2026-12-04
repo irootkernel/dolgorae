@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use dolgorae_driver_runtime::{json_insert, json_put_opt};
-use dolgorae_spi::{ApprovalPolicy, McpServerInjection, SessionSpec, TurnInput, WriteScope};
+use dolgorae_spi::{
+    ApprovalPolicy, INTERNAL_MAILBOX_MCP_SERVER, McpServerInjection, SessionSpec, TurnInput,
+    WriteScope,
+};
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone)]
@@ -38,6 +41,9 @@ pub(crate) fn build_initialize_params() -> Value {
 
 fn codex_mcp_entry(server: &McpServerInjection) -> Value {
     let mut entry = Map::new();
+    if server.name != INTERNAL_MAILBOX_MCP_SERVER {
+        json_insert(&mut entry, "enabled", true);
+    }
     json_insert(
         &mut entry,
         "command",

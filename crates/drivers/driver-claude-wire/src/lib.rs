@@ -115,6 +115,10 @@ impl AgentDriver for ClaudeWireDriver {
         DRIVER_ID
     }
 
+    fn supports_caller_mcp_attach_verification(&self) -> bool {
+        false
+    }
+
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let mut cmd = Command::new(&self.binary);
         cmd.arg("--version")
@@ -359,6 +363,7 @@ mod tests {
         assert_eq!(driver.driver_id(), "claude-wire");
         let alias = ClaudeDriver::with_binary(PathBuf::from("/nonexistent/claude"));
         assert_eq!(alias.driver_id(), "claude-wire");
+        assert!(!driver.supports_caller_mcp_attach_verification());
     }
 
     #[test]

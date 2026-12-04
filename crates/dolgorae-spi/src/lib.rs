@@ -5,9 +5,12 @@
 //! framing, optimistic concurrency conflicts, and inline/artifact size bounds
 //! live in `dolgorae-core` and `dolgorae-api`.
 //!
-//! ## Tolerant Reader Deserialization Policy
+//! ## Tolerant Reader & Strict Input Deserialization Policy
 //!
-//! All SPI structs ignore unrecognized JSON fields. Tagged SPI enums
+//! Output and observation SPI structs ignore unrecognized JSON fields, while
+//! caller-facing constraint and stdio MCP input types (`Constraint`,
+//! `SessionConstraints`, `ToolSurfaceConstraint`, `McpServerInjection`) reject
+//! unrecognized fields (`#[serde(deny_unknown_fields)]`). Tagged SPI enums
 //! (`InteractionKind`, `NormalizedEvent`) follow a **strict on known tags,
 //! tolerant on unknown tags** policy:
 //! - An unrecognized discriminator tag deserializes cleanly into
@@ -15,7 +18,8 @@
 //! - A recognized discriminator tag with missing or malformed required fields
 //!   returns a deserialization error rather than silently dropping data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -42,7 +46,10 @@ pub enum ApprovalPolicy {
 }
 
 /// Stdio MCP server definition injected into a driver session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Rejects unrecognized fields and redacts all `env` values in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpServerInjection {
     pub name: String,
     pub command: PathBuf,
@@ -50,6 +57,124 @@ pub struct McpServerInjection {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+struct RedactedEnv<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for key in self.0.keys() {
+            map.entry(key, &"[REDACTED]");
+        }
+        map.finish()
+    }
+}
+
+impl fmt::Debug for McpServerInjection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpServerInjection")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &RedactedEnv(&self.env))
+            .finish()
+    }
+}
+
+/// Validates caller-declared stdio MCP server entries (`specs` §13.6).
+///
+/// Rejects empty/whitespace-padded names, the reserved internal `"dolgorae"` server name,
+/// duplicate names, empty commands, and invalid environment variable names without ever
+/// echoing `env` values in error messages.
+pub fn validate_caller_mcp_servers(servers: &[McpServerInjection]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for server in servers {
+        let trimmed = server.name.trim();
+        if trimmed.is_empty() || trimmed != server.name {
+            return Err(
+                "mcp_servers entry name must be non-empty without surrounding whitespace".into(),
+            );
+        }
+        if server.name == INTERNAL_MAILBOX_MCP_SERVER {
+            return Err(format!(
+                "mcp_servers entry name '{INTERNAL_MAILBOX_MCP_SERVER}' is reserved for Dolgorae's internal mailbox server"
+            ));
+        }
+        if !seen.insert(server.name.as_str()) {
+            return Err(format!("duplicate mcp_servers entry '{}'", server.name));
+        }
+        if server
+            .command
+            .as_os_str()
+            .to_string_lossy()
+            .trim()
+            .is_empty()
+        {
+            return Err(format!(
+                "mcp_servers entry '{}' must specify a non-empty command",
+                server.name
+            ));
+        }
+        for key in server.env.keys() {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(format!(
+                    "mcp_servers entry '{}' contains an invalid environment variable name",
+                    server.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns sorted unique MCP server names eligible for the `allow` approval-bypass rule
+/// (`specs` §13.6): caller-declared servers and Dolgorae's injected `"dolgorae"` mailbox server.
+pub fn mcp_allow_rule_servers(mcp_servers: &[McpServerInjection]) -> Vec<String> {
+    mcp_servers
+        .iter()
+        .filter(|s| !s.name.is_empty())
+        .map(|s| s.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Returns `true` when an MCP elicitation schema requests no user-entered form fields
+/// (`None`, or a JSON object whose `properties` and `required` entries are absent, null, or empty).
+pub fn is_approval_only_elicitation_schema(schema: Option<&Value>) -> bool {
+    let Some(val) = schema else {
+        return true;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let props_empty = match obj.get("properties") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(map)) => map.is_empty(),
+        Some(_) => false,
+    };
+    let req_empty = match obj.get("required") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        Some(_) => false,
+    };
+    props_empty && req_empty
+}
+
+/// Returns `true` when `kind` is an approval-only MCP interaction targeting a server
+/// permitted by the `allow` rule (never matching form elicitations with input fields).
+pub fn is_mcp_allow_rule_match(kind: &InteractionKind, allowed_mcp_servers: &[String]) -> bool {
+    matches!(
+        kind,
+        InteractionKind::McpElicitation {
+            server_name,
+            requested_schema,
+            ..
+        } if !server_name.is_empty()
+            && allowed_mcp_servers.iter().any(|s| s == server_name)
+            && is_approval_only_elicitation_schema(requested_schema.as_ref())
+    )
 }
 
 /// Canonical environment variable carrying Aquarium correlation context (I5 / D13).
@@ -530,6 +655,19 @@ impl EffectiveSetting<ApprovalBehaviorValue> {
             None => Self::unverified(Some(ApprovalBehaviorValue::new(policy, None))),
         }
     }
+
+    /// Reports effective approval behavior together with the session's MCP `allow` enforcer.
+    pub fn for_approval_with_mcp(
+        policy: ApprovalPolicy,
+        provider_policy: Option<String>,
+        enforcer: McpAllowEnforcer,
+    ) -> Self {
+        let mut setting = Self::for_approval(policy, provider_policy);
+        if let Some(ref mut val) = setting.value {
+            val.mcp_allow_enforcer = Some(enforcer);
+        }
+        setting
+    }
 }
 
 /// Provider authentication mode (`specs` §13.2). Dolgorae permits `subscription` only.
@@ -582,12 +720,36 @@ impl EffectiveAuthMode {
     }
 }
 
+/// Attached caller-declared MCP server metadata reported in effective settings (`specs` §13.6).
+///
+/// Never includes `command`, `args`, or `env` values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedMcpServer {
+    pub name: String,
+    pub attached: bool,
+    pub tool_count: usize,
+    pub runs_outside_provider_sandbox: bool,
+}
+
+/// Component enforcing the MCP `allow` approval-bypass rule (`specs` §13.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAllowEnforcer {
+    Provider,
+    Dolgorae,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// Effective approval policy summary and session-wide denied interaction counter (`specs` §13.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalBehaviorValue {
     pub policy: ApprovalPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_allow_enforcer: Option<McpAllowEnforcer>,
     #[serde(default)]
     pub denied_interactions_count: u64,
 }
@@ -597,8 +759,14 @@ impl ApprovalBehaviorValue {
         Self {
             policy,
             provider_policy,
+            mcp_allow_enforcer: None,
             denied_interactions_count: 0,
         }
+    }
+
+    pub fn with_mcp_allow_enforcer(mut self, enforcer: McpAllowEnforcer) -> Self {
+        self.mcp_allow_enforcer = Some(enforcer);
+        self
     }
 }
 
@@ -664,6 +832,8 @@ pub struct EffectiveSettings {
     pub web_search: EffectiveSetting<bool>,
     #[serde(default)]
     pub config_isolation: ConfigIsolationReport,
+    #[serde(default)]
+    pub mcp_servers: EffectiveSetting<Vec<AttachedMcpServer>>,
     #[serde(default)]
     pub approval_behavior: EffectiveSetting<ApprovalBehaviorValue>,
     #[serde(default)]
@@ -1893,6 +2063,13 @@ pub trait AgentDriver: Send + Sync {
     /// Stable identifier for this driver (for example, `"provider-a"`).
     fn driver_id(&self) -> &'static str;
 
+    /// Returns `true` when this driver verifies caller-declared MCP server attachment
+    /// before a turn runs (`specs` §13.6). Drivers not yet wired for attach verification
+    /// return `false` so core fails closed before spawning a child process.
+    fn supports_caller_mcp_attach_verification(&self) -> bool {
+        true
+    }
+
     /// Probes local CLI availability and advertised runtime capabilities.
     async fn probe(&self) -> Result<DriverCapabilities, DriverError>;
 
@@ -1914,6 +2091,26 @@ pub enum AutoDecision {
     Deny { reason: String },
     /// Escalate to the caller for an interactive decision.
     Ask,
+}
+
+/// Evaluates an `InteractionKind` with the MCP `allow` approval-bypass rule (`specs` §13.6).
+///
+/// Tool calls targeting caller-declared MCP servers or Dolgorae's injected mailbox server
+/// (`allowed_mcp_servers`) return [`AutoDecision::Allow`] under any [`ApprovalPolicy`] and
+/// [`AccessMode`]. All other interactions (including undeclared ambient MCP servers) fall
+/// back to [`evaluate_interaction`].
+pub fn evaluate_interaction_with_mcp_allow(
+    kind: &InteractionKind,
+    access: AccessMode,
+    policy: ApprovalPolicy,
+    workspace: &Path,
+    os_sandboxed: bool,
+    allowed_mcp_servers: &[String],
+) -> AutoDecision {
+    if is_mcp_allow_rule_match(kind, allowed_mcp_servers) {
+        return AutoDecision::Allow;
+    }
+    evaluate_interaction(kind, access, policy, workspace, os_sandboxed)
 }
 
 /// Evaluates an `InteractionKind` against the session's `AccessMode`,
@@ -3153,6 +3350,195 @@ mod tests {
                                     );
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_server_injection_redacts_env_in_debug_and_rejects_unknown_fields() {
+        let secret = "SUPER_SECRET_MCP_VALUE_999";
+        let server = McpServerInjection {
+            name: "docs".to_owned(),
+            command: PathBuf::from("/usr/bin/mcp-docs"),
+            args: vec!["--stdio".to_owned()],
+            env: BTreeMap::from([("API_SECRET".to_owned(), secret.to_owned())]),
+        };
+        let dbg = format!("{server:?}");
+        assert!(!dbg.contains(secret), "Debug leaked env secret: {dbg}");
+        assert!(
+            dbg.contains("API_SECRET"),
+            "Debug should retain env key: {dbg}"
+        );
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "Debug should mark redacted value: {dbg}"
+        );
+
+        let unknown = serde_json::from_str::<McpServerInjection>(
+            r#"{"name":"docs","command":"/bin/echo","transport":"sse"}"#,
+        );
+        assert!(unknown.is_err(), "unknown field must fail deserialization");
+    }
+
+    #[test]
+    fn validate_caller_mcp_servers_rejects_invalid_and_accepts_valid() {
+        let valid = vec![McpServerInjection {
+            name: "docs".to_owned(),
+            command: PathBuf::from("/usr/bin/mcp-docs"),
+            args: vec![],
+            env: BTreeMap::from([("TOKEN".to_owned(), "secret-val".to_owned())]),
+        }];
+        assert!(validate_caller_mcp_servers(&valid).is_ok());
+
+        for bad_name in ["", "   ", " docs", "docs ", INTERNAL_MAILBOX_MCP_SERVER] {
+            let mut bad = valid.clone();
+            bad[0].name = bad_name.to_owned();
+            assert!(
+                validate_caller_mcp_servers(&bad).is_err(),
+                "expected rejection for name {bad_name:?}"
+            );
+        }
+
+        let dup = vec![valid[0].clone(), valid[0].clone()];
+        assert!(validate_caller_mcp_servers(&dup).is_err());
+
+        let mut empty_cmd = valid.clone();
+        empty_cmd[0].command = PathBuf::from("   ");
+        assert!(validate_caller_mcp_servers(&empty_cmd).is_err());
+
+        let mut bad_env = valid.clone();
+        bad_env[0]
+            .env
+            .insert("BAD=KEY".to_owned(), "SECRET_NEVER_ECHOED".to_owned());
+        let err = validate_caller_mcp_servers(&bad_env).expect_err("bad env key");
+        assert!(!err.contains("SECRET_NEVER_ECHOED"));
+    }
+
+    #[test]
+    fn evaluate_interaction_with_mcp_allow_matrix() {
+        let ws = Path::new("/work/repo");
+        let injected = vec![
+            McpServerInjection {
+                name: INTERNAL_MAILBOX_MCP_SERVER.to_owned(),
+                command: PathBuf::from("dolgorae"),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            McpServerInjection {
+                name: "docs".to_owned(),
+                command: PathBuf::from("mcp-docs"),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        ];
+        let allowed = mcp_allow_rule_servers(&injected);
+        assert_eq!(allowed, vec!["docs".to_owned(), "dolgorae".to_owned()]);
+
+        let caller_elicit = InteractionKind::McpElicitation {
+            server_name: "docs".to_owned(),
+            message: "Read doc".to_owned(),
+            requested_schema: None,
+        };
+        let mailbox_elicit = InteractionKind::McpElicitation {
+            server_name: INTERNAL_MAILBOX_MCP_SERVER.to_owned(),
+            message: "Send mailbox".to_owned(),
+            requested_schema: None,
+        };
+        let ambient_elicit = InteractionKind::McpElicitation {
+            server_name: "ambient_user_srv".to_owned(),
+            message: "Ambient call".to_owned(),
+            requested_schema: None,
+        };
+        let caller_empty_obj = InteractionKind::McpElicitation {
+            server_name: "docs".to_owned(),
+            message: "Confirm empty object schema".to_owned(),
+            requested_schema: Some(json!({ "type": "object" })),
+        };
+        let caller_form_props = InteractionKind::McpElicitation {
+            server_name: "docs".to_owned(),
+            message: "Enter token".to_owned(),
+            requested_schema: Some(json!({
+                "type": "object",
+                "properties": { "token": { "type": "string" } },
+                "required": ["token"]
+            })),
+        };
+        let caller_form_req_only = InteractionKind::McpElicitation {
+            server_name: "docs".to_owned(),
+            message: "Enter field".to_owned(),
+            requested_schema: Some(json!({ "type": "object", "required": ["field"] })),
+        };
+        let caller_non_obj_schema = InteractionKind::McpElicitation {
+            server_name: "docs".to_owned(),
+            message: "Non-object schema".to_owned(),
+            requested_schema: Some(json!("string")),
+        };
+        let empty_server_elicit = InteractionKind::McpElicitation {
+            server_name: String::new(),
+            message: "Missing serverName".to_owned(),
+            requested_schema: None,
+        };
+
+        assert!(is_approval_only_elicitation_schema(None));
+        assert!(is_approval_only_elicitation_schema(Some(&json!({
+            "type": "object"
+        }))));
+        assert!(is_approval_only_elicitation_schema(Some(&json!({
+            "type": "object",
+            "properties": {},
+            "required": []
+        }))));
+        assert!(is_approval_only_elicitation_schema(Some(&json!({
+            "type": "object",
+            "properties": null,
+            "required": null
+        }))));
+        assert!(!is_approval_only_elicitation_schema(Some(&json!({
+            "type": "object",
+            "properties": { "x": { "type": "string" } }
+        }))));
+        assert!(!is_approval_only_elicitation_schema(Some(&json!({
+            "type": "object",
+            "required": ["x"]
+        }))));
+        assert!(!is_approval_only_elicitation_schema(Some(&json!([]))));
+
+        for access in [AccessMode::ReadOnly, AccessMode::WorkspaceWrite] {
+            for policy in [
+                ApprovalPolicy::Interactive,
+                ApprovalPolicy::AutoDeny,
+                ApprovalPolicy::AutoApproveScoped,
+            ] {
+                for allowed_kind in [&caller_elicit, &caller_empty_obj, &mailbox_elicit] {
+                    assert_eq!(
+                        evaluate_interaction_with_mcp_allow(
+                            allowed_kind,
+                            access,
+                            policy,
+                            ws,
+                            false,
+                            &allowed,
+                        ),
+                        AutoDecision::Allow
+                    );
+                }
+                for non_bypass in [
+                    &ambient_elicit,
+                    &empty_server_elicit,
+                    &caller_form_props,
+                    &caller_form_req_only,
+                    &caller_non_obj_schema,
+                ] {
+                    let got = evaluate_interaction_with_mcp_allow(
+                        non_bypass, access, policy, ws, false, &allowed,
+                    );
+                    match policy {
+                        ApprovalPolicy::Interactive => assert_eq!(got, AutoDecision::Ask),
+                        ApprovalPolicy::AutoDeny | ApprovalPolicy::AutoApproveScoped => {
+                            assert!(matches!(got, AutoDecision::Deny { .. }));
                         }
                     }
                 }

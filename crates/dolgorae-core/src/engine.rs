@@ -16,9 +16,9 @@ use std::time::Duration;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AuthMode, DriverError,
     DriverErrorKind, DriverFeatures, DriverSession, EffectiveSetting, EffectiveSettings,
-    EventReceiver, InteractionAnswer, McpServerInjection, NormalizedEvent, OutputSchemaReport,
-    ResumeSpec, SessionConstraints, SessionSpec, SettingScope, ToolActivityStatus, TurnInput,
-    WriteScope,
+    EventReceiver, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer, McpServerInjection,
+    NormalizedEvent, OutputSchemaReport, ResumeSpec, SessionConstraints, SessionSpec,
+    SettingEvidence, SettingScope, ToolActivityStatus, TurnInput, WriteScope,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -439,6 +439,11 @@ impl CoreEngine {
         let parent_id = match caller {
             CallerContext::ExternalHost => req.parent_session_id.clone(),
             CallerContext::ScopedActor(scope) => {
+                if !req.mcp_servers.is_empty() {
+                    return Err(CoreError::forbidden_scope(
+                        "scoped actor cannot attach caller-supplied MCP servers",
+                    ));
+                }
                 if let Some(ref requested_parent) = req.parent_session_id
                     && requested_parent != &scope.session_id
                 {
@@ -576,6 +581,16 @@ impl CoreEngine {
         }
 
         validate_session_request_constraints(access, &req.constraints)?;
+        dolgorae_spi::validate_caller_mcp_servers(&req.mcp_servers)
+            .map_err(CoreError::bad_request)?;
+        if !req.mcp_servers.is_empty()
+            && (!caps.mcp_injection_supported()
+                || !driver.supports_caller_mcp_attach_verification())
+        {
+            return Err(CoreError::driver_unsupported(format!(
+                "driver '{driver_id}' does not support caller-supplied MCP servers"
+            )));
+        }
 
         // Optional single-writer lease conflict check.
         if access == AccessMode::WorkspaceWrite {
@@ -648,6 +663,7 @@ impl CoreEngine {
                 ));
             }
         }
+        mcp_servers.extend(req.mcp_servers.iter().cloned());
         for entry in &mut mcp_servers {
             entry.env.insert(
                 crate::context::AQUARIUM_CONTEXT_ENV.to_owned(),
@@ -691,6 +707,7 @@ impl CoreEngine {
         let effective_settings = match assemble_and_verify_effective_settings(
             driver_session.effective_settings(),
             &req.constraints,
+            &req.mcp_servers,
             &canon_ws_str,
             model.as_deref(),
             effort.as_deref(),
@@ -976,6 +993,7 @@ impl CoreEngine {
         let effective_settings = match assemble_and_verify_effective_settings(
             driver_session.effective_settings(),
             &rec.constraints,
+            &[],
             &rec.snapshot.workspace,
             model.as_deref(),
             effort.as_deref(),
@@ -2443,7 +2461,7 @@ fn build_scoped_mcp_injection(
         args.push(s.to_owned());
     }
     McpServerInjection {
-        name: "dolgorae".to_owned(),
+        name: INTERNAL_MAILBOX_MCP_SERVER.to_owned(),
         command: bin_path.to_path_buf(),
         args,
         env,
@@ -2505,6 +2523,7 @@ fn validate_session_request_constraints(
 fn assemble_and_verify_effective_settings(
     mut effective: EffectiveSettings,
     constraints: &SessionConstraints,
+    caller_mcp_servers: &[McpServerInjection],
     workspace: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -2520,6 +2539,28 @@ fn assemble_and_verify_effective_settings(
         )));
     }
 
+    if caller_mcp_servers.is_empty() {
+        effective.mcp_servers = EffectiveSetting::dolgorae_enforced(Vec::new());
+    } else {
+        if effective.mcp_servers.evidence == SettingEvidence::Unverified {
+            return Err(CoreError::driver_unsupported(
+                "driver did not verify attachment of caller-declared MCP servers",
+            ));
+        }
+        let reported = effective.mcp_servers.value.as_deref().unwrap_or(&[]);
+        for decl in caller_mcp_servers {
+            let ok = reported
+                .iter()
+                .any(|entry| entry.name == decl.name && entry.attached);
+            if !ok {
+                return Err(CoreError::driver_unsupported(format!(
+                    "caller-declared MCP server '{}' failed to attach before first turn",
+                    decl.name
+                )));
+            }
+        }
+    }
+
     if effective.working_directory.value.is_none() {
         effective.working_directory = EffectiveSetting::unverified(Some(workspace.to_owned()));
     }
@@ -2530,11 +2571,8 @@ fn assemble_and_verify_effective_settings(
         effective.effort = EffectiveSetting::unverified(effort.map(str::to_owned));
     }
     if effective.approval_behavior.value.is_none() {
-        effective.approval_behavior = EffectiveSetting::unverified(Some(ApprovalBehaviorValue {
-            policy: approval_policy,
-            provider_policy: None,
-            denied_interactions_count: 0,
-        }));
+        effective.approval_behavior =
+            EffectiveSetting::unverified(Some(ApprovalBehaviorValue::new(approval_policy, None)));
     }
     effective.output_schema =
         OutputSchemaReport::effective(has_output_schema, native_output_schema);

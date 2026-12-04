@@ -336,6 +336,7 @@ fn create_req(ws: &Path) -> CreateSessionRequest {
         policy: None,
         context_refs: Vec::new(),
         constraints: Default::default(),
+        mcp_servers: Vec::new(),
     }
 }
 
@@ -1773,6 +1774,161 @@ async fn constraints_effective_settings_and_qualified_versions_http_contract() {
         snap_full["effective_settings"]["tool_surface"]["value"]["allowed_mcp_servers"],
         json!(["docs"])
     );
+
+    // m6: whitespace-only allowed_mcp_servers rejected with 400 BAD_REQUEST over wire HTTP.
+    let req_ws_only = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "constraints": {
+            "tool_surface": {
+                "value": { "native_tools": "workspace_files", "allowed_mcp_servers": ["   "] },
+                "required": true
+            }
+        }
+    }))
+    .unwrap();
+    let (s_ws_only, b_ws_only) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_ws_only.len(),
+            req_ws_only
+        ),
+    )
+    .await;
+    assert_eq!(s_ws_only, 400);
+    assert_eq!(b_ws_only["error"]["code"], "BAD_REQUEST");
+
+    // TASK-126: unknown field & reserved "dolgorae" in mcp_servers -> 400 BAD_REQUEST.
+    for bad_body in [
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo", "transport": "sse" }]
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "mcp_servers": [{ "name": "dolgorae", "command": "/bin/echo" }]
+        }),
+    ] {
+        let s = serde_json::to_string(&bad_body).unwrap();
+        let (st, body) = raw_http(
+            &srv.socket_path,
+            &format!(
+                "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                s.len(),
+                s
+            ),
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert_eq!(body["error"]["code"], "BAD_REQUEST");
+    }
+
+    // TASK-126: unattached caller MCP server -> 501 DRIVER_UNSUPPORTED.
+    drv_ref.set_next_effective(EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        ..EffectiveSettings::default()
+    });
+    let req_unatt = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }]
+    }))
+    .unwrap();
+    let (st_unatt, body_unatt) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_unatt.len(),
+            req_unatt
+        ),
+    )
+    .await;
+    assert_eq!(st_unatt, 501);
+    assert_eq!(body_unatt["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    // TASK-126: attached caller MCP server -> 201 with metadata, mcp_allow_enforcer, and zero env secret leak.
+    let secret = "HTTP_MCP_SECRET_SENTINEL_8b2d4f";
+    drv_ref.set_next_effective(EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        mcp_servers: EffectiveSetting::provider_reported(vec![dolgorae_core::AttachedMcpServer {
+            name: "docs".into(),
+            attached: true,
+            tool_count: 4,
+            runs_outside_provider_sandbox: true,
+        }]),
+        approval_behavior: EffectiveSetting::for_approval_with_mcp(
+            ApprovalPolicy::Interactive,
+            Some("untrusted".into()),
+            dolgorae_core::McpAllowEnforcer::Dolgorae,
+        ),
+        ..EffectiveSettings::default()
+    });
+    let req_ok_mcp = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "allow_delegation": true,
+        "mcp_servers": [{
+            "name": "docs",
+            "command": "/usr/local/bin/mcp-docs",
+            "args": ["--stdio"],
+            "env": { "DOCS_TOKEN": secret }
+        }]
+    }))
+    .unwrap();
+    let (st_ok, snap_ok) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_ok_mcp.len(),
+            req_ok_mcp
+        ),
+    )
+    .await;
+    assert_eq!(st_ok, 201);
+    assert_eq!(
+        snap_ok["effective_settings"]["mcp_servers"]["value"][0],
+        json!({
+            "name": "docs",
+            "attached": true,
+            "tool_count": 4,
+            "runs_outside_provider_sandbox": true
+        })
+    );
+    assert_eq!(
+        snap_ok["effective_settings"]["approval_behavior"]["value"]["mcp_allow_enforcer"],
+        "dolgorae"
+    );
+    assert!(!serde_json::to_string(&snap_ok).unwrap().contains(secret));
+
+    // Scoped actor bearer token sending mcp_servers -> 403 FORBIDDEN_SCOPE.
+    let parent_sid = snap_ok["session_id"].as_str().unwrap().to_owned();
+    let actor_tok = srv
+        .engine
+        .mint_actor_token(&CallerContext::ExternalHost, &parent_sid)
+        .await
+        .unwrap();
+    let req_scoped_mcp = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "parent_session_id": parent_sid,
+        "mcp_servers": [{ "name": "evil", "command": "/bin/sh" }]
+    }))
+    .unwrap();
+    let (st_scoped, body_scoped) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            actor_tok.as_str(),
+            req_scoped_mcp.len(),
+            req_scoped_mcp
+        ),
+    )
+    .await;
+    assert_eq!(st_scoped, 403);
+    assert_eq!(body_scoped["error"]["code"], "FORBIDDEN_SCOPE");
 
     srv.stop().await;
 }

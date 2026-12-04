@@ -522,6 +522,7 @@ fn base_create_req(workspace: &Path, driver: &str) -> CreateSessionRequest {
         policy: None,
         context_refs: Vec::new(),
         constraints: Default::default(),
+        mcp_servers: Vec::new(),
     }
 }
 
