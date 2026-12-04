@@ -104,7 +104,12 @@ fn build_thread_config(
         json_insert(&mut config, "agents", json!({ "enabled": false }));
     }
     if constraints.isolates_config() {
-        for flag in ["hooks", "plugins", "apps", "memories"] {
+        for flag in ["hooks", "memories"] {
+            json_insert(&mut features, flag, false);
+        }
+    }
+    if constraints.isolates_config() || constraints.tool_surface.is_some() {
+        for flag in ["plugins", "apps"] {
             json_insert(&mut features, flag, false);
         }
         json_insert(

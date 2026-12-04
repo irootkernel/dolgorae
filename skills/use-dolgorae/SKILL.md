@@ -48,10 +48,12 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   replayed across `resume`, which retains only Dolgorae's internal `"dolgorae"`
   mailbox server and reports `effective_settings.mcp_servers.value = []`) with
   pre-turn attach verification, tool count and sandbox-boundary reporting, the
-  MCP `allow` rule, and `env` secret redaction (`TASK-126`), plus `read_roots`
+  MCP `allow` rule, and `env` secret redaction (`TASK-126`), `read_roots`
   validation, canonicalization, effective reporting, and `required`/`optional`
-  handling (`TASK-135`); extended tool activity and live version qualification
-  remain scheduled in `EPIC-034` (`TASK-136` and `TASK-127`).
+  handling (`TASK-135`), extended durable `tool_activity` records (`TASK-136`),
+  and shared constraint conformance plus isolated live `codex-cli 0.172.0`
+  verification and version qualification (`qualified_versions: ["0.172.0"]`,
+  `TASK-127`).
 - `agy-acp` and `claude-wire`: offline fake-stdio tests, opt-in live `probe()`
   tests, and direct live CLI protocol characterization (`TASK-105`); full
   contract conformance and end-to-end live driver verification with qualified

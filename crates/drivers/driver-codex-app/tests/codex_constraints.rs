@@ -90,7 +90,7 @@ async fn unconstrained_session_sends_exact_legacy_thread_start_params_and_report
 
     let caps = driver.probe().await.expect("probe");
     assert!(caps.available);
-    assert!(caps.qualified_versions.is_empty());
+    assert_eq!(caps.qualified_versions, vec!["0.172.0".to_owned()]);
 
     let spec = base_spec(
         tmp.path(),
@@ -1222,7 +1222,14 @@ async fn task125_tool_surface_modes_functions_exec_boundary_and_web_search_decou
         .await
         .expect("full tool_surface succeeds");
     let full_params = read_logged_thread_start(&full_log);
-    assert!(full_params["config"].get("features").is_none());
+    assert_eq!(
+        full_params["config"]["features"],
+        json!({ "plugins": false, "apps": false })
+    );
+    assert_eq!(
+        full_params["config"]["apps"],
+        json!({ "_default": { "enabled": false } })
+    );
     assert!(full_params["config"].get("agents").is_none());
     assert!(full_params["config"].get("web_search").is_none());
     assert_eq!(
@@ -2146,4 +2153,165 @@ async fn task135_codex_read_roots_required_optional_empty_and_resume() {
         EffectiveSetting::unverified_null()
     );
     s_res.close().await.expect("close resume");
+}
+
+#[tokio::test]
+async fn task127_config_read_plugin_filter_and_user_agent_version_parity() {
+    let tmp = TempDir::new("t127-live-align");
+
+    // 1. driver_binary.version matches probe() identically when start_session() runs without prior probe().
+    let bin = make_wrapper(tmp.path(), "codex-ver.sh", &[]);
+    let s_no_probe = CodexDriver::with_binary(bin.clone())
+        .start_session(base_spec(
+            tmp.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("start without probe");
+    let drv_probed = CodexDriver::with_binary(bin);
+    let caps = drv_probed.probe().await.expect("probe");
+    assert_eq!(caps.qualified_versions, vec!["0.172.0".to_owned()]);
+    let s_probed = drv_probed
+        .start_session(base_spec(
+            tmp.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("start with probe");
+    let b1 = s_no_probe
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("b1");
+    let b2 = s_probed
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("b2");
+    assert_eq!(b1.version.as_deref(), Some("codex-cli 0.172.0-fake"));
+    assert_eq!(b1.version, b2.version);
+    assert!(!b1.qualified && !b2.qualified);
+    s_no_probe.close().await.expect("close no probe");
+    s_probed.close().await.expect("close probed");
+
+    // 2. config/read discovers exact user config.toml mcp_servers and skips pre-start mcpServerStatus/list.
+    let log_cfg = tmp.path().join("cfg-read.jsonl");
+    let cfg_bin = make_wrapper(
+        tmp.path(),
+        "codex-cfg-read.sh",
+        &[
+            ("FAKE_CODEX_LOG", log_cfg.to_str().unwrap()),
+            ("FAKE_CODEX_CONFIG_READ_MCPS", "user_one,user_two"),
+            ("FAKE_CODEX_INCLUDE_PLUGIN_AND_APP_MCPS", "1"),
+        ],
+    );
+    let mut cfg_spec = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    cfg_spec.constraints.config_isolation = Some(Constraint::required(true));
+    let s_cfg = CodexDriver::with_binary(cfg_bin)
+        .start_session(cfg_spec)
+        .await
+        .expect("config/read isolation succeeds");
+    let cfg_params = read_logged_thread_start(&log_cfg);
+    assert_eq!(
+        cfg_params["config"]["mcp_servers"],
+        json!({
+            "user_one": { "enabled": false },
+            "user_two": { "enabled": false }
+        })
+    );
+    let cfg_methods = read_logged_methods(&log_cfg);
+    assert!(cfg_methods.iter().any(|m| m == "config/read"));
+    assert!(!cfg_methods.iter().any(|m| m == "mcpServerStatus/list"));
+    let cfg_read_params = read_logged_method_params(&log_cfg, "config/read");
+    assert_eq!(cfg_read_params["cwd"], json!(tmp.path().to_string_lossy()));
+    s_cfg.close().await.expect("close cfg");
+
+    // 2b. native_tools: Full + allowed_mcp_servers without config_isolation disables bundled plugins/apps
+    //     while leaving shell/agents/web_search untouched.
+    let log_full_cfg = tmp.path().join("full-cfg-read.jsonl");
+    let full_cfg_bin = make_wrapper(
+        tmp.path(),
+        "codex-full-cfg-read.sh",
+        &[
+            ("FAKE_CODEX_LOG", log_full_cfg.to_str().unwrap()),
+            ("FAKE_CODEX_CONFIG_READ_MCPS", "keep_me,drop_me"),
+            ("FAKE_CODEX_INCLUDE_PLUGIN_AND_APP_MCPS", "1"),
+        ],
+    );
+    let mut full_ts_spec = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    full_ts_spec.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::Full,
+        allowed_mcp_servers: vec!["keep_me".into()],
+    }));
+    let s_full_cfg = CodexDriver::with_binary(full_cfg_bin)
+        .start_session(full_ts_spec)
+        .await
+        .expect("native_tools: Full + allowed_mcp_servers succeeds");
+    let full_cfg_params = read_logged_thread_start(&log_full_cfg);
+    assert_eq!(
+        full_cfg_params["config"]["mcp_servers"],
+        json!({ "drop_me": { "enabled": false } })
+    );
+    assert_eq!(
+        full_cfg_params["config"]["features"],
+        json!({ "plugins": false, "apps": false })
+    );
+    assert_eq!(
+        full_cfg_params["config"]["apps"],
+        json!({ "_default": { "enabled": false } })
+    );
+    assert!(full_cfg_params["config"].get("agents").is_none());
+    assert!(full_cfg_params["config"].get("web_search").is_none());
+    assert_eq!(
+        s_full_cfg.effective_settings().tool_surface.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    s_full_cfg.close().await.expect("close full cfg");
+
+    // 3. mcpServerStatus/list fallback filters out pluginId/httpOrigin servers and tool_surface disables plugins/apps.
+    let log_fb = tmp.path().join("fb-filter.jsonl");
+    let fb_bin = make_wrapper(
+        tmp.path(),
+        "codex-fb-filter.sh",
+        &[
+            ("FAKE_CODEX_LOG", log_fb.to_str().unwrap()),
+            ("FAKE_CODEX_USER_MCPS", "user_only"),
+            ("FAKE_CODEX_INCLUDE_PLUGIN_AND_APP_MCPS", "1"),
+        ],
+    );
+    let mut ts_only = base_spec(
+        tmp.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    ts_only.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    let s_fb = CodexDriver::with_binary(fb_bin)
+        .start_session(ts_only)
+        .await
+        .expect("fallback plugin/app filter succeeds");
+    let fb_params = read_logged_thread_start(&log_fb);
+    assert_eq!(
+        fb_params["config"]["mcp_servers"],
+        json!({ "user_only": { "enabled": false } })
+    );
+    assert_eq!(fb_params["config"]["features"]["plugins"], json!(false));
+    assert_eq!(fb_params["config"]["features"]["apps"], json!(false));
+    assert_eq!(
+        fb_params["config"]["apps"],
+        json!({ "_default": { "enabled": false } })
+    );
+    s_fb.close().await.expect("close fb");
 }

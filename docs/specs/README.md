@@ -343,10 +343,10 @@ flags from Stage 1:
     `WebFetch` is a separate tool removed by `--restricted` by default unless
     `--tools` re-adds it, with live arbitrary-URL `WebFetch` invocations and
     payloads `unobserved` in `docs/protocol/drivers-v2.md` row 18; `agy-acp`
-    `search_web` is search-only and cannot be removed; `codex-app` `webSearch`
-    observed `search` and schema-declares `openPage`/`findInPage` whose
-    arbitrary-URL fetch remains `unobserved`; `TASK-136`, `TASK-133`,
-    `TASK-134`).
+    `search_web` is search-only and cannot be removed; `codex-app` `0.172.0`
+    `webSearch` is `search_and_fetch`, live-verified in `TASK-127` to perform
+    both `search` and direct `openPage` fetches of arbitrary URLs; `TASK-136`,
+    `TASK-127`, `TASK-133`, `TASK-134`).
   - `workspace_file_deletion`: whether the provider can delete workspace files
     natively (`true` on `codex-app` via `apply_patch`; `false` on `claude-wire`
     and `agy-acp`, which have no native file-delete tool; `TASK-110`,
@@ -354,7 +354,8 @@ flags from Stage 1:
   - `qualified_versions`: plain list of verified provider CLI version strings
     (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
     and receives versions only after end-to-end live driver verification passes
-    in `TASK-127` (Codex), `TASK-114` (Agy), and `TASK-117` (Claude).
+    (`codex-app` lists `["0.172.0"]` after `TASK-127`; Agy follows in
+    `TASK-114` and Claude in `TASK-117`).
 
 ### 11.2 Driver Invariants
 
@@ -656,15 +657,17 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
     `TASK-105`; `--sandbox` OS confinement stays `unobserved` until
     `TASK-114`).
   - Whenever remaining native tools outside the requested surface,
-    prompt-bypass paths, or unobserved provider boundaries (including whether
-    Codex `functions.exec` itself can bypass provider-side tool or sandbox
-    constraints beyond calling caller-declared MCP tools, to be verified in
-    `TASK-127`; Agy's unprompted `invoke_subagent`; or Agy `--sandbox` until
-    `TASK-114`) prevent guaranteeing the requested effect on provider built-in
-    tools, the constraint is treated as unenforced (`required: true` fails
-    creation; `required: false` reports `"evidence": "unverified"`). External
-    side effects of caller-declared MCP servers are reported separately on
-    `mcp_servers` (Section 13.6) rather than downgrading `tool_surface`.
+    prompt-bypass paths, or unobserved provider boundaries (such as Agy's
+    unprompted `invoke_subagent` or Agy `--sandbox` until `TASK-114`) prevent
+    guaranteeing the requested effect on provider built-in tools, the
+    constraint is treated as unenforced (`required: true` fails creation;
+    `required: false` reports `"evidence": "unverified"`). On `codex-app`
+    `0.172.0`, `TASK-127` verified live that `functions.exec` runs in a V8
+    isolate with no direct filesystem, process, or network APIs and exposes
+    only mediated host tool handles, so it does not downgrade `tool_surface`.
+    External side effects of caller-declared MCP servers are reported
+    separately on `mcp_servers` (Section 13.6) rather than downgrading
+    `tool_surface`.
 - **Web search option (decoupled from `tool_surface` and `network_access`)**:
   Web search is a separate per-session option that a restricted tool surface
   leaves off unless explicitly requested. A provider that cannot remove it
@@ -750,8 +753,9 @@ workspace-editing verification).*
   `"evidence": "unverified"` rule and is not guaranteed when `"evidence":
   "unverified"`. Native file deletion is not required and is reported
   separately in the per-driver feature list. Codex applies the configuration in
-  `TASK-124` and `TASK-125`, Agy in `TASK-133`, Claude in `TASK-134`, and live
-  end-to-end verification runs in `TASK-127`, `TASK-114`, and `TASK-117`.
+  `TASK-124` and `TASK-125` and completed live end-to-end verification on
+  `codex-cli 0.172.0` in `TASK-127`; Agy applies and verifies it in `TASK-133`
+  and `TASK-114`, and Claude in `TASK-134` and `TASK-117`.
 
 ### 13.5 Non-Persistent Provider History
 

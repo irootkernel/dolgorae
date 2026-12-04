@@ -91,7 +91,29 @@ async fn discover_ambient_mcps(
     if !spec.constraints.isolates_config() && spec.constraints.tool_surface.is_none() {
         return Ok((true, Vec::new(), Vec::new()));
     }
-    let (mut names, mut cursor, mut complete) = (BTreeSet::new(), None::<String>, true);
+    let mut names = BTreeSet::new();
+    let mut complete = true;
+    match shared
+        .send_rpc(
+            "config/read",
+            json!({ "cwd": spec.workspace.to_string_lossy() }),
+        )
+        .await
+    {
+        Ok(val) if val.get("config").is_some_and(Value::is_object) => {
+            if let Some(map) = val["config"].get("mcp_servers").and_then(Value::as_object) {
+                names.extend(map.keys().cloned());
+            }
+            let (disabled, remaining) =
+                partition_ambient_mcps(&spec.constraints, names, &spec.mcp_servers);
+            return Ok((true, disabled, remaining));
+        }
+        Ok(_) => return Ok((false, Vec::new(), Vec::new())),
+        Err(err) if err.native_code() == Some("-32601") => {}
+        Err(DriverError::Classified { .. }) => return Ok((false, Vec::new(), Vec::new())),
+        Err(err) => return Err(err),
+    }
+    let mut cursor = None::<String>;
     for page in 0..MAX_MCP_STATUS_PAGES {
         let params = cursor
             .as_ref()
@@ -107,6 +129,10 @@ async fn discover_ambient_mcps(
         names.extend(
             json_arr(&res, "data")
                 .iter()
+                .filter(|i| {
+                    i.get("pluginId").is_none_or(Value::is_null)
+                        && i.get("httpOrigin").is_none_or(Value::is_null)
+                })
                 .filter_map(|i| json_str(i, &["name"]).map(str::to_owned)),
         );
         cursor = json_str_owned(&res, &["nextCursor", "next_cursor"]);
@@ -391,6 +417,16 @@ fn build_effective(
     }
 }
 
+fn version_from_user_agent(ua: &str) -> String {
+    if let Some((_, ver)) = ua.split_whitespace().next().and_then(|t| t.split_once('/'))
+        && ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && ver.contains('.')
+    {
+        return format!("codex-cli {ver}");
+    }
+    ua.to_owned()
+}
+
 pub(crate) async fn launch_session(
     binary: &Path,
     resume_id: Option<String>,
@@ -462,8 +498,8 @@ pub(crate) async fn launch_session(
             .or(resume_id)
             .ok_or_else(|| DriverError::Protocol("thread response missing id".into()))?;
         let attached_mcps = verify_caller_mcps_attached(&shared, &thread_id, &spec).await?;
-        let version =
-            cached_version.or_else(|| json_str_owned(&init, &["userAgent", "user_agent"]));
+        let version = cached_version
+            .or_else(|| json_str(&init, &["userAgent", "user_agent"]).map(version_from_user_agent));
         let bin_id = binary_identity_for_path(binary, version, QUALIFIED_VERSIONS).await;
         let mut eff = build_effective(
             &res,

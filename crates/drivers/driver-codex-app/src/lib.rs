@@ -18,8 +18,8 @@ pub use session::CodexSession;
 /// Stable canonical driver identifier for Codex app-server.
 pub const DRIVER_ID: &str = "codex-app";
 
-/// Plain list of live-verified Codex CLI versions (empty until `TASK-127`).
-pub const QUALIFIED_VERSIONS: &[&str] = &[];
+/// Plain list of live-verified Codex CLI versions (`TASK-127`).
+pub const QUALIFIED_VERSIONS: &[&str] = &["0.172.0"];
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -88,7 +88,7 @@ impl AgentDriver for CodexAppDriver {
                 resume: Some(true),
                 non_persistent_history: Some(true),
                 read_roots: Some(false),
-                web_tool_mode: WebToolMode::Unknown,
+                web_tool_mode: WebToolMode::SearchAndFetch,
                 workspace_file_deletion: Some(true),
             },
         ))

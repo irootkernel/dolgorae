@@ -7,6 +7,7 @@
 //! against its offline fake executable, and negative-control tests can prove that
 //! invariant violations cause the suite to fail cleanly with [`ConformanceFailure`].
 
+mod constraints;
 mod scenarios;
 
 use std::collections::BTreeMap;
@@ -26,6 +27,18 @@ use serde_json::Value;
 
 use crate::DENIED_API_KEY_ENV_VARS;
 
+pub use constraints::{
+    CONFORMANCE_MCP_SECRET_KEY, CONFORMANCE_MCP_SECRET_VAL, ConstraintConformanceExpectations,
+    ConstraintConformanceFactory, ConstraintConformancePrompts, ConstraintFaultMode,
+    run_all_constraint_scenarios, run_all_constraint_scenarios_report,
+    scenario_11_effective_settings_baseline_and_binary_identity,
+    scenario_12_auth_mode_subscription_enforcement,
+    scenario_13_write_scope_network_and_ephemeral_constraints,
+    scenario_14_tool_surface_config_isolation_and_web_search_decoupling,
+    scenario_15_read_roots_capability_and_enforcement,
+    scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction,
+    scenario_17_extended_tool_activity_record, scenario_18_unattended_workspace_editing_contract,
+};
 pub use scenarios::{
     scenario_01_probe_and_features, scenario_02_env_hygiene_and_correlation_context,
     scenario_03_streaming_turn_and_structured_output, scenario_04_interrupt_invariant,
@@ -532,5 +545,7 @@ pub async fn run_all_base_scenarios(
     Ok(report)
 }
 
+#[cfg(test)]
+mod constraint_negative_controls;
 #[cfg(test)]
 mod negative_controls;

@@ -661,7 +661,7 @@ pub(crate) fn is_valid_rfc3339(s: &str) -> bool {
     };
     if b[4] != b'-'
         || b[7] != b'-'
-        || !matches!(b[10], b'T' | b't' | b' ')
+        || !matches!(b[10], b'T' | b't')
         || b[13] != b':'
         || b[16] != b':'
     {
@@ -713,4 +713,19 @@ pub(crate) fn is_valid_rfc3339(s: &str) -> bool {
         return tzh <= 23 && tzm <= 59;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_rfc3339;
+
+    #[test]
+    fn rfc3339_validator_requires_t_separator_and_valid_dates() {
+        assert!(is_valid_rfc3339("2026-12-04T12:00:00Z"));
+        assert!(is_valid_rfc3339("2026-12-04t12:00:00.250+09:00"));
+        assert!(is_valid_rfc3339("2024-02-29T23:59:60-05:00"));
+        assert!(!is_valid_rfc3339("2026-12-04 12:00:00Z"));
+        assert!(!is_valid_rfc3339("2026-02-29T12:00:00Z"));
+        assert!(!is_valid_rfc3339("not-a-timestamp"));
+    }
 }

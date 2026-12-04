@@ -165,6 +165,36 @@ def main() -> int:
                 )
             continue
 
+        if method == "config/read":
+            if os.environ.get("FAKE_CODEX_CONFIG_READ_RPC_ERROR") == "1":
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "config read backend error"},
+                    }
+                )
+            elif "FAKE_CODEX_CONFIG_READ_MCPS" in os.environ:
+                raw_cfg = os.environ.get("FAKE_CODEX_CONFIG_READ_MCPS", "")
+                cfg_mcps = {
+                    n.strip(): {"command": "stub-mcp"}
+                    for n in raw_cfg.split(",")
+                    if n.strip()
+                }
+                emit(
+                    {
+                        "id": req_id,
+                        "result": {"config": {"mcp_servers": cfg_mcps}, "origins": {}},
+                    }
+                )
+            else:
+                emit(
+                    {
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "method not found"},
+                    }
+                )
+            continue
+
         if method == "mcpServerStatus/list":
             if params.get("threadId"):
                 if os.environ.get("FAKE_CODEX_ATTACH_STATUS_RPC_ERROR") == "1":
@@ -321,15 +351,25 @@ def main() -> int:
                 continue
             raw_mcps = os.environ.get("FAKE_CODEX_USER_MCPS", "")
             names = [n.strip() for n in raw_mcps.split(",") if n.strip()]
-            emit(
-                {
-                    "id": req_id,
-                    "result": {
-                        "data": [{"name": n, "authStatus": "unsupported"} for n in names],
-                        "nextCursor": None,
-                    },
-                }
-            )
+            data = [{"name": n, "authStatus": "unsupported"} for n in names]
+            if os.environ.get("FAKE_CODEX_INCLUDE_PLUGIN_AND_APP_MCPS") == "1":
+                data.append(
+                    {
+                        "name": "codex_app",
+                        "pluginId": "codex-app-tools@openai-bundled",
+                        "httpOrigin": None,
+                        "authStatus": "unsupported",
+                    }
+                )
+                data.append(
+                    {
+                        "name": "codex_apps",
+                        "pluginId": None,
+                        "httpOrigin": "https://chatgpt.com",
+                        "authStatus": "bearerToken",
+                    }
+                )
+            emit({"id": req_id, "result": {"data": data, "nextCursor": None}})
             continue
 
         if method == "skills/list":
@@ -549,6 +589,45 @@ def main() -> int:
                             },
                         }
                     )
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
+
+            if prompt == "workspace_edit_no_shell":
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "fc-edit-1",
+                                "type": "fileChange",
+                                "status": "completed",
+                                "changes": [
+                                    {"path": "created.txt", "kind": "add"},
+                                    {"path": "existing.txt", "kind": "modify"},
+                                ],
+                            },
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {
+                                "id": "msg-edit-1",
+                                "type": "agentMessage",
+                                "text": '{"ok": true}',
+                            },
+                        },
+                    }
+                )
                 emit(
                     {
                         "method": "turn/completed",

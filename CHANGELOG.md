@@ -124,6 +124,20 @@ development commits.
   (`paths_written` including `move_path`), `mcpToolCall` (`mcp_server`),
   `webSearch` (`search`, `openPage`, `findInPage`, and deduplicated result
   URLs), `imageView`, and `declined` items.
+- Extend the shared `dolgorae-driver-runtime` conformance suite (`test-support`)
+  with 8 provider-neutral session-constraint scenarios (`11`–`18`) and matching
+  negative-control tests covering effective settings, binary identity,
+  subscription-only auth, write/network/ephemeral constraints, tool surface,
+  two-group config isolation, three-way `web_search` decoupling, `read_roots`,
+  caller MCP attachment + silent `allow` + secret redaction, extended
+  `ToolActivity`, and the unattended workspace-editing contract. Align
+  `driver-codex-app` with live `codex-cli 0.172.0` (`config/read` user MCP
+  discovery avoiding invalid-transport failures on bundled plugin/app entries,
+  restricted-surface plugin/app disabling, `initialize.userAgent` version
+  normalization matching `probe()`, and `WebToolMode::SearchAndFetch`), verify
+  all constraint dimensions and an unattended workspace-editing session live in
+  isolated temporary directories (`DOLGORAE_LIVE_SMOKE=1`), and register
+  `"0.172.0"` in `driver-codex-app` `QUALIFIED_VERSIONS`.
 
 ### Changed
 

@@ -341,7 +341,7 @@ async fn codex_conformance_features_eof_open_turn_errors_single_turn_and_failed_
     assert_eq!(caps.features.resume, Some(true));
     assert_eq!(caps.features.non_persistent_history, Some(true));
     assert_eq!(caps.features.read_roots, Some(false));
-    assert_eq!(caps.features.web_tool_mode, WebToolMode::Unknown);
+    assert_eq!(caps.features.web_tool_mode, WebToolMode::SearchAndFetch);
     assert_eq!(caps.features.workspace_file_deletion, Some(true));
 
     // 2. SessionCapabilities + failed submission invariant + classified errors + single active turn.

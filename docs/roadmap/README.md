@@ -608,27 +608,39 @@ Codex fake, guard, OpenAPI `$ref`, and `make test` runs.
 
 ### TASK-127: Extend Conformance to Constraints and Verify Codex Live
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-125`, `TASK-135`, and `TASK-136`.
 
-Add constraint scenarios to the shared conformance suite. Run `driver-codex-app`
-against the live CLI and compare each value in the effective settings report
-with what the provider did: writes outside the workspace and in temporary
-directories, reads outside the workspace and inside a read root, network
-access, the tool list, the loaded configuration, an allowed MCP tool call, the
-tool activity record, and the authentication mode. Verify whether
-`functions.exec` itself can bypass provider-side tool or sandbox constraints
-when a caller MCP server is attached (setting `tool_surface` evidence strictly
-according to the observed live result, while keeping external MCP server side
-effects on `mcp_servers`) and truthfully observe and report Codex's
-`read_scope`. Run one workspace-editing
-session that creates and modifies files without a caller round trip, with the
-shell off, and returns a structured final output. Resolve the Codex rows that
-`TASK-105` left unobserved, or state them as residual risk. Enter the verified
-Codex CLI version in the driver's qualified version list.
-
-Verification: the suite passes against the Codex fake; an authorized opt-in
-live run confirms the report; `make test` passes.
+Extended `dolgorae-driver-runtime` (`#[cfg(feature = "test-support")] pub mod
+conformance`) with `ConstraintConformanceFactory`, 8 provider-neutral
+constraint conformance scenarios (`11`–`18`), and matching mock and Codex-level
+negative-control tests covering effective settings and binary identity parity,
+subscription-only auth, write/network/ephemeral constraints and `required` vs
+optional handling, tool surface, two-group config isolation, three-way
+`web_search` decoupling, `read_roots`, caller MCP attachment + silent `allow` +
+secret redaction, extended `ToolActivity`, and the unattended workspace-editing
+contract (`driver-codex-app/tests/conformance.rs`). Added isolated opt-in live
+verification tests (`crates/drivers/driver-codex-app/tests/live_codex_constraints.rs`,
+gated by `DOLGORAE_LIVE_SMOKE=1`) and verified `driver-codex-app` against live
+`codex-cli 0.172.0`: aligned ambient user MCP discovery to `config/read` (with
+`-32601` fallback filtering out `pluginId`/`httpOrigin` entries that otherwise
+cause `invalid transport` errors on `thread/start`), disabled `plugins`/`apps`
+on restricted `tool_surface`, normalized `initialize.userAgent` to match
+`probe()` (`"codex-cli 0.172.0"`) so `driver_binary.qualified` matches with or
+without prior `probe()`, verified `functions.exec` runs in an isolated V8
+runtime with only mediated host handles (keeping `tool_surface` enforced while
+external MCP side effects stay on `mcp_servers`), verified `read-only` and
+`workspace-write` allow prompt-free reads outside the workspace and in `/tmp`
+while blocking outside/`/tmp` writes and network access (reporting `read_scope`
+and `read_roots` truthfully as unsupported/`unverified`), confirmed direct
+arbitrary-URL fetching via `webSearch` `openPage` (`WebToolMode::SearchAndFetch`),
+completed an unattended workspace-editing session creating and modifying files
+with shell off, zero caller round trips, and native `output_schema` JSON,
+documented remaining unobserved items as residual risks in
+`docs/protocol/drivers-v2.md`, registered `"0.172.0"` in `QUALIFIED_VERSIONS`,
+tightened `is_valid_rfc3339` in `dolgorae-core` to require `T`/`t`, and
+synchronized `docs/specs/README.md`, `skills/use-dolgorae/SKILL.md`, and
+`CHANGELOG.md`.
 
 Epic acceptance: a caller can request constraints, isolation, a tool surface,
 read roots, and its own MCP servers on `codex-app`; the effective settings

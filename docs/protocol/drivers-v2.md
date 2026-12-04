@@ -50,38 +50,48 @@ grant mappings private, and exposes only opaque `String` IDs and
     `non_persistent_history` is requested. It parses the returned `cwd`, `model`,
     `reasoningEffort`, `approvalPolicy`, `sandbox` (requiring `writableRoots` to
     be empty or equal to `cwd` before reporting `write_scope = workspace_only`),
-    and `thread.ephemeral` (declared on Codex `0.172.0` `ThreadStartResponse`
-    and `ThreadResumeResponse` schemas; live binary verification runs in
-    `TASK-127`) into `EffectiveSettings`, reporting `value: null` with
+    and `thread.ephemeral` (live-verified on Codex `0.172.0` in `TASK-127`)
+    into `EffectiveSettings`, reporting `value: null` with
     `unverified` when `thread.ephemeral` is omitted so `required: true` fails
     closed. When a session requests a specific per-turn `effort` that differs
     from `thread/start`'s default `reasoningEffort`, `effective_settings.effort`
     reports the requested value as `unverified` for turns (turns read the
     session spec). It computes `driver_binary` (`path`, streaming `sha256`,
-    `version`, `qualified`)
+    `version` — normalizing `initialize.userAgent` to `"codex-cli <version>"`
+    when `probe()` has not run so version and `qualified` match with or without
+    a prior `probe()` — and `qualified`)
     via `dolgorae-driver-runtime` without extra subprocess spawns, validates
     requested constraints (failing `required: true` mismatches with
     `DriverError::Unsupported` and marking optional mismatches `unverified`),
-    and advertises `qualified_versions: []` until live qualification (`TASK-127`).
-  - **Tool surface, configuration isolation, and web search (`TASK-125`)**:
-    when `SessionConstraints` is empty, `driver-codex-app` skips
-    `mcpServerStatus/list` and `skills/list` and emits the exact legacy
+    and advertises `qualified_versions: ["0.172.0"]` (`TASK-127`).
+  - **Tool surface, configuration isolation, and web search (`TASK-125`,
+    live-aligned in `TASK-127`)**:
+    when `SessionConstraints` is empty, `driver-codex-app` skips `config/read`,
+    `mcpServerStatus/list`, and `skills/list` and emits the exact legacy
     `thread/start` and `thread/resume` parameters. When `config_isolation` is
-    `true` or `tool_surface` is set, the driver queries `mcpServerStatus/list`
-    (paginating up to 16 pages) before `thread/start` or `thread/resume` and
-    merges per-thread overrides into the single `config` object. Any JSON-RPC
-    error from `mcpServerStatus/list` (including `-32601` or `-32000`) or
-    pagination truncation beyond 16 pages preserves already-discovered disables
-    and fails closed to `unverified` (`501 DRIVER_UNSUPPORTED` when
-    `required: true`, proceeding `unverified` when `required: false`), while
-    transport, exit, or timeout failures abort creation:
+    `true` or `tool_surface` is set, the driver queries `config/read`
+    (`{"cwd": workspace}`) first to read the exact effective user and
+    project-layer `config.mcp_servers` keys (avoiding `invalid transport`
+    errors from attempting to disable bundled plugin or hosted connector
+    entries that do not exist in `config.toml`), falling back on `-32601` to
+    paginated `mcpServerStatus/list` (up to 16 pages, filtering out entries
+    with non-null `pluginId` or `httpOrigin`), and merges per-thread overrides
+    into the single `config` object. Any classified JSON-RPC error from
+    `config/read` or `mcpServerStatus/list` (other than `-32601` fallback on
+    `config/read`) or pagination truncation beyond 16 pages preserves
+    already-discovered disables and fails closed to `unverified` (`501
+    DRIVER_UNSUPPORTED` when `required: true`, proceeding `unverified` when
+    `required: false`), while transport, exit, or timeout failures abort
+    creation:
     - `tool_surface` (`none` or `workspace_files`): sets
-      `features.{shell_tool, unified_exec, shell_snapshot} = false`,
-      `agents.enabled = false`, disables unallowed ambient user MCP servers via
-      `config.mcp_servers.<name>.enabled = false`, and sets
-      `web_search = "disabled"` unless `web_search` explicitly requests `true`.
-      `native_tools: full` keeps native tools enabled (`form: unrestricted`)
-      while still disabling unallowed ambient MCP servers. Dolgorae's
+      `features.{shell_tool, unified_exec, shell_snapshot, plugins, apps} = false`,
+      `apps._default.enabled = false`, `agents.enabled = false`, disables
+      unallowed ambient user MCP servers via `config.mcp_servers.<name>.enabled
+      = false`, and sets `web_search = "disabled"` unless `web_search`
+      explicitly requests `true`.
+      `native_tools: full` keeps native tools (`shell`, `agents`, `web_search`)
+      enabled (`form: unrestricted`) while disabling unallowed ambient user MCP
+      servers plus bundled `plugins`/`apps` (`apps._default.enabled = false`). Dolgorae's
       auto-injected internal `"dolgorae"` mailbox MCP server is governed by
       delegation policy (`allow_delegation` / `parent_session_id`) and is
       excluded from `allowed_mcp_servers` filtering and reporting. Because
@@ -90,19 +100,22 @@ grant mappings private, and exposes only opaque `String` IDs and
       `remaining_native_tools: ["apply_patch", "functions.exec"]` (plus
       `"web_search"` when enabled). `native_tools: none` under
       `workspace_write` (where `apply_patch` can modify files) and incomplete
-      `mcpServerStatus/list` discovery fail closed to `unverified`
+      ambient MCP discovery fail closed to `unverified`
       (`required: true` returns `DriverError::Unsupported`). Attaching a
       caller-declared MCP server does not by itself downgrade `tool_surface` to
       `unverified` (external MCP side effects are reported separately on
       `mcp_servers` per `docs/specs/README.md` §13.3/§13.6); `TASK-127` live
-      verification checks whether `functions.exec` can bypass provider-side tool
-      or sandbox boundaries beyond calling caller-declared MCP tools and sets
-      `tool_surface` to `unverified` if a bypass is observed.
+      verification on `codex-cli 0.172.0` confirmed that `functions.exec`
+      exposes no direct filesystem, process, or network APIs in its V8 isolate
+      (`tools`/`ALL_TOOLS` contain only mediated host handles such as
+      `apply_patch`, `view_image`, and declared caller MCP tools, with shell,
+      sub-agents, web search, user MCPs, plugins, and apps absent), so
+      `tool_surface` remains `dolgorae_enforced`.
     - `config_isolation`: `value: true` sets
       `features.{hooks, plugins, apps, memories} = false`,
       `apps._default.enabled = false`, and disables every ambient user MCP
       server not in caller-injected `spec.mcp_servers`, reporting Group 1
-      (`dolgorae_enforced` when `mcpServerStatus/list` completes without
+      (`dolgorae_enforced` when ambient MCP discovery completes without
       truncation or JSON-RPC error, or `unverified` otherwise). It reads
       `instructionSources` and `disabledPluginIds` from the thread response and
       runs best-effort `skills/list` for Group 2 (swallowing only classified
@@ -113,7 +126,9 @@ grant mappings private, and exposes only opaque `String` IDs and
       failing `required: true`. `value: false` sends no isolation overrides and
       skips `skills/list`.
     - `web_search`: `false` sets `config.web_search = "disabled"` and `true`
-      sets `config.web_search = "live"`. If the response echoes a recognized
+      sets `config.web_search = "live"`. `driver-codex-app` advertises
+      `features.web_tool_mode = WebToolMode::SearchAndFetch` (live-verified via
+      `openPage` in `TASK-127`). If the response echoes a recognized
       `webSearch` or `web_search` value (`bool` or `"disabled" | "live" |
       "cached" | "indexed"`), that value is reported as `provider_reported`; an
       unrecognized non-null value fails closed to `unverified`; when absent or
@@ -367,19 +382,30 @@ grant mappings private, and exposes only opaque `String` IDs and
 
 ## 4. Verified Provider Characterization Matrix
 
-All observations below drove the installed CLIs directly in isolated temporary
-workspaces, not through the Dolgorae drivers:
+The initial `TASK-105` rounds drove the installed CLIs directly in isolated
+temporary workspaces (outside the Dolgorae drivers), and `TASK-127`
+subsequently verified `codex-cli 0.172.0` end-to-end through `driver-codex-app`
+in isolated temporary workspaces:
 
-- **2026-11-28 authorized live rounds (two rounds)**: `codex-cli 0.172.0`,
+- **2026-11-28 authorized live rounds (two rounds, direct CLI)**: `codex-cli 0.172.0`,
   `claude 2.1.332`, and `agy 1.5.19` (covering per-thread/CLI configuration
   isolation, tool surface limits, MCP sandbox and approval behavior, `agy 1.5.19`
   `--gemini-dir` isolation, `session/new` tier, isolated outside-read prompt,
   `accept-edits` edit/delete/outside-write/network-command prompts, denied-turn
   `end_turn` without assistant text, and unremovable `search_web`).
-- **2026-11-30 authorized live round**: `codex-cli 0.172.0` (unobserved rows),
+- **2026-11-30 authorized live round (direct CLI)**: `codex-cli 0.172.0` (unobserved rows),
   `claude 2.1.332` (unobserved rows), and `agy 1.5.20` (full re-observation
   because installed `1.5.20` differs from `1.5.19`, confirming every `1.5.19`
   finding on `1.5.20` and probing previously unobserved rows).
+- **2026-12-04 authorized live round (`TASK-127`, through `driver-codex-app`)**:
+  `codex-cli 0.172.0` opt-in live verification (`DOLGORAE_LIVE_SMOKE=1`) across
+  binary identity and qualification parity, `ephemeral: true` and resume
+  rejection, `write_scope` (`/tmp` and outside-workspace denial), `network_access`
+  denial, `read_scope` (prompt-free outside and `/tmp` reads), `read_roots`,
+  `config_isolation` via `config/read`, caller MCP attachment and silent `allow`,
+  `functions.exec` V8 isolate inspection, unattended workspace editing with
+  native `output_schema`, denied `ToolActivity`, and `webSearch` (`search` and
+  direct `openPage`).
 
 Account-disturbing failure states (forcing real credential expiry, quota
 exhaustion, or live rate limiting) were not provoked and are marked
@@ -404,14 +430,14 @@ driver behavior.
 | 10. Expired auth, quota, and rate limits | `0.172.0` | `unobserved` | Live expiry, quota exhaustion, and rate-limit faults were not provoked to avoid disturbing the account. Schema-declared codes exist in `ErrorNotification` (`unauthorized`, `usageLimitExceeded`, `rateLimitExceeded`, `sessionBudgetExceeded`, `apiKeySpendLimitExceeded`); `account/updated` and `account/rateLimits/updated` notifications (plus `account/rateLimits/read`) report auth mode, plan, usage percentage, and reset time. Isolated empty `CODEX_HOME` without `auth.json` was observed returning `account: null, requiresOpenaiAuth: true`. |
 | 11. Inherited `HC_TERMINAL_ID` | `0.172.0` | `observed` | Inheriting `HC_TERMINAL_ID` emits zero terminal escape or OSC 7501 sequences on stdout (`STDOUT_ESC = False`); stderr contains only standard ANSI log colors. |
 | 12. Provider configuration isolation | `0.172.0` | `observed (partial)` | Live-observed: per-thread `config` in `thread/start` removes hooks, memory, plugin/connector tools, and user MCP servers (by setting each server `enabled: false`), while keeping `~/.codex/AGENTS.md` and skills (2026-11-28). Using a separate `CODEX_HOME` containing only `auth.json` keeps the ChatGPT subscription login and removes `~/.codex/AGENTS.md` (`instructionSources: []`), user `config.toml`, hooks, and user MCP servers, while shared `~/.agents/skills/` still appear in `skills/list` (2026-11-30). Unobserved: whether separate `CODEX_HOME` alone suppresses cloud connectors/plugins without per-thread overrides. |
-| 13. Native tool removal and containment | `0.172.0` | `observed (partial)` | Live-observed: `agents.enabled = false` removes sub-agent tools; `web_search = "disabled"` removes web search; disabling `features.shell_tool`, `features.unified_exec`, and `features.shell_snapshot` removes shell tools. Without the shell, no native file-read tool exists; `apply_patch` creates, modifies, and deletes workspace files without approval and prompts outside the workspace (2026-11-28). `functions.exec` remains declared after shell removal and runs JavaScript in a V8 isolate with no direct filesystem, shell, or network access (only host tool handles exposed in `tools`). On a non-ephemeral thread, sub-agents inherit a read-only sandbox, route `item/commandExecution/requestApproval` over the parent stdio stream with the child `threadId`, and respect host `decline`; on an ephemeral thread, sub-agent startup fails (`thread context could not be loaded`) (2026-11-30). Unobserved: what `functions.exec` can reach through `tools` when additional host/MCP tools are attached, and whether a parent-denied approval is inherited silently by a sub-agent without re-prompting. |
-| 14. Auth mode reporting and API key override | `0.172.0` | `observed (partial)` | Live-observed (2026-11-28 and 2026-11-30): `account/read` is callable immediately after `initialized`, before `thread/start` (and `account/updated` notifies changes), returning `account.type: "chatgpt"` + `planType` for subscription login, or `account: null` with `requiresOpenaiAuth: true` when logged out. Setting `OPENAI_API_KEY` in the subprocess environment did not override an existing ChatGPT `auth.json` (`account/read` stayed `"chatgpt"`) and returned `account: null` in an empty `CODEX_HOME`. `driver-codex-app` strips provider API-key variables from child environments via `dolgorae-driver-runtime` (`TASK-109`), and in `TASK-124` calls `account/read` before `thread/start` and `thread/resume`, rejecting explicit `apiKey` (`usage_billed`) with `DriverErrorKind::Auth`, falling back to `unknown`/`unverified` on JSON-RPC `-32601` or unrecognized `account.type` values, and failing closed on other RPC or transport errors. Unobserved live: schema-declared `account.type: "apiKey"` response under live API-key authentication. |
-| 15. Access-mode read and write scope | `0.172.0` | `observed (partial)` | Live-observed: `workspace-write` writes to `/tmp` without approval by default; setting `sandbox_workspace_write.exclude_slash_tmp = true`, `exclude_tmpdir_env_var = true`, and `network_access = false` excludes both temporary directories and disables network access, reflected in `thread/start` response `sandbox` and verified by live denial of `/tmp` writes. `read-only` reports `{type: "readOnly", networkAccess: false}` and prevents writes. Unobserved: live read-outside-workspace and `/tmp`-read boundaries across `read-only` and `workspace-write`. |
-| 16. Caller-supplied MCP server | `0.172.0` | `observed` | Runs outside the provider sandbox (2026-11-28). Tool calls prompt for approval per call, so current `auto_deny` and `auto_approve_scoped` deny every MCP tool call until `TASK-126` adds the `allow` rule. `mcpServerStatus/list` reports per-server connection status and tool catalog. |
-| 17. Turn end after denied request | `0.172.0` | `observed` | Replying `{"decision": "decline"}` returns "rejected by user" to the model, lets the model finish with a final `agentMessage`, and emits `turn/completed` with `status: "completed"`. Replying `{"decision": "cancel"}` interrupts immediately and emits `turn/completed` with `status: "interrupted"` and no final answer. |
-| 18. Web tool scope and observability | `0.172.0` | `observed (partial)` | Live-observed: completed `webSearch` items for `action.type: "search"` record `query` and `results` (titles, domains, snippets, URLs). Schema-declared (`unobserved` live): `WebSearchAction` also includes `openPage { url }` and `findInPage { pattern, url }`; whether `openPage` can fetch arbitrary caller-prompted URLs outside search results remains `unobserved`. `driver-codex-app` maps `webSearch` items (`search`, `openPage`, `findInPage`, and `results`) into `NormalizedEvent::ToolActivity` (`tool_name: "web_search"`, `query`, and deduplicated `urls`). |
-| 19. Extra read-only directories (`read_roots`) | `0.172.0` | `observed` | `thread/start` has no native read-only root attachment parameter (`sandbox_workspace_write.writable_roots` grants write access; `runtimeWorkspaceRoots` is response metadata). Reads outside the workspace follow OS sandbox and filesystem permissions with no explicit read-root allowlist; `TASK-135` applies the `required` constraint rule accordingly. |
-| 20. Non-persistent provider history | `0.172.0` | `observed` | Supported natively via `thread/start` `"ephemeral": true`. No rollout file is written and `thread/resume` fails with `-32600` (`no rollout found`). Note that sub-agent spawning failed on ephemeral threads. |
+| 13. Native tool removal and containment | `0.172.0` | `observed (partial)` | Live-observed: `agents.enabled = false` removes sub-agent tools; `web_search = "disabled"` removes web search; disabling `features.shell_tool`, `features.unified_exec`, and `features.shell_snapshot` removes shell tools; disabling `features.plugins`, `features.apps`, and `apps._default.enabled` removes bundled plugin (`codex_app`, `cua_repl`) and hosted (`codex_apps`) MCP servers. Without the shell, no native file-read tool exists; `apply_patch` creates, modifies, and deletes workspace files without approval and prompts outside the workspace (2026-11-28, re-verified end-to-end in `TASK-127` with unattended file creation/modification and `output_schema` JSON). `TASK-127` verified live with a caller MCP server (`live_echo`) attached that `functions.exec` runs JavaScript in a V8 isolate with zero direct `fs`, `process`, `require`, `fetch`, or `WebSocket` APIs; `tools`/`ALL_TOOLS` expose only mediated host handles (`apply_patch`, `view_image`, declared caller MCP tools, MCP resource helpers, and clock/goal/image utilities), with shell, sub-agents, web search, user MCPs, plugins, and apps absent. On a non-ephemeral thread, sub-agents inherit a read-only sandbox, route `item/commandExecution/requestApproval` over the parent stdio stream with the child `threadId`, and respect host `decline`; on an ephemeral thread, sub-agent startup fails (`thread context could not be loaded`) (2026-11-30). Residual risk (`unobserved` live): whether a parent-denied approval is inherited silently by a sub-agent without re-prompting. |
+| 14. Auth mode reporting and API key override | `0.172.0` | `observed (partial)` | Live-observed (2026-11-28, 2026-11-30, and `TASK-127`): `account/read` is callable immediately after `initialized`, before `thread/start` (and `account/updated` notifies changes), returning `account.type: "chatgpt"` + `planType` for subscription login, or `account: null` with `requiresOpenaiAuth: true` when logged out. Setting `OPENAI_API_KEY` in the subprocess environment did not override an existing ChatGPT `auth.json` (`account/read` stayed `"chatgpt"`) and returned `account: null` in an empty `CODEX_HOME`. `driver-codex-app` strips provider API-key variables from child environments via `dolgorae-driver-runtime` (`TASK-109`), and calls `account/read` before `thread/start` and `thread/resume`, rejecting explicit `apiKey` (`usage_billed`) with `DriverErrorKind::Auth`, falling back to `unknown`/`unverified` on JSON-RPC `-32601` or unrecognized `account.type` values, and failing closed on other RPC or transport errors. Residual risk (`unobserved` live to avoid disturbing subscription credentials): schema-declared `account.type: "apiKey"` response under live API-key authentication. |
+| 15. Access-mode read and write scope | `0.172.0` | `observed` | Live-observed (`TASK-105` and `TASK-127`): `workspace-write` writes to `/tmp` without approval by default; setting `sandbox_workspace_write.exclude_slash_tmp = true`, `exclude_tmpdir_env_var = true`, and `network_access = false` excludes both temporary directories and disables network access, reflected in `thread/start` response `sandbox` and verified live by OS-sandbox denial (`operation not permitted`) of outside-workspace and `/tmp` writes and blocked network access (`curl` exit 7). `read-only` reports `{type: "readOnly", networkAccess: false}` and prevents writes. `TASK-127` verified live that both `read-only` and constrained `workspace-write` allow prompt-free reads outside the workspace and in `/tmp` (following OS permissions); `thread/start` reports no bounded read scope, so `driver-codex-app` reports `effective_settings.read_scope = { value: null, evidence: "unverified" }` and rejects `read_scope: { value: "workspace_only", required: true }` with `501 DRIVER_UNSUPPORTED`. |
+| 16. Caller-supplied MCP server | `0.172.0` | `observed` | Runs outside the provider sandbox (2026-11-28). `mcpServerStatus/list` (`{threadId}`) reports per-server `runtimeStatus: "connected"`, `toolsError: null`, and the `tools` catalog; `driver-codex-app` verifies attachment pre-turn (`TASK-126`) and enforces the `allow` rule (`mcp_allow_enforcer: "dolgorae"`). `TASK-127` verified live attachment, `tool_count` reporting, silent execution of an allowed caller MCP tool call (`live_echo` / `ping_echo`) with zero caller interactions, `ToolActivity` (`mcp_server`, `outcome: "completed"`), and `env` secret redaction on `codex-cli 0.172.0`. |
+| 17. Turn end after denied request | `0.172.0` | `observed` | Replying `{"decision": "decline"}` returns "rejected by user" to the model, lets the model finish with a final `agentMessage`, and emits `turn/completed` with `status: "completed"` (re-verified live in `TASK-127` alongside `ToolActivity` `outcome: "denied"` and `denied.reason: "declined"`). Replying `{"decision": "cancel"}` interrupts immediately and emits `turn/completed` with `status: "interrupted"` and no final answer. |
+| 18. Web tool scope and observability | `0.172.0` | `observed (partial)` | Live-observed (`TASK-105` and `TASK-127`): completed `webSearch` items for `action.type: "search"` record `query` and `results` (titles, domains, snippets, URLs), and `action.type: "openPage"` directly fetches arbitrary caller-prompted URLs (verified live against `https://example.com` without a prior search; `WebToolMode::SearchAndFetch`). Schema-declared (`unobserved` live): `action.type: "findInPage"` (`{ pattern, url }`). `driver-codex-app` maps `webSearch` items (`search`, `openPage`, `findInPage`, and `results`) into `NormalizedEvent::ToolActivity` (`tool_name: "web_search"`, `query`, and deduplicated `urls`). |
+| 19. Extra read-only directories (`read_roots`) | `0.172.0` | `observed` | `thread/start` has no native read-only root attachment parameter (`sandbox_workspace_write.writable_roots` grants write access; `runtimeWorkspaceRoots` is response metadata). Reads outside the workspace follow OS sandbox and filesystem permissions with no explicit read-root allowlist; `driver-codex-app` (`TASK-135`, live-verified in `TASK-127`) fails `required: true` with `DriverError::Unsupported` and proceeds with `unverified` `read_roots` and `read_scope` on `required: false`. |
+| 20. Non-persistent provider history | `0.172.0` | `observed` | Supported natively via `thread/start` `"ephemeral": true` (live-verified end-to-end through `driver-codex-app` in `TASK-127`: `thread.ephemeral: true` reported, `session_capabilities.resume = false`, no rollout written, and `thread/resume` fails with `-32600` `no rollout found`). Note that sub-agent spawning failed on ephemeral threads. |
 
 ### 4.2 Claude Code (`2.1.332`)
 
@@ -513,7 +539,11 @@ for protocol drift.
    The fake implements `account/read` (controlled by `FAKE_CODEX_AUTH_MODE`,
    defaulting to `chatgpt` and supporting `apiKey`, `login_required`, `unknown`,
    `unrecognized`, `-32601` `unsupported`, and `-32000` `rpc_error`),
+   `config/read` (controlled by `FAKE_CODEX_CONFIG_READ_MCPS` and
+   `FAKE_CODEX_CONFIG_READ_RPC_ERROR`, defaulting to `-32601` so existing
+   `mcpServerStatus/list` fallback tests remain exercised),
    `mcpServerStatus/list` (controlled by `FAKE_CODEX_USER_MCPS`,
+   `FAKE_CODEX_INCLUDE_PLUGIN_AND_APP_MCPS`,
    `FAKE_CODEX_MCP_STATUS_UNSUPPORTED`, `FAKE_CODEX_MCP_STATUS_RPC_ERROR`,
    `FAKE_CODEX_MCP_STATUS_MIDPAGE_ERROR`, `FAKE_CODEX_MCP_STATUS_INFINITE_PAGES`,
    and post-start `threadId` hooks `FAKE_CODEX_ATTACH_*`), and `skills/list`
@@ -736,7 +766,7 @@ their existing behavior and report unobserved signals as unknown or unverified:
   session, and persisted `non_persistent_history` resume support before closing
   a live handle or invoking `AgentDriver::resume_session`, failing with HTTP
   `501` (`DRIVER_UNSUPPORTED`) when resume is unsupported.
-- **Session constraints, effective settings, and qualified versions (`TASK-124`, `TASK-125`, `TASK-126`, `TASK-135`)**:
+- **Session constraints, effective settings, and qualified versions (`TASK-124`, `TASK-125`, `TASK-126`, `TASK-135`, `TASK-127`)**:
   `SessionSpec.constraints` and `ResumeSpec.constraints` carry optional
   `SessionConstraints` (`write_scope`, `read_scope`, `read_roots`,
   `network_access`, `non_persistent_history`, `tool_surface`,
@@ -748,7 +778,8 @@ their existing behavior and report unobserved signals as unknown or unverified:
   DRIVER_UNSUPPORTED`), persists `constraints` and `effective_settings` in
   SQLite (`SCHEMA_VERSION = 3`), and overlays the live session-wide
   `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
-  driver advertises `DriverCapabilities.qualified_versions: Vec<String>` (empty
-  until live qualification tasks populate it), and `dolgorae-driver-runtime`
-  provides shared streaming SHA-256 binary identity and constraint validation
-  helpers.
+  driver advertises `DriverCapabilities.qualified_versions: Vec<String>`
+  (`codex-app` lists `["0.172.0"]` after `TASK-127`; `agy-acp` and `claude-wire`
+  remain empty until `TASK-114` and `TASK-117`), and `dolgorae-driver-runtime`
+  provides shared streaming SHA-256 binary identity, constraint validation
+  helpers, and the `test-support` base + constraint conformance suite.
