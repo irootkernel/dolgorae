@@ -293,7 +293,7 @@ has been reported to Master; and Gul needs no change to keep working.
 
 ## EPIC-028: Driver Foundation and Codex Reference Adapter
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-027` and `EPIC-036`.
 
 Goal: Build the shared driver runtime and make `driver-codex-app` the reference
@@ -409,6 +409,8 @@ sabotaged negative controls) and full `make test`.
 Epic acceptance: `driver-codex-app` runs on the shared runtime within budget,
 conforms to the revised contract, passes the shared suite, and passes its live
 smoke test.
+
+Completed through `TASK-108` (`a2c68a9`), `TASK-109` (`59eb27e`), `TASK-110` (`9ba98fe`), `TASK-111` (`5969e12`), and whole-Epic validation remediation (`aec8630`): verified full `make test` pass (`dolgorae-driver-runtime` `1,174 / 1,500`, `driver-codex-app` `1,494 / 1,500`, `CORE GROUP` `13,202 / 22,000`), 10-scenario shared conformance suite (`conformance.rs`), and opt-in live Codex smoke test (`live_codex_smoke_opt_in`).
 
 ## EPIC-034: Session Constraints and Effective Settings
 
