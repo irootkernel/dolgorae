@@ -414,7 +414,7 @@ Completed through `TASK-108` (`a2c68a9`), `TASK-109` (`59eb27e`), `TASK-110` (`9
 
 ## EPIC-034: Session Constraints and Effective Settings
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-028`.
 
 Goal: Let a caller state what a session may do and learn what was actually
