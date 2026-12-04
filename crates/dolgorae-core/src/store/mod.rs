@@ -1,0 +1,478 @@
+//! Dedicated single-writer SQLite persistence layer for `dolgorae-core`.
+//!
+//! All `rusqlite::Connection` operations execute exclusively on a single
+//! background OS thread communicating over a bounded `tokio::sync::mpsc`
+//! channel and `tokio::sync::oneshot` replies. No SQLite call ever runs on a
+//! Tokio worker thread and no transaction is ever held across an `.await`
+//! point.
+
+mod artifacts;
+mod events;
+mod helpers;
+mod interactions;
+mod leases;
+mod mailbox;
+mod sessions;
+mod tokens;
+mod turns;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use dolgorae_spi::{AccessMode, ApprovalPolicy};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use serde_json::Value;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+
+use crate::artifacts::ensure_dir_0700;
+use crate::error::CoreError;
+use crate::types::{ArtifactRef, SessionPolicy, SessionSnapshot};
+
+use self::helpers::db_err;
+
+pub(crate) use self::tokens::generate_actor_token;
+
+const SCHEMA_VERSION: i32 = 2;
+const DB_CHANNEL_CAPACITY: usize = 1024;
+
+type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+/// Full persisted session metadata row used internally by `CoreEngine`.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionRecord {
+    pub snapshot: SessionSnapshot,
+    pub allow_delegation: bool,
+    pub provider_session_id: String,
+    pub role_instructions: Option<String>,
+    pub output_schema: Option<Value>,
+    pub earliest_retained_cursor: u64,
+}
+
+/// Input bundle for inserting a new durable session row.
+#[derive(Debug, Clone)]
+pub(crate) struct NewSessionRow {
+    pub session_id: String,
+    pub root_session_id: String,
+    pub parent_session_id: Option<String>,
+    pub depth: u8,
+    pub policy: SessionPolicy,
+    pub allow_delegation: bool,
+    pub role: Option<String>,
+    pub role_snapshot_sha256: Option<String>,
+    pub role_instructions: Option<String>,
+    pub driver: String,
+    pub provider_session_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub workspace: String,
+    pub access: AccessMode,
+    pub approval_policy: ApprovalPolicy,
+    pub output_schema: Option<Value>,
+    pub actor_token_hash: Option<String>,
+    pub context_refs: Vec<String>,
+}
+
+/// Input bundle for updating a resumed session row.
+#[derive(Debug, Clone)]
+pub(crate) struct ResumeSessionUpdate {
+    pub session_id: String,
+    pub provider_session_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub access: AccessMode,
+    pub approval_policy: ApprovalPolicy,
+    pub new_actor_token_hash: Option<String>,
+}
+
+/// Input bundle for inserting a durable mailbox message.
+#[derive(Debug, Clone)]
+pub(crate) struct NewMailboxRow {
+    pub message_id: String,
+    pub session_id: String,
+    pub from_session_id: Option<String>,
+    pub subject: Option<String>,
+    pub inline_body: Option<String>,
+    pub artifact: Option<ArtifactRef>,
+    pub artifact_ids: Vec<String>,
+}
+
+/// Input bundle for recording a durable session event.
+#[derive(Debug, Clone)]
+pub(crate) struct NewDurableEvent {
+    pub session_id: String,
+    pub event_type: String,
+    pub turn_id: Option<String>,
+    pub inline_text: Option<String>,
+    pub payload: Value,
+    pub artifact: Option<ArtifactRef>,
+    pub bump_interaction_revision: bool,
+}
+
+/// Stored metadata for an immutable artifact.
+#[derive(Debug, Clone)]
+pub(crate) struct ArtifactMeta {
+    pub artifact_ref: ArtifactRef,
+}
+
+/// Outcome of inspecting a session for `wait_sessions` settlement.
+#[derive(Debug, Clone)]
+pub(crate) struct WaitTargetState {
+    pub snapshot: SessionSnapshot,
+    pub completed_turn_count: u64,
+    pub has_new_mailbox_for_waiter: bool,
+}
+
+struct StoreInner {
+    tx: Mutex<Option<tokio_mpsc::Sender<DbJob>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+    max_retained_events: u64,
+}
+
+impl Drop for StoreInner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            let _ = guard.take();
+        }
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(handle) = guard.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Asynchronous handle to the single-writer SQLite persistence thread.
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<StoreInner>,
+}
+
+impl Store {
+    /// Opens `<home_dir>/state.db` on a dedicated single-writer OS thread.
+    pub fn open(home_dir: &Path, max_retained_events: u64) -> Result<Self, CoreError> {
+        ensure_dir_0700(home_dir)?;
+        let db_path = home_dir.join("state.db");
+        let (tx, mut rx) = tokio_mpsc::channel::<DbJob>(DB_CHANNEL_CAPACITY);
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), CoreError>>(1);
+
+        let handle = thread::Builder::new()
+            .name("dolgorae-sqlite-writer".to_owned())
+            .spawn(move || {
+                let mut conn = match open_and_init_db(&db_path) {
+                    Ok(c) => {
+                        let _ = ready_tx.send(Ok(()));
+                        c
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                while let Some(job) = rx.blocking_recv() {
+                    job(&mut conn);
+                }
+            })
+            .map_err(|e| {
+                CoreError::internal(format!("failed to spawn sqlite writer thread: {e}"))
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                inner: Arc::new(StoreInner {
+                    tx: Mutex::new(Some(tx)),
+                    handle: Mutex::new(Some(handle)),
+                    max_retained_events,
+                }),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(CoreError::internal(
+                    "sqlite writer thread exited before initialization completed",
+                ))
+            }
+        }
+    }
+
+    pub(super) fn max_retained_events(&self) -> u64 {
+        self.inner.max_retained_events
+    }
+
+    pub(super) async fn call<F, R>(&self, f: F) -> Result<R, CoreError>
+    where
+        F: FnOnce(&mut Connection) -> Result<R, CoreError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let sender = {
+            let guard = self
+                .inner
+                .tx
+                .lock()
+                .map_err(|_| CoreError::internal("sqlite writer lock poisoned"))?;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| CoreError::internal("sqlite store is closed"))?
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job: DbJob = Box::new(move |conn| {
+            let res = f(conn);
+            let _ = reply_tx.send(res);
+        });
+
+        sender
+            .send(job)
+            .await
+            .map_err(|_| CoreError::internal("sqlite writer thread terminated"))?;
+
+        reply_rx
+            .await
+            .map_err(|_| CoreError::internal("sqlite writer dropped reply channel"))?
+    }
+
+    /// Runs `f` inside an `IMMEDIATE` write transaction on the dedicated writer
+    /// thread and commits when `f` returns `Ok`. Errors roll back on drop.
+    pub(super) async fn with_tx<F, R>(&self, f: F) -> Result<R, CoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<R, CoreError> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.call(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let out = f(&tx)?;
+            tx.commit().map_err(db_err)?;
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Runs `f` inside a `DEFERRED` read-only snapshot transaction on the
+    /// dedicated writer thread.
+    pub(super) async fn with_read_tx<F, R>(&self, f: F) -> Result<R, CoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<R, CoreError> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.call(move |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            f(&tx)
+        })
+        .await
+    }
+}
+
+fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
+    let conn = Connection::open(db_path).map_err(db_err)?;
+    chmod_0600_if_exists(db_path)?;
+
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = NORMAL;",
+    )
+    .map_err(db_err)?;
+
+    chmod_0600_if_exists(db_path)?;
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+    chmod_0600_if_exists(&wal_path)?;
+    chmod_0600_if_exists(&shm_path)?;
+
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(db_err)?;
+
+    if version == 0 {
+        conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(db_err)?;
+    } else if version == 1 {
+        conn.execute_batch(MIGRATION_V1_TO_V2_SQL).map_err(db_err)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(db_err)?;
+    } else if version > SCHEMA_VERSION {
+        return Err(CoreError::internal(format!(
+            "unsupported state.db schema version {version} (max supported {SCHEMA_VERSION})"
+        )));
+    }
+
+    Ok(conn)
+}
+
+fn chmod_0600_if_exists(path: &Path) -> Result<(), CoreError> {
+    if path.exists() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+const MIGRATION_V1_TO_V2_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace);
+CREATE TABLE IF NOT EXISTS session_context_refs (
+    session_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    context_ref TEXT NOT NULL,
+    PRIMARY KEY (session_id, position),
+    UNIQUE (session_id, context_ref),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_context_refs_ref
+    ON session_context_refs(context_ref, session_id);
+";
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    root_session_id TEXT NOT NULL,
+    parent_session_id TEXT,
+    depth INTEGER NOT NULL,
+    max_delegation_depth INTEGER NOT NULL,
+    allow_actor_collaboration INTEGER NOT NULL,
+    allow_delegation INTEGER NOT NULL DEFAULT 0,
+    role TEXT,
+    role_snapshot_sha256 TEXT,
+    role_instructions TEXT,
+    driver TEXT NOT NULL,
+    provider_session_id TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    workspace TEXT NOT NULL,
+    status TEXT NOT NULL,
+    access TEXT NOT NULL,
+    approval_policy TEXT NOT NULL,
+    output_schema_json TEXT,
+    session_generation INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    interaction_revision INTEGER NOT NULL,
+    earliest_retained_cursor INTEGER NOT NULL,
+    active_turn_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace);
+
+CREATE TABLE IF NOT EXISTS session_context_refs (
+    session_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    context_ref TEXT NOT NULL,
+    PRIMARY KEY (session_id, position),
+    UNIQUE (session_id, context_ref),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_context_refs_ref
+    ON session_context_refs(context_ref, session_id);
+
+CREATE TABLE IF NOT EXISTS session_events (
+    session_id TEXT NOT NULL,
+    cursor INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    turn_id TEXT,
+    inline_text TEXT,
+    payload_json TEXT NOT NULL,
+    artifact_json TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, cursor),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    session_generation INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    input_text TEXT,
+    input_artifact_json TEXT,
+    output_schema_json TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    PRIMARY KEY (session_id, turn_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS interactions (
+    session_id TEXT NOT NULL,
+    interaction_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    session_generation INTEGER NOT NULL,
+    interaction_revision INTEGER NOT NULL,
+    session_revision INTEGER NOT NULL,
+    kind_json TEXT NOT NULL,
+    original_kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    decisions_json TEXT NOT NULL,
+    protected INTEGER NOT NULL,
+    response_schema_json TEXT,
+    max_response_bytes INTEGER,
+    status TEXT NOT NULL,
+    decision_id TEXT,
+    answer_json TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    PRIMARY KEY (session_id, interaction_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_interactions_status ON interactions(session_id, status);
+
+CREATE TABLE IF NOT EXISTS mailbox_messages (
+    message_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    cursor INTEGER NOT NULL,
+    from_session_id TEXT,
+    subject TEXT,
+    inline_body TEXT,
+    artifact_json TEXT,
+    artifact_ids_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_mailbox_session_cursor ON mailbox_messages(session_id, cursor);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    root_session_id TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256);
+
+CREATE TABLE IF NOT EXISTS artifact_scopes (
+    artifact_id TEXT NOT NULL,
+    root_session_id TEXT NOT NULL,
+    PRIMARY KEY (artifact_id, root_session_id),
+    FOREIGN KEY (artifact_id) REFERENCES artifacts(artifact_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS actor_tokens (
+    token_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    root_session_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_actor_tokens_session ON actor_tokens(session_id);
+
+CREATE TABLE IF NOT EXISTS writer_leases (
+    workspace TEXT PRIMARY KEY,
+    holder_session_id TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    FOREIGN KEY (holder_session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+";

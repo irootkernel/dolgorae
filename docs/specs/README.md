@@ -122,11 +122,16 @@ an optional single-writer lease keyed by canonicalized `workspace` path
   time. Submitting a turn while `active_turn_id` is set fails with HTTP `409
   Conflict` (`SNAPSHOT_CONFLICT`).
 - **`session_generation` Rules**: Starts at `1` on session creation and
-  increments by `+1` on `resume`, daemon restart recovery (`interrupted_unknown`),
-  or driver crash recovery. Whenever `session_generation` advances, all pending
-  interactions from older generations are marked `expired`, and any answer
-  referencing an older generation fails with HTTP `409 Conflict`
-  (`SNAPSHOT_CONFLICT`).
+  increments by `+1` on `resume`, failed active-session `resume` rollback,
+  daemon restart recovery (`interrupted_unknown`), or driver crash recovery.
+  When `resume` fails after closing an active live driver handle, core rolls
+  back lifecycle `status` to `idle`, increments `session_generation` by `+1`,
+  expires prior pending interactions (`reason: "resume_failed"`), revokes
+  active actor tokens, releases held writer leases, and emits
+  `session_recovered` (`reason: "resume_failed"`). Whenever
+  `session_generation` advances, all pending interactions from older
+  generations are marked `expired`, and any answer referencing an older
+  generation fails with HTTP `409 Conflict` (`SNAPSHOT_CONFLICT`).
 - **Child Interaction Authority**: External Host callers (CLI, HTTP/SSE,
   External Host MCP) may answer pending interactions on any session (root or
   child). Scoped Actors MUST NEVER answer their own or any child's pending
@@ -451,6 +456,7 @@ path.
 | Explicit clean `session_closed` | Retains `done`, `idle`, or `error`; from `working` or `blocked` transitions to `done` | Lifecycle `status` transitions to `closed`. When closing from `working` or `blocked`, core cancels/closes any in-flight turn, expires pending interactions (`interaction_expired`), and emits the durable `activity_status` transition to `done` before `session_closed`. No further active `activity_status` transitions emit until a later resume starts at `idle` |
 | Unrecovered turn or session failure (`turn_completed` `failed`, unexpected process exit, unrecovered classified error) | `error` | Cleared when a subsequent resumed/new turn enters `working` |
 | Daemon restart recovery (`interrupted_unknown`) | `idle` (if no unrecovered failure) or `error` (if failed) | Prior-generation pending interactions expire (`interaction_expired`), never leaving stale `blocked` state |
+| Failed active-session `resume` rollback (`session_recovered`, `reason: "resume_failed"`) | `idle` (if no unrecovered failure) or `error` (if failed) | After closing an active live driver handle, core rolls back lifecycle `status` to `idle`, increments `session_generation` by `+1`, expires prior pending interactions (`reason: "resume_failed"`), and emits `session_recovered` (`reason: "resume_failed"`) |
 
 - **Concurrent blocking conditions and precedence**: When more than one
   blocking condition is active simultaneously on the same session (for example,

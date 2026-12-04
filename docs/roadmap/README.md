@@ -432,19 +432,24 @@ Claude in `EPIC-030`.
 
 ### TASK-118: Split the Core Store into Aggregate Modules
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-028`.
 
-Split `crates/dolgorae-core/src/store.rs` into per-aggregate modules without
-introducing traits. Include the remaining `DF-V2-004` hardening (resume failure
-rollback and exact turn-placeholder clearing) and the shared transaction helper
-from `DF-V2-005`. This Task comes first because the rest of this Epic and all
-of `EPIC-035` add to the store, which held 3,029 lines in one file at planning
-time.
-
-Verification: the existing core tests pass without modification; new tests
-cover the resume rollback and the placeholder clearing; the core group stays
-within its line budget.
+Split `crates/dolgorae-core/src/store.rs` into 10 plain per-aggregate modules
+under `crates/dolgorae-core/src/store/` (`mod.rs`, `sessions.rs`, `turns.rs`,
+`events.rs`, `interactions.rs`, `mailbox.rs`, `artifacts.rs`, `leases.rs`,
+`tokens.rs`, `helpers.rs`) without introducing traits and preserving the
+existing public and crate API surface. Completed the remaining `DF-V2-004`
+hardening (generation-guarded active-session rollback to `idle` on resume
+failure, closing newly resumed driver handles on store-update failure, and
+exact turn-placeholder matching/clearing across `complete_turn`,
+`finalize_turn_start`, `fail_session_on_timeout`, and `PendingPlaceholderGuard`)
+and `DF-V2-005` shared transaction helpers (`Store::with_tx`,
+`Store::with_read_tx`, and `detach_active_session_tx` shared by startup
+recovery, graceful shutdown detach, and failed-resume rollback). Verified all
+existing `core_engine_tests.rs` tests pass unmodified, new unit and integration
+tests (`store_hardening_tests.rs`) pass, and all workspace clippy, formatting,
+and v2 line-budget guards pass.
 
 ### TASK-124: Add Session Constraints and the Effective Settings Report
 

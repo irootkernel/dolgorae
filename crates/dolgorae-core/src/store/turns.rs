@@ -1,0 +1,821 @@
+//! Durable turn reservation, start reconciliation, schema lookup, and exact completion.
+
+use dolgorae_spi::TurnTerminalStatus;
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
+
+use crate::error::CoreError;
+use crate::types::{ArtifactRef, Cursor, SessionEvent, SessionStatus, now_rfc3339};
+
+use super::events::append_event_tx;
+use super::helpers::{db_err, de_err, ser_err, turn_status_to_str};
+use super::sessions::load_session_record_tx;
+use super::{NewDurableEvent, Store};
+
+struct ReservedTurnMeta {
+    turn_id: String,
+    input_text: Option<String>,
+    input_artifact_json: Option<String>,
+    output_schema_json: Option<String>,
+}
+
+fn load_reserved_turn_by_id_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    placeholder_turn_id: &str,
+) -> Result<Option<ReservedTurnMeta>, CoreError> {
+    tx.query_row(
+        "SELECT turn_id, input_text, input_artifact_json, output_schema_json
+         FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+        params![session_id, placeholder_turn_id],
+        |r| {
+            Ok(ReservedTurnMeta {
+                turn_id: r.get(0)?,
+                input_text: r.get(1)?,
+                input_artifact_json: r.get(2)?,
+                output_schema_json: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+fn load_latest_reserved_turn_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+) -> Result<Option<ReservedTurnMeta>, CoreError> {
+    tx.query_row(
+        "SELECT turn_id, input_text, input_artifact_json, output_schema_json
+         FROM turns WHERE session_id = ?1 AND status = 'reserved'
+         ORDER BY created_at DESC LIMIT 1",
+        params![session_id],
+        |r| {
+            Ok(ReservedTurnMeta {
+                turn_id: r.get(0)?,
+                input_text: r.get(1)?,
+                input_artifact_json: r.get(2)?,
+                output_schema_json: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+impl Store {
+    /// Reserves the single active turn slot AND persists input metadata on the
+    /// placeholder turn row BEFORE invoking `driver.send_turn(...)`, so early
+    /// `TurnStarted` / `AssistantMessage` events see the exact prompt & schema.
+    pub(crate) async fn reserve_active_turn(
+        &self,
+        session_id: &str,
+        placeholder_turn_id: &str,
+        inline_text: Option<String>,
+        input_artifact: Option<ArtifactRef>,
+        output_schema_override: Option<Value>,
+    ) -> Result<(), CoreError> {
+        let sid = session_id.to_owned();
+        let placeholder = placeholder_turn_id.to_owned();
+        self.with_tx(move |tx| {
+            let rec = load_session_record_tx(tx, &sid)?;
+            if rec.snapshot.status != SessionStatus::Active {
+                return Err(CoreError::snapshot_conflict(format!(
+                    "session '{sid}' is {} and cannot accept turns",
+                    rec.snapshot.status.as_str()
+                )));
+            }
+            if rec.snapshot.active_turn_id.is_some() {
+                return Err(CoreError::snapshot_conflict(format!(
+                    "session '{sid}' already has an active turn"
+                )));
+            }
+            let now = now_rfc3339();
+            let input_art_json = input_artifact
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(ser_err)?;
+            let schema_json = output_schema_override
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(ser_err)?;
+
+            tx.execute(
+                "INSERT INTO turns (
+                    turn_id, session_id, session_generation, status,
+                    input_text, input_artifact_json, output_schema_json,
+                    error_message, created_at, completed_at
+                 ) VALUES (?1, ?2, ?3, 'reserved', ?4, ?5, ?6, NULL, ?7, NULL)",
+                params![
+                    placeholder,
+                    sid,
+                    rec.snapshot.session_generation as i64,
+                    inline_text,
+                    input_art_json,
+                    schema_json,
+                    now,
+                ],
+            )
+            .map_err(db_err)?;
+
+            tx.execute(
+                "UPDATE sessions SET active_turn_id = ?1, updated_at = ?2 WHERE session_id = ?3",
+                params![placeholder, now, sid],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn release_turn_reservation(
+        &self,
+        session_id: &str,
+        placeholder_turn_id: &str,
+    ) -> Result<(), CoreError> {
+        let sid = session_id.to_owned();
+        let placeholder = placeholder_turn_id.to_owned();
+        self.with_tx(move |tx| {
+            tx.execute(
+                "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+                params![sid, placeholder],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
+                 WHERE session_id = ?2 AND active_turn_id = ?3",
+                params![now_rfc3339(), sid, placeholder],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn finalize_turn_start(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        placeholder_turn_id: Option<&str>,
+        inline_text: Option<String>,
+        input_artifact: Option<ArtifactRef>,
+        output_schema_override: Option<Value>,
+        requested_effort: Option<String>,
+        effort_applied: Option<bool>,
+    ) -> Result<(u64, Cursor, Option<SessionEvent>), CoreError> {
+        let sid = session_id.to_owned();
+        let tid = turn_id.to_owned();
+        let placeholder = placeholder_turn_id.map(str::to_owned);
+        let max_ret = self.max_retained_events();
+        // Return `Result<Result<..., CoreError>, CoreError>` from `with_tx` so
+        // committing a reserved-row cleanup before returning `409 SnapshotConflict`
+        // is not rolled back when the inner logical conflict is surfaced.
+        self.with_tx(move |tx| {
+            let rec = load_session_record_tx(tx, &sid)?;
+            let now = now_rfc3339();
+            if matches!(
+                rec.snapshot.status,
+                SessionStatus::Closed | SessionStatus::Failed
+            ) {
+                if let Some(ref ph) = placeholder {
+                    tx.execute(
+                        "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+                        params![sid, ph],
+                    )
+                    .map_err(db_err)?;
+                    return Ok(Err(CoreError::snapshot_conflict(
+                        "cannot start turn on closed or failed session",
+                    )));
+                }
+                return Ok(Ok((rec.snapshot.revision, rec.snapshot.head_cursor, None)));
+            }
+
+            let supplied_art_json = input_artifact
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(ser_err)?;
+            let supplied_schema_json = output_schema_override
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(ser_err)?;
+
+            let existing_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM turns WHERE session_id = ?1 AND turn_id = ?2",
+                    params![sid, tid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+
+            // Pull reserved placeholder metadata:
+            // - When `placeholder == Some(ph)`, always match that exact `(sid, ph)` row
+            //   so no orphan reservation can remain even if `tid` already exists.
+            // - When `placeholder == None` (drain `TurnStarted`), look up the reserved row
+            //   ONLY for a newly observed turn (`existing_status.is_none()`), so a duplicate
+            //   `TurnStarted` never consumes or clears another turn's reservation.
+            let reserved_row = match placeholder.as_deref() {
+                Some(ph) => load_reserved_turn_by_id_tx(tx, &sid, ph)?,
+                None if existing_status.is_none() => load_latest_reserved_turn_tx(tx, &sid)?,
+                None => None,
+            };
+
+            let (reserved_ph_id, res_text, res_art_json, res_schema_json) = match reserved_row {
+                Some(m) => (
+                    Some(m.turn_id),
+                    m.input_text,
+                    m.input_artifact_json,
+                    m.output_schema_json,
+                ),
+                None => (None, None, None, None),
+            };
+
+            if let Some(ref ph_id) = reserved_ph_id {
+                tx.execute(
+                    "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+                    params![sid, ph_id],
+                )
+                .map_err(db_err)?;
+            }
+
+            let effective_text = inline_text.or(res_text);
+            let effective_art_json = supplied_art_json.or(res_art_json);
+            let effective_schema_json = supplied_schema_json.or(res_schema_json);
+            let effective_artifact: Option<ArtifactRef> = match input_artifact {
+                Some(a) => Some(a),
+                None => effective_art_json
+                    .as_deref()
+                    .map(|raw| serde_json::from_str(raw).map_err(de_err))
+                    .transpose()?,
+            };
+
+            // Exact placeholder matching only (DF-V2-004): never match an unrelated
+            // `pending-*` reservation belonging to a subsequent turn.
+            let active_is_placeholder = |cur: Option<&str>| -> bool {
+                match (cur, placeholder.as_deref(), reserved_ph_id.as_deref()) {
+                    (Some(c), Some(ph), _) if c == ph => true,
+                    (Some(c), _, Some(ph)) if c == ph => true,
+                    _ => false,
+                }
+            };
+
+            if let Some(status_str) = existing_status {
+                // Idempotent & monotonic: enrich input metadata only, never downgrade
+                // terminal status, and never emit a duplicate `turn_started` event.
+                tx.execute(
+                    "UPDATE turns
+                     SET input_text = COALESCE(?1, input_text),
+                         input_artifact_json = COALESCE(?2, input_artifact_json),
+                         output_schema_json = COALESCE(?3, output_schema_json)
+                     WHERE session_id = ?4 AND turn_id = ?5",
+                    params![
+                        effective_text,
+                        effective_art_json,
+                        effective_schema_json,
+                        sid,
+                        tid
+                    ],
+                )
+                .map_err(db_err)?;
+
+                if status_str == "running" {
+                    if active_is_placeholder(rec.snapshot.active_turn_id.as_deref()) {
+                        tx.execute(
+                            "UPDATE sessions SET active_turn_id = ?1, updated_at = ?2 WHERE session_id = ?3",
+                            params![tid, now, sid],
+                        )
+                        .map_err(db_err)?;
+                    }
+                } else if active_is_placeholder(rec.snapshot.active_turn_id.as_deref()) {
+                    tx.execute(
+                        "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1 WHERE session_id = ?2",
+                        params![now, sid],
+                    )
+                    .map_err(db_err)?;
+                }
+
+                // Reconcile authoritative requested_effort / effort_applied on the persisted
+                // `turn_started` event when an early drain committed before `send_turn` returned.
+                if placeholder.is_some()
+                    && let Some(ref eff) = requested_effort
+                    && let Some(raw_payload) = tx
+                        .query_row(
+                            "SELECT payload_json FROM session_events
+                             WHERE session_id = ?1 AND turn_id = ?2 AND event_type = 'turn_started'
+                             ORDER BY cursor DESC LIMIT 1",
+                            params![sid, tid],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(db_err)?
+                {
+                    let mut payload_val: Value =
+                        serde_json::from_str(&raw_payload).map_err(de_err)?;
+                    if let Some(obj) = payload_val.as_object_mut() {
+                        obj.insert("requested_effort".to_owned(), json!(eff));
+                        match effort_applied {
+                            Some(applied) => {
+                                obj.insert("effort_applied".to_owned(), json!(applied));
+                            }
+                            None => {
+                                obj.remove("effort_applied");
+                            }
+                        }
+                        let updated_json = serde_json::to_string(&payload_val).map_err(ser_err)?;
+                        tx.execute(
+                            "UPDATE session_events SET payload_json = ?1
+                             WHERE session_id = ?2 AND turn_id = ?3 AND event_type = 'turn_started'",
+                            params![updated_json, sid, tid],
+                        )
+                        .map_err(db_err)?;
+                    }
+                }
+
+                return Ok(Ok((rec.snapshot.revision, rec.snapshot.head_cursor, None)));
+            }
+
+            if placeholder.is_some() && reserved_ph_id.is_none() {
+                return Ok(Err(CoreError::snapshot_conflict(
+                    "turn reservation was revoked before start",
+                )));
+            }
+
+            tx.execute(
+                "INSERT INTO turns (
+                    turn_id, session_id, session_generation, status,
+                    input_text, input_artifact_json, output_schema_json,
+                    error_message, created_at, completed_at
+                 ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, NULL, ?7, NULL)",
+                params![
+                    tid,
+                    sid,
+                    rec.snapshot.session_generation as i64,
+                    effective_text,
+                    effective_art_json,
+                    effective_schema_json,
+                    now,
+                ],
+            )
+            .map_err(db_err)?;
+
+            if rec.snapshot.active_turn_id.is_none()
+                || active_is_placeholder(rec.snapshot.active_turn_id.as_deref())
+            {
+                tx.execute(
+                    "UPDATE sessions SET active_turn_id = ?1, updated_at = ?2 WHERE session_id = ?3",
+                    params![tid, now, sid],
+                )
+                .map_err(db_err)?;
+            }
+
+            let mut started_payload = json!({
+                "turn_id": tid,
+                "session_generation": rec.snapshot.session_generation,
+            });
+            if let Some(ref eff) = requested_effort {
+                started_payload["requested_effort"] = json!(eff);
+                if let Some(applied) = effort_applied {
+                    started_payload["effort_applied"] = json!(applied);
+                }
+            }
+
+            let (ev, new_rev, _) = append_event_tx(
+                tx,
+                max_ret,
+                &NewDurableEvent {
+                    session_id: sid.clone(),
+                    event_type: "turn_started".to_owned(),
+                    turn_id: Some(tid.clone()),
+                    inline_text: effective_text,
+                    payload: started_payload,
+                    artifact: effective_artifact,
+                    bump_interaction_revision: false,
+                },
+            )?;
+
+            Ok(Ok((new_rev, Cursor(new_rev), Some(ev))))
+        })
+        .await?
+    }
+
+    pub(crate) async fn get_turn_output_schema(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<Value>, CoreError> {
+        let sid = session_id.to_owned();
+        let tid = turn_id.to_owned();
+        self.call(move |conn| {
+            let turn_schema: Option<String> = conn
+                .query_row(
+                    "SELECT output_schema_json FROM turns WHERE session_id = ?1 AND turn_id = ?2",
+                    params![sid, tid],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(db_err)?
+                .flatten();
+
+            if let Some(raw) = turn_schema {
+                let parsed: Value = serde_json::from_str(&raw).map_err(de_err)?;
+                return Ok(Some(parsed));
+            }
+
+            let session_schema: Option<String> = conn
+                .query_row(
+                    "SELECT output_schema_json FROM sessions WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(db_err)?
+                .flatten();
+
+            session_schema
+                .map(|raw| serde_json::from_str(&raw).map_err(de_err))
+                .transpose()
+        })
+        .await
+    }
+
+    /// Marks `turn_id` terminal and clears `sessions.active_turn_id` ONLY when
+    /// it matches `turn_id` or (for direct completion without a prior
+    /// `TurnStarted`) the exact reserved `placeholder_turn_id` bound to this
+    /// turn (DF-V2-004).
+    pub(crate) async fn complete_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        placeholder_turn_id: Option<&str>,
+        status: TurnTerminalStatus,
+        error: Option<String>,
+    ) -> Result<SessionEvent, CoreError> {
+        let sid = session_id.to_owned();
+        let tid = turn_id.to_owned();
+        let placeholder = placeholder_turn_id.map(str::to_owned);
+        let max_ret = self.max_retained_events();
+        self.with_tx(move |tx| {
+            let now = now_rfc3339();
+            let status_str = turn_status_to_str(status);
+
+            let updated = tx
+                .execute(
+                    "UPDATE turns SET status = ?1, error_message = ?2, completed_at = ?3
+                     WHERE session_id = ?4 AND turn_id = ?5",
+                    params![status_str, error, now, sid, tid],
+                )
+                .map_err(db_err)?;
+
+            let mut matched_placeholder: Option<String> = None;
+            if updated == 0 {
+                let rec = load_session_record_tx(tx, &sid)?;
+                let reserved = match placeholder.as_deref() {
+                    Some(ph) => load_reserved_turn_by_id_tx(tx, &sid, ph)?,
+                    None => None,
+                };
+                let (res_text, res_art_json, res_schema_json) = match reserved {
+                    Some(m) => {
+                        tx.execute(
+                            "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+                            params![sid, m.turn_id],
+                        )
+                        .map_err(db_err)?;
+                        matched_placeholder = Some(m.turn_id);
+                        (m.input_text, m.input_artifact_json, m.output_schema_json)
+                    }
+                    None => (None, None, None),
+                };
+
+                tx.execute(
+                    "INSERT INTO turns (
+                        turn_id, session_id, session_generation, status,
+                        input_text, input_artifact_json, output_schema_json,
+                        error_message, created_at, completed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                    params![
+                        tid,
+                        sid,
+                        rec.snapshot.session_generation as i64,
+                        status_str,
+                        res_text,
+                        res_art_json,
+                        res_schema_json,
+                        error,
+                        now,
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+
+            if let Some(ref ph) = matched_placeholder {
+                tx.execute(
+                    "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
+                     WHERE session_id = ?2 AND (active_turn_id = ?3 OR active_turn_id = ?4)",
+                    params![now, sid, tid, ph],
+                )
+                .map_err(db_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
+                     WHERE session_id = ?2 AND active_turn_id = ?3",
+                    params![now, sid, tid],
+                )
+                .map_err(db_err)?;
+            }
+
+            let (ev, _, _) = append_event_tx(
+                tx,
+                max_ret,
+                &NewDurableEvent {
+                    session_id: sid,
+                    event_type: "turn_completed".to_owned(),
+                    turn_id: Some(tid.clone()),
+                    inline_text: None,
+                    payload: json!({
+                        "turn_id": tid,
+                        "status": status,
+                        "error": error,
+                    }),
+                    artifact: None,
+                    bump_interaction_revision: false,
+                },
+            )?;
+
+            Ok(ev)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use dolgorae_spi::{AccessMode, ApprovalPolicy};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::error::ErrorCode;
+    use crate::store::NewSessionRow;
+    use crate::types::SessionPolicy;
+
+    struct TestHome(PathBuf);
+
+    impl TestHome {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("dolgorae-store-turns-{label}-{}", Uuid::now_v7()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn setup_store_with_session(label: &str) -> (TestHome, Store, String) {
+        let home = TestHome::new(label);
+        let store = Store::open(&home.0, 200).expect("open store");
+        let sid = "sess-turn-test".to_owned();
+        let _ = store
+            .insert_session(NewSessionRow {
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                parent_session_id: None,
+                depth: 0,
+                policy: SessionPolicy::default(),
+                allow_delegation: false,
+                role: None,
+                role_snapshot_sha256: None,
+                role_instructions: None,
+                driver: "mock".to_owned(),
+                provider_session_id: "prov-1".to_owned(),
+                model: None,
+                effort: None,
+                workspace: home.0.to_string_lossy().into_owned(),
+                access: AccessMode::ReadOnly,
+                approval_policy: ApprovalPolicy::Interactive,
+                output_schema: None,
+                actor_token_hash: None,
+                context_refs: Vec::new(),
+            })
+            .await
+            .expect("insert session");
+        (home, store, sid)
+    }
+
+    #[tokio::test]
+    async fn complete_turn_clears_only_exact_placeholder_and_preserves_subsequent_reservation() {
+        let (_home, store, sid) = setup_store_with_session("exact-complete").await;
+
+        // Direct completion (no prior TurnStarted) with exact matching placeholder clears it
+        // and inherits reserved metadata.
+        let schema = json!({"type": "object"});
+        store
+            .reserve_active_turn(
+                &sid,
+                "pending-turn-1",
+                Some("hello".to_owned()),
+                None,
+                Some(schema.clone()),
+            )
+            .await
+            .expect("reserve turn 1");
+        let _ = store
+            .complete_turn(
+                &sid,
+                "turn-1",
+                Some("pending-turn-1"),
+                TurnTerminalStatus::Completed,
+                None,
+            )
+            .await
+            .expect("complete turn 1");
+
+        let rec = store.get_session_record(&sid).await.expect("get session");
+        assert_eq!(rec.snapshot.active_turn_id, None);
+        assert_eq!(
+            store
+                .get_turn_output_schema(&sid, "turn-1")
+                .await
+                .expect("schema"),
+            Some(schema)
+        );
+
+        // Now reserve Turn 2 with `pending-turn-2`.
+        store
+            .reserve_active_turn(
+                &sid,
+                "pending-turn-2",
+                Some("second".to_owned()),
+                None,
+                None,
+            )
+            .await
+            .expect("reserve turn 2");
+
+        // Late/duplicate completion for `turn-1` (even if passed `pending-turn-2` or `None`)
+        // must NEVER clear Turn 2's active reservation.
+        let _ = store
+            .complete_turn(
+                &sid,
+                "turn-1",
+                Some("pending-turn-2"),
+                TurnTerminalStatus::Completed,
+                None,
+            )
+            .await
+            .expect("duplicate complete turn 1");
+        let rec_after_dup = store.get_session_record(&sid).await.expect("get session");
+        assert_eq!(
+            rec_after_dup.snapshot.active_turn_id.as_deref(),
+            Some("pending-turn-2")
+        );
+
+        // Unrelated unknown turn completion with mismatched placeholder must also preserve `pending-turn-2`.
+        let _ = store
+            .complete_turn(
+                &sid,
+                "turn-stray",
+                Some("pending-other"),
+                TurnTerminalStatus::Completed,
+                None,
+            )
+            .await
+            .expect("stray complete");
+        let rec_after_stray = store.get_session_record(&sid).await.expect("get session");
+        assert_eq!(
+            rec_after_stray.snapshot.active_turn_id.as_deref(),
+            Some("pending-turn-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_turn_start_preserves_new_placeholder_and_commits_closed_cleanup() {
+        let (_home, store, sid) = setup_store_with_session("exact-finalize").await;
+
+        // Turn 1 starts via drain (`placeholder = None`) and completes.
+        store
+            .reserve_active_turn(&sid, "pending-a", Some("prompt-1".to_owned()), None, None)
+            .await
+            .expect("reserve a");
+        let _ = store
+            .finalize_turn_start(&sid, "turn-1", None, None, None, None, None, None)
+            .await
+            .expect("drain start turn-1");
+        let _ = store
+            .complete_turn(&sid, "turn-1", None, TurnTerminalStatus::Completed, None)
+            .await
+            .expect("complete turn-1");
+
+        // Turn 2 reserves `pending-b`.
+        store
+            .reserve_active_turn(&sid, "pending-b", Some("prompt-2".to_owned()), None, None)
+            .await
+            .expect("reserve b");
+
+        // Delayed `submit_turn` #1 calling `finalize_turn_start("turn-1", Some("pending-a"))`
+        // AND duplicate drain `TurnStarted` (`placeholder = None`) must both preserve `pending-b`.
+        let _ = store
+            .finalize_turn_start(
+                &sid,
+                "turn-1",
+                Some("pending-a"),
+                Some("prompt-1".to_owned()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("delayed finalize turn-1");
+        let _ = store
+            .finalize_turn_start(&sid, "turn-1", None, None, None, None, None, None)
+            .await
+            .expect("dup drain finalize turn-1");
+
+        let rec = store.get_session_record(&sid).await.expect("get session");
+        assert_eq!(rec.snapshot.active_turn_id.as_deref(), Some("pending-b"));
+
+        // Verify `pending-b` reserved row is still intact so Turn 2 can finalize normally.
+        let _ = store
+            .finalize_turn_start(
+                &sid,
+                "turn-2",
+                Some("pending-b"),
+                Some("prompt-2".to_owned()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("finalize turn-2");
+        let rec2 = store.get_session_record(&sid).await.expect("get session");
+        assert_eq!(rec2.snapshot.active_turn_id.as_deref(), Some("turn-2"));
+
+        // Closed-session finalize must commit reserved-row deletion before returning 409.
+        let _ = store
+            .close_or_fail_session(&sid, SessionStatus::Closed, None)
+            .await
+            .expect("close");
+        store
+            .with_tx({
+                let sid = sid.clone();
+                move |tx| {
+                    tx.execute(
+                        "INSERT INTO turns (turn_id, session_id, session_generation, status, created_at)
+                         VALUES ('pending-stale', ?1, 1, 'reserved', '2026-01-01T00:00:00Z')",
+                        params![sid],
+                    )
+                    .map_err(db_err)?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("seed stale reserved row");
+
+        let err = store
+            .finalize_turn_start(
+                &sid,
+                "turn-3",
+                Some("pending-stale"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("must reject closed session");
+        assert_eq!(err.code, ErrorCode::SnapshotConflict);
+
+        let leftover: i64 = store
+            .call({
+                let sid = sid.clone();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM turns WHERE session_id = ?1 AND turn_id = 'pending-stale'",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)
+                }
+            })
+            .await
+            .expect("count stale");
+        assert_eq!(
+            leftover, 0,
+            "reserved row deletion must commit before returning SnapshotConflict"
+        );
+    }
+}
