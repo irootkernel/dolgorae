@@ -503,7 +503,7 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     let val1 = id1.value.expect("driver_binary value");
     assert_eq!(val1.path.as_deref(), Some(expected_path.as_str()));
     assert_eq!(val1.sha256.as_deref(), Some(expected_sha.as_str()));
-    assert_eq!(val1.version.as_deref(), Some("agy 1.5.18"));
+    assert_eq!(val1.version.as_deref(), Some("agy 1.5.20-fake"));
     assert!(!val1.qualified);
     s1.close().await.expect("close s1");
 

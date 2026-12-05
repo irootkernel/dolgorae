@@ -10,16 +10,19 @@ use dolgorae_driver_runtime::{
     ChildEnvPolicy, RpcCorrelator, SharedNdjsonWriter, StderrTail, binary_identity_for_path,
     binary_identity_setting, json_str, spawn_process_group,
 };
-use dolgorae_spi::{AccessMode, DriverError, EffectiveSettings, SessionSpec, event_channel};
+use dolgorae_spi::{
+    AccessMode, DriverError, EffectiveSettings, SessionCapabilities, SessionSpec, SettingScope,
+    event_channel,
+};
 use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use crate::protocol::{
-    AgentSessionCaps, build_initialize_params, build_session_params, parse_session_caps,
-    select_readonly_mode,
+    AgentSessionCaps, build_initialize_params, build_session_params, parse_session_capabilities,
+    parse_session_caps, select_readonly_mode,
 };
-use crate::session::{AgySession, RPC_TIMEOUT, SessionShared, run_stdout_reader};
+use crate::session::{AgySession, EffortState, RPC_TIMEOUT, SessionShared, run_stdout_reader};
 use crate::{DRIVER_ID, QUALIFIED_VERSIONS};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -52,6 +55,9 @@ pub(crate) async fn launch_session(
         rpc: RpcCorrelator::new(),
         pending: StdMutex::new(HashMap::new()),
         active_turn: StdMutex::new(None),
+        effort: StdMutex::new(EffortState::default()),
+        emit_mu: AsyncMutex::new(()),
+        submitting: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         event_tx,
         workspace: spec.workspace.clone(),
@@ -74,9 +80,10 @@ pub(crate) async fn launch_session(
     let handshake =
         run_handshake(&shared, binary, &spec, resume_id.as_deref(), cached_version).await;
     match handshake {
-        Ok((provider_session_id, caps, effective_settings)) => Ok(AgySession {
+        Ok((provider_session_id, caps, session_caps, effective_settings)) => Ok(AgySession {
             provider_session_id,
             supports_close: caps.supports_close,
+            session_caps,
             effective_settings,
             events: Some(event_rx),
             shared,
@@ -99,7 +106,15 @@ async fn run_handshake(
     spec: &SessionSpec,
     resume_id: Option<&str>,
     cached_version: Option<String>,
-) -> Result<(String, AgentSessionCaps, EffectiveSettings), DriverError> {
+) -> Result<
+    (
+        String,
+        AgentSessionCaps,
+        SessionCapabilities,
+        EffectiveSettings,
+    ),
+    DriverError,
+> {
     let init = shared
         .send_rpc("initialize", build_initialize_params(), RPC_TIMEOUT)
         .await?;
@@ -122,6 +137,8 @@ async fn run_handshake(
         .map(str::to_owned)
         .ok_or_else(|| DriverError::Protocol("session/new missing sessionId".to_owned()))?;
 
+    let session_caps = parse_session_capabilities(caps, &session_res);
+
     if spec.access == AccessMode::ReadOnly {
         let mode_id = select_readonly_mode(&session_res).ok_or_else(|| {
             DriverError::Unsupported(
@@ -141,9 +158,18 @@ async fn run_handshake(
         let p = json!({"sessionId": sid, "modelId": model});
         shared.send_rpc("session/set_model", p, RPC_TIMEOUT).await?;
     }
-    if let Some(effort) = spec.effort.as_deref() {
-        shared.set_effort(&sid, effort).await?;
-    }
+
+    let effort_supported = session_caps.effort_scope != SettingScope::Unsupported;
+    let baseline_effort = if let Some(effort) = spec.effort.as_deref() {
+        let applied = shared
+            .set_effort(&sid, effort)
+            .await
+            .map_err(|e| e.into_driver_error(effort))?;
+        Some(applied)
+    } else {
+        session_caps.default_effort.clone()
+    };
+    shared.init_effort(effort_supported, baseline_effort);
 
     let version = cached_version.or_else(|| {
         init.get("agentInfo")
@@ -156,5 +182,5 @@ async fn run_handshake(
         driver_binary: binary_identity_setting(bin_id),
         ..EffectiveSettings::default()
     };
-    Ok((sid, caps, effective_settings))
+    Ok((sid, caps, session_caps, effective_settings))
 }

@@ -123,7 +123,7 @@ async fn probe_available_missing_and_failing_binaries() {
     let h = TestHarness::new("basic", &[]);
     let caps = h.driver().probe().await.expect("probe ok");
     assert!(caps.available);
-    assert_eq!(caps.cli_version.as_deref(), Some("agy 1.5.18"));
+    assert_eq!(caps.cli_version.as_deref(), Some("agy 1.5.20-fake"));
     assert!(!caps.native_output_schema);
     assert!(caps.supports_effort);
     assert!(caps.supports_interactive_approval);

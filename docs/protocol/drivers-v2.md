@@ -364,9 +364,56 @@ grant mappings private, and exposes only opaque `String` IDs and
     `kind: "reject_once"`); reply
     `{"outcome": {"outcome": "selected", "optionId": "..."}}` or
     `{"outcome": {"outcome": "cancelled"}}`.
-  - Streaming notifications: `session/update` (`available_commands_update`,
-    `usage_update`, `session_info_update`, `agent_thought_chunk`,
-    `agent_message_chunk`, `tool_call`, `tool_call_update`).
+  - Observed `agy 1.5.20` streaming notifications: `session/update`
+    (`available_commands_update`, `usage_update`, `session_info_update`,
+    `agent_thought_chunk`, `agent_message_chunk`, `tool_call`,
+    `tool_call_update`); `driver-agy-acp` also defensively translates
+    synthetic/unobserved `agent_message` and `error` `sessionUpdate` frames and
+    `error`/`session/error` notifications when present.
+  - **Base contract behavior (`TASK-113`)**:
+    - `probe()` populates structured `DriverFeatures` via
+      `DriverCapabilities::from_features` (`output_schema = PromptValidated`,
+      `model_scope = Session`, `effort_scope = Session`,
+      `interactive_approval = Some(true)`, `mcp_injection = Some(true)`,
+      `resume = Some(true)`, `non_persistent_history = Some(false)`,
+      `read_roots = None` until `TASK-133`, `web_tool_mode = SearchOnly`,
+      `workspace_file_deletion = Some(false)`, and empty `qualified_versions`
+      until `TASK-114`).
+    - `DriverSession::session_capabilities()` reports dynamic per-session
+      capabilities parsed from `initialize` (`agentCapabilities.sessionCapabilities`
+      camelCase or snake_case, so `resume` is `Some(true)` or `Some(false)` per
+      session rather than fixed to `probe()`) plus `session/new` /
+      `session/resume` `models`, `modes`, and `configOptions` `thought_level`
+      (`default_effort` and `effort_scope`).
+    - **Effort persistence (`thought_level`)**: because Agy `thought_level`
+      persists across turns once mutated via `session/set_config_option`,
+      `driver-agy-acp` tracks the session baseline (`spec.effort` or initial
+      `default_effort`) and current active value, restores the baseline when a
+      subsequent turn omits `effort` (`TurnAck.effort_applied = None`), sets
+      `TurnAck.effort_applied = Some(true)` when confirmed by `thought_level`
+      response (`Some(false)` if clamped), and degrades per-turn `input.effort`
+      to `Some(false)` without failing the turn when `thought_level` is
+      unadvertised or rejected with JSON-RPC `-32601` / `-32602` (session-level
+      `SessionSpec.effort` failures at creation still fail `start_session`).
+    - **Submission, interrupt, error, and completion invariants**: `send_turn`
+      enforces single-active-turn exclusion, gates `TurnStarted` on confirmed
+      `session/prompt` stdin write completion (`written == true`) and waits up
+      to an `80 ms` synchronous-rejection window before emitting `TurnStarted`
+      (never emitting `TurnStarted` on failed write or rejection within the
+      window, and classifying RPC/streaming errors while preserving `native_code`
+      with `provider_error_unknown` fallback), closes any written open turn with
+      `TurnCompleted(Failed)` strictly before `SessionClosed` on unexpected EOF,
+      and drains/cancels pending `session/request_permission` requests
+      (`InteractionResolved(None)`) strictly before `TurnCompleted` on both
+      `session/cancel` (`TurnTerminalStatus::Interrupted`) and prompt
+      completion. Defensively (live shape to be confirmed in `TASK-114`), when
+      `session/prompt` completes without streamed `agent_message_chunk`
+      notifications, `driver-agy-acp` extracts any final answer carried on
+      candidate `session/prompt` response fields or non-chunk `agent_message`
+      updates (excluding thought blocks) into `NormalizedEvent::AssistantMessage`;
+      when the provider ends a denied turn with `stopReason: "end_turn"` and no
+      output, the driver emits no `AssistantMessage` and reports
+      `TurnTerminalStatus::Completed` (never `Failed`).
 - **Observed runtime quirks**:
   1. **Stdio MCP `env` shape**: pass stdio entries in `session/new` `mcpServers`
      with `env` as an array of `{"name": "...", "value": "..."}` objects, not a
@@ -616,61 +663,57 @@ for protocol drift.
 
 ### 5.3 `crates/drivers/driver-agy-acp/tests/fake_agy_acp.py` vs `agy 1.5.20`
 
-1. **Version string and `agentInfo`**: The fake reports `agy 1.5.18` and
-   `agentInfo: {"name": "fake-agy", "version": "1.5.18"}`; live Agy is `1.5.20`
-   (`name: "Antigravity ACP Server"`).
-2. **`initialize` capabilities and `authMethods`**: The fake omits
-   `authMethods`, `mcpCapabilities`, `promptCapabilities`, `auth`,
-   `sessionCapabilities.{load, list, additionalDirectories}`, `_meta.antigravity.tier`,
-   and the dual snake_case keys emitted by `1.5.20`.
-3. **`session/new` response fields and notification timing**: The fake omits
-   `models`, `configOptions` (`model`, `thought_level`, `mode`), and
-   `_meta.antigravity.tier`, and always emits `available_commands_update` and
-   `usage_update` interleaved before the `session/new` response (whereas
-   `1.5.20` emits them on the first `session/prompt`). Existing tests in
-   `crates/drivers/driver-agy-acp/tests/acp_conformance.rs` rely on those
-   interleaved pre-response notifications to verify concurrent notification
-   routing while awaiting RPC responses; when aligning default fake behavior to
-   `1.5.20`, preserve interleaved pre-response notifications as an explicit
-   synthetic scenario.
-4. **Permission option count, IDs, and synthetic `fetch` kind**: The fake emits
-   four options (`allow_once`, `allow_always`, `reject_once`, `reject_always`)
-   and sends `kind: "fetch"` in `policy_matrix`. Live `agy 1.5.20` emits two
-   options (`optionId: "allow"` / `allow_once` and `optionId: "deny"` /
-   `reject_once`) and has no `fetch` tool in the default ACP surface. When
-   aligning default fake behavior to `1.5.20`, preserve the four-option and
-   synthetic `fetch` matrix inputs as a separate synthetic test scenario so
-   `acp_conformance.rs` continues to exercise all approval-policy branches.
-5. **Denied-permission turn end**: After a rejected permission in
-   `interactive_permissions`, `policy_matrix`, and `readonly_interactive`, the
-   fake continues the same turn with follow-up requests and emits a final
-   `agent_message_chunk` (`"interactive-done"`, `"matrix-complete"`,
-   `"readonly-ok"`). Live `agy 1.5.20` ends the turn with
-   `stopReason: "end_turn"` and no `agent_message_chunk`. Default fake denials
-   should match `1.5.20`, while multi-request approval sweeps stay as explicit
-   synthetic scenarios.
-6. **Usage, tool call, and `session/prompt` payloads**: The fake omits `usage`
-   on `session/prompt` results, uses `cachedInputTokens`/`reasoningTokens` on
-   `usage_update` (whereas `session/prompt` `usage` uses
-   `cachedReadTokens`/`cachedWriteTokens`/`thoughtTokens`/`totalTokens`), and
-   omits `session_info_update`, `agent_thought_chunk`, `name`/`args` fields on
-   `tool_call`/`tool_call_update`, MCP calls with `kind: "other"`, `search_web`
-   (`kind: "search"`), and unprompted `invoke_subagent` calls.
-7. **Stateless config/resume RPCs and unvalidated CLI flags**: The fake returns
-   `{}` from `session/set_model`, `session/set_config_option` (real `1.5.20`
-   returns `{configOptions: [...]}`), and `session/set_mode` without changing
-   session state; `session/resume` echoes any supplied `sessionId` without
-   checking persisted sessions; and argv does not validate `--gemini-dir`,
-   `--include-default-customizations`, `--add-dir`, or `--sandbox`.
-8. **Intentional synthetic test scenarios (keep)**: interleaved pre-`session/new`
-   notifications (concurrent notification routing while awaiting RPC responses),
-   multi-branch approval sweep and synthetic `kind: "fetch"` (`policy_matrix`,
-   `interactive_permissions`, `readonly_interactive` kept as explicit synthetic
-   scenarios alongside `1.5.20`-accurate default denial),
-   `future_vendor_widget` (tolerant unknown update), `readonly_switch_mode`
-   (mode-escalation hard deny), `scoped_allow_always_only` (policy refusal when
-   only `allow_always` is offered), `unknown_and_crash` (exit 42), and
-   `ignore_term` (SIGKILL fallback reaper verification).
+`TASK-113` aligned default prompt-driven `fake_agy_acp.py` behavior (when
+`FAKE_AGY_SCENARIO` is unset) with live `agy 1.5.20` observations while
+preserving the explicit synthetic scenarios required by `acp_conformance.rs`
+and `agy_runtime_env.rs` under `FAKE_AGY_SCENARIO` / `FAKE_AGY_INTERLEAVED_NEW`:
+
+1. **Aligned in `TASK-113` (default `1.5.20` mode)**:
+   - Reports `agy 1.5.20-fake` and `agentInfo: {"name": "Antigravity ACP Server", "version": "1.5.20-fake"}`.
+   - `initialize` returns `authMethods`, `mcpCapabilities`, `promptCapabilities`,
+     `auth`, `sessionCapabilities.{load, list, additionalDirectories}` plus
+     conditional `resume`/`close`, `_meta.antigravity.{tier, systemPrompt}`,
+     and dual camelCase + snake_case keys.
+   - `session/new` and `session/resume` return `models`, `modes`, stateful
+     `configOptions` (`model`, `thought_level`, `mode`), and
+     `_meta.antigravity.tier`, emitting `available_commands_update`,
+     `session_info_update`, and `usage_update` on the first `session/prompt`
+     rather than before `session/new` completes.
+   - `session/set_model`, `session/set_mode`, and `session/set_config_option`
+     update session state and return `{configOptions: [...]}`.
+   - Default permission prompts offer the two live `1.5.20` options
+     (`optionId: "allow"` / `allow_once` and `optionId: "deny"` / `reject_once`)
+     and end `session/prompt` immediately on denial with `stopReason: "end_turn"`,
+     `1.5.20`-shaped `usage` (`cachedReadTokens`, `cachedWriteTokens`,
+     `thoughtTokens`, `totalTokens`), and no `agent_message_chunk`.
+2. **Remaining discrepancies (for `TASK-133` and `TASK-114`)**:
+   - `TASK-133`: CLI argv does not yet validate `--gemini-dir`,
+     `--include-default-customizations`, `--add-dir`, or `--sandbox`, and
+     constraint-specific tool frames (MCP calls with `kind: "other"`,
+     `search_web` `kind: "search"`, and unprompted `invoke_subagent`) are not
+     yet wired into the fake.
+   - `TASK-114`: `session/resume` echoes any supplied `sessionId` without
+     checking persisted session storage; live `1.5.24` confirmation of any
+     unstreamed final-answer response fields and live error codes (where
+     `result.content`/`result.text`/`agent_message`, `sessionUpdate: "error"`,
+     `-32001`/`-32005` `data.code`, and `-32601`/`-32602` `thought_level` errors
+     are synthetic shapes in the fake today) belongs to `TASK-114`.
+3. **Intentional synthetic test scenarios (keep)**: shared base conformance
+   triggers (`basic_stream`, `simple_ok`, `interrupt_me`, `crash_now`,
+   `ack_then_exit`, `reject_turn_quota`, `slow_turn_ack`, `approval_all`,
+   `auto_scoped_mix`, `readonly_file`, `classified_errors`, `spawn_grandchild`),
+   defensive unstreamed/error test triggers (`prompt_content_only`,
+   `prompt_text_only`, `agent_message_update_only`, `post_start_error`,
+   `report_effort`, `FAKE_AGY_OMIT_THOUGHT_LEVEL=1`, invalid/unsupported effort
+   codes `-32601`/`-32602`), interleaved pre-`session/new` notifications
+   (`FAKE_AGY_INTERLEAVED_NEW=1` or explicit `FAKE_AGY_SCENARIO` for concurrent
+   notification routing while awaiting RPC responses), multi-branch approval
+   sweep and synthetic `kind: "fetch"` (`policy_matrix`,
+   `interactive_permissions`, `readonly_interactive` kept alongside `1.5.20`-accurate
+   default denial), `future_vendor_widget` (tolerant unknown update),
+   `readonly_switch_mode` (mode-escalation hard deny), `scoped_allow_always_only`
+   (policy refusal when only `allow_always` is offered), `unknown_and_crash`
+   (exit 42), and `ignore_term` (SIGKILL fallback reaper verification).
 
 ## 6. Correlation Context Environment Hygiene (`ADR-003`, `TASK-139`)
 
@@ -729,9 +772,9 @@ subprocess spawn:
 ## 7. Revised SPI Contract Surface (`TASK-110`)
 
 The provider-neutral SPI contract (`crates/dolgorae-spi/src/lib.rs`) exposes the
-following structured types with tolerant-reader defaults so unported drivers (and
-stage-1-ported `driver-agy-acp` until `TASK-113`) keep their existing behavior and
-report unobserved signals as unknown or unverified:
+following structured types with tolerant-reader defaults so unported drivers
+(`driver-claude-wire` until `TASK-116`) keep their existing behavior and report
+unobserved signals as unknown or unverified:
 
 - **Structured driver features (`DriverCapabilities.features: DriverFeatures`)**:
   replaces the five stage-1 boolean fields (`supports_effort`,
@@ -742,12 +785,18 @@ report unobserved signals as unknown or unverified:
   `features` (`EPIC-033` / `TASK-123`). `DriverFeatures` covers `output_schema`,
   `model_scope`, `effort_scope`, `interactive_approval`, `mcp_injection`,
   `resume`, `non_persistent_history`, `read_roots`, `web_tool_mode`, and
-  `workspace_file_deletion`.
+  `workspace_file_deletion`. Populated by `driver-codex-app` (`TASK-110`) and
+  `driver-agy-acp` (`TASK-113`).
 - **Session-level capabilities (`DriverSession::session_capabilities() -> SessionCapabilities`)**:
-  defaults to unknown/empty for unported drivers (and stage-1-ported `driver-agy-acp`
-  until `TASK-113`); `driver-codex-app` populates per-turn model/effort/schema scopes,
+  defaults to unknown/empty for unported drivers (`driver-claude-wire` until
+  `TASK-116`); `driver-codex-app` populates per-turn model/effort/schema scopes,
   `resume: Some(true)`, and `default_effort` captured from `thread/start` /
-  `thread/resume` `reasoningEffort`.
+  `thread/resume` `reasoningEffort`, and `driver-agy-acp` (`TASK-113`) populates
+  session-scoped model/effort (`SettingScope::Unsupported` if `thought_level` is
+  absent from explicit `configOptions`), `PromptValidated` output schema,
+  dynamic per-session `resume: Some(true|false)` from
+  `agentCapabilities.sessionCapabilities.resume`, advertised `models`/`modes`,
+  and `default_effort` from `configOptions`.
 - **Error classification (`DriverErrorKind`, `DriverError::Classified`, `NormalizedEvent::Error`)**:
   normalizes failures into `auth`, `quota`, `rate_limit`, `invalid_config`,
   `protocol`, `timeout`, `process_exit`, and `provider_error_unknown` while

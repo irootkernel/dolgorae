@@ -144,6 +144,19 @@ development commits.
   and shared background `PGID` reaping, and streaming SHA-256 `driver_binary`
   identity reporting while preserving Stage-1 ACP conformance behavior and
   adopting shared runtime framing and error diagnostics.
+- Conform `driver-agy-acp` to the base driver contract: align default fake
+  behavior with observed `agy 1.5.20` frames (plus `usage_update` on first
+  prompt), populate structured `DriverFeatures` and dynamic per-session
+  `SessionCapabilities` (including agent-advertised per-session `resume`,
+  `models`, `modes`, and `default_effort`), restore persistent `thought_level`
+  effort across turns when subsequent turns omit `effort`, classify RPC and
+  streaming errors into `DriverErrorKind` preserving `native_code`, gate
+  `TurnStarted` on confirmed submission delivery without synchronous
+  rejection, cancel pending permissions on interrupt and completion, extract
+  unstreamed final answers from `session/prompt` responses (and non-chunk
+  `agent_message` updates) while reporting denied zero-output turns as
+  `Completed`, and pass all 10 shared `dolgorae-driver-runtime` base
+  conformance scenarios plus negative controls.
 
 ### Changed
 

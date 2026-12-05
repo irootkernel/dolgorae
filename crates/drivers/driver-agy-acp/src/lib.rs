@@ -30,7 +30,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dolgorae_driver_runtime::{probe_version, resolve_binary, split_resume_spec};
 use dolgorae_spi::{
-    AgentDriver, DriverCapabilities, DriverError, DriverSession, ResumeSpec, SessionSpec,
+    AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession,
+    OutputSchemaSupport, ResumeSpec, SessionSpec, SettingScope, WebToolMode,
 };
 
 pub use session::AgySession;
@@ -91,7 +92,6 @@ impl AgentDriver for AgyAcpDriver {
         false
     }
 
-    #[allow(deprecated)]
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let probe = probe_version(&self.binary, PROBE_TIMEOUT).await;
         if let Some(ref version) = probe.cli_version {
@@ -100,20 +100,25 @@ impl AgentDriver for AgyAcpDriver {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(version.clone());
         }
-        Ok(DriverCapabilities {
-            driver_id: DRIVER_ID.to_owned(),
-            cli_version: probe.cli_version,
-            available: probe.available,
-            unavailable_reason: probe.unavailable_reason,
-            models: Vec::new(),
-            qualified_versions: QUALIFIED_VERSIONS.iter().map(|v| (*v).to_owned()).collect(),
-            features: Default::default(),
-            supports_effort: true,
-            supports_interactive_approval: true,
-            native_output_schema: false,
-            supports_mcp_injection: true,
-            supports_resume: true,
-        })
+        Ok(DriverCapabilities::from_features(
+            DRIVER_ID,
+            probe.cli_version,
+            probe.available,
+            probe.unavailable_reason,
+            QUALIFIED_VERSIONS,
+            DriverFeatures {
+                output_schema: OutputSchemaSupport::PromptValidated,
+                model_scope: SettingScope::Session,
+                effort_scope: SettingScope::Session,
+                interactive_approval: Some(true),
+                mcp_injection: Some(true),
+                resume: Some(true),
+                non_persistent_history: Some(false),
+                read_roots: None,
+                web_tool_mode: WebToolMode::SearchOnly,
+                workspace_file_deletion: Some(false),
+            },
+        ))
     }
 
     async fn start_session(

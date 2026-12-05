@@ -686,21 +686,45 @@ ignored, and 3 `agy_runtime_env` tests).
 
 ### TASK-113: Conform the Agy Driver to the Base Contract
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-112`.
 
-Align the Agy fake with the `TASK-105` observations first, so that the suite
-runs against observed behavior. Report resume support per session from what
-the agent advertises, in place of the fixed probe value. Meet the interrupt
-invariant with session-level cancel. Handle effort that persists across turns
-once set. Classify errors. Emit `turn_started` only after the submission
-reaches the process. Fix the defect that left the final answer out of the
-durable timeline in three of four live turns. Report a turn that the provider
-ends without output after a denied request as completed, not as failed.
-
-Verification: the base scenarios of the shared conformance suite pass against
-the aligned Agy fake; a test covers a final answer that arrives without
-streamed chunks.
+Aligned `crates/drivers/driver-agy-acp/tests/fake_agy_acp.py` with live `agy 1.5.20`
+`TASK-105` observations in default prompt-driven mode (`agy 1.5.20-fake`,
+`Antigravity ACP Server`, dual camelCase/snake_case `agentCapabilities`,
+`session/new` `models`/`modes`/`configOptions`/`_meta.antigravity.tier`,
+first-prompt `available_commands_update`/`session_info_update`/`usage_update`
+timing, stateful `session/set_model`/`set_mode`/`set_config_option`, 2-option
+`allow`/`deny` permissions ending immediately with `stopReason: "end_turn"` and
+no `agent_message_chunk`, and `1.5.20` `usage` payloads) while preserving all
+explicit synthetic scenarios for `acp_conformance.rs`, `agy_runtime_env.rs`,
+and defensive unstreamed/error coverage. Populated structured `DriverFeatures`
+in `probe()` (keeping `QUALIFIED_VERSIONS` empty until `TASK-114`) and dynamic
+per-session `DriverSession::session_capabilities()` (`resume: Some(true|false)`
+from `agentCapabilities.sessionCapabilities.resume`, `models`, `modes`,
+`effort_scope`, and `default_effort`). Hardened `session/cancel` interrupt and
+prompt completion so remaining pending permissions are replied `cancelled` with
+`InteractionResolved(None)` strictly before `TurnCompleted`, tracked and
+restored persistent `thought_level` effort across turns when omitted or changed
+(degrading per-turn `input.effort` cleanly to `Some(false)` on unadvertised
+options or `-32601`/`-32602` errors and silent clamps without failing the turn),
+classified JSON-RPC and streaming error frames into `DriverErrorKind` preserving
+`native_code` with `provider_error_unknown` fallback, gated `TurnStarted` on
+confirmed `session/prompt` stdin write completion plus an `80 ms` synchronous
+rejection window (dropping unfinished turn reservations safely and closing
+written open turns with `TurnCompleted(Failed)` strictly before `SessionClosed`
+on EOF), extracted defensive unstreamed final answers returned on
+`session/prompt` responses (or non-chunk `agent_message` updates, excluding
+thought blocks) into `AssistantMessage` (with live `1.5.24` confirmation
+scheduled in `TASK-114`), and verified denied zero-output turns complete as
+`TurnTerminalStatus::Completed`. Wired `crates/drivers/driver-agy-acp/tests/conformance.rs`
+against the shared `dolgorae-driver-runtime` base conformance suite, keeping
+production code within budget (`1,986 / 2,200` lines), synchronized
+`docs/protocol/drivers-v2.md` and `CHANGELOG.md`, and verified against full
+`make test` (`test-prepare`, `test-unit`, `test-int`, `test-e2e`;
+`driver-agy-acp` passing 11 unit, 12 `acp_conformance` + 1 ignored live smoke,
+3 `agy_runtime_env`, and 7 `conformance` covering 10 base scenarios, 4 negative
+controls, and 5 `TASK-113` tests).
 
 ### TASK-133: Meet the Session Constraint Contract on Agy
 
