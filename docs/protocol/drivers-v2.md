@@ -481,12 +481,12 @@ driver behavior.
 | 11. Inherited `HC_TERMINAL_ID` | `1.5.20` | `observed` | Inheriting `HC_TERMINAL_ID` produces zero terminal escape or OSC 7501 sequences on stdout or stderr. |
 | 12. Provider configuration isolation | `1.5.20` | `observed (partial)` | Live-observed (2026-11-28 on `1.5.19`, re-confirmed 2026-11-30 on `1.5.20`): `agy acp --gemini-dir <separate-dir> --include-default-customizations=false` keeps the Google subscription login and loads no user rules, skills, or plugins from `~/.gemini`. Unobserved: whether separate hooks, connectors, or memory outside `--gemini-dir` can still load. |
 | 13. Native tool removal and containment | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): no launch flag or RPC removes individual built-in tools; containment relies on `session/request_permission` and mode selection. `search_web` runs without permission and cannot be removed. `invoke_subagent` executed without a `session/request_permission` prompt, while shell commands (`execute`) still prompted. `--sandbox` is accepted on `agy acp` and commands still trigger `session/request_permission` (`execute`). Unobserved: actual OS-level filesystem or network confinement enforced by `--sandbox` after a command is approved (to be evaluated in `TASK-114`). |
-| 14. Auth mode reporting and API key override | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): subscription tier is returned immediately in `session/new` `_meta.antigravity.tier` (`{name, id, upgradeUri}`) before session creation returns. Setting `GEMINI_API_KEY` in the environment alongside an active Google OAuth login did not override OAuth (`_meta.antigravity.tier` still reported the subscription tier). Current `driver-agy-acp` inherits the parent environment today; removing API key variables is scheduled for `TASK-112` and enforcing subscription-only mode for `TASK-133`. Unobserved: what `agy` reports under pure API-key authentication without an active Google OAuth login (because `--app-data-dir` rejects absolute isolated paths and testing would risk disturbing global login state). |
+| 14. Auth mode reporting and API key override | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): subscription tier is returned immediately in `session/new` `_meta.antigravity.tier` (`{name, id, upgradeUri}`) before session creation returns. Setting `GEMINI_API_KEY` in the environment alongside an active Google OAuth login did not override OAuth (`_meta.antigravity.tier` still reported the subscription tier). `driver-agy-acp` strips provider API-key variables from child environments via `dolgorae-driver-runtime` (`TASK-112`); enforcing subscription-only mode via `_meta.antigravity.tier` is scheduled for `TASK-133`. Unobserved: what `agy` reports under pure API-key authentication without an active Google OAuth login (because `--app-data-dir` rejects absolute isolated paths and testing would risk disturbing global login state). |
 | 15. Access-mode read and write scope | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): in an isolated `--gemini-dir` session, reading outside the workspace prompts (`kind: "read"`). In `accept-edits` mode, creating and modifying files inside the workspace requires no prompt, while file deletion (invoked via `rm`, `kind: "execute"`), outside writes (`kind: "edit"`), and network/shell commands (`kind: "execute"`) prompt. There is no native file-delete tool. Unobserved: explicit `/tmp` and `$TMPDIR` read/write boundaries across `default`, `accept-edits`, `auto`, and `plan` modes. |
 | 16. Caller-supplied MCP server | `1.5.20` | `observed` | Runs outside any provider sandbox (`1.5.19` and `1.5.20`). Every MCP tool call triggers `session/request_permission` (`kind: "other"`, title `"Run mcp_<server>_<tool>"`), so current `auto_deny` and `auto_approve_scoped` deny every MCP tool call until `TASK-133` adds the driver `allow` rule. |
 | 17. Turn end after denied request | `1.5.20` | `observed` | Rejecting `session/request_permission` (`optionId: "deny"`) ends `session/prompt` with `stopReason: "end_turn"` and no `agent_message_chunk`. The session stays usable for later turns (`1.5.19` and `1.5.20`). |
 | 18. Web tool scope and observability | `1.5.20` | `observed` | `search_web` runs without permission, performs web search only (no arbitrary URL fetch tool in the default ACP surface), and cannot be removed. `tool_call` and `tool_call_update` record `name: "search_web"`, `kind: "search"`, and `args.query` / `rawInput.query`, but do not expose returned URLs or `rawOutput`. |
-| 19. Extra read-only directories (`read_roots`) | `1.5.20` | `observed` | Live-observed CLI behavior: passing `--add-dir <dir>` allows prompt-free reads inside `<dir>`, while writing to `<dir>` still triggers `session/request_permission` (`kind: "edit"` with the target path in `locations`). Current `driver-agy-acp` (`crates/drivers/driver-agy-acp/src/session.rs`) does not pass `--add-dir` or enforce `read_roots` yet; driver-side `--add-dir` wiring and write denial for `read_roots` are scheduled for `TASK-133`. |
+| 19. Extra read-only directories (`read_roots`) | `1.5.20` | `observed` | Live-observed CLI behavior: passing `--add-dir <dir>` allows prompt-free reads inside `<dir>`, while writing to `<dir>` still triggers `session/request_permission` (`kind: "edit"` with the target path in `locations`). Current `driver-agy-acp` (`crates/drivers/driver-agy-acp/src/launch.rs` / `src/session.rs`) does not pass `--add-dir` or enforce `read_roots` yet; driver-side `--add-dir` wiring in `launch.rs` and write denial in `session.rs` are scheduled for `TASK-133`. |
 | 20. Non-persistent provider history | `1.5.20` | `observed` | No non-persistent session flag or `session/new` parameter exists in `agy 1.5.20`; sessions remain resumable via `session/resume` even after `session/close`. |
 
 ## 5. Offline Fake Discrepancies
@@ -729,8 +729,9 @@ subprocess spawn:
 ## 7. Revised SPI Contract Surface (`TASK-110`)
 
 The provider-neutral SPI contract (`crates/dolgorae-spi/src/lib.rs`) exposes the
-following structured types with tolerant-reader defaults so unported drivers keep
-their existing behavior and report unobserved signals as unknown or unverified:
+following structured types with tolerant-reader defaults so unported drivers (and
+stage-1-ported `driver-agy-acp` until `TASK-113`) keep their existing behavior and
+report unobserved signals as unknown or unverified:
 
 - **Structured driver features (`DriverCapabilities.features: DriverFeatures`)**:
   replaces the five stage-1 boolean fields (`supports_effort`,
@@ -743,19 +744,21 @@ their existing behavior and report unobserved signals as unknown or unverified:
   `resume`, `non_persistent_history`, `read_roots`, `web_tool_mode`, and
   `workspace_file_deletion`.
 - **Session-level capabilities (`DriverSession::session_capabilities() -> SessionCapabilities`)**:
-  defaults to unknown/empty for unported drivers; `driver-codex-app` populates
-  per-turn model/effort/schema scopes, `resume: Some(true)`, and `default_effort`
-  captured from `thread/start` / `thread/resume` `reasoningEffort`.
+  defaults to unknown/empty for unported drivers (and stage-1-ported `driver-agy-acp`
+  until `TASK-113`); `driver-codex-app` populates per-turn model/effort/schema scopes,
+  `resume: Some(true)`, and `default_effort` captured from `thread/start` /
+  `thread/resume` `reasoningEffort`.
 - **Error classification (`DriverErrorKind`, `DriverError::Classified`, `NormalizedEvent::Error`)**:
   normalizes failures into `auth`, `quota`, `rate_limit`, `invalid_config`,
   `protocol`, `timeout`, `process_exit`, and `provider_error_unknown` while
   preserving `native_code: Option<String>`. Unobserved provider signals map to
   `provider_error_unknown` with `native_code` intact.
 - **Exit proof (`DriverSession::close(&self) -> Result<ExitProof, DriverError>`)**:
-  returns `ExitProof { pgid, leader_exit, pgid_empty }`. `driver-codex-app`
-  returns the proof recorded by `dolgorae-driver-runtime` (`SupervisedProcess::shutdown`);
-  unported `driver-agy-acp` and `driver-claude-wire` return `ExitProof::unknown()`
-  until ported in `TASK-112` and `TASK-115`.
+  returns `ExitProof { pgid, leader_exit, pgid_empty }`. `driver-codex-app` and
+  `driver-agy-acp` (`TASK-112`) return the proof recorded by
+  `dolgorae-driver-runtime` (`SupervisedProcess::shutdown`); unported
+  `driver-claude-wire` returns `ExitProof::unknown()` until ported in
+  `TASK-115`.
 - **Per-turn effort reporting (`TurnAck.effort_applied`, `TurnAccepted.effort_applied`)**:
   when a caller requests per-turn `effort` on a driver whose `effort_scope` is
   `session` or `unsupported` (or whose `TurnAck.effort_applied` is `Some(false)`),
@@ -773,7 +776,9 @@ their existing behavior and report unobserved signals as unknown or unverified:
   `config_isolation`, `web_search`, each `{value, required}`). `DriverSession::effective_settings()`
   defaults to `EffectiveSettings::default()` (all settings `unverified` and
   `auth_mode.value = "unknown"`, never `null`) so unported drivers stay truthful
-  with zero glue. `CoreEngine` merges core-owned fields, rejects `usage_billed`
+  with zero glue; `driver-agy-acp` populates `driver_binary` identity via
+  `dolgorae-driver-runtime` (`TASK-112`) while leaving constraint fields
+  unverified until `TASK-133`. `CoreEngine` merges core-owned fields, rejects `usage_billed`
   before session creation returns, enforces required constraints (`501
   DRIVER_UNSUPPORTED`), persists `constraints` and `effective_settings` in
   SQLite (`SCHEMA_VERSION = 3`), and overlays the live session-wide

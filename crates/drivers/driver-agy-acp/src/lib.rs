@@ -1,38 +1,45 @@
 //! Tier-1 structured driver for Agy ACP (`agy acp --stdio --process-per-session`).
 //!
-//! - Starts the NDJSON stdout reader before `initialize` so interleaved
+//! - Starts the bounded NDJSON stdout reader before `initialize` so interleaved
 //!   `session/update` notifications during `session/new` never deadlock RPC waiters.
 //! - Forwards events with bounded `.send().await` backpressure (never drops silently).
 //! - Sends `mcpServers` (including `DOLGORAE_ACTOR_TOKEN`) exclusively over stdin
 //!   JSON-RPC with `env` encoded as `[{"name": k, "value": v}]` (zero secrets in argv).
+//! - Applies `dolgorae-driver-runtime` child environment hygiene (stripping provider
+//!   API-key variables, `DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT`).
 //! - Advertises `native_output_schema = false`, injecting schema guidance via
 //!   `_meta.antigravity.systemPrompt.append` and per-turn prompt text.
 //! - Evaluates reverse `session/request_permission` via `dolgorae_spi::evaluate_interaction`
 //!   with `os_sandboxed = false`: `ReadOnly` unconditionally hard-denies file mutations,
 //!   `AutoApproveScoped` denies unsandboxed commands, and `ReadOnly + Interactive` treats
 //!   the human caller as the approval authority for commands.
-//! - Runs each session in its own process group (`process_group(0)`). `close()` sends
-//!   `SIGTERM` -> grace -> `SIGKILL` to `-<pgid>`; `Drop` sends non-blocking `SIGTERM`
-//!   plus detached reaping. Grandchildren calling `setsid(2)` escape PGID signaling.
+//! - Runs each session in its own process group (`process_group(0)`) supervised by
+//!   `dolgorae-driver-runtime`: `close()` returns `ExitProof` after `SIGTERM` -> grace ->
+//!   `SIGKILL`, and `Drop` hands teardown to the single shared background reaper thread.
+//!   Grandchildren calling `setsid(2)` escape PGID signaling.
 
+mod launch;
 mod protocol;
 mod session;
+mod translate;
 
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dolgorae_driver_runtime::{probe_version, resolve_binary, split_resume_spec};
 use dolgorae_spi::{
-    ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AgentDriver, DriverCapabilities, DriverError,
-    DriverSession, ResumeSpec, SessionSpec,
+    AgentDriver, DriverCapabilities, DriverError, DriverSession, ResumeSpec, SessionSpec,
 };
-use tokio::process::Command;
 
 pub use session::AgySession;
 
 /// Stable driver identifier for the Agy ACP driver.
 pub const DRIVER_ID: &str = "agy-acp";
+
+/// Plain list of live-verified Agy CLI versions (populated in `TASK-114`).
+pub const QUALIFIED_VERSIONS: &[&str] = &[];
 
 /// Convenience alias for `AgyAcpDriver`.
 pub type AgyDriver = AgyAcpDriver;
@@ -43,6 +50,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct AgyAcpDriver {
     binary: PathBuf,
+    probed_version: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for AgyAcpDriver {
@@ -54,16 +62,22 @@ impl Default for AgyAcpDriver {
 impl AgyAcpDriver {
     /// Creates a driver using `DOLGORAE_AGY_BIN` if set and non-empty, or `"agy"`.
     pub fn new() -> Self {
-        let binary = std::env::var_os("DOLGORAE_AGY_BIN")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("agy"));
-        Self { binary }
+        Self::with_binary(resolve_binary("DOLGORAE_AGY_BIN", "agy"))
     }
 
     /// Creates a driver targeting an explicit binary path (useful for testing).
     pub fn with_binary(binary: PathBuf) -> Self {
-        Self { binary }
+        Self {
+            binary,
+            probed_version: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn cached_version(&self) -> Option<String> {
+        self.probed_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -79,52 +93,20 @@ impl AgentDriver for AgyAcpDriver {
 
     #[allow(deprecated)]
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let bin = self.binary.display();
-        let fut = Command::new(&self.binary)
-            .arg("--version")
-            .env_remove(AQUARIUM_CONTEXT_ENV)
-            .env_remove(ACTOR_TOKEN_ENV)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-
-        let (available, cli_version, unavailable_reason) =
-            match tokio::time::timeout(PROBE_TIMEOUT, fut).await {
-                Ok(Ok(out)) if out.status.success() => {
-                    let s_out = String::from_utf8_lossy(&out.stdout);
-                    let s_err = String::from_utf8_lossy(&out.stderr);
-                    let ver = s_out
-                        .lines()
-                        .chain(s_err.lines())
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .map(str::to_owned);
-                    (true, ver, None)
-                }
-                Ok(Ok(out)) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    let sep = if err.is_empty() { "" } else { ": " };
-                    (
-                        false,
-                        None,
-                        Some(format!(
-                            "'{bin} --version' exited with {}{sep}{err}",
-                            out.status
-                        )),
-                    )
-                }
-                Ok(Err(e)) => (false, None, Some(format!("failed to execute '{bin}': {e}"))),
-                Err(_) => (false, None, Some(format!("timed out probing '{bin}'"))),
-            };
-
+        let probe = probe_version(&self.binary, PROBE_TIMEOUT).await;
+        if let Some(ref version) = probe.cli_version {
+            *self
+                .probed_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(version.clone());
+        }
         Ok(DriverCapabilities {
             driver_id: DRIVER_ID.to_owned(),
-            cli_version,
-            available,
-            unavailable_reason,
+            cli_version: probe.cli_version,
+            available: probe.available,
+            unavailable_reason: probe.unavailable_reason,
             models: Vec::new(),
-            qualified_versions: Vec::new(),
+            qualified_versions: QUALIFIED_VERSIONS.iter().map(|v| (*v).to_owned()).collect(),
             features: Default::default(),
             supports_effort: true,
             supports_interactive_approval: true,
@@ -138,28 +120,21 @@ impl AgentDriver for AgyAcpDriver {
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn DriverSession>, DriverError> {
-        Ok(Box::new(AgySession::start(&self.binary, spec, None).await?))
+        let version = self.cached_version();
+        Ok(Box::new(
+            launch::launch_session(&self.binary, None, version, spec).await?,
+        ))
     }
 
     async fn resume_session(
         &self,
-        spec: ResumeSpec,
+        resume: ResumeSpec,
     ) -> Result<Box<dyn DriverSession>, DriverError> {
-        let resume_id = spec.provider_session_id;
-        let session_spec = SessionSpec {
-            workspace: spec.workspace,
-            role_instructions: spec.role_instructions,
-            model: spec.model,
-            effort: spec.effort,
-            access: spec.access,
-            approval_policy: spec.approval_policy,
-            output_schema: spec.output_schema,
-            mcp_servers: spec.mcp_servers,
-            env: spec.env,
-            constraints: spec.constraints,
-        };
-        let sess = AgySession::start(&self.binary, session_spec, Some(resume_id)).await?;
-        Ok(Box::new(sess))
+        let (resume_id, spec) = split_resume_spec(resume);
+        let version = self.cached_version();
+        Ok(Box::new(
+            launch::launch_session(&self.binary, Some(resume_id), version, spec).await?,
+        ))
     }
 }
 

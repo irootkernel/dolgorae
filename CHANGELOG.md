@@ -138,6 +138,12 @@ development commits.
   all constraint dimensions and an unattended workspace-editing session live in
   isolated temporary directories (`DOLGORAE_LIVE_SMOKE=1`), and register
   `"0.172.0"` in `driver-codex-app` `QUALIFIED_VERSIONS`.
+- Port `driver-agy-acp` onto `dolgorae-driver-runtime` in the five-module
+  `ADR-002` layout, adding subscription-only API-key environment scrubbing,
+  `SupervisedProcess` `ExitProof` capture with concurrent/idempotent `close()`
+  and shared background `PGID` reaping, and streaming SHA-256 `driver_binary`
+  identity reporting while preserving Stage-1 ACP conformance behavior and
+  adopting shared runtime framing and error diagnostics.
 
 ### Changed
 

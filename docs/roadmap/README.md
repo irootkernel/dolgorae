@@ -657,18 +657,32 @@ and verify it against the real CLI.
 
 ### TASK-112: Port the Agy Driver to the Shared Runtime
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-034`.
 
-Restructure `driver-agy-acp` onto the shared crate and the `ADR-002` layout.
-Observable behavior does not change, except for what the shared runtime brings
-with it: the removal of API key variables, the exit proof, and the binary
-identity. `Drop` teardown moves from a runtime-spawned task to the shared
-reaper thread, as `DF-V2-001` asked. This Task absorbs the Agy part of
-`DF-V2-003`.
-
-Verification: the existing ACP conformance tests pass without modification; the
-guard reports the crate within budget.
+Ported `driver-agy-acp` onto `dolgorae-driver-runtime` in the five-module
+`ADR-002` layout (`lib`, `launch`, `protocol`, `translate`, `session`),
+preserving Stage-1 ACP conformance behavior and keeping `tests/acp_conformance.rs`
+and `tests/fake_agy_acp.py` unmodified while adopting shared `read_jsonrpc_stream`
+framing, `StderrTail` diagnostics, `Unavailable` spawn error mapping, and `dolgorae-driver-runtime` primitives: `resolve_binary` /
+`probe_version` with cached CLI version, `ChildEnvPolicy` denylist child
+environment hygiene (stripping `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CLAUDE_API_KEY`, `DOLGORAE_ACTOR_TOKEN`,
+and inherited `AQUARIUM_CONTEXT` across `probe`, `start_session`, and
+`resume_session`), bounded NDJSON framing via `read_jsonrpc_stream` /
+`SharedNdjsonWriter`, `RpcCorrelator`, `StderrTail`, `SupervisedProcess`
+(`close()` awaiting serialized `session/close` and shared `PGID` shutdown to
+return real `ExitProof` for concurrent and idempotent callers, and `Drop`
+delegating teardown to the single shared `OnceLock` reaper thread for the Agy
+portion of `DF-V2-001`), and streaming SHA-256 `driver_binary` identity in
+`effective_settings()` (with `QUALIFIED_VERSIONS` empty until `TASK-114`).
+Absorbed the Agy portion of `DF-V2-003` well within the 2,200-line production
+budget (`1,319 / 2,200` lines), added `crates/drivers/driver-agy-acp/tests/agy_runtime_env.rs`,
+synchronized `docs/protocol/drivers-v2.md` and `CHANGELOG.md`, and verified
+against the full repository gate (`make test`, covering `test-prepare`,
+`test-unit`, `test-int`, and `test-e2e`, with `driver-agy-acp` passing 4 unit
+tests, 12 unmodified `acp_conformance` tests with opt-in `live_agy_acp_smoke`
+ignored, and 3 `agy_runtime_env` tests).
 
 ### TASK-113: Conform the Agy Driver to the Base Contract
 
