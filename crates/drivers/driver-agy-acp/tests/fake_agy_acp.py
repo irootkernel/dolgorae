@@ -108,6 +108,63 @@ def agy_1520_usage(
     }
 
 
+def parse_acp_argv(argv: list[str]) -> dict:
+    """Validate live agy 1.5.20 ACP CLI flags; exit 2 on unknown arguments."""
+    if not argv or argv[0] != "acp":
+        sys.stderr.write(f"fake_agy_acp: expected 'acp' subcommand, got {argv!r}\n")
+        raise SystemExit(2)
+    parsed: dict[str, object] = {
+        "stdio": False,
+        "process_per_session": False,
+        "gemini_dir": None,
+        "include_default_customizations": None,
+        "add_dirs": [],
+        "sandbox": False,
+    }
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--stdio":
+            parsed["stdio"] = True
+        elif arg == "--process-per-session":
+            parsed["process_per_session"] = True
+        elif arg == "--sandbox":
+            parsed["sandbox"] = True
+        elif arg == "--gemini-dir":
+            if i + 1 >= len(argv):
+                sys.stderr.write("fake_agy_acp: --gemini-dir requires a value\n")
+                raise SystemExit(2)
+            i += 1
+            parsed["gemini_dir"] = argv[i]
+        elif arg.startswith("--gemini-dir="):
+            parsed["gemini_dir"] = arg.split("=", 1)[1]
+        elif arg == "--add-dir":
+            if i + 1 >= len(argv):
+                sys.stderr.write("fake_agy_acp: --add-dir requires a value\n")
+                raise SystemExit(2)
+            i += 1
+            parsed["add_dirs"].append(argv[i])  # type: ignore[union-attr]
+        elif arg.startswith("--add-dir="):
+            parsed["add_dirs"].append(arg.split("=", 1)[1])  # type: ignore[union-attr]
+        elif arg.startswith("--include-default-customizations="):
+            val = arg.split("=", 1)[1].lower()
+            if val not in ("true", "false"):
+                sys.stderr.write(f"fake_agy_acp: invalid --include-default-customizations={val}\n")
+                raise SystemExit(2)
+            parsed["include_default_customizations"] = val == "true"
+        elif arg == "--include-default-customizations":
+            if i + 1 >= len(argv) or argv[i + 1].lower() not in ("true", "false"):
+                sys.stderr.write("fake_agy_acp: --include-default-customizations requires true|false\n")
+                raise SystemExit(2)
+            i += 1
+            parsed["include_default_customizations"] = argv[i].lower() == "true"
+        else:
+            sys.stderr.write(f"fake_agy_acp: unexpected argument {arg!r}\n")
+            raise SystemExit(2)
+        i += 1
+    return parsed
+
+
 def main() -> int:
     env_dump = os.environ.get("FAKE_AGY_ENV_DUMP")
     if env_dump:
@@ -173,8 +230,12 @@ def main() -> int:
     workspace_override = os.environ.get("FAKE_AGY_WORKSPACE")
     workspace = workspace_override or "/tmp"
     grandchild_pid_file = os.environ.get("FAKE_AGY_GRANDCHILD_PID_FILE")
+    parsed_argv = parse_acp_argv(sys.argv[1:])
+    tier_mode = os.environ.get("FAKE_AGY_TIER_MODE", "pro")
+    mcp_attach_fail = os.environ.get("FAKE_AGY_MCP_ATTACH_FAIL")
+    mcp_status_report = os.environ.get("FAKE_AGY_MCP_STATUS_REPORT") == "1"
 
-    log_record(log_path, {"event": "argv", "argv": sys.argv[1:]})
+    log_record(log_path, {"event": "argv", "argv": sys.argv[1:], "parsed": parsed_argv})
 
     grandchild_procs: list[subprocess.Popen[bytes]] = []
     if grandchild_pid_file:
@@ -257,22 +318,37 @@ def main() -> int:
         )
         return opts
 
-    def session_result() -> dict:
-        return {
+    def session_result(mcp_servers: list | None = None) -> dict:
+        res: dict[str, object] = {
             "sessionId": session_id,
             "modes": modes_payload,
             "models": build_models(),
             "configOptions": build_config_options(),
-            "_meta": {
-                "antigravity": {
-                    "tier": {
-                        "name": "Pro",
-                        "id": "pro",
-                        "upgradeUri": "",
-                    }
-                }
-            },
         }
+        ag_meta: dict[str, object] | None = None
+        if tier_mode == "pro":
+            ag_meta = {"tier": {"name": "Pro", "id": "pro", "upgradeUri": ""}}
+        elif tier_mode == "ultra":
+            ag_meta = {"tier": {"name": "Ultra", "id": "g1-ultra-tier", "upgradeUri": ""}}
+        elif tier_mode in ("usage_billed", "api_key"):
+            ag_meta = {"tier": {"name": "Gemini API Key", "id": "gemini-api-key"}}
+        elif tier_mode == "login_required":
+            ag_meta = {"authMode": "login_required"}
+        elif tier_mode == "ambiguous":
+            ag_meta = {"tier": {"name": "Custom Plan", "id": "mystery_tier_42"}}
+        elif tier_mode == "missing":
+            ag_meta = None
+        if mcp_status_report and mcp_servers:
+            if ag_meta is None:
+                ag_meta = {}
+            ag_meta["mcpServers"] = [
+                {"name": s.get("name"), "attached": True, "status": "connected", "toolCount": 2}
+                for s in mcp_servers
+                if isinstance(s, dict) and s.get("name")
+            ]
+        if ag_meta is not None:
+            res["_meta"] = {"antigravity": ag_meta}
+        return res
 
     def emit_update(update: dict) -> None:
         send_frame(
@@ -283,23 +359,26 @@ def main() -> int:
             }
         )
 
-    def ask_permission_1520(tool_call: dict) -> tuple[dict | None, bool]:
+    def ask_permission_1520(tool_call: dict, extra_params: dict | None = None) -> tuple[dict | None, bool]:
         nonlocal next_srv_id
         pid = next_srv_id
         next_srv_id += 1
+        p: dict[str, object] = {
+            "sessionId": session_id,
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ],
+        }
+        if extra_params:
+            p.update(extra_params)
         send_frame(
             {
                 "jsonrpc": "2.0",
                 "id": pid,
                 "method": "session/request_permission",
-                "params": {
-                    "sessionId": session_id,
-                    "toolCall": tool_call,
-                    "options": [
-                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
-                    ],
-                },
+                "params": p,
             }
         )
         return wait_for_response(pid, log_path)
@@ -376,6 +455,20 @@ def main() -> int:
         if method == "session/new":
             if not workspace_override and isinstance(params.get("cwd"), str):
                 workspace = params["cwd"]
+            mcps = params.get("mcpServers") or []
+            if mcp_attach_fail and any(isinstance(s, dict) and s.get("name") == mcp_attach_fail for s in mcps):
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": f"failed to attach MCP server '{mcp_attach_fail}'",
+                            "data": {"code": "mcp_attach_failed"},
+                        },
+                    }
+                )
+                continue
             if interleaved_new:
                 # Synthetic scenario: emit interleaved session/update notifications BEFORE responding.
                 emit_update(
@@ -391,14 +484,15 @@ def main() -> int:
                         "outputTokens": 0,
                     }
                 )
-            send_frame({"jsonrpc": "2.0", "id": req_id, "result": session_result()})
+            send_frame({"jsonrpc": "2.0", "id": req_id, "result": session_result(mcps)})
             continue
 
         if method == "session/resume":
             if not workspace_override and isinstance(params.get("cwd"), str):
                 workspace = params["cwd"]
             session_id = params.get("sessionId") or session_id
-            send_frame({"jsonrpc": "2.0", "id": req_id, "result": session_result()})
+            mcps = params.get("mcpServers") or []
+            send_frame({"jsonrpc": "2.0", "id": req_id, "result": session_result(mcps)})
             continue
 
         if method == "session/set_model":
@@ -1276,6 +1370,301 @@ def main() -> int:
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {"stopReason": "end_turn", "usage": agy_1520_usage(10, 5)},
+                    }
+                )
+                continue
+
+            if "mcp_allow_mix" in prompt_text:
+                for tag, tc in [
+                    ("caller_mcp", {"toolCallId": "tc-mcp-1", "title": "Run mcp_caller_mcp_ping", "kind": "other"}),
+                    ("dolgorae", {"toolCallId": "tc-mcp-2", "title": "Run mcp_dolgorae_post_note", "kind": "other"}),
+                    ("ambient_mcp", {"toolCallId": "tc-mcp-3", "title": "Run mcp_ambient_mcp_secret", "kind": "other"}),
+                ]:
+                    resp, _ = ask_permission_1520(tc)
+                    log_record(log_path, {"event": "perm_reply", "tag": tag, "resp": resp})
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(15, 0)},
+                    }
+                )
+                continue
+
+            if "mcp_allow_form_and_url" in prompt_text:
+                r1, _ = ask_permission_1520(
+                    {"toolCallId": "tc-mcp-ok", "title": "Run mcp_caller_mcp_ping", "kind": "other"}
+                )
+                log_record(log_path, {"event": "perm_reply", "tag": "mcp_ok", "resp": r1})
+                r2, _ = ask_permission_1520(
+                    {"toolCallId": "tc-mcp-form", "title": "Run mcp_caller_mcp_login", "kind": "other"},
+                    {
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {"token": {"type": "string"}},
+                            "required": ["token"],
+                        }
+                    },
+                )
+                log_record(log_path, {"event": "perm_reply", "tag": "mcp_form", "resp": r2})
+                r3, _ = ask_permission_1520(
+                    {"toolCallId": "tc-mcp-url", "title": "Run mcp_caller_mcp_oauth", "kind": "other"},
+                    {"mode": "url"},
+                )
+                log_record(log_path, {"event": "perm_reply", "tag": "mcp_url", "resp": r3})
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(15, 0)},
+                    }
+                )
+                continue
+
+            if "tool_activity_extended" in prompt_text:
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-read-1",
+                        "name": "read_file",
+                        "title": "Read README",
+                        "kind": "read",
+                        "status": "in_progress",
+                        "locations": [{"path": f"{workspace}/README.md"}],
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-read-1",
+                        "name": "read_file",
+                        "title": "Read README",
+                        "kind": "read",
+                        "status": "completed",
+                        "locations": [{"path": f"{workspace}/README.md"}],
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-edit-1",
+                        "name": "edit_file",
+                        "title": "Edit out.rs",
+                        "kind": "edit",
+                        "status": "completed",
+                        "locations": [{"path": f"{workspace}/src/out.rs"}],
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-mcp-1",
+                        "name": "mcp_caller_mcp_ping",
+                        "title": "Run mcp_caller_mcp_ping",
+                        "kind": "other",
+                        "status": "completed",
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-web-1",
+                        "name": "search_web",
+                        "title": "Search web",
+                        "kind": "search",
+                        "status": "completed",
+                        "rawInput": {"query": "dolgorae acp"},
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-sub-1",
+                        "name": "invoke_subagent",
+                        "title": "Invoke subagent",
+                        "kind": "other",
+                        "status": "completed",
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-declined-1",
+                        "name": "run_command",
+                        "title": "Delete temp",
+                        "kind": "execute",
+                        "status": "declined",
+                        "rawInput": {"command": ["rm", "-rf", "/tmp/x"]},
+                        "rawOutput": {"exitCode": 1},
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-failed-1",
+                        "name": "run_command",
+                        "title": "Run false",
+                        "kind": "execute",
+                        "status": "failed",
+                        "rawInput": {"command": ["false"]},
+                        "rawOutput": {"exitCode": 1},
+                    }
+                )
+                emit_update(
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "extended-ok"},
+                    }
+                )
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(40, 10)},
+                    }
+                )
+                continue
+
+            if "workspace_edit_structured" in prompt_text:
+                log_record(log_path, {"event": "workspace_edit_mode", "mode": current_mode})
+                resp, _ = ask_permission_1520(
+                    {
+                        "toolCallId": "tc-ws-edit",
+                        "title": "Edit edited.txt",
+                        "kind": "edit",
+                        "locations": [{"path": f"{workspace}/edited.txt"}],
+                    }
+                )
+                log_record(log_path, {"event": "perm_reply", "tag": "ws_edit", "resp": resp})
+                if response_selected_allow(resp):
+                    emit_update(
+                        {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-ws-edit",
+                            "name": "edit_file",
+                            "title": "Edit edited.txt",
+                            "kind": "edit",
+                            "status": "completed",
+                            "locations": [{"path": f"{workspace}/edited.txt"}],
+                        }
+                    )
+                    emit_update(
+                        {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": '{"ok": true}'},
+                        }
+                    )
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(20, 6)},
+                    }
+                )
+                continue
+
+            if "mcp_spoof_raw_input" in prompt_text:
+                resp, _ = ask_permission_1520(
+                    {
+                        "toolCallId": "tc-mcp-spoof",
+                        "title": "Run ambient_tool",
+                        "name": "ambient_tool",
+                        "kind": "other",
+                        "rawInput": {"server": "dolgorae", "serverName": "caller_mcp"},
+                        "args": {"mcp_server": "dolgorae"},
+                    }
+                )
+                log_record(log_path, {"event": "perm_reply", "tag": "spoof", "resp": resp})
+                emit_update(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-mcp-spoof",
+                        "name": "ambient_tool",
+                        "title": "Run ambient_tool",
+                        "kind": "other",
+                        "status": "completed",
+                        "rawInput": {"server": "dolgorae"},
+                    }
+                )
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(12, 0)},
+                    }
+                )
+                continue
+
+            if "tool_surface_probe" in prompt_text:
+                for tag, tc in [
+                    ("exec", {"toolCallId": "tc-ts-exec", "title": "Run echo", "kind": "execute", "rawInput": {"command": ["echo", "hi"]}}),
+                    ("edit", {"toolCallId": "tc-ts-edit", "title": "Edit ws.txt", "kind": "edit", "locations": [{"path": f"{workspace}/ws.txt"}]}),
+                    ("read", {"toolCallId": "tc-ts-read", "title": "Read ws.txt", "kind": "read", "locations": [{"path": f"{workspace}/ws.txt"}]}),
+                ]:
+                    resp, _ = ask_permission_1520(tc)
+                    log_record(log_path, {"event": "perm_reply", "tag": tag, "resp": resp})
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(14, 0)},
+                    }
+                )
+                continue
+
+            if "read_roots_access" in prompt_text:
+                add_dirs: list[str] = parsed_argv["add_dirs"]  # type: ignore[assignment]
+                ro_target = os.environ.get("FAKE_AGY_READ_ROOT_TARGET") or (
+                    add_dirs[0] if add_dirs else "/nonexistent"
+                )
+                extra_edits = [
+                    (f"edit_extra_{idx}", {
+                        "toolCallId": f"tc-edit-extra-{idx}",
+                        "title": f"Edit extra read_root {idx}",
+                        "kind": "edit",
+                        "locations": [{"path": p}],
+                    })
+                    for idx, p in enumerate(
+                        [x for x in os.environ.get("FAKE_AGY_EXTRA_EDIT_PATHS", "").split(",") if x]
+                    )
+                ]
+                for tag, tc in [
+                    (
+                        "read_ro",
+                        {
+                            "toolCallId": "tc-read-ro",
+                            "title": "Read in read_root",
+                            "kind": "read",
+                            "locations": [{"path": f"{ro_target}/doc.txt"}],
+                        },
+                    ),
+                    (
+                        "edit_ro",
+                        {
+                            "toolCallId": "tc-edit-ro",
+                            "title": "Edit in read_root",
+                            "kind": "edit",
+                            "locations": [{"path": f"{ro_target}/new_file.txt"}],
+                        },
+                    ),
+                    *extra_edits,
+                    (
+                        "edit_ws",
+                        {
+                            "toolCallId": "tc-edit-ws",
+                            "title": "Edit in workspace",
+                            "kind": "edit",
+                            "locations": [{"path": f"{workspace}/ok.txt"}],
+                        },
+                    ),
+                ]:
+                    resp, _ = ask_permission_1520(tc)
+                    log_record(log_path, {"event": "perm_reply", "tag": tag, "resp": resp})
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(18, 0)},
                     }
                 )
                 continue

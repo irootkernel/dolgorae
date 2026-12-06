@@ -105,8 +105,9 @@ structured activity status, and optional dedicated daemon instances.
    constraints, per `TASK-133`), superseding the bare `agy acp --stdio` form
    recorded before `agy` live verification. Optional flags verified in
    `docs/protocol/drivers-v2.md` (`--gemini-dir`,
-   `--include-default-customizations=false`, `--add-dir`) are appended only for
-   sessions that request the corresponding isolation or `read_roots` options.
+   `--include-default-customizations=false`, `--add-dir`, `--sandbox`) are
+   appended only for sessions that request the corresponding isolation,
+   `read_roots`, `write_scope`, or `network_access` options.
 3. **Amends `ADR-001` Decision 5 (Dedicated Daemon Home and Socket)**:
    Dolgorae remains a standalone same-user local daemon (`dolgorae serve`) with
    a fixed default per-user home (`~/.dolgorae`) when omitted, and a consumer
@@ -336,7 +337,8 @@ classes:
     - Agy uses `--gemini-dir` with `--include-default-customizations=false`
       (removing `~/.gemini` rules, skills, and plugins while keeping Google
       OAuth; separate hooks, connectors, or memory outside `--gemini-dir`
-      remain `unobserved` and are verified when wired in `TASK-133`).
+      remain `unobserved`, so isolation is wired in `TASK-133` with `unverified`
+      Group 1/Group 2 status and verified live in `TASK-114`).
 - **Web search option**: Web search is a separate per-session option that a
   restricted tool surface leaves off unless requested. A provider that cannot
   remove it (`agy` `search_web`) reports it as present (`web_search` effective
@@ -349,9 +351,12 @@ classes:
   governs **approval bypass only**, letting tool calls to a declared MCP server
   run under any approval policy without surfacing an interaction. Restricting
   `allow` strictly to caller-declared servers and Dolgorae's own mailbox tools
-  prevents ambient user-configured MCP servers from bypassing approval policies
-  while letting unattended callers invoke their declared tools and mailbox
-  endpoints without interactive round trips. Claude enforces it provider-side
+  prevents distinct ambient user-configured MCP servers from bypassing approval
+  policies while letting unattended callers invoke their declared tools and
+  mailbox endpoints without interactive round trips (subject to the flat
+  `mcp_<server>_<tool>` prefix and ambient collision residual documented for
+  Agy in `docs/specs/README.md` §13.6 while `user_mcp_servers_removed` stays
+  `"unverified"`). Claude enforces it provider-side
   via `--allowedTools`; Codex and Agy enforce it driver-side by answering
   matching approval requests without emitting a user interaction. `write_scope`,
   `network_access`, and `tool_surface` evaluate the provider's built-in tools

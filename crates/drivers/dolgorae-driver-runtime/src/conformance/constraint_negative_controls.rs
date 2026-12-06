@@ -43,6 +43,7 @@ enum ConstraintMockFault {
     AllowUnenforcedRequiredWriteScope,
     DowngradeToolSurfaceOnDecoupledWebSearch,
     AllowUnsupportedRequiredReadRoots,
+    AllowUnverifiedRequiredClaims,
     LeakMcpSecretInEvents,
     PromptAllowedCallerMcp,
     DropDeniedOnExtendedToolActivity,
@@ -51,11 +52,22 @@ enum ConstraintMockFault {
 
 struct ConstraintMockFactory {
     fault: ConstraintMockFault,
+    unverified_mode: bool,
 }
 
 impl ConstraintMockFactory {
     fn new(fault: ConstraintMockFault) -> Self {
-        Self { fault }
+        Self {
+            fault,
+            unverified_mode: false,
+        }
+    }
+
+    fn unverified(fault: ConstraintMockFault) -> Self {
+        Self {
+            fault,
+            unverified_mode: true,
+        }
     }
 }
 
@@ -71,6 +83,7 @@ impl ConformanceDriverFactory for ConstraintMockFactory {
     fn driver_for_binary(&self, _binary: PathBuf) -> Box<dyn AgentDriver> {
         Box::new(ConstraintMockDriver {
             fault: self.fault,
+            unverified_mode: self.unverified_mode,
             provider_fault: None,
             probed: Arc::new(AtomicBool::new(false)),
         })
@@ -136,10 +149,14 @@ impl ConstraintConformanceFactory for ConstraintMockFactory {
     fn constraint_expectations(&self) -> ConstraintConformanceExpectations {
         ConstraintConformanceExpectations {
             mcp_allow_enforcer: McpAllowEnforcer::Dolgorae,
+            supports_write_scope_workspace_only: !self.unverified_mode,
+            supports_network_access_disable: !self.unverified_mode,
             supports_ephemeral: true,
-            supports_config_isolation_g1: true,
-            supports_workspace_files_surface: true,
+            supports_config_isolation_g1: !self.unverified_mode,
+            supports_workspace_files_surface: !self.unverified_mode,
             supports_web_search_disable: true,
+            supports_web_search_urls: true,
+            auto_approved_edits_emit_interaction: false,
             expected_caller_mcp_tool_count: 2,
             expected_workspace_edit_output: json!({"ok": true}),
             fake_binary_qualified: true,
@@ -152,6 +169,7 @@ impl ConstraintConformanceFactory for ConstraintMockFactory {
     ) -> Option<Box<dyn AgentDriver>> {
         Some(Box::new(ConstraintMockDriver {
             fault: self.fault,
+            unverified_mode: self.unverified_mode,
             provider_fault: Some(provider_fault),
             probed: Arc::new(AtomicBool::new(false)),
         }))
@@ -160,6 +178,7 @@ impl ConstraintConformanceFactory for ConstraintMockFactory {
 
 struct ConstraintMockDriver {
     fault: ConstraintMockFault,
+    unverified_mode: bool,
     provider_fault: Option<ConstraintFaultMode>,
     probed: Arc<AtomicBool>,
 }
@@ -235,7 +254,10 @@ impl AgentDriver for ConstraintMockDriver {
             Some("mock-cli 1.0.0".to_owned())
         };
 
-        let write_scope = if self.provider_fault == Some(ConstraintFaultMode::UnenforcedSandbox) {
+        let write_scope = if self.provider_fault == Some(ConstraintFaultMode::UnenforcedSandbox)
+            || (self.unverified_mode
+                && self.fault != ConstraintMockFault::AllowUnverifiedRequiredClaims)
+        {
             EffectiveSetting::unverified_null()
         } else if spec.access == AccessMode::ReadOnly {
             EffectiveSetting::provider_reported(WriteScope::None)
@@ -243,6 +265,8 @@ impl AgentDriver for ConstraintMockDriver {
             EffectiveSetting::provider_reported(WriteScope::WorkspaceOnly)
         };
         let network_access = if self.provider_fault == Some(ConstraintFaultMode::UnenforcedSandbox)
+            || (self.unverified_mode
+                && self.fault != ConstraintMockFault::AllowUnverifiedRequiredClaims)
         {
             EffectiveSetting::unverified_null()
         } else {
@@ -264,8 +288,10 @@ impl AgentDriver for ConstraintMockDriver {
                 enforcer: ToolSurfaceEnforcer::Provider,
                 remaining_native_tools: vec!["workspace_patch".to_owned()],
             };
-            if self.provider_fault == Some(ConstraintFaultMode::UnremovableWebSearch)
-                && self.fault == ConstraintMockFault::DowngradeToolSurfaceOnDecoupledWebSearch
+            if (self.provider_fault == Some(ConstraintFaultMode::UnremovableWebSearch)
+                && self.fault == ConstraintMockFault::DowngradeToolSurfaceOnDecoupledWebSearch)
+                || (self.unverified_mode
+                    && self.fault != ConstraintMockFault::AllowUnverifiedRequiredClaims)
             {
                 EffectiveSetting::unverified(Some(report))
             } else {
@@ -275,17 +301,19 @@ impl AgentDriver for ConstraintMockDriver {
             EffectiveSetting::unverified_null()
         };
 
+        let g1_enforced = !self.unverified_mode
+            || self.fault == ConstraintMockFault::AllowUnverifiedRequiredClaims;
         let config_isolation = ConfigIsolationReport::build(
             spec.constraints.config_isolation,
             ConfigIsolationGroup1 {
-                isolated: true,
-                hooks_removed: true,
+                isolated: g1_enforced,
+                hooks_removed: g1_enforced,
                 plugins_removed: true,
                 user_mcp_servers_removed: true,
                 disabled_plugin_ids: Vec::new(),
                 disabled_user_mcp_servers: Vec::new(),
             },
-            true,
+            g1_enforced,
             ConfigIsolationGroup2::default(),
             true,
         );
@@ -775,4 +803,32 @@ async fn negative_controls_fail_constraint_scenarios_11_through_18() {
     .await
     .expect_err("requesting interaction during workspace edit must fail scenario 18");
     assert_eq!(e18.scenario, "18_unattended_workspace_editing_contract");
+}
+
+#[tokio::test]
+async fn unverified_branches_and_negative_controls_cover_unsupported_constraints() {
+    let ok = ConstraintMockFactory::unverified(ConstraintMockFault::None);
+    scenario_13_write_scope_network_and_ephemeral_constraints(&ok)
+        .await
+        .expect("honest unverified scenario 13 must pass");
+    scenario_14_tool_surface_config_isolation_and_web_search_decoupling(&ok)
+        .await
+        .expect("honest unverified scenario 14 must pass");
+
+    let faulty =
+        ConstraintMockFactory::unverified(ConstraintMockFault::AllowUnverifiedRequiredClaims);
+    assert_eq!(
+        scenario_13_write_scope_network_and_ephemeral_constraints(&faulty)
+            .await
+            .expect_err("false enforcement claim in scenario 13 must fail")
+            .scenario,
+        "13_write_scope_network_and_ephemeral_constraints"
+    );
+    assert_eq!(
+        scenario_14_tool_surface_config_isolation_and_web_search_decoupling(&faulty)
+            .await
+            .expect_err("false enforcement claim in scenario 14 must fail")
+            .scenario,
+        "14_tool_surface_config_isolation_and_web_search_decoupling"
+    );
 }

@@ -157,6 +157,36 @@ development commits.
   `agent_message` updates) while reporting denied zero-output turns as
   `Completed`, and pass all 10 shared `dolgorae-driver-runtime` base
   conformance scenarios plus negative controls.
+- Add the session constraint contract to `driver-agy-acp` while preserving
+  unconstrained legacy launch arguments, session parameters, and default mode
+  under workspace-write sessions: ephemeral `0700` `--gemini-dir` plus
+  `--include-default-customizations=false` configuration isolation (intended to
+  close `DF-V2-002`, cleaned up via RAII guard on close, drop, spawn failure,
+  cancellation, and handshake error, and reported `unverified` until live CLI
+  verification), pre-creation subscription-only authentication checks via
+  `_meta.antigravity.tier` (failing immediately on any `usage_billed` signal,
+  reporting `unknown`/`unverified` when missing or conflicting, and stripping
+  `GOOGLE_GENAI_USE_VERTEXAI` on all spawns including `probe()`), `--add-dir`
+  `read_roots` wiring with driver-side `FileChangeApproval` write denial across
+  all approval policies (including symlinks, `..`, non-existent targets, and
+  dangling symlinks; reported `{ value: null, evidence: "unverified" }` with
+  `features.read_roots = false` until live CLI verification of
+  `invoke_subagent` and `--sandbox`), driver-side `tool_surface` prompt denials
+  (all non-MCP native prompts under `none` — while still reporting
+  prompt-free workspace/`--add-dir` `read`, `search_web`, and
+  `invoke_subagent` in `remaining_native_tools` — and `execute` under
+  `workspace_files`) across all policies, provider-sourced `mcpServers`
+  attachment reporting, non-lifecycle RPC attach error mapping, and silent
+  `allow_once` approval bypass for declared and internal mailbox MCP calls
+  (ignoring model-controlled `rawInput`/`args`, subject to the documented
+  flat-prefix ambient collision residual in `specs` §13.6, and keeping
+  `supports_caller_mcp_attach_verification() == false` so `CoreEngine` continues
+  failing caller `mcp_servers` pre-spawn with `501 DRIVER_UNSUPPORTED` until
+  live verification), truthful `unverified` reporting for unverified
+  write/read/network/ephemeral/surface/isolation boundaries and unremovable
+  `search_web` decoupling, extended `ToolActivity` fields, and shared constraint
+  conformance suite coverage (scenarios `11`–`18` and negative controls,
+  honoring Agy's currently unverified capability flags).
 
 ### Changed
 

@@ -113,6 +113,22 @@ impl<T> PendingInteractionTable<T> {
         Some((iid, tid))
     }
 
+    pub fn drain_for_turn(&mut self, turn_id: &str) -> Vec<(String, PendingInteractionEntry<T>)> {
+        let ids: Vec<String> = self
+            .0
+            .iter()
+            .filter(|(_, p)| turn_id.is_empty() || p.turn_id == turn_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|k| self.0.remove(&k).map(|v| (k, v)))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }
@@ -180,5 +196,31 @@ mod tests {
             Some(("int-2".into(), "t2".into()))
         );
         assert_eq!(table.resolve_by_wire_key("99", "fallback"), None);
+        assert!(table.is_empty());
+
+        table.insert(
+            "int-3".into(),
+            PendingInteractionEntry {
+                wire_key: "100".into(),
+                turn_id: "t3".into(),
+                allowed_decisions: vec!["deny_once".into()],
+                state: "p3",
+            },
+        );
+        table.insert(
+            "int-4".into(),
+            PendingInteractionEntry {
+                wire_key: "101".into(),
+                turn_id: "t4".into(),
+                allowed_decisions: vec!["deny_once".into()],
+                state: "p4",
+            },
+        );
+        let drained = table.drain_for_turn("t3");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, "int-3");
+        assert!(!table.is_empty());
+        assert_eq!(table.drain_for_turn("").len(), 1);
+        assert!(table.is_empty());
     }
 }

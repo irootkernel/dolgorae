@@ -197,10 +197,14 @@ impl ConstraintConformanceFactory for CodexConformanceFactory {
     fn constraint_expectations(&self) -> ConstraintConformanceExpectations {
         ConstraintConformanceExpectations {
             mcp_allow_enforcer: McpAllowEnforcer::Dolgorae,
+            supports_write_scope_workspace_only: true,
+            supports_network_access_disable: true,
             supports_ephemeral: true,
             supports_config_isolation_g1: true,
             supports_workspace_files_surface: true,
             supports_web_search_disable: true,
+            supports_web_search_urls: true,
+            auto_approved_edits_emit_interaction: false,
             expected_caller_mcp_tool_count: 2,
             expected_workspace_edit_output: json!({"ok": true}),
             fake_binary_qualified: false,

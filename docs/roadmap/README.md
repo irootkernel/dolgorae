@@ -728,33 +728,77 @@ controls, and 5 `TASK-113` tests).
 
 ### TASK-133: Meet the Session Constraint Contract on Agy
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-113`.
 
-Meet the `EPIC-034` contract in `driver-agy-acp`. Isolate configuration with a
-separate configuration directory, which also removes the user-level permission
-settings that `DF-V2-002` describes. Map what the provider reports to the four
-authentication mode values as `TASK-105` observed them, determine the mode
-before session creation returns, and fail creation on usage-billed
-authentication. Report `{ "value": "unknown", "evidence": "unverified" }` only
-where the provider gives no way to tell the modes apart (such as an ambiguous or
-missing `_meta.antigravity.tier` response), and report that to Master. Keep the provider's default mode for a
-workspace-writing session: under `auto_approve_scoped` the driver already
-approves edits inside the workspace itself, with its path check, so there is
-no caller round trip and no mode change. Report the tool surface containment and remaining unprompted native tools
-truthfully: decoupling unremovable `search_web` applies to `web_search` only
-when `web_search: { value: false, required: false }`, whereas unprompted
-`invoke_subagent`, unisolated user settings, or unverified `/tmp` and `$TMPDIR`
-write boundaries continue to follow the `required` / `unverified` rule. Verify
-whether `invoke_subagent` can bypass write, shell, or network boundaries and
-whether `--sandbox` or path checks confine `/tmp` and `$TMPDIR`, and report web
-search as present because Agy cannot remove it. Answer an allowed MCP tool call without an interaction. Attach read roots, fill the tool activity record,
-and report non-persistent history, each by the mechanism `TASK-105` observed or
-as unverified where there is none.
-
-Verification: the constraint scenarios of the shared conformance suite pass
-against the Agy fake; a session that requests no constraint sends the same
-launch arguments, session parameters, and mode as before.
+Implemented the `EPIC-034` session constraint contract in `driver-agy-acp`
+while preserving exact unconstrained legacy parity (identical
+`["acp", "--stdio", "--process-per-session"]` argv, `session/new` /
+`session/resume` parameters, and default mode under `WorkspaceWrite` with zero
+caller round trips under `auto_approve_scoped`). Wired `--gemini-dir <0700-dir>
+--include-default-customizations=false` configuration isolation (intended to
+close `DF-V2-002`, RAII-cleaned on `close()`, `Drop`, spawn failure,
+cancellation, and handshake error, while reporting both Group 1 and Group 2
+honestly as `unverified` until `TASK-114` live-confirms `DF-V2-002` and whether
+hooks/connectors outside `--gemini-dir` can still load), mapped
+`_meta.antigravity.tier` / `authMode` to all four `AuthMode` values before
+`start_session` / `resume_session` returns (failing immediately on any
+`usage_billed` signal with `DriverErrorKind::Auth`, reporting
+`unknown`/`unverified` on missing or conflicting signals, and stripping
+`GOOGLE_GENAI_USE_VERTEXAI` across `probe()`, `start_session()`, and
+`resume_session()`), wired `--sandbox` when `write_scope` or
+`network_access: false` is requested, enforced restricted `tool_surface` (`none`
+denying all non-MCP native prompts and `workspace_files` denying `execute`) in
+`decide_permission` across all approval policies, and truthfully reported
+`write_scope`,
+`read_scope`, `network_access`, `non_persistent_history`, `config_isolation`,
+and `tool_surface` (listing unprompted `read` under `none`, `search_web`, and
+`invoke_subagent`) as
+`unverified` (`required: true` -> `DriverError::Unsupported`; `required: false`
+-> `unverified`). Enforced `web_search` reporting (`provider_reported(true)`)
+and three-way decoupling (`web_search: { value: false, required: false }`
+degrades only `web_search`), wired `read_roots` (`--add-dir <dir>` and
+driver-side `FileChangeApproval` hard-denial across all approval policies
+including symlink, `..`, non-existent, and dangling-symlink paths, plus
+read-allow inside `read_roots` under `auto_approve_scoped`, while advertising
+`DriverFeatures.read_roots = Some(false)` and reporting non-empty `read_roots` as
+`{ value: null, evidence: "unverified" }` until `TASK-114` live-verifies
+`invoke_subagent` and `--sandbox` confinement of `/tmp` and `$TMPDIR`),
+implemented provider-sourced caller MCP support
+(`supports_caller_mcp_attach_verification() == false`, keeping
+`CoreEngine` caller-MCP verification failing closed pre-spawn with `501
+DRIVER_UNSUPPORTED` until `TASK-114` live verification, while wiring `mcpServers`
+reporting, non-lifecycle RPC attach error mapping, and silent `allow_once`
+bypass for declared and internal mailbox MCP calls that ignores
+model-controlled `rawInput`/`args` and does not bypass distinct undeclared
+ambient MCPs — noting the flat `mcp_<server>_<tool>` prefix collision residual
+documented in `specs` §13.6 and `drivers-v2.md` §3 until `TASK-114` — or
+form/URL elicitations; live verification of whether `invoke_subagent` can
+bypass write/shell/network boundaries and whether `--sandbox` confines `/tmp`
+and `$TMPDIR` is explicitly deferred to `TASK-114`), and populated extended
+`ToolActivity` (`paths_read` including
+ACP `content[].path`, `paths_written` including `move_path`, `mcp_server`,
+`search_web` `query` with empty `urls`, `declined` -> `Outcome::Denied` +
+`DeniedToolRequest`, and `failed` -> `Outcome::Failed`). Also folded in
+follow-ups from `TASK-113` (shared `PendingInteractionTable` adoption, awaiting
+`write_done` before turn-scoped events, holding `emit_mu` in
+`answer_interaction` with `InteractionResolved(None)` on reply failure,
+documenting the best-effort `SUBMIT_ACCEPT_WINDOW` window, asserting wire
+`cancelled` frames on completion drain, and checking first-prompt
+`usage_update`). Extended `dolgorae-driver-runtime` with provider-neutral
+path/MCP/table helpers (including dangling-symlink resolution in
+`canonicalize_longest_ancestor`) and capability-parameterized constraint
+conformance scenarios (`11`–`18`) plus negative controls for unverified
+branches, aligned `tests/fake_agy_acp.py`, added `tests/agy_constraints.rs`,
+kept budgets within limits (`driver-agy-acp = 2,196 / 2,200`,
+`dolgorae-driver-runtime = 1,864 / 2,000`), synchronized `docs/protocol/drivers-v2.md`,
+`docs/architecture-decision-records/README.md`, and `CHANGELOG.md`, and verified
+against full `make test` (`test-prepare`, `test-unit`, `test-int`, and
+`test-e2e`, with `driver-agy-acp` passing 16 unit, 12 `acp_conformance` + 1
+ignored live smoke, 10 `agy_constraints`, 3 `agy_runtime_env`, and 8
+`conformance` covering 10 base + 8 constraint scenarios and 8 negative
+controls, `dolgorae-driver-runtime --features test-support` passing 44 unit,
+and `driver-codex-app` passing all offline unit/integration/conformance suites).
 
 ### TASK-114: Verify the Agy Driver Against the Live CLI
 
@@ -773,7 +817,12 @@ output matters most here, because Agy has no native output schema. Check
 whether the sub-agent tools (`invoke_subagent`) ask for permission or can
 bypass write, shell, or network boundaries. Correct the fake wherever the
 live run shows a difference that `TASK-113` and `TASK-133` did not cover.
-Enter the verified Agy CLI version in the driver's qualified version list.
+Re-evaluate `supports_caller_mcp_attach_verification()`, confirm whether live
+`agy 1.5.24+` emits structured provider MCP server-identity metadata without
+ambient prefix collisions, and re-evaluate promoting `read_roots`,
+`tool_surface`, and `config_isolation` from `unverified` based on observed CLI
+behavior. Enter the verified Agy CLI version in the driver's qualified version
+list.
 
 Verification: an authorized opt-in live run passes; `make test` passes.
 

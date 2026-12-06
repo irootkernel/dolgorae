@@ -1,22 +1,7 @@
 //! Tier-1 structured driver for Agy ACP (`agy acp --stdio --process-per-session`).
 //!
-//! - Starts the bounded NDJSON stdout reader before `initialize` so interleaved
-//!   `session/update` notifications during `session/new` never deadlock RPC waiters.
-//! - Forwards events with bounded `.send().await` backpressure (never drops silently).
-//! - Sends `mcpServers` (including `DOLGORAE_ACTOR_TOKEN`) exclusively over stdin
-//!   JSON-RPC with `env` encoded as `[{"name": k, "value": v}]` (zero secrets in argv).
-//! - Applies `dolgorae-driver-runtime` child environment hygiene (stripping provider
-//!   API-key variables, `DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT`).
-//! - Advertises `native_output_schema = false`, injecting schema guidance via
-//!   `_meta.antigravity.systemPrompt.append` and per-turn prompt text.
-//! - Evaluates reverse `session/request_permission` via `dolgorae_spi::evaluate_interaction`
-//!   with `os_sandboxed = false`: `ReadOnly` unconditionally hard-denies file mutations,
-//!   `AutoApproveScoped` denies unsandboxed commands, and `ReadOnly + Interactive` treats
-//!   the human caller as the approval authority for commands.
-//! - Runs each session in its own process group (`process_group(0)`) supervised by
-//!   `dolgorae-driver-runtime`: `close()` returns `ExitProof` after `SIGTERM` -> grace ->
-//!   `SIGKILL`, and `Drop` hands teardown to the single shared background reaper thread.
-//!   Grandchildren calling `setsid(2)` escape PGID signaling.
+//! Uses `dolgorae-driver-runtime` for child env hygiene, bounded NDJSON framing,
+//! JSON-RPC correlation, PGID supervision/reaper, and binary identity probing.
 
 mod launch;
 mod protocol;
@@ -28,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dolgorae_driver_runtime::{probe_version, resolve_binary, split_resume_spec};
+use dolgorae_driver_runtime::{ChildEnvPolicy, probe_binary, resolve_binary, split_resume_spec};
 use dolgorae_spi::{
     AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession,
     OutputSchemaSupport, ResumeSpec, SessionSpec, SettingScope, WebToolMode,
@@ -89,22 +74,25 @@ impl AgentDriver for AgyAcpDriver {
     }
 
     fn supports_caller_mcp_attach_verification(&self) -> bool {
+        // `agy 1.5.20` omits `mcpServers` attach status from `session/new`; keep
+        // CoreEngine failing closed pre-spawn until TASK-114 live verification.
         false
     }
 
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let probe = probe_version(&self.binary, PROBE_TIMEOUT).await;
-        if let Some(ref version) = probe.cli_version {
+        let policy = ChildEnvPolicy::for_probe().deny_key("GOOGLE_GENAI_USE_VERTEXAI");
+        let p = probe_binary(&self.binary, &["--version"], PROBE_TIMEOUT, &policy).await;
+        if let Some(ref ver) = p.cli_version {
             *self
                 .probed_version
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(version.clone());
+                .unwrap_or_else(|e| e.into_inner()) = Some(ver.clone());
         }
         Ok(DriverCapabilities::from_features(
             DRIVER_ID,
-            probe.cli_version,
-            probe.available,
-            probe.unavailable_reason,
+            p.cli_version,
+            p.available,
+            p.unavailable_reason,
             QUALIFIED_VERSIONS,
             DriverFeatures {
                 output_schema: OutputSchemaSupport::PromptValidated,
@@ -114,7 +102,7 @@ impl AgentDriver for AgyAcpDriver {
                 mcp_injection: Some(true),
                 resume: Some(true),
                 non_persistent_history: Some(false),
-                read_roots: None,
+                read_roots: Some(false),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(false),
             },
@@ -125,9 +113,9 @@ impl AgentDriver for AgyAcpDriver {
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn DriverSession>, DriverError> {
-        let version = self.cached_version();
+        let ver = self.cached_version();
         Ok(Box::new(
-            launch::launch_session(&self.binary, None, version, spec).await?,
+            launch::launch_session(&self.binary, None, ver, spec).await?,
         ))
     }
 
@@ -135,10 +123,10 @@ impl AgentDriver for AgyAcpDriver {
         &self,
         resume: ResumeSpec,
     ) -> Result<Box<dyn DriverSession>, DriverError> {
-        let (resume_id, spec) = split_resume_spec(resume);
-        let version = self.cached_version();
+        let (rid, spec) = split_resume_spec(resume);
+        let ver = self.cached_version();
         Ok(Box::new(
-            launch::launch_session(&self.binary, Some(resume_id), version, spec).await?,
+            launch::launch_session(&self.binary, Some(rid), ver, spec).await?,
         ))
     }
 }

@@ -633,7 +633,7 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   denial covers ACP edit prompts targeting outside paths, while OS-level
   `/tmp` and `$TMPDIR` boundaries across Agy modes remain `unobserved` in
   `docs/protocol/drivers-v2.md` row 15 and follow the `required` /
-  `"evidence": "unverified"` rule until verified in `TASK-133`/`TASK-114`.
+  `"evidence": "unverified"` rule until verified in `TASK-114`.
 - **Tool surface judged by effect**: Native tools outside the requested surface
   are either removed or contained so they cannot write outside the write scope,
   run commands, or use the network. `tool_surface`, `write_scope`, and
@@ -754,8 +754,9 @@ workspace-editing verification).*
   "unverified"`. Native file deletion is not required and is reported
   separately in the per-driver feature list. Codex applies the configuration in
   `TASK-124` and `TASK-125` and completed live end-to-end verification on
-  `codex-cli 0.172.0` in `TASK-127`; Agy applies and verifies it in `TASK-133`
-  and `TASK-114`, and Claude in `TASK-134` and `TASK-117`.
+  `codex-cli 0.172.0` in `TASK-127`; Agy wires it in `TASK-133` and verifies it
+  live in `TASK-114`, and Claude wires it in `TASK-134` and verifies it in
+  `TASK-117`.
 
 ### 13.5 Non-Persistent Provider History
 
@@ -813,8 +814,14 @@ workspace-editing verification).*
   Form-input elicitations (non-empty `properties` or `required` in
   `requested_schema`) and URL elicitations (`mode: "url"`) are not bypassed and
   continue through normal `approval_policy` evaluation. Undeclared ambient MCP
-  servers never match the `allow` rule and remain subject to the session's
-  `approval_policy`. Because caller-supplied MCP servers execute outside the
+  servers do not match the `allow` rule and remain subject to the session's
+  `approval_policy` (on Agy, where `agy 1.5.20` identifies MCP tool calls only
+  via flat single-underscore `mcp_<server>_<tool>` names without a separate
+  server-identity field, an unremoved ambient server whose name collides with a
+  declared server or `"dolgorae"` or shares a `<server>_*` prefix remains a
+  documented protocol-namespace residual until `TASK-114` live verification
+  confirms provider server metadata or verified `config_isolation` closes
+  ambient MCPs). Because caller-supplied MCP servers execute outside the
   provider sandbox on all three providers (`docs/protocol/drivers-v2.md` row
   16), `allow` governs approval bypass only and makes no claim of provider
   sandbox enforcement over external MCP server side effects.

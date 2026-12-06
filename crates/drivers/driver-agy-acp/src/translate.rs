@@ -3,11 +3,8 @@
 
 use std::collections::HashMap;
 
-use dolgorae_driver_runtime::{json_arr, json_bool, json_i64, json_str};
-use dolgorae_spi::{
-    DecisionKind, DecisionOption, DriverError, DriverErrorKind, FileChangeEntry, InteractionKind,
-    NormalizedEvent, ToolActivityStatus, TurnTerminalStatus, UsageMetrics,
-};
+use dolgorae_driver_runtime::*;
+use dolgorae_spi::*;
 use serde_json::Value;
 
 const CWD_KEYS: &[&str] = &["cwd", "workingDirectory", "working_directory", "workdir"];
@@ -21,6 +18,14 @@ const MOVE_KEYS: &[&str] = &[
 ];
 const PATH_KEYS: &[&str] = &["path", "file_path", "filePath", "target_path", "targetPath"];
 const CODE_KEYS: &[&str] = &["code", "errorCode", "error_code", "reason", "status"];
+const SERVER_KEYS: &[&str] = &[
+    "serverName",
+    "server_name",
+    "mcpServer",
+    "mcp_server",
+    "server",
+];
+const URL_KEYS: &[&str] = &["url", "link", "href"];
 
 pub(crate) struct ParsedPermission {
     pub(crate) kind: InteractionKind,
@@ -31,72 +36,173 @@ pub(crate) struct ParsedPermission {
     pub(crate) allow_once_decision: Option<(String, String)>,
     pub(crate) deny_decision: Option<(String, String)>,
     pub(crate) is_mode_change: bool,
+    pub(crate) is_url_elicit: bool,
+    pub(crate) is_read_request: bool,
+    pub(crate) target_paths: Vec<String>,
+    pub(crate) protected: bool,
+    pub(crate) response_schema: Option<Value>,
+}
+
+pub(crate) fn extract_mcp_call(val: &Value, known_mcps: &[String]) -> Option<(String, String)> {
+    // Only read server identity from provider-owned top-level/`_meta` fields or title/name prefix;
+    // never trust `rawInput` or `args`, which can carry model-controlled arguments.
+    let explicit = [Some(val), val.get("_meta")]
+        .into_iter()
+        .flatten()
+        .find_map(|n| json_str(n, SERVER_KEYS))
+        .filter(|s| !s.trim().is_empty());
+    if let Some(srv) = explicit {
+        let tool = json_str(val, &["tool", "toolName", "name", "title"]).unwrap_or("mcp_tool");
+        return Some((srv.to_owned(), tool.to_owned()));
+    }
+    json_str(val, &["name"])
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| parse_mcp_prefixed_name(raw, known_mcps))
+        .or_else(|| {
+            json_str(val, &["name"])
+                .is_none_or(|s| s.trim().is_empty())
+                .then(|| {
+                    json_str(val, &["title"])
+                        .and_then(|raw| parse_mcp_prefixed_name(raw, known_mcps))
+                })?
+        })
+}
+
+fn extract_query_and_urls(update: &Value) -> (Option<String>, Vec<String>) {
+    let nodes = [Some(update), update.get("rawInput"), update.get("args")];
+    let query = nodes
+        .iter()
+        .flatten()
+        .find_map(|n| json_str(n, &["query", "search_query", "pattern"]))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut urls = Vec::new();
+    for node in nodes.into_iter().chain([update.get("rawOutput")]).flatten() {
+        push_unique_str(&mut urls, json_str(node, URL_KEYS));
+        for key in ["urls", "results"] {
+            for item in json_arr(node, key) {
+                push_unique_str(
+                    &mut urls,
+                    item.as_str().or_else(|| json_str(item, URL_KEYS)),
+                );
+            }
+        }
+    }
+    (query, urls)
+}
+
+fn map_tool_update(u: &Value, kind: &str, tid: String, known_mcps: &[String]) -> NormalizedEvent {
+    use ToolActivityOutcome as Out;
+    use ToolActivityStatus as St;
+    let acp_kind = json_str(u, &["kind"])
+        .unwrap_or("other")
+        .to_ascii_lowercase();
+    let raw_st = json_str(u, &["status"]);
+    let exit = extract_exit_status(u);
+    let declined = matches!(raw_st, Some("declined" | "denied" | "rejected"));
+    let failed = matches!(raw_st, Some("failed" | "error" | "cancelled"))
+        || (raw_st == Some("completed") && exit.is_some_and(|c| c != 0));
+    let (status, outcome) = match raw_st {
+        Some("pending" | "in_progress") | None if kind == "tool_call" => {
+            (St::Started, Some(Out::Started))
+        }
+        Some("pending" | "in_progress") | None => (St::Delta, None),
+        _ if declined => (St::Failed, Some(Out::Denied)),
+        _ if failed => (St::Failed, Some(Out::Failed)),
+        Some("completed") => (St::Completed, Some(Out::Completed)),
+        Some(_) => (St::Unknown, Some(Out::Unknown)),
+    };
+    let paths = extract_paths(u);
+    let cmd = extract_command(u).map(|a| a.join(" "));
+    let summary = json_str(u, &["title"]).map(str::to_owned);
+    let mut details = ToolActivityDetails {
+        outcome,
+        ..Default::default()
+    };
+    let tool_name = if let Some((srv, tool)) = extract_mcp_call(u, known_mcps) {
+        details.mcp_server = Some(srv);
+        tool
+    } else {
+        json_str(u, &["title", "name", "kind"])
+            .unwrap_or("tool")
+            .to_owned()
+    };
+    let raw_name = json_str(u, &["name"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if acp_kind == "read" || raw_name.starts_with("read") || raw_name.starts_with("view") {
+        details.paths_read = paths.clone();
+    } else if matches!(acp_kind.as_str(), "edit" | "delete" | "move")
+        || raw_name.starts_with("edit")
+        || raw_name.starts_with("write")
+    {
+        details.paths_written = paths.clone();
+        for n in [u.get("rawInput"), u.get("args")].into_iter().flatten() {
+            push_unique_str(&mut details.paths_written, json_str(n, MOVE_KEYS));
+        }
+    }
+    if matches!(acp_kind.as_str(), "search" | "fetch") || raw_name == "search_web" {
+        (details.query, details.urls) = extract_query_and_urls(u);
+    }
+    let req = cmd
+        .clone()
+        .or_else(|| (!paths.is_empty()).then(|| paths.join(", ")))
+        .or_else(|| details.query.clone())
+        .or_else(|| Some(tool_name.clone()));
+    if declined {
+        details.denied = Some(DeniedToolRequest {
+            kind: acp_kind,
+            title: summary.clone(),
+            requested: req,
+            reason: raw_st.map(str::to_owned),
+        });
+    }
+    let id = json_str(u, &["toolCallId"]).unwrap_or("tool").to_owned();
+    NormalizedEvent::tool_activity(tid, id, tool_name, status, summary, cmd, exit, paths)
+        .with_tool_details(details)
 }
 
 pub(crate) fn map_session_update(
     params: &Value,
-    active_turn_id: Option<&str>,
-    turn_text_buf: Option<&mut String>,
-    fallback_text_buf: Option<&mut Option<String>>,
+    active_tid: Option<&str>,
+    known_mcps: &[String],
+    text_buf: Option<&mut String>,
+    fallback_buf: Option<&mut Option<String>>,
 ) -> Option<NormalizedEvent> {
-    let update = params.get("update").unwrap_or(params);
-    let kind = json_str(update, &["sessionUpdate"]).unwrap_or("unknown_session_update");
-    let turn_id = active_turn_id.unwrap_or_default().to_owned();
-
+    let u = params.get("update").unwrap_or(params);
+    let kind = json_str(u, &["sessionUpdate"]).unwrap_or("unknown_session_update");
+    let turn_id = active_tid.unwrap_or_default().to_owned();
     match kind {
         "agent_message_chunk" => {
-            let delta = extract_chunk_text(update);
-            if let Some(buf) = turn_text_buf {
+            let delta = extract_chunk_text(u);
+            if let Some(buf) = text_buf {
                 buf.push_str(&delta);
             }
             Some(NormalizedEvent::TextDelta {
                 turn_id,
-                item_id: json_str(update, &["messageId", "itemId"]).map(str::to_owned),
+                item_id: json_str(u, &["messageId", "itemId"]).map(str::to_owned),
                 delta,
             })
         }
         "agent_message" => {
-            let text = extract_chunk_text(update);
-            if !text.is_empty()
-                && let Some(slot) = fallback_text_buf
+            let t = extract_chunk_text(u);
+            if !t.is_empty()
+                && let Some(slot) = fallback_buf
             {
-                *slot = Some(text);
+                *slot = Some(t);
             }
             None
         }
-        "error" => Some(map_error_event(update, active_turn_id)),
-        "tool_call" | "tool_call_update" => {
-            let status = match json_str(update, &["status"]) {
-                Some("pending" | "in_progress") | None if kind == "tool_call" => {
-                    ToolActivityStatus::Started
-                }
-                Some("pending" | "in_progress") | None => ToolActivityStatus::Delta,
-                Some("completed") => ToolActivityStatus::Completed,
-                Some("failed" | "error" | "cancelled") => ToolActivityStatus::Failed,
-                Some(_) => ToolActivityStatus::Unknown,
-            };
-            Some(NormalizedEvent::tool_activity(
-                turn_id,
-                json_str(update, &["toolCallId"])
-                    .unwrap_or("tool")
-                    .to_owned(),
-                json_str(update, &["title", "name", "kind"])
-                    .unwrap_or("tool")
-                    .to_owned(),
-                status,
-                json_str(update, &["title"]).map(str::to_owned),
-                extract_command(update).map(|a| a.join(" ")),
-                extract_exit_status(update),
-                extract_paths(update),
-            ))
-        }
+        "error" => Some(map_error_event(u, active_tid)),
+        "tool_call" | "tool_call_update" => Some(map_tool_update(u, kind, turn_id, known_mcps)),
         "usage_update" => Some(NormalizedEvent::Usage {
-            turn_id: active_turn_id.map(str::to_owned),
-            metrics: extract_usage_metrics(update),
+            turn_id: active_tid.map(str::to_owned),
+            metrics: extract_usage_metrics(u),
         }),
         other => Some(NormalizedEvent::Unknown {
             event_type: format!("acp.session_update.{other}"),
-            payload: Some(update.clone()),
+            payload: Some(u.clone()),
         }),
     }
 }
@@ -113,60 +219,58 @@ fn code_field(node: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
-/// Extracts the provider's original native error code from a JSON-RPC error object
-/// or error notification payload, preferring structured `data.*` codes when present.
 pub(crate) fn extract_native_code(val: &Value) -> Option<String> {
     let err = val.get("error").filter(|v| v.is_object()).unwrap_or(val);
     err.get("data")
         .and_then(|d| code_field(d, CODE_KEYS))
-        .or_else(|| code_field(err, &["errorCode", "error_code", "reason", "status"]))
-        .or_else(|| code_field(val, &["errorCode", "error_code", "reason", "status"]))
+        .or_else(|| code_field(err, &CODE_KEYS[1..]))
+        .or_else(|| code_field(val, &CODE_KEYS[1..]))
         .or_else(|| code_field(err, &["code"]))
         .or_else(|| code_field(val, &["code"]))
 }
 
-/// Classifies an extracted native code into a provider-neutral [`DriverErrorKind`],
-/// falling back cleanly to [`DriverErrorKind::ProviderErrorUnknown`] for unseen codes.
 pub(crate) fn classify_error_code(code: Option<&str>) -> DriverErrorKind {
-    let Some(raw) = code else {
-        return DriverErrorKind::ProviderErrorUnknown;
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auth_required"
-        | "unauthorized"
-        | "unauthenticated"
-        | "invalid_api_key"
-        | "authentication_error" => DriverErrorKind::Auth,
-        "quota_exceeded"
-        | "resource_exhausted"
-        | "usage_limit_exceeded"
-        | "session_budget_exceeded" => DriverErrorKind::Quota,
-        "rate_limit_exceeded" | "rate_limited" | "too_many_requests" => DriverErrorKind::RateLimit,
-        "-32602" | "invalid_params" | "invalid_argument" => DriverErrorKind::InvalidConfig,
-        "-32600" | "-32601" | "-32700" => DriverErrorKind::Protocol,
-        "deadline_exceeded" | "timeout" | "timed_out" => DriverErrorKind::Timeout,
-        _ => DriverErrorKind::ProviderErrorUnknown,
+    use DriverErrorKind as K;
+    match code.map(|r| r.trim().to_ascii_lowercase()).as_deref() {
+        Some(
+            "auth_required"
+            | "unauthorized"
+            | "unauthenticated"
+            | "invalid_api_key"
+            | "authentication_error",
+        ) => K::Auth,
+        Some(
+            "quota_exceeded"
+            | "resource_exhausted"
+            | "usage_limit_exceeded"
+            | "session_budget_exceeded",
+        ) => K::Quota,
+        Some("rate_limit_exceeded" | "rate_limited" | "too_many_requests") => K::RateLimit,
+        Some("-32602" | "invalid_params" | "invalid_argument") => K::InvalidConfig,
+        Some("-32600" | "-32601" | "-32700") => K::Protocol,
+        Some("deadline_exceeded" | "timeout" | "timed_out") => K::Timeout,
+        _ => K::ProviderErrorUnknown,
     }
 }
 
 pub(crate) fn classify_rpc_error(method: &str, err: &Value) -> DriverError {
-    let native_code = extract_native_code(err);
-    let kind = classify_error_code(native_code.as_deref());
+    let code = extract_native_code(err);
+    let kind = classify_error_code(code.as_deref());
     let detail = err
         .as_str()
         .map(str::to_owned)
         .or_else(|| {
             let msg = json_str(err, &["message"])?;
-            match json_i64(err, &["code"]) {
-                Some(c) => Some(format!("JSON-RPC error {c}: {msg}")),
-                None => Some(msg.to_owned()),
-            }
+            Some(
+                json_i64(err, &["code"])
+                    .map_or_else(|| msg.to_owned(), |c| format!("JSON-RPC error {c}: {msg}")),
+            )
         })
         .unwrap_or_else(|| err.to_string());
-    DriverError::classified(kind, format!("rpc '{method}': {detail}"), native_code)
+    DriverError::classified(kind, format!("rpc '{method}': {detail}"), code)
 }
 
-pub(crate) fn map_error_event(val: &Value, active_turn_id: Option<&str>) -> NormalizedEvent {
+pub(crate) fn map_error_event(val: &Value, active_tid: Option<&str>) -> NormalizedEvent {
     let err = val.get("error").filter(|v| v.is_object()).unwrap_or(val);
     let native_code = extract_native_code(val);
     let error_kind = classify_error_code(native_code.as_deref());
@@ -177,7 +281,7 @@ pub(crate) fn map_error_event(val: &Value, active_turn_id: Option<&str>) -> Norm
     let will_retry = json_bool(val, &["willRetry", "will_retry", "retryable"])
         || json_bool(err, &["willRetry", "will_retry", "retryable"]);
     NormalizedEvent::Error {
-        turn_id: active_turn_id.map(str::to_owned),
+        turn_id: active_tid.map(str::to_owned),
         message,
         will_retry,
         error_kind,
@@ -185,8 +289,6 @@ pub(crate) fn map_error_event(val: &Value, active_turn_id: Option<&str>) -> Norm
     }
 }
 
-/// Extracts a final assistant answer returned directly on a `session/prompt`
-/// response payload when no streamed `agent_message_chunk` notifications arrived.
 pub(crate) fn extract_prompt_response_text(res: &Value) -> Option<String> {
     if let Some(t) = extract_text_from_node(res.get("content")) {
         return Some(t);
@@ -196,21 +298,20 @@ pub(crate) fn extract_prompt_response_text(res: &Value) -> Option<String> {
     {
         return Some(s.to_owned());
     }
-    for key in ["output", "message", "assistantMessage", "assistant_message"] {
-        if let Some(t) = extract_text_from_node(res.get(key)) {
+    for k in ["output", "message", "assistantMessage", "assistant_message"] {
+        if let Some(t) = extract_text_from_node(res.get(k)) {
             return Some(t);
         }
     }
-    if let Some(messages) = res.get("messages").and_then(Value::as_array) {
-        for msg in messages.iter().rev() {
-            let role_ok = json_str(msg, &["role"])
-                .is_none_or(|r| matches!(r, "assistant" | "model" | "agent"));
-            if role_ok && let Some(t) = extract_text_from_node(Some(msg)) {
-                return Some(t);
-            }
-        }
-    }
-    None
+    res.get("messages")
+        .and_then(Value::as_array)?
+        .iter()
+        .rev()
+        .find_map(|m| {
+            let ok =
+                json_str(m, &["role"]).is_none_or(|r| matches!(r, "assistant" | "model" | "agent"));
+            ok.then(|| extract_text_from_node(Some(m))).flatten()
+        })
 }
 
 fn is_thought_block(obj: &Value) -> bool {
@@ -219,31 +320,23 @@ fn is_thought_block(obj: &Value) -> bool {
 }
 
 fn extract_text_from_node(node: Option<&Value>) -> Option<String> {
-    let val = node?;
-    match val {
+    match node? {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Object(_) => {
-            if is_thought_block(val) {
-                return None;
-            }
-            if let Some(s) = json_str(val, &["text"]).filter(|s| !s.is_empty()) {
-                return Some(s.to_owned());
-            }
-            extract_text_from_node(val.get("content"))
-        }
+        v @ Value::Object(_) if !is_thought_block(v) => json_str(v, &["text"])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| extract_text_from_node(v.get("content"))),
         Value::Array(items) => {
             let mut out = String::new();
-            for item in items {
-                match item {
-                    Value::String(s) => out.push_str(s),
-                    Value::Object(_) if !is_thought_block(item) => {
-                        let type_ok = json_str(item, &["type"])
-                            .is_none_or(|t| t.eq_ignore_ascii_case("text"));
-                        if type_ok && let Some(t) = json_str(item, &["text"]) {
-                            out.push_str(t);
-                        }
-                    }
-                    _ => {}
+            for i in items {
+                if let Some(s) = i.as_str() {
+                    out.push_str(s);
+                } else if i.is_object()
+                    && !is_thought_block(i)
+                    && json_str(i, &["type"]).is_none_or(|t| t.eq_ignore_ascii_case("text"))
+                    && let Some(t) = json_str(i, &["text"])
+                {
+                    out.push_str(t);
                 }
             }
             (!out.is_empty()).then_some(out)
@@ -252,9 +345,12 @@ fn extract_text_from_node(node: Option<&Value>) -> Option<String> {
     }
 }
 
-pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
+pub(crate) fn parse_permission_request(
+    params: &Value,
+    allowed_mcps: &[String],
+) -> ParsedPermission {
     let tc = params.get("toolCall").unwrap_or(&Value::Null);
-    let kind_lower = json_str(tc, &["kind"])
+    let kind_l = json_str(tc, &["kind"])
         .unwrap_or("other")
         .to_ascii_lowercase();
     let title = json_str(tc, &["title"])
@@ -265,91 +361,109 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
         .or_else(|| json_str(tc, &["title"]))
         .map(str::to_owned);
     let is_mode_change = matches!(
-        kind_lower.as_str(),
+        kind_l.as_str(),
         "switch_mode" | "set_mode" | "change_mode" | "mode"
     ) || title.to_ascii_lowercase().contains("switch_mode")
         || json_str(tc, &["name"]).is_some_and(|n| n.eq_ignore_ascii_case("switch_mode"));
+    let is_url_elicit =
+        json_str(params, &["mode"]).or_else(|| json_str(tc, &["mode"])) == Some("url");
+    let response_schema = [params, tc]
+        .into_iter()
+        .find_map(|n| {
+            n.get("requestedSchema")
+                .or_else(|| n.get("requested_schema"))
+        })
+        .filter(|v| !v.is_null())
+        .cloned();
+    let target_paths = extract_paths(tc);
+    let mut protected = false;
 
-    let kind = match kind_lower.as_str() {
-        "execute" => InteractionKind::CommandApproval {
-            command: extract_command(tc).unwrap_or_else(|| vec![title.clone()]),
-            cwd: tc
-                .get("rawInput")
-                .and_then(|r| json_str(r, CWD_KEYS))
-                .map(str::to_owned),
-            reason,
-        },
-        "edit" | "delete" | "move" => InteractionKind::FileChangeApproval {
-            changes: extract_file_changes(tc, &kind_lower),
-            reason,
-        },
-        _ => {
-            let mut permissions = vec![format!("acp:{kind_lower}")];
-            if let Some(t) = json_str(tc, &["title"]).filter(|s| !s.is_empty()) {
-                permissions.push(t.to_owned());
-            }
-            InteractionKind::PermissionRequest {
-                permissions,
+    let mcp = (kind_l == "other")
+        .then(|| {
+            extract_mcp_call(tc, allowed_mcps).or_else(|| extract_mcp_call(params, allowed_mcps))
+        })
+        .flatten();
+    let kind = if let Some((server_name, _)) = mcp {
+        protected = true;
+        InteractionKind::McpElicitation {
+            server_name,
+            message: title.clone(),
+            requested_schema: response_schema.clone(),
+        }
+    } else {
+        match kind_l.as_str() {
+            "execute" => InteractionKind::CommandApproval {
+                command: extract_command(tc).unwrap_or_else(|| vec![title.clone()]),
+                cwd: tc
+                    .get("rawInput")
+                    .and_then(|r| json_str(r, CWD_KEYS))
+                    .map(str::to_owned),
                 reason,
+            },
+            "edit" | "delete" | "move" => InteractionKind::FileChangeApproval {
+                changes: extract_file_changes(tc, &kind_l),
+                reason,
+            },
+            _ => {
+                let mut perms = vec![format!("acp:{kind_l}")];
+                push_unique_str(&mut perms, json_str(tc, &["title"]));
+                InteractionKind::PermissionRequest {
+                    permissions: perms,
+                    reason,
+                }
             }
         }
     };
 
-    let (mut decisions, mut option_by_decision) = (Vec::new(), HashMap::new());
+    let (mut decisions, mut opt_map) = (Vec::new(), HashMap::new());
     let (mut allow_once, mut deny_once, mut deny_always) = (None, None, None);
-
     for (idx, opt) in json_arr(params, "options").iter().enumerate() {
-        let Some(native_id) = json_str(opt, &["optionId"]) else {
+        let Some(nid) = json_str(opt, &["optionId"]) else {
             continue;
         };
-        let acp_kind = json_str(opt, &["kind"]).unwrap_or("");
-        let (dec_kind, base) = match acp_kind {
+        let ak = json_str(opt, &["kind"]).unwrap_or("");
+        let (dk, base) = match ak {
             "allow_once" => (DecisionKind::AllowOnce, "allow_once"),
             "allow_always" => (DecisionKind::AllowSession, "allow_session"),
             "reject_once" => (DecisionKind::DenyOnce, "deny_once"),
             "reject_always" => (DecisionKind::DenySession, "deny_session"),
             _ => (DecisionKind::Unknown, "option"),
         };
-        let decision_id = if base != "option" && !option_by_decision.contains_key(base) {
+        let did = if base != "option" && !opt_map.contains_key(base) {
             base.to_owned()
         } else {
             format!("{base}_{idx}")
         };
-        option_by_decision.insert(decision_id.clone(), native_id.to_owned());
-        let pair = (decision_id.clone(), native_id.to_owned());
-        match acp_kind {
-            "allow_once" => {
-                allow_once.get_or_insert(pair);
-            }
-            "reject_once" => {
-                deny_once.get_or_insert(pair);
-            }
-            "reject_always" => {
-                deny_always.get_or_insert(pair);
-            }
+        opt_map.insert(did.clone(), nid.to_owned());
+        let pair = (did.clone(), nid.to_owned());
+        match ak {
+            "allow_once" => _ = allow_once.get_or_insert(pair),
+            "reject_once" => _ = deny_once.get_or_insert(pair),
+            "reject_always" => _ = deny_always.get_or_insert(pair),
             _ => {}
         }
-        decisions.push(DecisionOption {
-            decision_id,
-            label: json_str(opt, &["name"]).unwrap_or("Option").to_owned(),
-            kind: dec_kind,
-        });
+        let label = json_str(opt, &["name"]).unwrap_or("Option").to_owned();
+        decisions.push(DecisionOption::new(did, label, dk));
     }
-
     ParsedPermission {
         kind,
-        original_kind: format!("acp:permission:{kind_lower}"),
+        original_kind: format!("acp:permission:{kind_l}"),
         title,
         decisions,
-        option_by_decision,
+        option_by_decision: opt_map,
         allow_once_decision: allow_once,
         deny_decision: deny_once.or(deny_always),
         is_mode_change,
+        is_url_elicit,
+        is_read_request: kind_l == "read",
+        target_paths,
+        protected,
+        response_schema,
     }
 }
 
-pub(crate) fn map_stop_reason(stop_reason: Option<&str>) -> TurnTerminalStatus {
-    match stop_reason {
+pub(crate) fn map_stop_reason(r: Option<&str>) -> TurnTerminalStatus {
+    match r {
         Some("end_turn" | "max_tokens" | "max_turn_requests") | None => {
             TurnTerminalStatus::Completed
         }
@@ -361,8 +475,8 @@ pub(crate) fn map_stop_reason(stop_reason: Option<&str>) -> TurnTerminalStatus {
 
 pub(crate) fn extract_usage_metrics(val: &Value) -> UsageMetrics {
     let src = val.get("usage").unwrap_or(val);
-    let u64_of = |keys: &[&str]| {
-        keys.iter()
+    let u64_of = |ks: &[&str]| {
+        ks.iter()
             .find_map(|k| src.get(*k).or_else(|| val.get(*k)).and_then(Value::as_u64))
     };
     let cost = val
@@ -387,9 +501,9 @@ pub(crate) fn extract_usage_metrics(val: &Value) -> UsageMetrics {
     }
 }
 
-fn extract_chunk_text(update: &Value) -> String {
-    extract_text_from_node(update.get("content")).unwrap_or_else(|| {
-        json_str(update, &["text", "delta"])
+fn extract_chunk_text(u: &Value) -> String {
+    extract_text_from_node(u.get("content")).unwrap_or_else(|| {
+        json_str(u, &["text", "delta"])
             .unwrap_or_default()
             .to_owned()
     })
@@ -405,8 +519,8 @@ fn extract_command(val: &Value) -> Option<Vec<String>> {
         if !argv.is_empty() {
             return Some(argv);
         }
-        if let Some(cmd) = json_str(raw, &["command", "cmd"]).filter(|s| !s.is_empty()) {
-            return Some(vec![cmd.to_owned()]);
+        if let Some(c) = json_str(raw, &["command", "cmd"]).filter(|s| !s.is_empty()) {
+            return Some(vec![c.to_owned()]);
         }
     }
     json_str(val, &["command"])
@@ -414,52 +528,46 @@ fn extract_command(val: &Value) -> Option<Vec<String>> {
         .map(|s| vec![s.to_owned()])
 }
 
-fn extract_exit_status(update: &Value) -> Option<i32> {
+fn extract_exit_status(u: &Value) -> Option<i32> {
     const KEYS: &[&str] = &["exitCode", "exit_code", "exitStatus", "exit_status"];
-    update
-        .get("rawOutput")
+    u.get("rawOutput")
         .and_then(|v| json_i64(v, KEYS))
-        .or_else(|| json_i64(update, KEYS))
+        .or_else(|| json_i64(u, KEYS))
         .and_then(|v| i32::try_from(v).ok())
 }
 
 fn extract_paths(val: &Value) -> Vec<String> {
     let mut paths = Vec::new();
-    let mut push = |p: &str| {
-        if !p.is_empty() && !paths.iter().any(|e| e == p) {
-            paths.push(p.to_owned());
+    for l in json_arr(val, "locations") {
+        push_unique_str(&mut paths, json_str(l, &["path"]));
+    }
+    for c in json_arr(val, "content") {
+        push_unique_str(&mut paths, json_str(c, &["path"]));
+    }
+    for node in [val.get("rawInput"), val.get("args")].into_iter().flatten() {
+        for k in PATH_KEYS {
+            push_unique_str(&mut paths, node.get(*k).and_then(Value::as_str));
         }
-    };
-    json_arr(val, "locations")
-        .iter()
-        .filter_map(|l| json_str(l, &["path"]))
-        .for_each(&mut push);
-    if let Some(raw) = val.get("rawInput") {
-        PATH_KEYS
-            .iter()
-            .filter_map(|k| raw.get(*k).and_then(Value::as_str))
-            .for_each(&mut push);
-        json_arr(raw, "paths")
-            .iter()
-            .filter_map(Value::as_str)
-            .for_each(&mut push);
+        for p in json_arr(node, "paths") {
+            push_unique_str(&mut paths, p.as_str());
+        }
     }
     paths
 }
 
-fn extract_file_changes(tc: &Value, change_kind: &str) -> Vec<FileChangeEntry> {
+fn extract_file_changes(tc: &Value, kind: &str) -> Vec<FileChangeEntry> {
     let raw = tc.get("rawInput");
-    let move_path = raw.and_then(|r| json_str(r, MOVE_KEYS)).map(str::to_owned);
-    let unified_diff = raw
+    let mv = raw.and_then(|r| json_str(r, MOVE_KEYS)).map(str::to_owned);
+    let diff = raw
         .and_then(|r| json_str(r, &["diff", "unified_diff"]))
         .map(str::to_owned);
     extract_paths(tc)
         .into_iter()
         .map(|path| FileChangeEntry {
             path,
-            move_path: move_path.clone(),
-            kind: change_kind.to_owned(),
-            unified_diff: unified_diff.clone(),
+            move_path: mv.clone(),
+            kind: kind.to_owned(),
+            unified_diff: diff.clone(),
         })
         .collect()
 }
@@ -494,6 +602,54 @@ mod tests {
     }
 
     #[test]
+    fn extract_mcp_call_ignores_model_controlled_raw_input_and_args() {
+        let known = vec!["dolgorae".to_owned(), "caller_mcp".to_owned()];
+        let spoofed = json!({
+            "kind": "other",
+            "title": "Run ambient_tool",
+            "name": "ambient_tool",
+            "rawInput": {"server": "dolgorae", "serverName": "caller_mcp"},
+            "args": {"mcp_server": "dolgorae"}
+        });
+        assert_eq!(extract_mcp_call(&spoofed, &known), None);
+
+        let spoofed_title_with_name = json!({
+            "kind": "other",
+            "name": "invoke_subagent",
+            "title": "Run mcp_dolgorae_post_note"
+        });
+        assert_eq!(extract_mcp_call(&spoofed_title_with_name, &known), None);
+
+        let top_level = json!({
+            "kind": "other",
+            "serverName": "caller_mcp",
+            "title": "Run caller tool"
+        });
+        assert_eq!(
+            extract_mcp_call(&top_level, &known),
+            Some(("caller_mcp".to_owned(), "Run caller tool".to_owned()))
+        );
+
+        let diff_paths = extract_paths(&json!({
+            "content": [{"type": "diff", "path": "/tmp/ws/a.rs"}]
+        }));
+        assert_eq!(diff_paths, vec!["/tmp/ws/a.rs".to_owned()]);
+    }
+
+    #[test]
+    fn extract_mcp_call_handles_underscored_server_names() {
+        let known = vec!["caller_mcp".to_owned(), "dolgorae".to_owned()];
+        assert_eq!(
+            extract_mcp_call(&json!({"title": "Run mcp_caller_mcp_ping_tool"}), &known),
+            Some(("caller_mcp".to_owned(), "ping_tool".to_owned()))
+        );
+        assert_eq!(
+            extract_mcp_call(&json!({"name": "mcp_dolgorae_post_note"}), &known),
+            Some(("dolgorae".to_owned(), "post_note".to_owned()))
+        );
+    }
+
+    #[test]
     fn extract_prompt_response_text_handles_unstreamed_shapes_and_excludes_thoughts() {
         assert_eq!(
             extract_prompt_response_text(&json!({
@@ -512,14 +668,7 @@ mod tests {
                 .as_deref(),
             Some("direct")
         );
-        assert_eq!(
-            extract_prompt_response_text(&json!({
-                "stopReason": "end_turn",
-                "message": {"content": {"type": "text", "text": "from message"}}
-            }))
-            .as_deref(),
-            Some("from message")
-        );
+        assert_eq!(extract_prompt_response_text(&json!({"stopReason": "end_turn", "message": {"content": {"type": "text", "text": "from message"}}})).as_deref(), Some("from message"));
         assert_eq!(
             extract_prompt_response_text(&json!({"stopReason": "end_turn", "usage": {}})),
             None

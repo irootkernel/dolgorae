@@ -94,6 +94,7 @@ keys = [
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
     "AQUARIUM_CONTEXT",
     "DOLGORAE_ACTOR_TOKEN",
     "DOLGORAE_LEAK",
@@ -154,6 +155,7 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
         let exe = std::env::current_exe().expect("current_exe");
         let mut cmd = StdCommand::new(exe);
         cmd.env("DG_AGY_RUNTIME_ENV_SEEDED", "1")
+            .env("GOOGLE_GENAI_USE_VERTEXAI", "1")
             .env("DG_AGY_RUNTIME_ENV_DUMP", &dump_file)
             .env("DG_AGY_RUNTIME_RAN_MARKER", &ran_file)
             .env("DG_PRESERVED_SENTINEL", "keep-oauth-env")
@@ -186,6 +188,7 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
     }
     assert!(std::env::var("AQUARIUM_CONTEXT").is_ok());
     assert!(std::env::var("DOLGORAE_ACTOR_TOKEN").is_ok());
+    assert!(std::env::var("GOOGLE_GENAI_USE_VERTEXAI").is_ok());
 
     let dump_file = PathBuf::from(std::env::var("DG_AGY_RUNTIME_ENV_DUMP").unwrap());
     let ran_file = PathBuf::from(std::env::var("DG_AGY_RUNTIME_RAN_MARKER").unwrap());
@@ -297,6 +300,10 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
         assert!(
             rec["DOLGORAE_LEAK"].is_null(),
             "spawn #{idx} leaked DOLGORAE_LEAK"
+        );
+        assert!(
+            rec["GOOGLE_GENAI_USE_VERTEXAI"].is_null(),
+            "spawn #{idx} leaked GOOGLE_GENAI_USE_VERTEXAI"
         );
         assert_eq!(
             rec["DG_PRESERVED_SENTINEL"], "keep-oauth-env",

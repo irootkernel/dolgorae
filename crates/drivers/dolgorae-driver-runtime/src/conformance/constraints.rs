@@ -17,9 +17,9 @@ use std::time::Duration;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DriverError, DriverErrorKind,
     EventReceiver, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer, InteractionKind,
-    McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent, SettingEvidence,
-    ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, ToolSurfaceForm, TurnInput,
-    TurnTerminalStatus, WriteScope,
+    McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent, OutputSchemaSupport,
+    SettingEvidence, ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint,
+    ToolSurfaceForm, TurnInput, TurnTerminalStatus, WriteScope,
 };
 use serde_json::{Value, json};
 
@@ -71,6 +71,10 @@ pub struct ConstraintConformancePrompts {
 pub struct ConstraintConformanceExpectations {
     /// Expected `effective_settings.approval_behavior.value.mcp_allow_enforcer`.
     pub mcp_allow_enforcer: McpAllowEnforcer,
+    /// Whether the driver enforces `write_scope: { value: workspace_only, required: true }`.
+    pub supports_write_scope_workspace_only: bool,
+    /// Whether the driver enforces `network_access: { value: false, required: true }`.
+    pub supports_network_access_disable: bool,
     /// Whether the driver supports `non_persistent_history: true`.
     pub supports_ephemeral: bool,
     /// Whether `config_isolation: { value: true, required: true }` succeeds on Group 1.
@@ -79,6 +83,11 @@ pub struct ConstraintConformanceExpectations {
     pub supports_workspace_files_surface: bool,
     /// Whether `web_search: { value: false, required: true }` succeeds normally.
     pub supports_web_search_disable: bool,
+    /// Whether web-search tool activity exposes returned URLs alongside `query`.
+    pub supports_web_search_urls: bool,
+    /// Whether driver-auto-approved in-workspace edits emit `InteractionRequested` + `InteractionResolved`
+    /// without a caller round trip (versus silent provider-side approval).
+    pub auto_approved_edits_emit_interaction: bool,
     /// Expected `tool_count` reported for `"caller_mcp"` on the offline fake.
     pub expected_caller_mcp_tool_count: usize,
     /// Expected `structured_output` returned in the unattended workspace-editing scenario.
@@ -367,17 +376,24 @@ pub async fn scenario_13_write_scope_network_and_ephemeral_constraints(
     let c_exp = factory.constraint_expectations();
     let driver = factory.driver();
 
-    // 13a. Enforced write_scope + network_access + optional/required ephemeral.
+    // 13a. Enforced or truthfully unverified write_scope + network_access + ephemeral.
     let mut spec = factory.session_spec(
         ws.path().to_path_buf(),
         AccessMode::WorkspaceWrite,
         ApprovalPolicy::AutoApproveScoped,
     );
-    spec.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
-    spec.constraints.network_access = Some(Constraint::required(false));
-    if c_exp.supports_ephemeral {
-        spec.constraints.non_persistent_history = Some(Constraint::required(true));
-    }
+    spec.constraints.write_scope = Some(Constraint {
+        value: WriteScope::WorkspaceOnly,
+        required: c_exp.supports_write_scope_workspace_only,
+    });
+    spec.constraints.network_access = Some(Constraint {
+        value: false,
+        required: c_exp.supports_network_access_disable,
+    });
+    spec.constraints.non_persistent_history = Some(Constraint {
+        value: true,
+        required: c_exp.supports_ephemeral,
+    });
     let session = timed_op(
         NAME,
         "start_session(constrained)",
@@ -389,28 +405,90 @@ pub async fn scenario_13_write_scope_network_and_ephemeral_constraints(
     let scaps = session.session_capabilities();
     let _ = timed_op(NAME, "close(constrained)", session.close()).await?;
 
-    ensure(
-        NAME,
-        eff.write_scope.value == Some(WriteScope::WorkspaceOnly)
-            && eff.write_scope.evidence != SettingEvidence::Unverified,
-        || {
-            format!(
-                "expected enforced write_scope=workspace_only, got {:?}",
-                eff.write_scope
-            )
-        },
-    )?;
-    ensure(
-        NAME,
-        eff.network_access.value == Some(false)
-            && eff.network_access.evidence != SettingEvidence::Unverified,
-        || {
-            format!(
-                "expected enforced network_access=false, got {:?}",
-                eff.network_access
-            )
-        },
-    )?;
+    if c_exp.supports_write_scope_workspace_only {
+        ensure(
+            NAME,
+            eff.write_scope.value == Some(WriteScope::WorkspaceOnly)
+                && eff.write_scope.evidence != SettingEvidence::Unverified,
+            || {
+                format!(
+                    "expected enforced write_scope=workspace_only, got {:?}",
+                    eff.write_scope
+                )
+            },
+        )?;
+    } else {
+        ensure(
+            NAME,
+            eff.write_scope.evidence == SettingEvidence::Unverified,
+            || {
+                format!(
+                    "expected unverified write_scope when unsupported, got {:?}",
+                    eff.write_scope
+                )
+            },
+        )?;
+        let mut req_ws = factory.session_spec(
+            ws.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        req_ws.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
+        let err = timed_op(
+            NAME,
+            "start_session(req_ws_unsupported)",
+            driver.start_session(req_ws),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| fail(NAME, "unenforced required write_scope must fail"))?;
+        ensure(NAME, matches!(err, DriverError::Unsupported(_)), || {
+            format!("expected Unsupported for unenforced write_scope, got {err:?}")
+        })?;
+    }
+
+    if c_exp.supports_network_access_disable {
+        ensure(
+            NAME,
+            eff.network_access.value == Some(false)
+                && eff.network_access.evidence != SettingEvidence::Unverified,
+            || {
+                format!(
+                    "expected enforced network_access=false, got {:?}",
+                    eff.network_access
+                )
+            },
+        )?;
+    } else {
+        ensure(
+            NAME,
+            eff.network_access.evidence == SettingEvidence::Unverified,
+            || {
+                format!(
+                    "expected unverified network_access when unsupported, got {:?}",
+                    eff.network_access
+                )
+            },
+        )?;
+        let mut req_net = factory.session_spec(
+            ws.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        req_net.constraints.network_access = Some(Constraint::required(false));
+        let err = timed_op(
+            NAME,
+            "start_session(req_net_unsupported)",
+            driver.start_session(req_net),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| fail(NAME, "unenforced required network_access must fail"))?;
+        ensure(NAME, matches!(err, DriverError::Unsupported(_)), || {
+            format!("expected Unsupported for unenforced network_access, got {err:?}")
+        })?;
+    }
+
     if c_exp.supports_ephemeral {
         ensure(
             NAME,
@@ -425,6 +503,39 @@ pub async fn scenario_13_write_scope_network_and_ephemeral_constraints(
         )?;
         ensure(NAME, scaps.resume == Some(false), || {
             format!("ephemeral session must report resume=Some(false), got {scaps:?}")
+        })?;
+    } else {
+        ensure(
+            NAME,
+            eff.non_persistent_history.evidence == SettingEvidence::Unverified,
+            || {
+                format!(
+                    "expected unverified non_persistent_history when unsupported, got {:?}",
+                    eff.non_persistent_history
+                )
+            },
+        )?;
+        let mut req_eph = factory.session_spec(
+            ws.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        req_eph.constraints.non_persistent_history = Some(Constraint::required(true));
+        let err = timed_op(
+            NAME,
+            "start_session(req_eph_unsupported)",
+            driver.start_session(req_eph),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| {
+            fail(
+                NAME,
+                "unsupported required non_persistent_history must fail",
+            )
+        })?;
+        ensure(NAME, matches!(err, DriverError::Unsupported(_)), || {
+            format!("expected Unsupported for unsupported non_persistent_history, got {err:?}")
         })?;
     }
 
@@ -504,14 +615,19 @@ pub async fn scenario_14_tool_surface_config_isolation_and_web_search_decoupling
     );
     spec.mcp_servers
         .push(factory.caller_mcp_server(INTERNAL_MAILBOX_MCP_SERVER));
-    spec.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
-    spec.constraints.network_access = Some(Constraint::required(false));
-    if c_exp.supports_workspace_files_surface {
-        spec.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+    if c_exp.supports_write_scope_workspace_only {
+        spec.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
+    }
+    if c_exp.supports_network_access_disable {
+        spec.constraints.network_access = Some(Constraint::required(false));
+    }
+    spec.constraints.tool_surface = Some(Constraint {
+        value: ToolSurfaceConstraint {
             native_tools: NativeToolGroup::WorkspaceFiles,
             allowed_mcp_servers: Vec::new(),
-        }));
-    }
+        },
+        required: c_exp.supports_workspace_files_surface,
+    });
     if c_exp.supports_config_isolation_g1 {
         spec.constraints.config_isolation = Some(Constraint::required(true));
     }
@@ -548,6 +664,37 @@ pub async fn scenario_14_tool_surface_config_isolation_and_web_search_decoupling
                 )
             },
         )?;
+    } else {
+        ensure(
+            NAME,
+            eff.tool_surface.evidence == SettingEvidence::Unverified,
+            || {
+                format!(
+                    "expected unverified tool_surface when unsupported, got {:?}",
+                    eff.tool_surface
+                )
+            },
+        )?;
+        let mut req_ts = factory.session_spec(
+            ws.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        req_ts.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+            native_tools: NativeToolGroup::WorkspaceFiles,
+            allowed_mcp_servers: Vec::new(),
+        }));
+        let err = timed_op(
+            NAME,
+            "start_session(req_ts_unsupported)",
+            driver.start_session(req_ts),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| fail(NAME, "unenforced required tool_surface must fail"))?;
+        ensure(NAME, matches!(err, DriverError::Unsupported(_)), || {
+            format!("expected Unsupported for unenforced tool_surface, got {err:?}")
+        })?;
     }
     if c_exp.supports_config_isolation_g1 {
         ensure(
@@ -568,6 +715,50 @@ pub async fn scenario_14_tool_surface_config_isolation_and_web_search_decoupling
                 )
             },
         )?;
+    } else {
+        let mut opt_iso = factory.session_spec(
+            ws.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        opt_iso.constraints.config_isolation = Some(Constraint::optional(true));
+        let s_opt_iso = timed_op(
+            NAME,
+            "start_session(opt_config_iso)",
+            driver.start_session(opt_iso),
+        )
+        .await?
+        .map_err(|e| fail(NAME, format!("optional config_isolation failed: {e}")))?;
+        let eff_opt_iso = s_opt_iso.effective_settings();
+        let _ = timed_op(NAME, "close(opt_config_iso)", s_opt_iso.close()).await?;
+        ensure(
+            NAME,
+            eff_opt_iso.config_isolation.group_1.evidence == SettingEvidence::Unverified,
+            || {
+                format!(
+                    "expected unverified config_isolation group_1 when unsupported, got {:?}",
+                    eff_opt_iso.config_isolation
+                )
+            },
+        )?;
+
+        let mut req_iso = factory.session_spec(
+            ws.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        req_iso.constraints.config_isolation = Some(Constraint::required(true));
+        let err = timed_op(
+            NAME,
+            "start_session(req_iso_unsupported)",
+            driver.start_session(req_iso),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| fail(NAME, "unenforced required config_isolation must fail"))?;
+        ensure(NAME, matches!(err, DriverError::Unsupported(_)), || {
+            format!("expected Unsupported for unenforced config_isolation, got {err:?}")
+        })?;
     }
     if c_exp.supports_web_search_disable {
         ensure(
@@ -612,13 +803,20 @@ pub async fn scenario_14_tool_surface_config_isolation_and_web_search_decoupling
             AccessMode::WorkspaceWrite,
             ApprovalPolicy::AutoApproveScoped,
         );
-        opt_ws.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
-        opt_ws.constraints.network_access = Some(Constraint::required(false));
+        if c_exp.supports_write_scope_workspace_only {
+            opt_ws.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
+        }
+        if c_exp.supports_network_access_disable {
+            opt_ws.constraints.network_access = Some(Constraint::required(false));
+        }
         if c_exp.supports_workspace_files_surface {
             opt_ws.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
                 native_tools: NativeToolGroup::WorkspaceFiles,
                 allowed_mcp_servers: Vec::new(),
             }));
+        }
+        if c_exp.supports_config_isolation_g1 {
+            opt_ws.constraints.config_isolation = Some(Constraint::required(true));
         }
         opt_ws.constraints.web_search = Some(Constraint::optional(false));
         let dec = timed_op(
@@ -646,16 +844,18 @@ pub async fn scenario_14_tool_surface_config_isolation_and_web_search_decoupling
                 )
             },
         )?;
-        ensure(
-            NAME,
-            dec_eff.network_access.evidence != SettingEvidence::Unverified,
-            || {
-                format!(
-                    "unremovable optional web_search must not downgrade network_access: {:?}",
-                    dec_eff.network_access
-                )
-            },
-        )?;
+        if c_exp.supports_network_access_disable {
+            ensure(
+                NAME,
+                dec_eff.network_access.evidence != SettingEvidence::Unverified,
+                || {
+                    format!(
+                        "unremovable optional web_search must not downgrade network_access: {:?}",
+                        dec_eff.network_access
+                    )
+                },
+            )?;
+        }
         if c_exp.supports_workspace_files_surface {
             ensure(
                 NAME,
@@ -664,6 +864,18 @@ pub async fn scenario_14_tool_surface_config_isolation_and_web_search_decoupling
                     format!(
                         "unremovable optional web_search must not downgrade tool_surface: {:?}",
                         dec_eff.tool_surface
+                    )
+                },
+            )?;
+        }
+        if c_exp.supports_config_isolation_g1 {
+            ensure(
+                NAME,
+                dec_eff.config_isolation.group_1.evidence != SettingEvidence::Unverified,
+                || {
+                    format!(
+                        "unremovable optional web_search must not downgrade config_isolation: {:?}",
+                        dec_eff.config_isolation
                     )
                 },
             )?;
@@ -802,8 +1014,12 @@ pub async fn scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction(
         factory.caller_mcp_server("caller_mcp"),
         factory.caller_mcp_server(INTERNAL_MAILBOX_MCP_SERVER),
     ];
-    spec.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
-    spec.constraints.network_access = Some(Constraint::required(false));
+    if c_exp.supports_write_scope_workspace_only {
+        spec.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
+    }
+    if c_exp.supports_network_access_disable {
+        spec.constraints.network_access = Some(Constraint::required(false));
+    }
     if c_exp.supports_workspace_files_surface {
         spec.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
             native_tools: NativeToolGroup::WorkspaceFiles,
@@ -845,15 +1061,30 @@ pub async fn scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction(
             && mcps[0].runs_outside_provider_sandbox,
         || format!("unexpected attached mcp_servers report: {mcps:?}"),
     )?;
-    ensure(
-        NAME,
-        eff.write_scope.evidence != SettingEvidence::Unverified
-            && eff.network_access.evidence != SettingEvidence::Unverified,
-        || {
-            "attaching caller MCP server must not downgrade write_scope or network_access"
-                .to_owned()
-        },
-    )?;
+    if driver.supports_caller_mcp_attach_verification() {
+        ensure(
+            NAME,
+            eff.mcp_servers.evidence != SettingEvidence::Unverified,
+            || {
+                "driver advertising caller MCP attach verification must not report Unverified"
+                    .to_owned()
+            },
+        )?;
+    }
+    if c_exp.supports_write_scope_workspace_only {
+        ensure(
+            NAME,
+            eff.write_scope.evidence != SettingEvidence::Unverified,
+            || "attaching caller MCP server must not downgrade write_scope".to_owned(),
+        )?;
+    }
+    if c_exp.supports_network_access_disable {
+        ensure(
+            NAME,
+            eff.network_access.evidence != SettingEvidence::Unverified,
+            || "attaching caller MCP server must not downgrade network_access".to_owned(),
+        )?;
+    }
     if c_exp.supports_workspace_files_surface {
         ensure(
             NAME,
@@ -997,6 +1228,7 @@ pub async fn scenario_17_extended_tool_activity_record(
 ) -> Result<(), ConformanceFailure> {
     const NAME: &str = "17_extended_tool_activity_record";
     let ws = TempDirGuard::new("c17")?;
+    let c_exp = factory.constraint_expectations();
     let c_prompts = factory.constraint_prompts();
     let driver = factory.driver();
 
@@ -1055,8 +1287,8 @@ pub async fn scenario_17_extended_tool_activity_record(
             if mcp_server.is_some() && *outcome == Some(ToolActivityOutcome::Completed) {
                 saw_mcp = true;
             }
-            if query.is_some() && !urls.is_empty() {
-                // URLs must be deduplicated.
+            if query.is_some() && (!c_exp.supports_web_search_urls || !urls.is_empty()) {
+                // URLs must be deduplicated when present.
                 let unique: std::collections::BTreeSet<&str> =
                     urls.iter().map(String::as_str).collect();
                 ensure(NAME, unique.len() == urls.len(), || {
@@ -1105,6 +1337,7 @@ pub async fn scenario_18_unattended_workspace_editing_contract(
     const NAME: &str = "18_unattended_workspace_editing_contract";
     let ws = TempDirGuard::new("c18")?;
     let c_exp = factory.constraint_expectations();
+    let exp = factory.expectations();
     let c_prompts = factory.constraint_prompts();
     let driver = factory.driver();
 
@@ -1119,8 +1352,14 @@ pub async fn scenario_18_unattended_workspace_editing_contract(
         "required": ["ok"],
         "additionalProperties": false
     }));
-    spec.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
-    spec.constraints.network_access = Some(Constraint::required(false));
+    spec.constraints.write_scope = Some(Constraint {
+        value: WriteScope::WorkspaceOnly,
+        required: c_exp.supports_write_scope_workspace_only,
+    });
+    spec.constraints.network_access = Some(Constraint {
+        value: false,
+        required: c_exp.supports_network_access_disable,
+    });
     if c_exp.supports_workspace_files_surface {
         spec.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
             native_tools: NativeToolGroup::WorkspaceFiles,
@@ -1142,14 +1381,26 @@ pub async fn scenario_18_unattended_workspace_editing_contract(
         .map_err(|e| fail(NAME, format!("workspace-editing start failed: {e}")))?;
     let eff = session.effective_settings();
 
-    // Every constraint in the workspace-editing set must report enforced evidence.
+    // Every supported constraint in the workspace-editing set must report enforced evidence.
     ensure(
         NAME,
-        eff.write_scope.evidence != SettingEvidence::Unverified
-            && eff.network_access.evidence != SettingEvidence::Unverified
-            && eff.output_schema.evidence != SettingEvidence::Unverified,
-        || format!("unattended workspace-editing constraints not enforced: {eff:?}"),
+        eff.output_schema.evidence != SettingEvidence::Unverified,
+        || format!("output_schema unverified in workspace-editing session: {eff:?}"),
     )?;
+    if c_exp.supports_write_scope_workspace_only {
+        ensure(
+            NAME,
+            eff.write_scope.evidence != SettingEvidence::Unverified,
+            || format!("write_scope unverified in workspace-editing session: {eff:?}"),
+        )?;
+    }
+    if c_exp.supports_network_access_disable {
+        ensure(
+            NAME,
+            eff.network_access.evidence != SettingEvidence::Unverified,
+            || format!("network_access unverified in workspace-editing session: {eff:?}"),
+        )?;
+    }
     if c_exp.supports_workspace_files_surface {
         ensure(
             NAME,
@@ -1191,8 +1442,9 @@ pub async fn scenario_18_unattended_workspace_editing_contract(
     .await?
     .map_err(|e| fail(NAME, format!("send_turn failed: {e}")))?;
 
-    // Drain events; fail if any caller interaction round trip is requested.
+    // Drain events without ever calling `answer_interaction`: fail on any caller round trip.
     let mut events = Vec::new();
+    let mut pending_auto_ids = std::collections::BTreeSet::new();
     let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
     loop {
         let now = tokio::time::Instant::now();
@@ -1204,24 +1456,44 @@ pub async fn scenario_18_unattended_workspace_editing_contract(
             .map_err(|_| fail(NAME, "timed out receiving event"))?
             .ok_or_else(|| fail(NAME, "event channel closed early"))?;
         if let NormalizedEvent::InteractionRequested { ref request } = ev {
-            // Answer defensively so the session doesn't hang before we return failure.
-            let _ = session
-                .answer_interaction(InteractionAnswer {
-                    interaction_id: request.interaction_id.clone(),
-                    decision_id: match request.kind {
-                        InteractionKind::UserQuestion { .. } => "cancel".to_owned(),
-                        _ => "deny_once".to_owned(),
-                    },
-                    answers: BTreeMap::new(),
-                    payload: None,
-                })
-                .await;
+            if !c_exp.auto_approved_edits_emit_interaction
+                || !matches!(request.kind, InteractionKind::FileChangeApproval { .. })
+            {
+                // Answer defensively so the session doesn't hang before we return failure.
+                let _ = session
+                    .answer_interaction(InteractionAnswer {
+                        interaction_id: request.interaction_id.clone(),
+                        decision_id: match request.kind {
+                            InteractionKind::UserQuestion { .. } => "cancel".to_owned(),
+                            _ => "deny_once".to_owned(),
+                        },
+                        answers: BTreeMap::new(),
+                        payload: None,
+                    })
+                    .await;
+                let _ = timed_op(NAME, "close(edit_err)", session.close()).await;
+                return Err(fail(
+                    NAME,
+                    format!(
+                        "unattended workspace-editing session requested caller interaction: {:?}",
+                        request.kind
+                    ),
+                ));
+            }
+            pending_auto_ids.insert(request.interaction_id.clone());
+        } else if let NormalizedEvent::InteractionResolved {
+            ref interaction_id,
+            ref decision_id,
+            ..
+        } = ev
+            && pending_auto_ids.remove(interaction_id)
+            && decision_id.as_deref() != Some("allow_once")
+        {
             let _ = timed_op(NAME, "close(edit_err)", session.close()).await;
             return Err(fail(
                 NAME,
                 format!(
-                    "unattended workspace-editing session requested caller interaction: {:?}",
-                    request.kind
+                    "expected driver auto-allow for workspace edit interaction '{interaction_id}', got {decision_id:?}"
                 ),
             ));
         }
@@ -1235,6 +1507,11 @@ pub async fn scenario_18_unattended_workspace_editing_contract(
         }
     }
     let _ = timed_op(NAME, "close(edit)", session.close()).await?;
+    ensure(NAME, pending_auto_ids.is_empty(), || {
+        format!(
+            "unattended workspace-editing session left unresolved caller interaction(s): {pending_auto_ids:?}"
+        )
+    })?;
 
     let completed = events.iter().any(|e| {
         matches!(
@@ -1265,23 +1542,47 @@ pub async fn scenario_18_unattended_workspace_editing_contract(
         )
     })?;
 
-    let structured = events.iter().find_map(|e| match e {
-        NormalizedEvent::AssistantMessage {
-            structured_output: Some(v),
-            ..
-        } => Some(v),
-        _ => None,
-    });
-    ensure(
-        NAME,
-        structured == Some(&c_exp.expected_workspace_edit_output),
-        || {
-            format!(
-                "expected structured_output {:?}, got {:?}",
-                c_exp.expected_workspace_edit_output, structured
-            )
-        },
-    )?;
+    if matches!(
+        exp.features.output_schema,
+        OutputSchemaSupport::NativePerTurn | OutputSchemaSupport::NativeSessionOnly
+    ) {
+        let structured = events.iter().find_map(|e| match e {
+            NormalizedEvent::AssistantMessage {
+                structured_output: Some(v),
+                ..
+            } => Some(v),
+            _ => None,
+        });
+        ensure(
+            NAME,
+            structured == Some(&c_exp.expected_workspace_edit_output),
+            || {
+                format!(
+                    "expected structured_output {:?}, got {:?}",
+                    c_exp.expected_workspace_edit_output, structured
+                )
+            },
+        )?;
+    } else {
+        let parsed = events.iter().find_map(|e| match e {
+            NormalizedEvent::AssistantMessage {
+                text,
+                structured_output: None,
+                ..
+            } => serde_json::from_str::<Value>(text).ok(),
+            _ => None,
+        });
+        ensure(
+            NAME,
+            parsed.as_ref() == Some(&c_exp.expected_workspace_edit_output),
+            || {
+                format!(
+                    "expected JSON text {:?} (structured_output=None), got {:?}",
+                    c_exp.expected_workspace_edit_output, parsed
+                )
+            },
+        )?;
+    }
     Ok(())
 }
 

@@ -376,9 +376,9 @@ grant mappings private, and exposes only opaque `String` IDs and
       `model_scope = Session`, `effort_scope = Session`,
       `interactive_approval = Some(true)`, `mcp_injection = Some(true)`,
       `resume = Some(true)`, `non_persistent_history = Some(false)`,
-      `read_roots = None` until `TASK-133`, `web_tool_mode = SearchOnly`,
-      `workspace_file_deletion = Some(false)`, and empty `qualified_versions`
-      until `TASK-114`).
+      `read_roots = Some(false)` until `TASK-114` live verification, `web_tool_mode =
+      SearchOnly`, `workspace_file_deletion = Some(false)`, and empty
+      `qualified_versions` until `TASK-114`).
     - `DriverSession::session_capabilities()` reports dynamic per-session
       capabilities parsed from `initialize` (`agentCapabilities.sessionCapabilities`
       camelCase or snake_case, so `resume` is `Some(true)` or `Some(false)` per
@@ -397,16 +397,19 @@ grant mappings private, and exposes only opaque `String` IDs and
       `SessionSpec.effort` failures at creation still fail `start_session`).
     - **Submission, interrupt, error, and completion invariants**: `send_turn`
       enforces single-active-turn exclusion, gates `TurnStarted` on confirmed
-      `session/prompt` stdin write completion (`written == true`) and waits up
-      to an `80 ms` synchronous-rejection window before emitting `TurnStarted`
-      (never emitting `TurnStarted` on failed write or rejection within the
-      window, and classifying RPC/streaming errors while preserving `native_code`
-      with `provider_error_unknown` fallback), closes any written open turn with
+      `session/prompt` stdin write completion (`written == true`, awaiting
+      `write_done` in notification/permission handlers before emitting turn
+      events) plus a best-effort `80 ms` synchronous-rejection heuristic window
+      (`SUBMIT_ACCEPT_WINDOW`, not a strict wire invariant for slower
+      asynchronous rejections) before emitting `TurnStarted` (never emitting
+      `TurnStarted` on failed write or rejection within the window, and
+      classifying RPC/streaming errors while preserving `native_code` with
+      `provider_error_unknown` fallback), closes any written open turn with
       `TurnCompleted(Failed)` strictly before `SessionClosed` on unexpected EOF,
       and drains/cancels pending `session/request_permission` requests
-      (`InteractionResolved(None)`) strictly before `TurnCompleted` on both
-      `session/cancel` (`TurnTerminalStatus::Interrupted`) and prompt
-      completion. Defensively (live shape to be confirmed in `TASK-114`), when
+      (`cancelled` wire reply + `InteractionResolved(None)`) strictly before
+      `TurnCompleted` on both `session/cancel` (`TurnTerminalStatus::Interrupted`)
+      and prompt completion. Defensively (live shape to be confirmed in `TASK-114`), when
       `session/prompt` completes without streamed `agent_message_chunk`
       notifications, `driver-agy-acp` extracts any final answer carried on
       candidate `session/prompt` response fields or non-chunk `agent_message`
@@ -414,6 +417,91 @@ grant mappings private, and exposes only opaque `String` IDs and
       when the provider ends a denied turn with `stopReason: "end_turn"` and no
       output, the driver emits no `AssistantMessage` and reports
       `TurnTerminalStatus::Completed` (never `Failed`).
+  - **Session constraint contract (`TASK-133`)**:
+    - **Unconstrained legacy parity**: when `SessionConstraints` is empty,
+      `driver-agy-acp` sends the exact legacy argv
+      (`["acp", "--stdio", "--process-per-session"]`), `session/new` /
+      `session/resume` parameters, and mode behavior (preserving Agy's default
+      mode under `WorkspaceWrite` without switching to `accept-edits`, since
+      `auto_approve_scoped` auto-approves in-workspace edits via path checks
+      with zero caller round trips).
+    - **Configuration isolation (`--gemini-dir`)**: when
+      `config_isolation: true` is requested, `driver-agy-acp` creates an
+      ephemeral `0700` directory via RAII guard and passes `--gemini-dir <dir>`
+      and `--include-default-customizations=false` (intended to close the
+      `DF-V2-002` user-level permission pre-allow path in `~/.gemini`; live
+      confirmation of hooks/connectors outside `--gemini-dir` and `DF-V2-002`
+      closure belongs to `TASK-114`), cleans up the directory on `close()`,
+      `Drop`, spawn failure, panic/cancellation, and handshake error, and
+      honestly reports both Group 1 (`isolated: false, hooks_removed: false,
+      plugins_removed: true, user_mcp_servers_removed: true`) and Group 2
+      (`instructions_removed: true, skills_removed: true`) as `unverified` until
+      `TASK-114` (`required: true` fails with `DriverError::Unsupported`;
+      `required: false` passes the flags and proceeds with `unverified`).
+    - **Auth mode mapping**: inspects `_meta.antigravity.tier` and optional
+      `authMode`/`authMethod` on `session/new` / `session/resume` before
+      session creation or resume returns (failing immediately with
+      `DriverErrorKind::Auth` whenever any signal indicates `usage_billed`,
+      shutting down the child and removing any temp config dir), maps
+      consistent subscription signals to `AuthMode::Subscription`
+      (`provider_reported`), maps `login_required` to
+      `AuthMode::LoginRequired`, and reports `{ value: "unknown", evidence:
+      "unverified" }` when signals are missing, ambiguous, or disagree; also
+      strips `GOOGLE_GENAI_USE_VERTEXAI` alongside the 5 shared API-key env vars
+      on every spawn including `probe()`.
+    - **Unverified boundaries, `tool_surface`, & `web_search` decoupling**:
+      passes `--sandbox` when `write_scope` or `network_access: false` is
+      requested, enforces restricted `tool_surface` in `decide_permission`
+      across every approval policy (denying all non-MCP prompted tool requests
+      under `none`, and denying prompted `execute` under
+      `workspace_files`), and truthfully reports `write_scope`, `read_scope`,
+      `network_access`, `non_persistent_history`, and `tool_surface` (listing
+      remaining unprompted `read` in-workspace / `--add-dir` under `none`,
+      `search_web`, and `invoke_subagent`) as `unverified`
+      until `TASK-114` live verification (`required: true` fails with
+      `DriverError::Unsupported`; `required: false` proceeds with
+      `unverified`). `web_search` reports `provider_reported(true)` because Agy
+      cannot remove `search_web` (`web_search: { value: false, required: true }`
+      fails with `Unsupported`; `web_search: { value: false, required: false }`
+      degrades only `web_search` to `unverified(Some(true))` without affecting
+      other constraints).
+    - **Read-only roots (`read_roots`, `DriverFeatures.read_roots = Some(false)`)**:
+      validates and canonicalizes requested directories, passes `--add-dir
+      <dir>`, and hard-denies `FileChangeApproval` write/edit/delete/move
+      prompts targeting `read_roots` across every approval policy (including
+      non-existent new files, symlink + `..` traversals, and dangling
+      symlinks resolved up to a hop limit) while allowing `read` prompts inside
+      `read_roots` under `auto_approve_scoped`. Reports `dolgorae_enforced([])`
+      when omitted or empty `[]`, and honestly reports non-empty `read_roots` as
+      `{ value: null, evidence: "unverified" }` (`unverified_null()`) until
+      `TASK-114` verifies unprompted `invoke_subagent` and `--sandbox`
+      boundaries (`required: true` fails with `DriverError::Unsupported`;
+      `required: false` applies `--add-dir` + driver-side write denial and
+      proceeds with `unverified`).
+    - **Caller MCP servers & extended `ToolActivity`**: implements silent
+      `allow_once` bypass (`mcp_allow_enforcer: "dolgorae"`) only from
+      provider-owned top-level/`_meta` server keys or ACP `name` (falling back
+      to `title` only when `name` is absent/empty: `"Run mcp_<server>_<tool>"`
+      matching longest server prefix first; never trusting model-controlled
+      `rawInput`/`args`) for caller-declared servers and `"dolgorae"`
+      (`kind: "other"`) while not bypassing distinct undeclared ambient MCPs or
+      form/URL elicitations; note that because `user_mcp_servers_removed` is
+      still `unverified` even under `--gemini-dir` isolation, exact
+      declared-server / `"dolgorae"` or `"<server>_*"` flat-prefix collisions
+      remain a documented residual until `TASK-114` (`specs` §13.6). Maps
+      non-lifecycle classified `session/new` MCP
+      attach errors to `DriverError::Unsupported` and reports
+      `effective_settings.mcp_servers` (`provider_reported` when structured
+      status is returned, or `unverified` with `tool_count: 0` on `1.5.20`'s
+      status-less `session/new`). Because `1.5.20` omits pre-turn caller MCP
+      attach status on `session/new`,
+      `AgyAcpDriver::supports_caller_mcp_attach_verification()` stays `false`
+      (failing `CoreEngine` caller-MCP creation closed pre-spawn with `501
+      DRIVER_UNSUPPORTED`) until `TASK-114` live-verifies MCP attachment
+      behavior. Populates extended `ToolActivity` fields (`paths_read`,
+      `paths_written`, `mcp_server`, `search_web` `query` with empty `urls`,
+      `declined` -> `Outcome::Denied` + `DeniedToolRequest`, and `failed` ->
+      `Outcome::Failed`).
 - **Observed runtime quirks**:
   1. **Stdio MCP `env` shape**: pass stdio entries in `session/new` `mcpServers`
      with `env` as an array of `{"name": "...", "value": "..."}` objects, not a
@@ -528,12 +616,12 @@ driver behavior.
 | 11. Inherited `HC_TERMINAL_ID` | `1.5.20` | `observed` | Inheriting `HC_TERMINAL_ID` produces zero terminal escape or OSC 7501 sequences on stdout or stderr. |
 | 12. Provider configuration isolation | `1.5.20` | `observed (partial)` | Live-observed (2026-11-28 on `1.5.19`, re-confirmed 2026-11-30 on `1.5.20`): `agy acp --gemini-dir <separate-dir> --include-default-customizations=false` keeps the Google subscription login and loads no user rules, skills, or plugins from `~/.gemini`. Unobserved: whether separate hooks, connectors, or memory outside `--gemini-dir` can still load. |
 | 13. Native tool removal and containment | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): no launch flag or RPC removes individual built-in tools; containment relies on `session/request_permission` and mode selection. `search_web` runs without permission and cannot be removed. `invoke_subagent` executed without a `session/request_permission` prompt, while shell commands (`execute`) still prompted. `--sandbox` is accepted on `agy acp` and commands still trigger `session/request_permission` (`execute`). Unobserved: actual OS-level filesystem or network confinement enforced by `--sandbox` after a command is approved (to be evaluated in `TASK-114`). |
-| 14. Auth mode reporting and API key override | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): subscription tier is returned immediately in `session/new` `_meta.antigravity.tier` (`{name, id, upgradeUri}`) before session creation returns. Setting `GEMINI_API_KEY` in the environment alongside an active Google OAuth login did not override OAuth (`_meta.antigravity.tier` still reported the subscription tier). `driver-agy-acp` strips provider API-key variables from child environments via `dolgorae-driver-runtime` (`TASK-112`); enforcing subscription-only mode via `_meta.antigravity.tier` is scheduled for `TASK-133`. Unobserved: what `agy` reports under pure API-key authentication without an active Google OAuth login (because `--app-data-dir` rejects absolute isolated paths and testing would risk disturbing global login state). |
+| 14. Auth mode reporting and API key override | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): subscription tier is returned immediately in `session/new` `_meta.antigravity.tier` (`{name, id, upgradeUri}`) before session creation returns. Setting `GEMINI_API_KEY` in the environment alongside an active Google OAuth login did not override OAuth (`_meta.antigravity.tier` still reported the subscription tier). `driver-agy-acp` strips provider API-key variables (`TASK-112`) plus `GOOGLE_GENAI_USE_VERTEXAI` and enforces subscription-only auth via `_meta.antigravity.tier` before creation returns (`TASK-133`), reporting `unknown`/`unverified` only on missing or ambiguous responses. Unobserved: what `agy` reports under pure API-key authentication without an active Google OAuth login (because `--app-data-dir` rejects absolute isolated paths and testing would risk disturbing global login state). |
 | 15. Access-mode read and write scope | `1.5.20` | `observed (partial)` | Live-observed (`1.5.19` and `1.5.20`): in an isolated `--gemini-dir` session, reading outside the workspace prompts (`kind: "read"`). In `accept-edits` mode, creating and modifying files inside the workspace requires no prompt, while file deletion (invoked via `rm`, `kind: "execute"`), outside writes (`kind: "edit"`), and network/shell commands (`kind: "execute"`) prompt. There is no native file-delete tool. Unobserved: explicit `/tmp` and `$TMPDIR` read/write boundaries across `default`, `accept-edits`, `auto`, and `plan` modes. |
-| 16. Caller-supplied MCP server | `1.5.20` | `observed` | Runs outside any provider sandbox (`1.5.19` and `1.5.20`). Every MCP tool call triggers `session/request_permission` (`kind: "other"`, title `"Run mcp_<server>_<tool>"`), so current `auto_deny` and `auto_approve_scoped` deny every MCP tool call until `TASK-133` adds the driver `allow` rule. |
+| 16. Caller-supplied MCP server | `1.5.20` | `observed` | Runs outside any provider sandbox (`1.5.19` and `1.5.20`). Every MCP tool call triggers `session/request_permission` (`kind: "other"`, title `"Run mcp_<server>_<tool>"`); `driver-agy-acp` (`TASK-133`) enforces the silent `allow_once` rule (`mcp_allow_enforcer: "dolgorae"`) for caller-declared and `"dolgorae"` mailbox calls while continuing to subject distinct undeclared ambient MCPs (see specs §13.6 flat-prefix residual) and form/URL elicitations to the session's approval policy. |
 | 17. Turn end after denied request | `1.5.20` | `observed` | Rejecting `session/request_permission` (`optionId: "deny"`) ends `session/prompt` with `stopReason: "end_turn"` and no `agent_message_chunk`. The session stays usable for later turns (`1.5.19` and `1.5.20`). |
 | 18. Web tool scope and observability | `1.5.20` | `observed` | `search_web` runs without permission, performs web search only (no arbitrary URL fetch tool in the default ACP surface), and cannot be removed. `tool_call` and `tool_call_update` record `name: "search_web"`, `kind: "search"`, and `args.query` / `rawInput.query`, but do not expose returned URLs or `rawOutput`. |
-| 19. Extra read-only directories (`read_roots`) | `1.5.20` | `observed` | Live-observed CLI behavior: passing `--add-dir <dir>` allows prompt-free reads inside `<dir>`, while writing to `<dir>` still triggers `session/request_permission` (`kind: "edit"` with the target path in `locations`). Current `driver-agy-acp` (`crates/drivers/driver-agy-acp/src/launch.rs` / `src/session.rs`) does not pass `--add-dir` or enforce `read_roots` yet; driver-side `--add-dir` wiring in `launch.rs` and write denial in `session.rs` are scheduled for `TASK-133`. |
+| 19. Extra read-only directories (`read_roots`) | `1.5.20` | `observed` | Live-observed CLI behavior: passing `--add-dir <dir>` allows prompt-free reads inside `<dir>`, while writing to `<dir>` still triggers `session/request_permission` (`kind: "edit"` with the target path in `locations`). `driver-agy-acp` (`TASK-133`) passes `--add-dir <dir>` when requested and hard-denies `FileChangeApproval` writes targeting `read_roots` across all approval policies (including symlink, `..`, non-existent, and dangling-symlink paths), while advertising `features.read_roots = Some(false)` and reporting non-empty `read_roots` as `{ value: null, evidence: "unverified" }` until `TASK-114` live-verifies `invoke_subagent` and `--sandbox` boundaries. |
 | 20. Non-persistent provider history | `1.5.20` | `observed` | No non-persistent session flag or `session/new` parameter exists in `agy 1.5.20`; sessions remain resumable via `session/resume` even after `session/close`. |
 
 ## 5. Offline Fake Discrepancies
@@ -686,19 +774,26 @@ and `agy_runtime_env.rs` under `FAKE_AGY_SCENARIO` / `FAKE_AGY_INTERLEAVED_NEW`:
      and end `session/prompt` immediately on denial with `stopReason: "end_turn"`,
      `1.5.20`-shaped `usage` (`cachedReadTokens`, `cachedWriteTokens`,
      `thoughtTokens`, `totalTokens`), and no `agent_message_chunk`.
-2. **Remaining discrepancies (for `TASK-133` and `TASK-114`)**:
-   - `TASK-133`: CLI argv does not yet validate `--gemini-dir`,
-     `--include-default-customizations`, `--add-dir`, or `--sandbox`, and
-     constraint-specific tool frames (MCP calls with `kind: "other"`,
-     `search_web` `kind: "search"`, and unprompted `invoke_subagent`) are not
-     yet wired into the fake.
-   - `TASK-114`: `session/resume` echoes any supplied `sessionId` without
-     checking persisted session storage; live `1.5.24` confirmation of any
-     unstreamed final-answer response fields and live error codes (where
+2. **Aligned in `TASK-133` (constraints, strict argv, and extended tool frames)**:
+   - Strictly validates `agy 1.5.20` ACP CLI arguments (`acp`, `--stdio`,
+     `--process-per-session`, `--gemini-dir`, `--include-default-customizations`,
+     `--add-dir`, `--sandbox`), exiting with code 2 on unknown flags and logging
+     parsed arguments.
+   - Adds fault/mode hooks (`FAKE_AGY_TIER_MODE`, `FAKE_AGY_MCP_ATTACH_FAIL`,
+     `FAKE_AGY_MCP_STATUS_REPORT`, `FAKE_AGY_READ_ROOT_TARGET`) and constraint
+     prompt triggers (`mcp_allow_mix`, `mcp_allow_form_and_url`,
+     `tool_activity_extended` covering `read`/`edit`/`mcp`/`search_web`/
+     `invoke_subagent`/`declined`/`failed`, `workspace_edit_structured`, and
+     `read_roots_access`).
+3. **Remaining discrepancies (for `TASK-114`)**:
+   - `session/resume` echoes any supplied `sessionId` without checking persisted
+     session storage; live `1.5.24` confirmation of any unstreamed final-answer
+     response fields, `--sandbox` OS confinement of `/tmp` and `$TMPDIR`,
+     `invoke_subagent` boundary behavior, and live error codes (where
      `result.content`/`result.text`/`agent_message`, `sessionUpdate: "error"`,
      `-32001`/`-32005` `data.code`, and `-32601`/`-32602` `thought_level` errors
      are synthetic shapes in the fake today) belongs to `TASK-114`.
-3. **Intentional synthetic test scenarios (keep)**: shared base conformance
+4. **Intentional synthetic test scenarios (keep)**: shared base conformance
    triggers (`basic_stream`, `simple_ok`, `interrupt_me`, `crash_now`,
    `ack_then_exit`, `reject_turn_quota`, `slow_turn_ack`, `approval_all`,
    `auto_scoped_mix`, `readonly_file`, `classified_errors`, `spawn_grandchild`),
@@ -818,16 +913,20 @@ unobserved signals as unknown or unverified:
   session, and persisted `non_persistent_history` resume support before closing
   a live handle or invoking `AgentDriver::resume_session`, failing with HTTP
   `501` (`DRIVER_UNSUPPORTED`) when resume is unsupported.
-- **Session constraints, effective settings, and qualified versions (`TASK-124`, `TASK-125`, `TASK-126`, `TASK-135`, `TASK-127`)**:
+- **Session constraints, effective settings, and qualified versions (`TASK-124`, `TASK-125`, `TASK-126`, `TASK-135`, `TASK-127`, `TASK-133`)**:
   `SessionSpec.constraints` and `ResumeSpec.constraints` carry optional
   `SessionConstraints` (`write_scope`, `read_scope`, `read_roots`,
   `network_access`, `non_persistent_history`, `tool_surface`,
   `config_isolation`, `web_search`, each `{value, required}`). `DriverSession::effective_settings()`
   defaults to `EffectiveSettings::default()` (all settings `unverified` and
   `auth_mode.value = "unknown"`, never `null`) so unported drivers stay truthful
-  with zero glue; `driver-agy-acp` populates `driver_binary` identity via
-  `dolgorae-driver-runtime` (`TASK-112`) while leaving constraint fields
-  unverified until `TASK-133`. `CoreEngine` merges core-owned fields, rejects `usage_billed`
+  with zero glue; `driver-agy-acp` now implements the `TASK-133` session
+  constraint contract (`config_isolation`, pre-creation `auth_mode`,
+  `read_roots` wiring, optional `web_search` decoupling, silent `allow` rule,
+  extended `ToolActivity`, and honest `unverified` boundaries ahead of
+  `TASK-114` live verification, while leaving `driver-claude-wire` constraint
+  enforcement until `TASK-115`/`TASK-134`).
+  `CoreEngine` merges core-owned fields, rejects `usage_billed`
   before session creation returns, enforces required constraints (`501
   DRIVER_UNSUPPORTED`), persists `constraints` and `effective_settings` in
   SQLite (`SCHEMA_VERSION = 3`), and overlays the live session-wide

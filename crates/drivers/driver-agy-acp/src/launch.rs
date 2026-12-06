@@ -1,39 +1,92 @@
-//! Subprocess launch, child environment hygiene, and ACP v1 handshake.
+//! Subprocess launch, child environment hygiene, constraint wiring, and ACP v1 handshake.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use dolgorae_driver_runtime::{
-    ChildEnvPolicy, RpcCorrelator, SharedNdjsonWriter, StderrTail, binary_identity_for_path,
-    binary_identity_setting, json_str, spawn_process_group,
-};
-use dolgorae_spi::{
-    AccessMode, DriverError, EffectiveSettings, SessionCapabilities, SessionSpec, SettingScope,
-    event_channel,
-};
+use dolgorae_driver_runtime::*;
+use dolgorae_spi::*;
 use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
-use crate::protocol::{
-    AgentSessionCaps, build_initialize_params, build_session_params, parse_session_capabilities,
-    parse_session_caps, select_readonly_mode,
-};
-use crate::session::{AgySession, EffortState, RPC_TIMEOUT, SessionShared, run_stdout_reader};
+use crate::protocol::*;
+use crate::session::{AgySession, EffortRpcError, EffortState, SessionShared, run_stdout_reader};
 use crate::{DRIVER_ID, QUALIFIED_VERSIONS};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 fn normalize_agent_version(ver: &str) -> String {
-    let trimmed = ver.trim();
-    if trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        format!("agy {trimmed}")
+    let t = ver.trim();
+    if t.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("agy {t}")
     } else {
-        trimmed.to_owned()
+        t.to_owned()
+    }
+}
+
+fn is_mcp_attach_rpc_error(err: &DriverError) -> bool {
+    use DriverErrorKind as K;
+    let DriverError::Classified {
+        kind,
+        message,
+        native_code,
+    } = err
+    else {
+        return false;
+    };
+    !matches!(
+        kind,
+        K::Auth | K::Quota | K::RateLimit | K::Timeout | K::ProcessExit
+    ) && (message.to_ascii_lowercase().contains("mcp")
+        || native_code
+            .as_deref()
+            .is_some_and(|c| c.to_ascii_lowercase().contains("mcp")))
+}
+
+fn build_tool_surface(spec: &SessionSpec) -> EffectiveSetting<ToolSurfaceReport> {
+    use ToolSurfaceForm::{Contained, Unrestricted};
+    let Some(req) = spec.constraints.tool_surface.as_ref() else {
+        return EffectiveSetting::unverified_null();
+    };
+    let mcps: Vec<String> = spec
+        .mcp_servers
+        .iter()
+        .filter(|s| s.name != INTERNAL_MAILBOX_MCP_SERVER)
+        .map(|s| s.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (form, tools): (ToolSurfaceForm, &[&str]) = match req.value.native_tools {
+        NativeToolGroup::Full => (
+            Unrestricted,
+            &["execute", "read", "edit", "search_web", "invoke_subagent"],
+        ),
+        NativeToolGroup::WorkspaceFiles => (
+            Contained,
+            &["read", "edit", "search_web", "invoke_subagent"],
+        ),
+        NativeToolGroup::None => (Contained, &["read", "search_web", "invoke_subagent"]),
+    };
+    let rep = ToolSurfaceReport {
+        native_tools: Some(req.value.native_tools),
+        allowed_mcp_servers: mcps,
+        form,
+        enforcer: ToolSurfaceEnforcer::Dolgorae,
+        remaining_native_tools: tools.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    EffectiveSetting::unverified(Some(rep))
+}
+
+struct TempDirCleanup(Option<PathBuf>);
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(ref d) = self.0 {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }
 
@@ -43,9 +96,36 @@ pub(crate) async fn launch_session(
     cached_version: Option<String>,
     spec: SessionSpec,
 ) -> Result<AgySession, DriverError> {
+    let (rr_disp, rr_canon) = match spec.constraints.read_roots.as_ref() {
+        Some(rr) if !rr.value.is_empty() => validate_read_roots(&rr.value)?,
+        _ => (Vec::new(), Vec::new()),
+    };
+    let mut iso_guard = TempDirCleanup(
+        spec.constraints
+            .isolates_config()
+            .then(|| create_private_temp_dir("dolgorae-agy-gemini"))
+            .transpose()?,
+    );
+
     let mut cmd = Command::new(binary);
     cmd.args(["acp", "--stdio", "--process-per-session"]);
-    ChildEnvPolicy::from_session_env(&spec.env).apply_to_tokio(&mut cmd);
+    if let Some(ref dir) = iso_guard.0 {
+        cmd.arg("--gemini-dir")
+            .arg(dir)
+            .arg("--include-default-customizations=false");
+    }
+    for root in &rr_disp {
+        cmd.arg("--add-dir").arg(root);
+    }
+    if spec.constraints.write_scope.is_some()
+        || spec.constraints.network_access.is_some_and(|n| !n.value)
+    {
+        cmd.arg("--sandbox");
+    }
+    ChildEnvPolicy::from_session_env(&spec.env)
+        .deny_key("GOOGLE_GENAI_USE_VERTEXAI")
+        .apply_to_tokio(&mut cmd);
+
     let (process, stdio) = spawn_process_group(&mut cmd)?;
 
     let (event_tx, event_rx) = event_channel(EVENT_CHANNEL_CAPACITY);
@@ -53,7 +133,7 @@ pub(crate) async fn launch_session(
     let shared = Arc::new(SessionShared {
         writer: SharedNdjsonWriter::new(stdio.stdin, "session stdin is closed"),
         rpc: RpcCorrelator::new(),
-        pending: StdMutex::new(HashMap::new()),
+        pending: StdMutex::new(PendingInteractionTable::default()),
         active_turn: StdMutex::new(None),
         effort: StdMutex::new(EffortState::default()),
         emit_mu: AsyncMutex::new(()),
@@ -62,12 +142,19 @@ pub(crate) async fn launch_session(
         event_tx,
         workspace: spec.workspace.clone(),
         access: spec.access,
+        read_only: spec.constraints.is_read_only(spec.access),
         approval_policy: spec.approval_policy,
+        native_tools: spec
+            .constraints
+            .tool_surface
+            .as_ref()
+            .map(|t| t.value.native_tools),
+        allowed_mcp_servers: mcp_allow_rule_servers(&spec.mcp_servers),
+        read_roots: rr_canon,
         stderr_tail: stderr_tail.clone(),
     });
 
-    // Start stderr drainer and stdout reader BEFORE `initialize` so interleaved
-    // `session/update` notifications during `session/new` never deadlock RPC waiters.
+    // Start drainer and stdout reader before `initialize` so interleaved notifications never deadlock RPC waiters.
     let mut tasks = Vec::new();
     if let Some(stderr) = stdio.stderr {
         tasks.push(stderr_tail.spawn_drain(stderr, DRIVER_ID));
@@ -77,9 +164,15 @@ pub(crate) async fn launch_session(
         Arc::clone(&shared),
     )));
 
-    let handshake =
-        run_handshake(&shared, binary, &spec, resume_id.as_deref(), cached_version).await;
-    match handshake {
+    let hs = run_handshake(
+        &shared,
+        binary,
+        &spec,
+        resume_id.as_deref(),
+        cached_version,
+        rr_disp,
+    );
+    match hs.await {
         Ok((provider_session_id, caps, session_caps, effective_settings)) => Ok(AgySession {
             provider_session_id,
             supports_close: caps.supports_close,
@@ -90,15 +183,23 @@ pub(crate) async fn launch_session(
             process,
             close_rpc_done: OnceCell::new(),
             tasks: AsyncMutex::new(tasks),
+            isolated_config_dir: iso_guard.0.take(),
         }),
         Err(err) => {
             shared.writer.try_close();
             let _ = process.shutdown(CLOSE_GRACE).await;
-            tasks.into_iter().for_each(|task| task.abort());
+            tasks.into_iter().for_each(|t| t.abort());
             Err(err)
         }
     }
 }
+
+type HandshakeOut = (
+    String,
+    AgentSessionCaps,
+    SessionCapabilities,
+    EffectiveSettings,
+);
 
 async fn run_handshake(
     shared: &SessionShared,
@@ -106,81 +207,173 @@ async fn run_handshake(
     spec: &SessionSpec,
     resume_id: Option<&str>,
     cached_version: Option<String>,
-) -> Result<
-    (
-        String,
-        AgentSessionCaps,
-        SessionCapabilities,
-        EffectiveSettings,
-    ),
-    DriverError,
-> {
-    let init = shared
-        .send_rpc("initialize", build_initialize_params(), RPC_TIMEOUT)
-        .await?;
+    rr_disp: Vec<String>,
+) -> Result<HandshakeOut, DriverError> {
+    let init = shared.rpc("initialize", build_initialize_params()).await?;
     let caps = parse_session_caps(&init);
-
     let (method, fallback_sid) = match resume_id {
         Some(_) if !caps.supports_resume => {
-            return Err(DriverError::Unsupported(
-                "ACP agent does not advertise sessionCapabilities.resume".to_owned(),
-            ));
+            return Err(DriverError::Unsupported("ACP agent lacks resume".into()));
         }
         Some(rid) => ("session/resume", Some(rid)),
         None => ("session/new", None),
     };
-    let params = build_session_params(spec, resume_id);
-    let session_res = shared.send_rpc(method, params, RPC_TIMEOUT).await?;
+    let has_caller_mcps = spec
+        .mcp_servers
+        .iter()
+        .any(|s| s.name != INTERNAL_MAILBOX_MCP_SERVER);
+    let session_res = match shared
+        .rpc(method, build_session_params(spec, resume_id))
+        .await
+    {
+        Ok(res) => res,
+        Err(e) if has_caller_mcps && is_mcp_attach_rpc_error(&e) => {
+            return Err(DriverError::Unsupported(e.to_string()));
+        }
+        Err(e) => return Err(e),
+    };
     let sid = json_str(&session_res, &["sessionId"])
         .filter(|s| !s.is_empty())
         .or(fallback_sid)
         .map(str::to_owned)
-        .ok_or_else(|| DriverError::Protocol("session/new missing sessionId".to_owned()))?;
+        .ok_or_else(|| DriverError::Protocol("session/new missing sessionId".into()))?;
+
+    let (auth_mode, auth_code) = parse_auth_mode(&session_res);
+    enforce_required_auth(&auth_mode, auth_code.as_deref())?;
+    let mcp_servers = parse_attached_mcps(&session_res, &spec.mcp_servers)?;
 
     let session_caps = parse_session_capabilities(caps, &session_res);
+    let mut mode = extract_current_mode(&session_res);
+    let mut model = extract_current_model(&session_res);
 
-    if spec.access == AccessMode::ReadOnly {
-        let mode_id = select_readonly_mode(&session_res).ok_or_else(|| {
-            DriverError::Unsupported(
-                "provider did not advertise a read-only or ask-before-edits mode for AccessMode::ReadOnly"
-                    .to_owned(),
-            )
+    if spec.constraints.is_read_only(spec.access) {
+        let mid = select_readonly_mode(&session_res).ok_or_else(|| {
+            DriverError::Unsupported("no read-only or ask mode for ReadOnly".into())
         })?;
-        shared
-            .send_rpc(
-                "session/set_mode",
-                json!({"sessionId": sid, "modeId": mode_id}),
-                RPC_TIMEOUT,
-            )
+        let r = shared
+            .rpc("session/set_mode", json!({"sessionId": sid, "modeId": mid}))
             .await?;
+        mode = extract_current_mode(&r).or(Some(mid));
     }
-    if let Some(model) = spec.model.as_deref() {
-        let p = json!({"sessionId": sid, "modelId": model});
-        shared.send_rpc("session/set_model", p, RPC_TIMEOUT).await?;
+    if let Some(m) = spec.model.as_deref() {
+        let r = shared
+            .rpc("session/set_model", json!({"sessionId": sid, "modelId": m}))
+            .await?;
+        model = extract_current_model(&r).or_else(|| Some(m.to_owned()));
     }
 
-    let effort_supported = session_caps.effort_scope != SettingScope::Unsupported;
-    let baseline_effort = if let Some(effort) = spec.effort.as_deref() {
-        let applied = shared
-            .set_effort(&sid, effort)
-            .await
-            .map_err(|e| e.into_driver_error(effort))?;
-        Some(applied)
+    let effort_ok = session_caps.effort_scope != SettingScope::Unsupported;
+    let base_effort = if let Some(eff) = spec.effort.as_deref() {
+        match shared.set_effort(&sid, eff).await {
+            Ok(a) => Some(a),
+            Err(EffortRpcError::Ignorable) => {
+                return Err(DriverError::InvalidConfig(format!(
+                    "rejected effort '{eff}'"
+                )));
+            }
+            Err(EffortRpcError::Fatal(e)) => return Err(e),
+        }
     } else {
         session_caps.default_effort.clone()
     };
-    shared.init_effort(effort_supported, baseline_effort);
+    shared.init_effort(effort_ok, base_effort.clone());
 
-    let version = cached_version.or_else(|| {
+    let ver = cached_version.or_else(|| {
         init.get("agentInfo")
-            .and_then(|info| json_str(info, &["version"]))
+            .and_then(|i| json_str(i, &["version"]))
             .filter(|v| !v.trim().is_empty())
             .map(normalize_agent_version)
     });
-    let bin_id = binary_identity_for_path(binary, version, QUALIFIED_VERSIONS).await;
-    let effective_settings = EffectiveSettings {
+    let bin_id = binary_identity_for_path(binary, ver, QUALIFIED_VERSIONS).await;
+    let read_roots = if rr_disp.is_empty() {
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    } else {
+        EffectiveSetting::unverified_null()
+    };
+    let g1 = ConfigIsolationGroup1 {
+        plugins_removed: true,
+        user_mcp_servers_removed: true,
+        ..Default::default()
+    };
+    let g2 = ConfigIsolationGroup2 {
+        instructions_removed: true,
+        skills_removed: true,
+        ..Default::default()
+    };
+    let mut eff = EffectiveSettings {
+        working_directory: EffectiveSetting::reported_or_unverified(
+            json_str_owned(&session_res, &["cwd"]),
+            Some(resolve_abs_cwd(&spec.workspace)),
+        ),
+        read_roots,
+        model: EffectiveSetting::reported_or_unverified(model, spec.model.clone()),
+        effort: EffectiveSetting::for_effort(spec.effort.as_deref(), base_effort.as_deref()),
+        auth_mode,
+        tool_surface: build_tool_surface(spec),
+        web_search: EffectiveSetting::provider_reported(true),
+        config_isolation: ConfigIsolationReport::build(
+            spec.constraints.config_isolation,
+            g1,
+            false,
+            g2,
+            false,
+        ),
+        mcp_servers,
+        approval_behavior: EffectiveSetting::for_approval_with_mcp(
+            spec.approval_policy,
+            mode,
+            McpAllowEnforcer::Dolgorae,
+        ),
         driver_binary: binary_identity_setting(bin_id),
+        output_schema: OutputSchemaReport::effective(spec.output_schema.is_some(), false),
         ..EffectiveSettings::default()
     };
-    Ok((sid, caps, session_caps, effective_settings))
+    validate_constraints(&spec.constraints, &mut eff)?;
+    Ok((sid, caps, session_caps, eff))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_mcp_attach_rpc_error_only_matches_non_lifecycle_classified_mcp_errors() {
+        assert!(!is_mcp_attach_rpc_error(&DriverError::Timeout(
+            "mcp timeout".into()
+        )));
+        assert!(!is_mcp_attach_rpc_error(&DriverError::ProcessExited(
+            "mcp crashed".into()
+        )));
+        assert!(!is_mcp_attach_rpc_error(&DriverError::Io(
+            std::io::Error::other("mcp broken pipe")
+        )));
+        for kind in [
+            DriverErrorKind::Timeout,
+            DriverErrorKind::Auth,
+            DriverErrorKind::Quota,
+            DriverErrorKind::RateLimit,
+            DriverErrorKind::ProcessExit,
+        ] {
+            assert!(!is_mcp_attach_rpc_error(&DriverError::classified(
+                kind,
+                "mcp error",
+                None
+            )));
+        }
+        assert!(is_mcp_attach_rpc_error(&DriverError::classified(
+            DriverErrorKind::Protocol,
+            "rpc 'session/new': mcp attach failed",
+            None,
+        )));
+        assert!(is_mcp_attach_rpc_error(&DriverError::classified(
+            DriverErrorKind::ProviderErrorUnknown,
+            "rpc failed",
+            Some("MCP_CONNECT_FAILED".into()),
+        )));
+        assert!(!is_mcp_attach_rpc_error(&DriverError::classified(
+            DriverErrorKind::Protocol,
+            "unrelated error",
+            None,
+        )));
+    }
 }

@@ -1,0 +1,1009 @@
+//! Dedicated `TASK-133` session constraint contract integration tests for `driver-agy-acp`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use dolgorae_spi::*;
+use driver_agy_acp::AgyDriver;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn fake_agy_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fake_agy_acp.py")
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("dolgorae-agy-c133-{label}-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
+        let script = self.0.join(name);
+        let mut lines = vec!["#!/bin/sh".to_owned()];
+        for (k, v) in envs {
+            lines.push(format!("export {k}='{}'", v.replace('\'', "'\\''")));
+        }
+        lines.push(format!(
+            "exec python3 '{}' \"$@\"",
+            fake_agy_bin().display()
+        ));
+        fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+        script
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn base_spec(workspace: PathBuf, access: AccessMode, policy: ApprovalPolicy) -> SessionSpec {
+    SessionSpec {
+        workspace,
+        role_instructions: Some("Be concise.".to_owned()),
+        model: Some("gemini-2.5-pro".to_owned()),
+        effort: None,
+        access,
+        approval_policy: policy,
+        output_schema: None,
+        mcp_servers: Vec::new(),
+        env: BTreeMap::new(),
+        constraints: SessionConstraints::default(),
+    }
+}
+
+fn read_wire_log(log_path: &Path) -> Vec<Value> {
+    fs::read_to_string(log_path)
+        .expect("read wire log")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid json"))
+        .collect()
+}
+
+async fn drain_turn(rx: &mut EventReceiver) -> Vec<NormalizedEvent> {
+    let mut events = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event stream open");
+        let done = matches!(ev, NormalizedEvent::TurnCompleted { .. });
+        events.push(ev);
+        if done {
+            return events;
+        }
+    }
+}
+
+fn plain_turn(text: &str) -> TurnInput {
+    TurnInput {
+        text: text.to_owned(),
+        effort: None,
+        attachments: Vec::new(),
+        output_schema_override: None,
+    }
+}
+
+#[tokio::test]
+async fn unconstrained_session_preserves_legacy_argv_params_and_default_mode() {
+    let dir = TempDirGuard::new("unconstrained");
+    let log = dir.path().join("wire.jsonl");
+    let bin = dir.make_wrapper("agy-log.sh", &[("FAKE_AGY_LOG", &log.to_string_lossy())]);
+    let driver = AgyDriver::with_binary(bin);
+
+    // 1. Unconstrained WorkspaceWrite start_session: exact legacy argv, no set_mode.
+    let s1 = driver
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        ))
+        .await
+        .expect("unconstrained start");
+    let sid = s1.provider_session_id().to_owned();
+    let eff1 = s1.effective_settings();
+    assert_eq!(
+        eff1.auth_mode,
+        EffectiveAuthMode::provider_reported(AuthMode::Subscription)
+    );
+    assert_eq!(
+        eff1.read_roots,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+    assert_eq!(
+        eff1.mcp_servers,
+        EffectiveSetting::dolgorae_enforced(Vec::new())
+    );
+    assert_eq!(eff1.web_search, EffectiveSetting::provider_reported(true));
+    assert_eq!(eff1.config_isolation, ConfigIsolationReport::default());
+    s1.close().await.expect("close s1");
+
+    // 2. Unconstrained resume_session: exact legacy argv and session/resume params.
+    let s2 = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid.clone(),
+            workspace: dir.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::AutoApproveScoped,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints::default(),
+        })
+        .await
+        .expect("unconstrained resume");
+    s2.close().await.expect("close s2");
+
+    let records = read_wire_log(&log);
+    let argvs: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["event"] == "argv")
+        .map(|r| &r["argv"])
+        .collect();
+    assert_eq!(argvs.len(), 2);
+    for argv in argvs {
+        assert_eq!(
+            *argv,
+            json!(["acp", "--stdio", "--process-per-session"]),
+            "unconstrained session must emit exact legacy argv"
+        );
+    }
+    assert!(
+        !records
+            .iter()
+            .any(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/set_mode"),
+        "WorkspaceWrite must keep default mode without calling session/set_mode"
+    );
+    let resume_call = records
+        .iter()
+        .find(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/resume")
+        .expect("session/resume");
+    assert_eq!(resume_call["msg"]["params"]["sessionId"], json!(sid));
+}
+
+#[tokio::test]
+async fn config_isolation_wires_gemini_dir_0700_and_cleans_up_on_close_drop_and_error() {
+    let dir = TempDirGuard::new("iso");
+    let log = dir.path().join("iso.jsonl");
+    let bin = dir.make_wrapper("agy-iso.sh", &[("FAKE_AGY_LOG", &log.to_string_lossy())]);
+    let driver = AgyDriver::with_binary(bin);
+
+    // 0. config_isolation: required(true) fails with Unsupported (Group 1 unverified until TASK-114).
+    let mut req_spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    req_spec.constraints.config_isolation = Some(Constraint::required(true));
+    assert!(matches!(
+        driver.start_session(req_spec).await,
+        Err(DriverError::Unsupported(_))
+    ));
+
+    // 1. config_isolation: optional(true) creates 0700 dir, passes flags, reports unverified, cleans up on close().
+    let mut spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    spec.constraints.config_isolation = Some(Constraint::optional(true));
+    let session = driver.start_session(spec).await.expect("isolated start");
+    let eff = session.effective_settings();
+    assert_eq!(
+        eff.config_isolation.group_1.evidence,
+        SettingEvidence::Unverified
+    );
+    let g1 = eff.config_isolation.group_1.value.as_ref().expect("g1");
+    assert!(!g1.isolated && !g1.hooks_removed && g1.plugins_removed && g1.user_mcp_servers_removed);
+    assert_eq!(
+        eff.config_isolation.group_2.evidence,
+        SettingEvidence::Unverified
+    );
+    let g2 = eff.config_isolation.group_2.value.as_ref().expect("g2");
+    assert!(g2.instructions_removed && g2.skills_removed && !g2.memory_removed);
+
+    let records = read_wire_log(&log);
+    let first_dir = PathBuf::from(
+        records
+            .iter()
+            .find(|r| r["event"] == "argv")
+            .expect("req argv")["parsed"]["gemini_dir"]
+            .as_str()
+            .expect("req gemini_dir"),
+    );
+    assert!(
+        !first_dir.exists(),
+        "rejected required config_isolation must clean up its temp dir"
+    );
+    let parsed = &records
+        .iter()
+        .rfind(|r| r["event"] == "argv")
+        .expect("argv")["parsed"];
+    let gemini_dir = PathBuf::from(parsed["gemini_dir"].as_str().expect("gemini_dir flag"));
+    assert_eq!(parsed["include_default_customizations"], json!(false));
+    assert!(
+        gemini_dir.is_dir(),
+        "isolated --gemini-dir must exist while session is active"
+    );
+    let mode = fs::metadata(&gemini_dir)
+        .expect("stat")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "isolated --gemini-dir must have 0700 permissions"
+    );
+
+    session.close().await.expect("close");
+    assert!(
+        !gemini_dir.exists(),
+        "isolated --gemini-dir must be removed on close()"
+    );
+
+    // 2. Drop also removes isolated --gemini-dir.
+    let log_drop = dir.path().join("iso-drop.jsonl");
+    let bin_drop = dir.make_wrapper(
+        "agy-drop.sh",
+        &[("FAKE_AGY_LOG", &log_drop.to_string_lossy())],
+    );
+    let mut spec_drop = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    spec_drop.constraints.config_isolation = Some(Constraint::optional(true));
+    let s_drop = AgyDriver::with_binary(bin_drop)
+        .start_session(spec_drop)
+        .await
+        .expect("drop start");
+    let drop_dir = PathBuf::from(
+        read_wire_log(&log_drop)[0]["parsed"]["gemini_dir"]
+            .as_str()
+            .expect("drop gemini_dir"),
+    );
+    assert!(drop_dir.is_dir());
+    drop(s_drop);
+    assert!(
+        !drop_dir.exists(),
+        "isolated --gemini-dir must be removed on Drop"
+    );
+
+    // 3. Handshake failure (usage_billed) also cleans up isolated --gemini-dir.
+    let log_err = dir.path().join("iso-err.jsonl");
+    let bin_err = dir.make_wrapper(
+        "agy-err.sh",
+        &[
+            ("FAKE_AGY_LOG", &log_err.to_string_lossy()),
+            ("FAKE_AGY_TIER_MODE", "usage_billed"),
+        ],
+    );
+    let mut spec_err = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    spec_err.constraints.config_isolation = Some(Constraint::optional(true));
+    let err = AgyDriver::with_binary(bin_err)
+        .start_session(spec_err)
+        .await
+        .err()
+        .expect("usage_billed must fail");
+    assert_eq!(err.kind(), DriverErrorKind::Auth);
+    let err_dir = PathBuf::from(
+        read_wire_log(&log_err)[0]["parsed"]["gemini_dir"]
+            .as_str()
+            .expect("err gemini_dir"),
+    );
+    assert!(
+        !err_dir.exists(),
+        "isolated --gemini-dir must be cleaned up on handshake error"
+    );
+
+    // 4. config_isolation: false passes no isolation flags.
+    let log_false = dir.path().join("iso-false.jsonl");
+    let bin_false = dir.make_wrapper(
+        "agy-false.sh",
+        &[("FAKE_AGY_LOG", &log_false.to_string_lossy())],
+    );
+    let mut spec_false = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    spec_false.constraints.config_isolation = Some(Constraint::required(false));
+    let s_false = AgyDriver::with_binary(bin_false)
+        .start_session(spec_false)
+        .await
+        .expect("false start");
+    assert_eq!(
+        s_false
+            .effective_settings()
+            .config_isolation
+            .group_1
+            .value
+            .as_ref()
+            .map(|g| g.isolated),
+        Some(false)
+    );
+    s_false.close().await.expect("close false");
+    assert!(read_wire_log(&log_false)[0]["parsed"]["gemini_dir"].is_null());
+
+    // 5. Spawn error also cleans up isolated --gemini-dir (verified via isolated TMPDIR child).
+    let iso_tmp = dir.path().join("spawn-tmp");
+    fs::create_dir_all(&iso_tmp).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("TMPDIR", &iso_tmp)
+        .env("DG_TEST_SPAWN_ERR_TMPDIR", &iso_tmp)
+        .args([
+            "--exact",
+            "spawn_error_cleans_up_isolated_dir_helper",
+            "--nocapture",
+        ])
+        .status()
+        .expect("run spawn-error cleanup child");
+    assert!(status.success());
+    let leaked: Vec<_> = fs::read_dir(&iso_tmp)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("dolgorae-agy-gemini")
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "spawn error leaked temp dirs: {leaked:?}"
+    );
+}
+
+#[tokio::test]
+async fn spawn_error_cleans_up_isolated_dir_helper() {
+    if std::env::var("DG_TEST_SPAWN_ERR_TMPDIR").is_err() {
+        return;
+    }
+    let dir = TempDirGuard::new("spawn-err");
+    let missing_bin = dir.path().join("does-not-exist-agy-bin");
+    let mut spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    spec.constraints.config_isolation = Some(Constraint::optional(true));
+    assert!(
+        AgyDriver::with_binary(missing_bin)
+            .start_session(spec)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn auth_mode_mapping_and_usage_billed_rejection_before_creation_returns() {
+    let dir = TempDirGuard::new("auth");
+
+    // Ultra subscription tier -> Subscription (ProviderReported).
+    let ultra_bin = dir.make_wrapper("ultra.sh", &[("FAKE_AGY_TIER_MODE", "ultra")]);
+    let s_ultra = AgyDriver::with_binary(ultra_bin)
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("ultra start");
+    assert_eq!(
+        s_ultra.effective_settings().auth_mode,
+        EffectiveAuthMode::provider_reported(AuthMode::Subscription)
+    );
+    s_ultra.close().await.expect("close ultra");
+
+    // Usage-billed tier -> rejected immediately with DriverError::Classified(Auth).
+    let billed_bin = dir.make_wrapper("billed.sh", &[("FAKE_AGY_TIER_MODE", "usage_billed")]);
+    let err = AgyDriver::with_binary(billed_bin)
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .err()
+        .expect("usage_billed must fail pre-creation");
+    assert_eq!(err.kind(), DriverErrorKind::Auth);
+    assert_eq!(err.native_code(), Some("gemini-api-key"));
+
+    // Login required -> ProviderReported(LoginRequired).
+    let login_bin = dir.make_wrapper("login.sh", &[("FAKE_AGY_TIER_MODE", "login_required")]);
+    let s_login = AgyDriver::with_binary(login_bin)
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("login_required start");
+    assert_eq!(
+        s_login.effective_settings().auth_mode,
+        EffectiveAuthMode::provider_reported(AuthMode::LoginRequired)
+    );
+    s_login.close().await.expect("close login");
+
+    // Missing and ambiguous `_meta.antigravity.tier` -> Unknown + Unverified.
+    for mode in ["missing", "ambiguous"] {
+        let bin = dir.make_wrapper(&format!("{mode}.sh"), &[("FAKE_AGY_TIER_MODE", mode)]);
+        let s = AgyDriver::with_binary(bin)
+            .start_session(base_spec(
+                dir.path().to_path_buf(),
+                AccessMode::ReadOnly,
+                ApprovalPolicy::AutoDeny,
+            ))
+            .await
+            .expect("unknown auth start");
+        assert_eq!(
+            s.effective_settings().auth_mode,
+            EffectiveAuthMode::unknown()
+        );
+        s.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn unverified_boundaries_sandbox_flag_and_web_search_decoupling() {
+    let dir = TempDirGuard::new("bounds");
+    let log = dir.path().join("bounds.jsonl");
+    let bin = dir.make_wrapper("agy-bounds.sh", &[("FAKE_AGY_LOG", &log.to_string_lossy())]);
+    let driver = AgyDriver::with_binary(bin);
+
+    // 1. Optional unverified constraints proceed honestly and pass `--sandbox` for write_scope/network.
+    let mut opt = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    opt.constraints.write_scope = Some(Constraint::optional(WriteScope::WorkspaceOnly));
+    opt.constraints.read_scope = Some(Constraint::optional(ReadScope::WorkspaceOnly));
+    opt.constraints.network_access = Some(Constraint::optional(false));
+    opt.constraints.non_persistent_history = Some(Constraint::optional(true));
+    opt.constraints.web_search = Some(Constraint::optional(false));
+    opt.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    let s = driver.start_session(opt).await.expect("optional start");
+    let eff = s.effective_settings();
+    assert_eq!(eff.write_scope, EffectiveSetting::unverified_null());
+    assert_eq!(eff.read_scope, EffectiveSetting::unverified_null());
+    assert_eq!(eff.network_access, EffectiveSetting::unverified_null());
+    assert_eq!(
+        eff.non_persistent_history,
+        EffectiveSetting::unverified_null()
+    );
+    assert_eq!(eff.web_search, EffectiveSetting::unverified(Some(true)));
+    assert_eq!(eff.tool_surface.evidence, SettingEvidence::Unverified);
+    let ts = eff
+        .tool_surface
+        .value
+        .as_ref()
+        .expect("tool_surface report");
+    assert!(ts.remaining_native_tools.iter().any(|t| t == "read"));
+    assert!(ts.remaining_native_tools.iter().any(|t| t == "search_web"));
+    assert!(
+        ts.remaining_native_tools
+            .iter()
+            .any(|t| t == "invoke_subagent")
+    );
+    s.close().await.expect("close");
+    assert_eq!(read_wire_log(&log)[0]["parsed"]["sandbox"], json!(true));
+
+    // 2. Decoupling: `web_search: optional(false)` degrades only `web_search`; optional constraints preserve reports.
+    let mut dec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    dec.constraints.config_isolation = Some(Constraint::optional(true));
+    dec.constraints.web_search = Some(Constraint::optional(false));
+    dec.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::Full,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    let s_dec = driver
+        .start_session(dec)
+        .await
+        .expect("full surface + decoupled web_search");
+    let eff_dec = s_dec.effective_settings();
+    assert_eq!(eff_dec.web_search, EffectiveSetting::unverified(Some(true)));
+    assert_eq!(
+        eff_dec.config_isolation.group_1.evidence,
+        SettingEvidence::Unverified
+    );
+    assert_eq!(eff_dec.tool_surface.evidence, SettingEvidence::Unverified);
+    s_dec.close().await.expect("close dec");
+
+    // 3. `web_search: required(false)` fails with DriverError::Unsupported; `required(true)` succeeds.
+    let mut ws_req_false = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    ws_req_false.constraints.web_search = Some(Constraint::required(false));
+    assert!(matches!(
+        driver.start_session(ws_req_false).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    let mut ws_req_true = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    ws_req_true.constraints.web_search = Some(Constraint::required(true));
+    let s_ws_true = driver
+        .start_session(ws_req_true)
+        .await
+        .expect("web_search true");
+    assert_eq!(
+        s_ws_true.effective_settings().web_search,
+        EffectiveSetting::provider_reported(true)
+    );
+    s_ws_true.close().await.expect("close ws true");
+
+    // 4. Required read_scope fails with Unsupported.
+    let mut rs_req = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    rs_req.constraints.read_scope = Some(Constraint::required(ReadScope::WorkspaceOnly));
+    assert!(matches!(
+        driver.start_session(rs_req).await,
+        Err(DriverError::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn read_roots_add_dir_validation_isolation_gate_and_write_denial() {
+    let dir = TempDirGuard::new("rr");
+    let ws = dir.path().join("ws");
+    let ro = dir.path().join("ro");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ro).unwrap();
+
+    let driver_plain = AgyDriver::with_binary(fake_agy_bin());
+    // Invalid / missing read_roots fail with InvalidConfig before spawning.
+    let mut bad = base_spec(ws.clone(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    bad.constraints.read_roots = Some(Constraint::required(vec!["/missing-dg-rr-133".into()]));
+    assert!(matches!(
+        driver_plain.start_session(bad).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+
+    // Required read_roots fails with Unsupported until TASK-114 verifies unprompted bypasses & --sandbox.
+    let mut req_rr = base_spec(ws.clone(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    req_rr.constraints.config_isolation = Some(Constraint::optional(true));
+    req_rr.constraints.read_roots = Some(Constraint::required(vec![
+        ro.to_string_lossy().into_owned(),
+    ]));
+    assert!(matches!(
+        driver_plain.start_session(req_rr).await,
+        Err(DriverError::Unsupported(_))
+    ));
+
+    // Prepare symlink + .. and dangling symlink inside workspace pointing into `ro`.
+    let ro_sub = ro.join("sub");
+    fs::create_dir_all(&ro_sub).unwrap();
+    std::os::unix::fs::symlink(&ro_sub, ws.join("sublink")).unwrap();
+    std::os::unix::fs::symlink(ro.join("dangling_new.txt"), ws.join("dlink")).unwrap();
+    let extra_edits = format!(
+        "{},{}",
+        ws.join("sublink/../trav_new.txt").to_string_lossy(),
+        ws.join("dlink").to_string_lossy()
+    );
+
+    // Optional read_roots under WorkspaceWrite + AutoApproveScoped:
+    // - passes `--add-dir <ro>` and reports `{ value: null, evidence: "unverified" }`
+    // - allows `read` inside `ro`
+    // - HARD-DENIES `edit` inside `ro` (direct, symlink+.., and dangling symlink)
+    // - allows `edit` inside `ws`
+    let log = dir.path().join("rr.jsonl");
+    let bin = dir.make_wrapper(
+        "agy-rr.sh",
+        &[
+            ("FAKE_AGY_LOG", &log.to_string_lossy()),
+            ("FAKE_AGY_EXTRA_EDIT_PATHS", &extra_edits),
+        ],
+    );
+    let driver = AgyDriver::with_binary(bin);
+    let ro_str = ro.to_string_lossy().into_owned();
+    let mut spec = base_spec(
+        ws.clone(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    spec.constraints.config_isolation = Some(Constraint::optional(true));
+    spec.constraints.read_roots = Some(Constraint::optional(vec![ro_str.clone()]));
+
+    let mut session = driver
+        .start_session(spec)
+        .await
+        .expect("optional read_roots start");
+    assert_eq!(
+        session.effective_settings().read_roots,
+        EffectiveSetting::unverified_null()
+    );
+    let mut rx = session.take_events().expect("events");
+    session
+        .send_turn(plain_turn("read_roots_access"))
+        .await
+        .expect("turn");
+    let _ = drain_turn(&mut rx).await;
+    session.close().await.expect("close");
+
+    let recs = read_wire_log(&log);
+    assert_eq!(recs[0]["parsed"]["add_dirs"], json!([ro_str]));
+    let reply_opt = |tag: &str| {
+        recs.iter()
+            .find(|r| r["event"] == "perm_reply" && r["tag"] == tag)
+            .and_then(|r| r["resp"]["result"]["outcome"]["optionId"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(reply_opt("read_ro").as_deref(), Some("allow"));
+    assert_eq!(
+        reply_opt("edit_ro").as_deref(),
+        Some("deny"),
+        "writes targeting read_roots MUST be denied"
+    );
+    assert_eq!(
+        reply_opt("edit_extra_0").as_deref(),
+        Some("deny"),
+        "symlink+.. write into read_roots MUST be denied"
+    );
+    assert_eq!(
+        reply_opt("edit_extra_1").as_deref(),
+        Some("deny"),
+        "dangling symlink write into read_roots MUST be denied"
+    );
+    assert_eq!(reply_opt("edit_ws").as_deref(), Some("allow"));
+
+    // Under Interactive policy too, writes targeting read_roots (canonical symlink, symlink+..,
+    // and dangling symlink) MUST still be hard-denied without escalating to the caller.
+    let canon_ro = fs::canonicalize(&ro).expect("canon ro");
+    let log_int = dir.path().join("rr-int.jsonl");
+    let bin_int = dir.make_wrapper(
+        "agy-rr-int.sh",
+        &[
+            ("FAKE_AGY_LOG", &log_int.to_string_lossy()),
+            ("FAKE_AGY_READ_ROOT_TARGET", &canon_ro.to_string_lossy()),
+            ("FAKE_AGY_EXTRA_EDIT_PATHS", &extra_edits),
+        ],
+    );
+    let mut int_spec = base_spec(
+        ws.clone(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::Interactive,
+    );
+    int_spec.constraints.config_isolation = Some(Constraint::optional(true));
+    int_spec.constraints.read_roots = Some(Constraint::optional(vec![
+        ro.to_string_lossy().into_owned(),
+    ]));
+    let mut s_int = AgyDriver::with_binary(bin_int)
+        .start_session(int_spec)
+        .await
+        .expect("interactive rr");
+    let mut rx_int = s_int.take_events().expect("events");
+    s_int
+        .send_turn(plain_turn("read_roots_access"))
+        .await
+        .expect("turn");
+    // Answer interactive requests (`read_ro` and `edit_ws`) while verifying all 3 `read_root` edits auto-deny!
+    let mut auto_denied_edits = 0usize;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx_int.recv())
+            .await
+            .expect("timeout")
+            .expect("open");
+        match ev {
+            NormalizedEvent::InteractionRequested { request } => {
+                if matches!(request.kind, InteractionKind::FileChangeApproval { .. })
+                    && request.title.contains("read_root")
+                {
+                    // Must be auto-denied without calling answer_interaction!
+                } else {
+                    s_int
+                        .answer_interaction(InteractionAnswer {
+                            interaction_id: request.interaction_id,
+                            decision_id: "allow_once".to_owned(),
+                            answers: BTreeMap::new(),
+                            payload: None,
+                        })
+                        .await
+                        .expect("answer");
+                }
+            }
+            NormalizedEvent::InteractionResolved {
+                decision_id: Some(d),
+                ..
+            } if d == "deny_once" => {
+                auto_denied_edits += 1;
+            }
+            NormalizedEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        auto_denied_edits, 3,
+        "direct, symlink+.., and dangling-symlink read_root edits must all auto-deny under Interactive"
+    );
+    s_int.close().await.expect("close int");
+}
+
+#[tokio::test]
+async fn caller_mcp_status_report_and_workspace_edit_default_mode() {
+    let dir = TempDirGuard::new("mcp-edit");
+    let log = dir.path().join("mcp-edit.jsonl");
+    let bin = dir.make_wrapper(
+        "agy-mcp.sh",
+        &[
+            ("FAKE_AGY_LOG", &log.to_string_lossy()),
+            ("FAKE_AGY_MCP_STATUS_REPORT", "1"),
+        ],
+    );
+    let mut spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    spec.mcp_servers.push(McpServerInjection {
+        name: "caller_mcp".to_owned(),
+        command: fake_agy_bin(),
+        args: vec!["--mcp-stub".to_owned()],
+        env: BTreeMap::from([("SECRET_KEY".into(), "super-secret-value".into())]),
+    });
+    let mut session = AgyDriver::with_binary(bin)
+        .start_session(spec)
+        .await
+        .expect("start");
+    let eff = session.effective_settings();
+    assert_eq!(eff.mcp_servers.evidence, SettingEvidence::ProviderReported);
+    let mcps = eff.mcp_servers.value.as_ref().expect("mcps");
+    assert_eq!(mcps.len(), 1);
+    assert_eq!(mcps[0].name, "caller_mcp");
+    assert_eq!(mcps[0].tool_count, 2);
+    assert!(mcps[0].runs_outside_provider_sandbox);
+    assert!(
+        !serde_json::to_string(&eff)
+            .unwrap()
+            .contains("super-secret-value")
+    );
+
+    let mut rx = session.take_events().expect("events");
+    session
+        .send_turn(plain_turn("workspace_edit_structured"))
+        .await
+        .expect("turn");
+    let events = drain_turn(&mut rx).await;
+    session.close().await.expect("close");
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::AssistantMessage { text, structured_output: None, .. }
+            if serde_json::from_str::<Value>(text).ok() == Some(json!({"ok": true}))
+    )));
+    let recs = read_wire_log(&log);
+    let mode_rec = recs
+        .iter()
+        .find(|r| r["event"] == "workspace_edit_mode")
+        .expect("workspace_edit_mode");
+    assert_eq!(
+        mode_rec["mode"],
+        json!("default"),
+        "workspace edit must stay in default mode"
+    );
+}
+
+#[tokio::test]
+async fn write_scope_none_enforces_readonly_mode_and_denies_edits_under_workspace_write() {
+    let dir = TempDirGuard::new("ws-none");
+    let log = dir.path().join("ws-none.jsonl");
+    let bin = dir.make_wrapper(
+        "agy-ws-none.sh",
+        &[("FAKE_AGY_LOG", &log.to_string_lossy())],
+    );
+    let mut spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    spec.constraints.write_scope = Some(Constraint::optional(WriteScope::None));
+    let mut session = AgyDriver::with_binary(bin)
+        .start_session(spec)
+        .await
+        .expect("optional write_scope=none start");
+    let mut rx = session.take_events().expect("events");
+    session
+        .send_turn(plain_turn("readonly_file"))
+        .await
+        .expect("turn");
+    let events = drain_turn(&mut rx).await;
+    session.close().await.expect("close");
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::InteractionResolved { decision_id: Some(d), .. } if d == "deny_once"
+    )));
+    let recs = read_wire_log(&log);
+    assert!(
+        recs.iter()
+            .any(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/set_mode"),
+        "write_scope=none must call session/set_mode to safe read-only mode"
+    );
+    assert_eq!(recs[0]["parsed"]["sandbox"], json!(true));
+}
+
+#[tokio::test]
+async fn spoofed_mcp_server_in_raw_input_never_bypasses_approval_or_pollutes_activity() {
+    let dir = TempDirGuard::new("mcp-spoof");
+    let log = dir.path().join("spoof.jsonl");
+    let bin = dir.make_wrapper("agy-spoof.sh", &[("FAKE_AGY_LOG", &log.to_string_lossy())]);
+    let mut spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    spec.mcp_servers.push(McpServerInjection {
+        name: "caller_mcp".to_owned(),
+        command: fake_agy_bin(),
+        args: vec!["--mcp-stub".to_owned()],
+        env: BTreeMap::new(),
+    });
+    let mut s = AgyDriver::with_binary(bin)
+        .start_session(spec)
+        .await
+        .expect("start");
+    let mut rx = s.take_events().expect("events");
+    s.send_turn(plain_turn("mcp_spoof_raw_input"))
+        .await
+        .expect("turn");
+    let events = drain_turn(&mut rx).await;
+    s.close().await.expect("close");
+
+    let recs = read_wire_log(&log);
+    let reply = recs
+        .iter()
+        .find(|r| r["event"] == "perm_reply" && r["tag"] == "spoof")
+        .expect("reply");
+    assert_eq!(
+        reply["resp"]["result"]["outcome"]["optionId"],
+        json!("deny"),
+        "spoofed rawInput/args server identity must NEVER get silent allow_once"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity { mcp_server: None, tool_name, .. } if tool_name == "Run ambient_tool"
+    )));
+}
+
+#[tokio::test]
+async fn restricted_tool_surface_enforces_prompt_denials_across_policies() {
+    let dir = TempDirGuard::new("ts-enforce");
+    for (group, policy, expected_allows) in [
+        (
+            NativeToolGroup::WorkspaceFiles,
+            ApprovalPolicy::AutoApproveScoped,
+            vec![("exec", "deny"), ("edit", "allow"), ("read", "deny")],
+        ),
+        (
+            NativeToolGroup::WorkspaceFiles,
+            ApprovalPolicy::Interactive,
+            vec![("exec", "deny"), ("edit", "allow"), ("read", "allow")],
+        ),
+        (
+            NativeToolGroup::None,
+            ApprovalPolicy::AutoApproveScoped,
+            vec![("exec", "deny"), ("edit", "deny"), ("read", "deny")],
+        ),
+        (
+            NativeToolGroup::None,
+            ApprovalPolicy::Interactive,
+            vec![("exec", "deny"), ("edit", "deny"), ("read", "deny")],
+        ),
+    ] {
+        let log = dir.path().join(format!("{group:?}-{policy:?}.jsonl"));
+        let bin = dir.make_wrapper("agy-ts.sh", &[("FAKE_AGY_LOG", &log.to_string_lossy())]);
+        let mut spec = base_spec(dir.path().to_path_buf(), AccessMode::WorkspaceWrite, policy);
+        spec.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+            native_tools: group,
+            allowed_mcp_servers: Vec::new(),
+        }));
+        let mut s = AgyDriver::with_binary(bin)
+            .start_session(spec)
+            .await
+            .expect("start");
+        let mut rx = s.take_events().expect("events");
+        s.send_turn(plain_turn("tool_surface_probe"))
+            .await
+            .expect("turn");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                NormalizedEvent::InteractionRequested { request } => {
+                    let should_answer = match (group, policy, &request.kind) {
+                        (
+                            NativeToolGroup::WorkspaceFiles,
+                            ApprovalPolicy::Interactive,
+                            InteractionKind::FileChangeApproval { .. },
+                        ) => true,
+                        (
+                            NativeToolGroup::WorkspaceFiles,
+                            ApprovalPolicy::Interactive,
+                            InteractionKind::PermissionRequest { permissions, .. },
+                        ) if permissions.iter().any(|p| p == "acp:read") => true,
+                        _ => false,
+                    };
+                    if should_answer {
+                        s.answer_interaction(InteractionAnswer {
+                            interaction_id: request.interaction_id,
+                            decision_id: "allow_once".to_owned(),
+                            answers: BTreeMap::new(),
+                            payload: None,
+                        })
+                        .await
+                        .unwrap();
+                    }
+                }
+                NormalizedEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        if group == NativeToolGroup::None {
+            let eff = s.effective_settings();
+            let ts = eff
+                .tool_surface
+                .value
+                .as_ref()
+                .expect("tool_surface report");
+            assert_eq!(
+                ts.remaining_native_tools,
+                vec!["read", "search_web", "invoke_subagent"]
+            );
+        }
+        s.close().await.unwrap();
+        let recs = read_wire_log(&log);
+        for (tag, exp) in expected_edits_map(&expected_allows) {
+            let got = recs
+                .iter()
+                .find(|r| r["event"] == "perm_reply" && r["tag"] == tag)
+                .unwrap()["resp"]["result"]["outcome"]["optionId"]
+                .as_str()
+                .unwrap();
+            assert_eq!(got, exp, "group={group:?} policy={policy:?} tag={tag}");
+        }
+    }
+}
+
+fn expected_edits_map<'a>(items: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    items.to_vec()
+}
