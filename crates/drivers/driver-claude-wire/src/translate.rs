@@ -1,64 +1,15 @@
-//! Claude Code `stream-json` NDJSON wire encoding and decoding helpers.
+//! Translation from Claude Code `stream-json` frames into `dolgorae-spi` events and interactions.
 
 use std::collections::HashMap;
 
+use dolgorae_driver_runtime::{json_arr, json_bool, json_f64, json_str, json_u64};
 use dolgorae_spi::{
     DecisionKind, DecisionOption, FileChangeEntry, InteractionKind, InteractionRequest,
-    NormalizedEvent, ToolActivityStatus, TurnInput, TurnTerminalStatus, UsageMetrics,
+    NormalizedEvent, ToolActivityStatus, TurnTerminalStatus, UsageMetrics,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
-pub(crate) const ALLOW_ONCE: &str = "allow_once";
-pub(crate) const DENY_ONCE: &str = "deny_once";
-pub(crate) const DENY_SESSION: &str = "deny_session";
-pub(crate) const CANCEL: &str = "cancel";
-
-pub(crate) fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key).and_then(Value::as_str)
-}
-
-fn bool_field(v: &Value, key: &str) -> bool {
-    v.get(key).and_then(Value::as_bool) == Some(true)
-}
-
-pub(crate) fn encode_control_request(request_id: &str, subtype: &str) -> Value {
-    json!({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype}})
-}
-
-pub(crate) fn encode_user_turn(session_id: &str, input: &TurnInput) -> Value {
-    let mut content = input.text.clone();
-    if !input.attachments.is_empty() {
-        content.push_str("\n\nAttached files:");
-        for att in &input.attachments {
-            content.push_str(&format!("\n- {}", att.path.display()));
-            if let Some(mt) = &att.media_type {
-                content.push_str(&format!(" ({mt})"));
-            }
-        }
-    }
-    if let Some(schema) = &input.output_schema_override {
-        content.push_str(&format!("\n\nRespond matching JSON schema:\n{schema}"));
-    }
-    json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "session_id": session_id})
-}
-
-/// Builds an allow `control_response`; `updatedInput` is mandatory on Claude Code.
-pub(crate) fn encode_allow_response(native_id: &str, original_input: &Value) -> Value {
-    let updated = if original_input.is_null() {
-        json!({})
-    } else {
-        original_input.clone()
-    };
-    json!({"type": "control_response", "response": {"subtype": "success", "request_id": native_id, "response": {"behavior": "allow", "updatedInput": updated}}})
-}
-
-pub(crate) fn encode_deny_response(native_id: &str, reason: &str) -> Value {
-    json!({"type": "control_response", "response": {"subtype": "success", "request_id": native_id, "response": {"behavior": "deny", "message": reason, "interrupt": false}}})
-}
-
-pub(crate) fn encode_error_control_response(native_id: &str, error: &str) -> Value {
-    json!({"type": "control_response", "response": {"subtype": "error", "request_id": native_id, "error": error}})
-}
+use crate::protocol::{ALLOW_ONCE, DENY_ONCE, extract_file_paths};
 
 pub(crate) fn build_interaction_request(
     interaction_id: String,
@@ -67,14 +18,14 @@ pub(crate) fn build_interaction_request(
     input: &Value,
     decision_reason: Option<String>,
 ) -> InteractionRequest {
-    let reason = decision_reason.or_else(|| str_field(input, "description").map(str::to_owned));
+    let reason = decision_reason.or_else(|| json_str(input, &["description"]).map(str::to_owned));
     let (kind, title) = match tool_name {
         "Bash" => {
-            let cmd = str_field(input, "command").map(str::to_owned);
+            let cmd = json_str(input, &["command"]).map(str::to_owned);
             let title = cmd.as_deref().map_or("Run Bash command".to_owned(), |c| {
                 format!("Run command: {c}")
             });
-            let cwd = str_field(input, "cwd").map(str::to_owned);
+            let cwd = json_str(input, &["cwd"]).map(str::to_owned);
             let command = cmd.into_iter().collect();
             let k = InteractionKind::CommandApproval {
                 command,
@@ -140,46 +91,6 @@ pub(crate) fn build_interaction_request(
     }
 }
 
-pub(crate) fn extract_file_paths(input: &Value) -> Vec<String> {
-    let mut paths = Vec::new();
-    let mut add = |p: &str| {
-        if !p.is_empty() && !paths.iter().any(|e| e == p) {
-            paths.push(p.to_owned());
-        }
-    };
-    for key in ["file_path", "notebook_path", "path"] {
-        if let Some(p) = str_field(input, key) {
-            add(p);
-        }
-    }
-    if let Some(edits) = input.get("edits").and_then(Value::as_array) {
-        for edit in edits {
-            if let Some(p) = str_field(edit, "file_path") {
-                add(p);
-            }
-        }
-    }
-    paths
-}
-
-pub(crate) fn parse_stream_text_delta(frame: &Value) -> Option<(Option<String>, String)> {
-    let ev = frame.get("event")?;
-    if str_field(ev, "type") != Some("content_block_delta") {
-        return None;
-    }
-    let delta = ev.get("delta")?;
-    if str_field(delta, "type") != Some("text_delta") {
-        return None;
-    }
-    let text = str_field(delta, "text")?;
-    let idx_id = ev
-        .get("index")
-        .and_then(Value::as_u64)
-        .map(|i| format!("block-{i}"));
-    let item_id = idx_id.or_else(|| str_field(frame, "uuid").map(str::to_owned));
-    Some((item_id, text.to_owned()))
-}
-
 pub(crate) fn parse_assistant_blocks(
     frame: &Value,
     turn_id: &str,
@@ -187,32 +98,30 @@ pub(crate) fn parse_assistant_blocks(
 ) -> (String, Vec<NormalizedEvent>) {
     let mut text_out = String::new();
     let mut events = Vec::new();
-    let blocks = frame
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_array);
-    let Some(blocks) = blocks else {
+    let Some(msg) = frame.get("message") else {
         return (text_out, events);
     };
 
-    for block in blocks {
-        match str_field(block, "type") {
+    for block in json_arr(msg, "content") {
+        match json_str(block, &["type"]) {
             Some("text") => {
-                if let Some(t) = str_field(block, "text") {
+                if let Some(t) = json_str(block, &["text"]) {
                     text_out.push_str(t);
                 }
             }
             Some("tool_use") => {
-                let item_id = str_field(block, "id").unwrap_or("tool-unknown").to_owned();
-                let tool_name = str_field(block, "name").unwrap_or("unknown").to_owned();
+                let item_id = json_str(block, &["id"])
+                    .unwrap_or("tool-unknown")
+                    .to_owned();
+                let tool_name = json_str(block, &["name"]).unwrap_or("unknown").to_owned();
                 let input = block.get("input").unwrap_or(&Value::Null);
                 let cmd = if tool_name == "Bash" {
-                    str_field(input, "command").map(str::to_owned)
+                    json_str(input, &["command"]).map(str::to_owned)
                 } else {
                     None
                 };
                 let paths = extract_file_paths(input);
-                let summary = str_field(input, "description")
+                let summary = json_str(input, &["description"])
                     .map(str::to_owned)
                     .or_else(|| cmd.clone())
                     .or_else(|| paths.first().cloned());
@@ -239,26 +148,22 @@ pub(crate) fn parse_user_tool_results(
     turn_id: &str,
     tool_names: &HashMap<String, String>,
 ) -> Vec<NormalizedEvent> {
-    let blocks = frame
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_array);
-    let Some(blocks) = blocks else {
+    let Some(msg) = frame.get("message") else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for block in blocks {
-        if str_field(block, "type") != Some("tool_result") {
+    for block in json_arr(msg, "content") {
+        if json_str(block, &["type"]) != Some("tool_result") {
             continue;
         }
-        let item_id = str_field(block, "tool_use_id")
+        let item_id = json_str(block, &["tool_use_id"])
             .unwrap_or("tool-unknown")
             .to_owned();
         let tool_name = tool_names
             .get(&item_id)
             .cloned()
             .unwrap_or_else(|| "tool".to_owned());
-        let status = if bool_field(block, "is_error") {
+        let status = if json_bool(block, &["is_error"]) {
             ToolActivityStatus::Failed
         } else {
             ToolActivityStatus::Completed
@@ -281,7 +186,10 @@ fn extract_summary(content: Option<&Value>) -> Option<String> {
     let raw = match content? {
         Value::String(s) if !s.is_empty() => s.clone(),
         Value::Array(items) => {
-            let texts: Vec<&str> = items.iter().filter_map(|i| str_field(i, "text")).collect();
+            let texts: Vec<&str> = items
+                .iter()
+                .filter_map(|i| json_str(i, &["text"]))
+                .collect();
             if texts.is_empty() {
                 return None;
             }
@@ -305,9 +213,9 @@ pub(crate) fn parse_result_events(
     was_interrupted: bool,
 ) -> Vec<NormalizedEvent> {
     let mut events = Vec::new();
-    let subtype = str_field(frame, "subtype").unwrap_or("");
-    let is_error = bool_field(frame, "is_error");
-    let raw_text = str_field(frame, "result").unwrap_or_default();
+    let subtype = json_str(frame, &["subtype"]).unwrap_or("");
+    let is_error = json_bool(frame, &["is_error"]);
+    let raw_text = json_str(frame, &["result"]).unwrap_or_default();
     let text = if raw_text.is_empty() {
         fallback.to_owned()
     } else {
@@ -358,13 +266,13 @@ pub(crate) fn parse_result_events(
 
 fn parse_usage(frame: &Value) -> Option<UsageMetrics> {
     let u = frame.get("usage");
-    let get = |k: &str| u.and_then(|o| o.get(k)).and_then(Value::as_u64);
+    let get = |keys: &[&str]| u.and_then(|o| json_u64(o, keys));
     let m = UsageMetrics {
-        input_tokens: get("input_tokens"),
-        output_tokens: get("output_tokens"),
-        cached_input_tokens: get("cache_read_input_tokens").or_else(|| get("cached_input_tokens")),
-        reasoning_tokens: get("reasoning_tokens"),
-        total_cost_usd: frame.get("total_cost_usd").and_then(Value::as_f64),
+        input_tokens: get(&["input_tokens"]),
+        output_tokens: get(&["output_tokens"]),
+        cached_input_tokens: get(&["cache_read_input_tokens", "cached_input_tokens"]),
+        reasoning_tokens: get(&["reasoning_tokens"]),
+        total_cost_usd: json_f64(frame, &["total_cost_usd"]),
     };
     let any = m.input_tokens.is_some()
         || m.output_tokens.is_some()
@@ -375,17 +283,18 @@ fn parse_usage(frame: &Value) -> Option<UsageMetrics> {
 }
 
 fn extract_error(frame: &Value) -> Option<String> {
-    if let Some(err) = str_field(frame, "error").filter(|s| !s.is_empty()) {
+    if let Some(err) = json_str(frame, &["error"]).filter(|s| !s.is_empty()) {
         return Some(err.to_owned());
     }
-    if let Some(arr) = frame.get("errors").and_then(Value::as_array) {
-        let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-        if !parts.is_empty() {
-            return Some(parts.join("; "));
-        }
+    let parts: Vec<&str> = json_arr(frame, "errors")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if !parts.is_empty() {
+        return Some(parts.join("; "));
     }
-    if bool_field(frame, "is_error") {
-        return str_field(frame, "result")
+    if json_bool(frame, &["is_error"]) {
+        return json_str(frame, &["result"])
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
     }

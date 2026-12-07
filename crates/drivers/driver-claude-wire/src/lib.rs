@@ -1,5 +1,8 @@
 //! Tier-1 structured driver for Claude Code (`stream-json` + `--permission-prompts host`).
 //!
+//! Uses `dolgorae-driver-runtime` for child environment hygiene, bounded NDJSON
+//! framing, PGID supervision and shared reaper teardown, and binary identity probing.
+//!
 //! ## Synthesized `turn_id`
 //!
 //! Claude Code `stream-json` has no native per-turn identifier. This driver
@@ -20,32 +23,31 @@
 //!   `FileChangeApproval` under every policy, relies on human approval for
 //!   unsandboxed `Bash` under `ReadOnly + Interactive`, and denies unsandboxed
 //!   commands under `AutoApproveScoped`.
-//! - **Backpressure**: events are forwarded via `.send().await` and never dropped.
+//! - **Backpressure**: while a session is active, events are forwarded via
+//!   `.send().await` without dropping; explicit `close()` (after the 200 ms task
+//!   join grace) and `Drop` abort background reader tasks during teardown.
 
+mod launch;
+mod protocol;
 mod session;
-mod wire;
+mod translate;
 
-use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-
 use async_trait::async_trait;
-use dolgorae_spi::{
-    ACTOR_TOKEN_ENV, AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy,
-    DriverCapabilities, DriverError, DriverSession, McpServerInjection, ResumeSpec, SessionSpec,
+use dolgorae_driver_runtime::{
+    absolutize_relative_binary, probe_version, resolve_binary, split_resume_spec,
 };
-use serde_json::{Map, Value, json};
-use tokio::process::Command;
+use dolgorae_spi::{
+    AgentDriver, DriverCapabilities, DriverError, DriverSession, ResumeSpec, SessionSpec,
+};
 use uuid::Uuid;
 
-use crate::session::ClaudeSession;
+pub use session::ClaudeSession;
+
+use crate::launch::SessionMode;
 
 /// Stable driver identifier for the Claude Code `stream-json` driver.
 pub const DRIVER_ID: &str = "claude-wire";
@@ -53,13 +55,16 @@ pub const DRIVER_ID: &str = "claude-wire";
 /// Environment variable overriding the Claude Code executable path.
 pub const CLAUDE_BIN_ENV: &str = "DOLGORAE_CLAUDE_BIN";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_ONLY_DISALLOWED: [&str; 4] = ["Edit", "Write", "NotebookEdit", "MultiEdit"];
+/// Plain list of live-verified Claude Code CLI versions (populated in `TASK-117`).
+pub const QUALIFIED_VERSIONS: &[&str] = &[];
+
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tier-1 structured driver for Claude Code `stream-json` wire protocol.
 #[derive(Debug, Clone)]
 pub struct ClaudeWireDriver {
     binary: PathBuf,
+    probed_version: Arc<Mutex<Option<String>>>,
 }
 
 /// Convenience alias for `ClaudeWireDriver`.
@@ -74,16 +79,15 @@ impl Default for ClaudeWireDriver {
 impl ClaudeWireDriver {
     /// Resolves `DOLGORAE_CLAUDE_BIN` or falls back to `"claude"`.
     pub fn new() -> Self {
-        let bin = std::env::var_os(CLAUDE_BIN_ENV)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("claude"));
-        Self { binary: bin }
+        Self::with_binary(resolve_binary(CLAUDE_BIN_ENV, "claude"))
     }
 
     /// Binds the driver to an explicit executable path (used for fake-stdio tests).
     pub fn with_binary(binary: PathBuf) -> Self {
-        Self { binary }
+        Self {
+            binary: absolutize_relative_binary(binary),
+            probed_version: Arc::new(Mutex::new(None)),
+        }
     }
 
     #[allow(deprecated)]
@@ -98,7 +102,7 @@ impl ClaudeWireDriver {
             available,
             unavailable_reason,
             models: Vec::new(),
-            qualified_versions: Vec::new(),
+            qualified_versions: QUALIFIED_VERSIONS.iter().map(|v| (*v).to_owned()).collect(),
             features: Default::default(),
             supports_effort: true,
             supports_interactive_approval: true,
@@ -120,237 +124,30 @@ impl AgentDriver for ClaudeWireDriver {
     }
 
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let mut cmd = Command::new(&self.binary);
-        cmd.arg("--version")
-            .env_remove(AQUARIUM_CONTEXT_ENV)
-            .env_remove(ACTOR_TOKEN_ENV)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let bin = self.binary.display();
-
-        let out = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                return Ok(Self::caps(None, false, Some(format!("exec '{bin}': {e}"))));
-            }
-            Err(_) => {
-                return Ok(Self::caps(None, false, Some(format!("timeout '{bin}'"))));
-            }
-        };
-
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let reason = if err.is_empty() {
-                format!("'{bin} --version' exited with {}", out.status)
-            } else {
-                format!("'{bin} --version' failed ({}): {err}", out.status)
-            };
-            return Ok(Self::caps(None, false, Some(reason)));
+        let p = probe_version(&self.binary, PROBE_TIMEOUT).await;
+        if let Some(ref ver) = p.cli_version {
+            *self
+                .probed_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(ver.clone());
         }
-
-        let first = |b: &[u8]| {
-            String::from_utf8_lossy(b)
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_owned())
-        };
-        let ver = first(&out.stdout).or_else(|| first(&out.stderr));
-        Ok(Self::caps(ver, true, None))
+        Ok(Self::caps(p.cli_version, p.available, p.unavailable_reason))
     }
 
     async fn start_session(&self, s: SessionSpec) -> Result<Box<dyn DriverSession>, DriverError> {
-        let opts = LaunchOptions {
-            workspace: s.workspace,
-            role_instructions: s.role_instructions,
-            model: s.model,
-            effort: s.effort,
-            access: s.access,
-            approval_policy: s.approval_policy,
-            output_schema: s.output_schema,
-            mcp_servers: s.mcp_servers,
-            env: s.env,
-            session_mode: SessionMode::Start(Uuid::now_v7().to_string()),
-        };
-        Ok(Box::new(ClaudeSession::spawn(&self.binary, opts).await?))
+        let mode = SessionMode::Start(Uuid::now_v7().to_string());
+        Ok(Box::new(
+            launch::launch_session(&self.binary, mode, &self.probed_version, s).await?,
+        ))
     }
 
     async fn resume_session(&self, s: ResumeSpec) -> Result<Box<dyn DriverSession>, DriverError> {
-        let opts = LaunchOptions {
-            workspace: s.workspace,
-            role_instructions: s.role_instructions,
-            model: s.model,
-            effort: s.effort,
-            access: s.access,
-            approval_policy: s.approval_policy,
-            output_schema: s.output_schema,
-            mcp_servers: s.mcp_servers,
-            env: s.env,
-            session_mode: SessionMode::Resume(s.provider_session_id),
-        };
-        Ok(Box::new(ClaudeSession::spawn(&self.binary, opts).await?))
+        let (rid, spec) = split_resume_spec(s);
+        let mode = SessionMode::Resume(rid);
+        Ok(Box::new(
+            launch::launch_session(&self.binary, mode, &self.probed_version, spec).await?,
+        ))
     }
-}
-
-pub(crate) enum SessionMode {
-    Start(String),
-    Resume(String),
-}
-
-impl SessionMode {
-    pub(crate) fn session_id(&self) -> &str {
-        match self {
-            Self::Start(id) | Self::Resume(id) => id,
-        }
-    }
-}
-
-pub(crate) struct LaunchOptions {
-    pub workspace: PathBuf,
-    pub role_instructions: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub access: AccessMode,
-    pub approval_policy: ApprovalPolicy,
-    pub output_schema: Option<Value>,
-    pub mcp_servers: Vec<McpServerInjection>,
-    pub env: BTreeMap<String, String>,
-    pub session_mode: SessionMode,
-}
-
-/// Owns a `0700` temporary directory containing a `0600` `--mcp-config` file.
-pub(crate) struct McpConfigGuard {
-    dir_path: PathBuf,
-    file_path: PathBuf,
-    cleaned: AtomicBool,
-}
-
-impl McpConfigGuard {
-    pub(crate) fn create(servers: &[McpServerInjection]) -> Result<Self, DriverError> {
-        let dir_path = std::env::temp_dir().join(format!("dolgorae-claude-mcp-{}", Uuid::now_v7()));
-        let mut db = DirBuilder::new();
-        #[cfg(unix)]
-        db.mode(0o700);
-        db.create(&dir_path)?;
-        #[cfg(unix)]
-        fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700))?;
-
-        let file_path = dir_path.join("mcp-config.json");
-        let mut map = Map::new();
-        for srv in servers {
-            let env: Map<String, Value> = srv
-                .env
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            map.insert(
-                srv.name.clone(),
-                json!({"type": "stdio", "command": srv.command.to_string_lossy(), "args": srv.args, "env": env}),
-            );
-        }
-        let bytes = serde_json::to_vec(&json!({"mcpServers": map}))
-            .map_err(|e| DriverError::InvalidConfig(format!("encode mcp config: {e}")))?;
-
-        let mut oo = OpenOptions::new();
-        oo.write(true).create_new(true);
-        #[cfg(unix)]
-        oo.mode(0o600);
-        let res = oo.open(&file_path).and_then(|mut f| {
-            f.write_all(&bytes)?;
-            f.flush()?;
-            #[cfg(unix)]
-            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))?;
-            Ok(())
-        });
-        if let Err(err) = res {
-            let _ = fs::remove_file(&file_path);
-            let _ = fs::remove_dir(&dir_path);
-            return Err(DriverError::Io(err));
-        }
-        Ok(Self {
-            dir_path,
-            file_path,
-            cleaned: AtomicBool::new(false),
-        })
-    }
-
-    pub(crate) fn file_path(&self) -> &Path {
-        &self.file_path
-    }
-
-    pub(crate) fn cleanup(&self) {
-        if !self.cleaned.swap(true, Ordering::SeqCst) {
-            let _ = fs::remove_file(&self.file_path);
-            let _ = fs::remove_dir(&self.dir_path);
-        }
-    }
-}
-
-impl Drop for McpConfigGuard {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
-pub(crate) fn build_launch_args(
-    opts: &LaunchOptions,
-    mcp_config_path: &Path,
-) -> Result<Vec<String>, DriverError> {
-    let base = [
-        "-p",
-        "--verbose",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--include-partial-messages",
-        "--replay-user-messages",
-        "--permission-prompts",
-        "host",
-        "--permission-prompt-tool",
-        "stdio",
-        "--permission-mode",
-        "manual",
-    ];
-    let mut args: Vec<String> = base.into_iter().map(str::to_owned).collect();
-
-    for (flag, val) in [
-        ("--model", opts.model.as_deref()),
-        ("--effort", opts.effort.as_deref()),
-        ("--append-system-prompt", opts.role_instructions.as_deref()),
-    ] {
-        if let Some(v) = val.filter(|s| !s.is_empty()) {
-            args.extend([flag.to_owned(), v.to_owned()]);
-        }
-    }
-    if let Some(schema) = &opts.output_schema {
-        let encoded = serde_json::to_string(schema)
-            .map_err(|e| DriverError::InvalidConfig(format!("encode output_schema: {e}")))?;
-        args.extend(["--json-schema".to_owned(), encoded]);
-    }
-    match &opts.session_mode {
-        SessionMode::Start(sid) => {
-            args.extend(["--session-id".to_owned(), sid.clone()]);
-        }
-        SessionMode::Resume(rid) => {
-            if rid.is_empty() {
-                return Err(DriverError::InvalidConfig(
-                    "provider_session_id must not be empty".to_owned(),
-                ));
-            }
-            args.extend(["--resume".to_owned(), rid.clone()]);
-        }
-    }
-    args.extend([
-        "--strict-mcp-config".to_owned(),
-        "--mcp-config".to_owned(),
-        mcp_config_path.to_string_lossy().into_owned(),
-    ]);
-    if opts.access == AccessMode::ReadOnly {
-        args.push("--disallowedTools".to_owned());
-        args.extend(READ_ONLY_DISALLOWED.into_iter().map(str::to_owned));
-    }
-    Ok(args)
 }
 
 #[cfg(test)]
@@ -366,57 +163,6 @@ mod tests {
         assert!(!driver.supports_caller_mcp_attach_verification());
     }
 
-    #[test]
-    fn launch_args_never_pass_bare_and_add_disallowed_tools_for_readonly() {
-        let opts = LaunchOptions {
-            workspace: PathBuf::from("/tmp/ws"),
-            role_instructions: Some("be concise".to_owned()),
-            model: Some("sonnet".to_owned()),
-            effort: Some("high".to_owned()),
-            access: AccessMode::ReadOnly,
-            approval_policy: ApprovalPolicy::Interactive,
-            output_schema: Some(json!({"type": "object"})),
-            mcp_servers: Vec::new(),
-            env: BTreeMap::new(),
-            session_mode: SessionMode::Resume("sess-42".to_owned()),
-        };
-        let args = build_launch_args(&opts, Path::new("/tmp/p/mcp.json")).expect("args");
-        assert!(!args.iter().any(|a| a == "--bare"));
-        assert!(!args.iter().any(|a| a == "--session-id"));
-        assert!(args.iter().any(|a| a == "--verbose"));
-        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--permission-mode", "manual"])
-        );
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--permission-prompts", "host"])
-        );
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--permission-prompt-tool", "stdio"])
-        );
-        assert!(args.windows(2).any(|w| w == ["--resume", "sess-42"]));
-        assert!(args.iter().any(|a| a == "--disallowedTools"));
-        for tool in READ_ONLY_DISALLOWED {
-            assert!(args.iter().any(|a| a == tool));
-        }
-
-        let start_opts = LaunchOptions {
-            session_mode: SessionMode::Start("uuid-start-1".to_owned()),
-            ..opts
-        };
-        let start_args =
-            build_launch_args(&start_opts, Path::new("/tmp/p/mcp.json")).expect("start args");
-        assert!(
-            start_args
-                .windows(2)
-                .any(|w| w == ["--session-id", "uuid-start-1"])
-        );
-        assert!(!start_args.iter().any(|a| a == "--resume"));
-    }
-
     #[tokio::test]
     #[allow(deprecated)]
     async fn probe_missing_binary_returns_unavailable_ok() {
@@ -425,6 +171,7 @@ mod tests {
         assert!(!caps.available);
         assert!(caps.unavailable_reason.is_some());
         assert_eq!(caps.driver_id, "claude-wire");
+        assert!(caps.qualified_versions.is_empty());
         assert!(caps.native_output_schema);
         assert!(caps.supports_effort);
         assert!(caps.supports_interactive_approval);

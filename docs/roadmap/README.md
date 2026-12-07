@@ -900,17 +900,36 @@ gaps, and verify it against the real CLI.
 
 ### TASK-115: Port the Claude Driver to the Shared Runtime
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-029`.
 
-Restructure `driver-claude-wire` onto the shared crate and the `ADR-002`
-layout. Observable behavior does not change, except for what the shared
-runtime brings with it: the removal of API key variables, the exit proof, and
-the binary identity. `Drop` teardown moves from a runtime-spawned task to the shared reaper thread,
-as `DF-V2-001` asked. This Task absorbs the Claude part of `DF-V2-003`.
-
-Verification: the existing fake-stdio tests pass without modification; the
-guard reports the crate within budget.
+Ported `driver-claude-wire` onto `dolgorae-driver-runtime` in the five-module
+`ADR-002` layout (`lib`, `launch`, `protocol`, `translate`, `session`; deleted
+`src/wire.rs`), preserving Stage-1 `stream-json` behavior and keeping
+`tests/fake_stdio.rs` and `tests/fake_claude.py` unmodified while adopting
+shared runtime primitives: `resolve_binary` / `absolutize_relative_binary` /
+`probe_version` (caching probed CLI versions and falling back to `probe_version`
+when `start_session` or `resume_session` runs without prior `probe()`),
+`ChildEnvPolicy` child environment hygiene (stripping `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CLAUDE_API_KEY`,
+`DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT` across `probe`,
+`start_session`, and `resume_session` while applying sanitized session
+`AQUARIUM_CONTEXT`), private `0700` `--mcp-config` directories via
+`create_private_temp_dir` / `PrivateTempDir`, bounded NDJSON framing via
+`NdjsonReader` (`DEFAULT_MAX_LINE_BYTES`) and `SharedNdjsonWriter`, `StderrTail`
+diagnostics, `SupervisedProcess` (`close()` awaiting shared `PGID` shutdown to
+return real `ExitProof` for concurrent and idempotent callers, and non-blocking
+`Drop` delegating teardown to the single shared `OnceLock` reaper thread for
+the Claude portion of `DF-V2-001`), and streaming SHA-256 `driver_binary`
+identity in `effective_settings()` (with `QUALIFIED_VERSIONS` empty until
+`TASK-117`). Absorbed the Claude portion of `DF-V2-003` well within the
+2,200-line production budget (`1,356 / 2,200` lines), added
+`crates/drivers/driver-claude-wire/tests/claude_runtime_env.rs`, synchronized
+`docs/protocol/drivers-v2.md` and `CHANGELOG.md`, and verified against the full
+repository gate (`make test`, covering `test-prepare`, `test-unit`, `test-int`,
+and `test-e2e`, with `driver-claude-wire` passing 3 unit tests, 12 unmodified
+`fake_stdio` tests with opt-in `live_claude_smoke_opt_in` ignored, and 3
+`claude_runtime_env` tests).
 
 ### TASK-116: Conform the Claude Driver to the Base Contract
 
@@ -942,7 +961,11 @@ confine file tools to the workspace with restricted mode. Let the provider
 allow the tools of a declared MCP server and of Dolgorae's own mailbox server,
 and report that enforcement as provider-enforced. Determine the authentication
 mode before session creation returns, by the mechanism `TASK-105` confirmed,
-failing creation when pre-session auth reports usage-billed authentication.
+stripping Claude-specific billing/cloud override environment variables
+(`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+`CLAUDE_CODE_USE_FOUNDRY`) alongside the five shared API-key variables across
+probe, auth-status, start, and resume spawns, and failing creation when
+pre-session auth reports usage-billed authentication.
 Because the session start event (`system/init`) arrives only after the first
 turn is submitted, populate pre-turn effective settings from sources verified
 before turn 1 (`claude auth status --json`, `mcp_status` for attached server

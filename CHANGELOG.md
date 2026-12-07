@@ -212,6 +212,13 @@ development commits.
   limitation, unverified saved user permission grants, workspace
   `.agents/hooks.json`, `--sandbox` `/tmp`/`$TMPDIR` writes, status-less
   `session/new` MCP attach, and flat `mcp_<server>_<tool>` naming).
+- Port `driver-claude-wire` onto `dolgorae-driver-runtime` in the five-module
+  `ADR-002` layout, adding subscription-only API-key environment scrubbing,
+  `SupervisedProcess` `ExitProof` capture with concurrent/idempotent `close()`
+  and shared background `PGID` reaping, bounded NDJSON framing and `StderrTail`
+  diagnostics, and streaming SHA-256 `driver_binary` identity reporting (with
+  `probe_version` fallback when launching without prior `probe()`) while
+  preserving Stage-1 `stream-json` behavior.
 
 ### Changed
 
