@@ -79,16 +79,17 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `--allowedTools` provider `allow`, `read_roots` write-denial across all
   approval policies, extended `ToolActivity`, and all 8 shared constraint
   conformance scenarios + negative controls), and authorized live `claude
-  2.1.337` verification and version qualification (`qualified_versions:
-  ["2.1.337"]`, `TASK-117`: bounded pre-turn `mcp_status` polling past
-  `"pending"`, promoted `config_isolation` Group 1 `dolgorae_enforced` after
-  confirming removal of hooks, user MCPs, user/marketplace plugins, and hosted
-  `claude.ai` connectors with post-turn `system/init` cross-check,
+  2.1.339` verification and version qualification (`qualified_versions:
+  ["2.1.339"]`, `TASK-117` / `EPIC-030`: bounded pre-turn `mcp_status` polling
+  past `"pending"`, promoted `config_isolation` Group 1 `dolgorae_enforced`
+  after confirming removal of hooks, user MCPs, user/marketplace plugins, and
+  hosted `claude.ai` connectors with post-turn `system/init` cross-check,
   `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` for Group 2 while keeping Group 2
   `evidence: "unverified"` due to absent protocol confirmation, and full
-  end-to-end live verification of unattended workspace editing with native
-  `output_schema`, `read_roots`, caller MCP silent allow, `WebSearch`, and
-  non-persistent history).
+  end-to-end live driver + full-stack `dolgorae serve` / CLI / `dolgorae mcp`
+  manual E2E verification of unattended workspace editing with native
+  `output_schema`, `read_roots`, interactive CLI approval + daemon restart
+  resume, caller MCP silent allow, `WebSearch`, and non-persistent history).
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

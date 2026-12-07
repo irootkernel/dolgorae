@@ -892,7 +892,7 @@ maintained cross-provider constraint and `unverified` support matrix in
 
 ## EPIC-030: Claude Adapter Verification and Gap Closure
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-029`.
 
 Goal: Bring `driver-claude-wire` onto the shared runtime, close its contract
@@ -1060,8 +1060,9 @@ instruction/memory confirmation), scoped `claude auth status --json` cwd to the
 private `0700` temp dir without workspace settings when isolated/restricted so
 workspace `apiKeyHelper` does
 not false-fail isolated OAuth sessions while remaining caught on unconstrained
-sessions, registered `QUALIFIED_VERSIONS = &["2.1.337"]`, aligned
-`tests/fake_claude.py` (`"2.1.337-fake"`, `FAKE_CLAUDE_MCP_PENDING_POLLS`,
+sessions, registered `QUALIFIED_VERSIONS = &["2.1.339"]` (promoted from
+`2.1.337` after authorized `2.1.339` re-verification), aligned
+`tests/fake_claude.py` (`"2.1.339-fake"`, `FAKE_CLAUDE_MCP_PENDING_POLLS`,
 `FAKE_CLAUDE_LEAK_PLUGIN`, `disable_auto_memory`), flipped
 `supports_config_isolation_g1: true` in `tests/conformance.rs`, extended
 `dolgorae-core` `Store::update_session_effective_settings` to persist post-turn
@@ -1076,6 +1077,23 @@ Epic acceptance: `driver-claude-wire` passes the shared suite and an authorized
 live run with verified launch arguments; its effective settings report matches
 what the live run observed; and every constraint it cannot meet has been
 reported to Master.
+
+Whole-Epic validation (`c7d7ce0..988773b`): verified across all four member
+Tasks (`e3434f5` `TASK-115`, `c2a1645` `TASK-116`, `110f586` `TASK-134`,
+`988773b` `TASK-117`) by direct cross-Task seam audit, continuous
+Epic Evaluator assessment (0 findings), fresh Herdr `claude-opus-5-5 --effort high`
+whole-Epic technical review (`APPROVE`, 0 Critical/High/Medium), full 4-layer
+`make test` exit `0` (`driver-claude-wire = 2,199 / 2,200`,
+`dolgorae-driver-runtime = 1,993 / 2,000`, `CORE GROUP TOTAL = 15,803 / 22,000`),
+and authorized `claude 2.1.339` live verification (`6/6` opt-in driver tests
+passing plus full-stack isolated `dolgorae serve` / CLI / `dolgorae mcp` manual
+E2E covering constrained unattended workspace editing with `read_roots` and
+native `output_schema`, Section 9 override rejection, interactive CLI approval +
+daemon SIGTERM restart + SQLite `resume` token recall, ephemeral resume
+`DRIVER_UNSUPPORTED`, `ADR-003 D11` `context_refs` boundary, and caller MCP
+silent allow under `auto_deny`), completing the three-provider constraint and
+`unverified` support matrix in `docs/protocol/drivers-v2.md` §4.0 with
+`QUALIFIED_VERSIONS = ["2.1.339"]`.
 
 ## EPIC-035: Unattended Session Records
 

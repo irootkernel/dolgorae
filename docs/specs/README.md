@@ -355,8 +355,8 @@ flags from Stage 1:
     (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
     and receives versions only after end-to-end live driver verification passes
     (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
-    `["1.5.25"]` after `TASK-114`, and `claude-wire` lists `["2.1.337"]` after
-    `TASK-117`).
+    `["1.5.25"]` after `TASK-114`, and `claude-wire` lists `["2.1.339"]` after
+    `TASK-117` / `EPIC-030` live re-verification).
 
 ### 11.2 Driver Invariants
 
@@ -780,7 +780,7 @@ workspace-editing verification).*
   (`live_agy_04`; `write_scope`, `config_isolation`, `tool_surface`, and
   `web_search = false` remain honestly `"unverified"` on `agy 1.5.25`), and
   Claude wired it in `TASK-134` and completed live end-to-end verification on
-  `claude 2.1.337` in `TASK-117` (`live_claude_04`, with `write_scope`,
+  `claude 2.1.337` and re-verified on `claude 2.1.339` in `TASK-117` / `EPIC-030` (`live_claude_04` and full-stack manual E2E, with `write_scope`,
   `read_scope`, `read_roots`, `network_access`, `tool_surface`, `web_search`,
   `config_isolation.group_1`, `non_persistent_history`, and native
   `output_schema` enforced; `config_isolation.group_2` actively disabled via

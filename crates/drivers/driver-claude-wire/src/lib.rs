@@ -24,7 +24,7 @@ pub const CLAUDE_ENV_DENYLIST: [&str; 4] = [
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
-pub const QUALIFIED_VERSIONS: &[&str] = &["2.1.337"];
+pub const QUALIFIED_VERSIONS: &[&str] = &["2.1.339"];
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn driver_features() -> DriverFeatures {
     DriverFeatures {
@@ -121,7 +121,7 @@ mod tests {
         assert!(!caps.available);
         assert!(caps.unavailable_reason.is_some());
         assert_eq!(caps.driver_id, "claude-wire");
-        assert_eq!(caps.qualified_versions, vec!["2.1.337"]);
+        assert_eq!(caps.qualified_versions, vec!["2.1.339"]);
         assert_eq!(caps.features, driver_features());
         assert!(caps.native_output_schema);
         assert!(caps.supports_effort);

@@ -137,7 +137,7 @@ async fn probe_succeeds_and_reports_claude_capabilities() {
     assert_eq!(caps.driver_id, "claude-wire");
     assert_eq!(
         caps.cli_version.as_deref(),
-        Some("2.1.337-fake (Fake Claude Code)")
+        Some("2.1.339-fake (Fake Claude Code)")
     );
     assert!(caps.unavailable_reason.is_none());
     assert!(caps.native_output_schema);
@@ -1129,13 +1129,13 @@ async fn live_claude_smoke_opt_in() {
     assert!(
         caps.cli_version
             .as_deref()
-            .is_some_and(|v| v.contains("2.1.337")),
-        "expected live claude 2.1.337, got {:?}",
+            .is_some_and(|v| v.contains("2.1.339")),
+        "expected live claude 2.1.339, got {:?}",
         caps.cli_version
     );
     assert!(
-        caps.qualified_versions.iter().any(|v| v == "2.1.337"),
-        "expected qualified_versions to contain 2.1.337, got {:?}",
+        caps.qualified_versions.iter().any(|v| v == "2.1.339"),
+        "expected qualified_versions to contain 2.1.339, got {:?}",
         caps.qualified_versions
     );
 

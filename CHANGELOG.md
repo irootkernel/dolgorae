@@ -269,8 +269,10 @@ development commits.
   deduplicated `urls`, `outcome: Denied` vs `Failed`); and pass all 8 shared
   constraint conformance scenarios (`11`–`18`), negative controls, and dedicated
   Claude constraint tests.
-- Qualify `claude 2.1.337` in `driver-claude-wire` (`QUALIFIED_VERSIONS =
-  &["2.1.337"]`) after authorized opt-in live verification
+- Qualify `claude 2.1.339` in `driver-claude-wire` (`QUALIFIED_VERSIONS =
+  &["2.1.339"]`, promoted from `2.1.337` after CLI upgrade and re-verification)
+  after authorized opt-in live verification plus full-stack `dolgorae serve` /
+  CLI / `dolgorae mcp` manual E2E verification
   (`live_claude_smoke_opt_in` covering `probe()`, turn, interactive
   `FileChangeApproval` with `updatedInput`, `interrupt_turn()`, real
   `ExitProof`, and `resume_session()` recall plus
@@ -289,7 +291,7 @@ development commits.
   and auto-memory via `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), scope isolated
   `claude auth status --json` cwd to the private `0700` temp dir without
   workspace settings, align
-  `fake_claude.py` to `2.1.337-fake`, and complete the three-provider
+  `fake_claude.py` to `2.1.339-fake`, and complete the three-provider
   constraint and `unverified` support matrix in `docs/protocol/drivers-v2.md`.
 
 ### Changed

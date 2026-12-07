@@ -293,13 +293,13 @@ async fn live_claude_01_binary_version_auth_and_ephemeral() {
     assert!(
         bin1.version
             .as_deref()
-            .is_some_and(|v| v.contains("2.1.337")),
-        "expected 2.1.337 in driver_binary.version, got {:?}",
+            .is_some_and(|v| v.contains("2.1.339")),
+        "expected 2.1.339 in driver_binary.version, got {:?}",
         bin1.version
     );
     assert!(
         bin1.qualified,
-        "live claude 2.1.337 must report qualified=true even without prior probe()"
+        "live claude 2.1.339 must report qualified=true even without prior probe()"
     );
     let proof1 = s1.close().await.expect("close s1");
     assert_eq!(proof1.pgid_empty, PgidEmptyStatus::Empty);
@@ -332,7 +332,7 @@ async fn live_claude_01_binary_version_auth_and_ephemeral() {
     let driver_with_probe = ClaudeWireDriver::new();
     let caps = driver_with_probe.probe().await.expect("probe live claude");
     assert!(caps.available);
-    assert_eq!(caps.qualified_versions, vec!["2.1.337".to_owned()]);
+    assert_eq!(caps.qualified_versions, vec!["2.1.339".to_owned()]);
     eprintln!(
         "[LIVE-01] probe(): cli_version={:?}, qualified_versions={:?}",
         caps.cli_version, caps.qualified_versions

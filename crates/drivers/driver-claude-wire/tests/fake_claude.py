@@ -291,7 +291,7 @@ def main() -> int:
         if os.environ.get("FAKE_CLAUDE_FAIL_VERSION") == "1":
             sys.stderr.write("version check failed\n")
             return 1
-        sys.stdout.write("2.1.337-fake (Fake Claude Code)\n")
+        sys.stdout.write("2.1.339-fake (Fake Claude Code)\n")
         sys.stdout.flush()
         return 0
 
@@ -419,7 +419,7 @@ def main() -> int:
                 "tools": tools_list,
                 "mcp_servers": init_mcps,
                 "plugins": plugins,
-                "claude_code_version": "2.1.337-fake",
+                "claude_code_version": "2.1.339-fake",
             }
         )
 

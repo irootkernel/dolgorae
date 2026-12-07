@@ -161,7 +161,7 @@ impl ConformanceDriverFactory for ClaudeConformanceFactory {
 
     fn expectations(&self) -> ConformanceExpectations {
         ConformanceExpectations {
-            expected_cli_version: Some("2.1.337-fake (Fake Claude Code)".to_owned()),
+            expected_cli_version: Some("2.1.339-fake (Fake Claude Code)".to_owned()),
             features: driver_features(),
             session_capabilities: SessionCapabilities {
                 resume: Some(true),
