@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline fake ACP v1 stdio server for driver-agy-acp integration tests.
 
-Models live `agy 1.5.20` ACP behavior by default (prompt-driven mode when
+Models live `agy 1.5.25` ACP behavior by default (prompt-driven mode when
 `FAKE_AGY_SCENARIO` is unset), while preserving explicit synthetic scenarios
 when `FAKE_AGY_SCENARIO` is set (for `acp_conformance.rs` and `agy_runtime_env.rs`).
 """
@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 VALID_THOUGHT_LEVELS = ("low", "medium", "high")
-FAKE_VERSION = "1.5.20-fake"
+FAKE_VERSION = "1.5.25-fake"
 
 
 def log_record(log_path: str | None, record: dict) -> None:
@@ -109,7 +109,7 @@ def agy_1520_usage(
 
 
 def parse_acp_argv(argv: list[str]) -> dict:
-    """Validate live agy 1.5.20 ACP CLI flags; exit 2 on unknown arguments."""
+    """Validate live agy 1.5.25 ACP CLI flags; exit 2 on unknown arguments."""
     if not argv or argv[0] != "acp":
         sys.stderr.write(f"fake_agy_acp: expected 'acp' subcommand, got {argv!r}\n")
         raise SystemExit(2)
@@ -180,11 +180,12 @@ def main() -> int:
                 )
                 + "\n"
             )
+    fake_version = os.environ.get("FAKE_AGY_VERSION") or FAKE_VERSION
     if len(sys.argv) >= 2 and sys.argv[1] == "--version":
         if os.environ.get("FAKE_AGY_PROBE_FAIL") == "1":
             sys.stderr.write("broken agy binary\n")
             return 1
-        print(f"agy {FAKE_VERSION}")
+        print(fake_version)
         return 0
 
     log_path = os.environ.get("FAKE_AGY_LOG")
@@ -235,7 +236,23 @@ def main() -> int:
     mcp_attach_fail = os.environ.get("FAKE_AGY_MCP_ATTACH_FAIL")
     mcp_status_report = os.environ.get("FAKE_AGY_MCP_STATUS_REPORT") == "1"
 
-    log_record(log_path, {"event": "argv", "argv": sys.argv[1:], "parsed": parsed_argv})
+    prev_gemini_dir_exists = None
+    if log_path and os.path.exists(log_path):
+        for line in Path(log_path).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                if rec.get("event") == "argv" and rec.get("parsed", {}).get("gemini_dir"):
+                    prev_gemini_dir_exists = os.path.exists(rec["parsed"]["gemini_dir"])
+    log_record(
+        log_path,
+        {
+            "event": "argv",
+            "argv": sys.argv[1:],
+            "parsed": parsed_argv,
+            "cwd": os.getcwd(),
+            "prev_gemini_dir_exists": prev_gemini_dir_exists,
+        },
+    )
 
     grandchild_procs: list[subprocess.Popen[bytes]] = []
     if grandchild_pid_file:
@@ -438,7 +455,7 @@ def main() -> int:
                         "protocolVersion": 1,
                         "agentInfo": {
                             "name": "Antigravity ACP Server",
-                            "version": FAKE_VERSION,
+                            "version": fake_version,
                         },
                         "authMethods": [
                             "oauth-personal",
@@ -455,6 +472,18 @@ def main() -> int:
         if method == "session/new":
             if not workspace_override and isinstance(params.get("cwd"), str):
                 workspace = params["cwd"]
+            if (
+                os.environ.get("FAKE_AGY_AUTH_REQUIRED_ON_GEMINI_DIR") == "1"
+                and parsed_argv["gemini_dir"]
+            ):
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "Authentication required"},
+                    }
+                )
+                continue
             mcps = params.get("mcpServers") or []
             if mcp_attach_fail and any(isinstance(s, dict) and s.get("name") == mcp_attach_fail for s in mcps):
                 send_frame(
@@ -490,6 +519,18 @@ def main() -> int:
         if method == "session/resume":
             if not workspace_override and isinstance(params.get("cwd"), str):
                 workspace = params["cwd"]
+            if (
+                os.environ.get("FAKE_AGY_AUTH_REQUIRED_ON_GEMINI_DIR") == "1"
+                and parsed_argv["gemini_dir"]
+            ):
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "Authentication required"},
+                    }
+                )
+                continue
             session_id = params.get("sessionId") or session_id
             mcps = params.get("mcpServers") or []
             send_frame({"jsonrpc": "2.0", "id": req_id, "result": session_result(mcps)})
@@ -509,6 +550,15 @@ def main() -> int:
             continue
 
         if method == "session/set_mode":
+            if os.environ.get("FAKE_AGY_SET_MODE_AUTH_ERR") == "1":
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "Authentication required"},
+                    }
+                )
+                continue
             mode_id = params.get("modeId")
             if isinstance(mode_id, str) and mode_id:
                 current_mode = mode_id
@@ -937,7 +987,7 @@ def main() -> int:
                 )
                 continue
 
-            # 2. Default agy 1.5.20 prompt-driven mode.
+            # 2. Default agy 1.5.25 prompt-driven mode.
             prompt_text = extract_prompt_text(params)
 
             if "reject_turn_quota" in prompt_text:
@@ -1182,7 +1232,7 @@ def main() -> int:
                     )
                     continue
                 if not response_selected_allow(resp1):
-                    # Real agy 1.5.20 ends turn with stopReason: "end_turn" and NO agent_message_chunk.
+                    # Real agy 1.5.25 ends turn with stopReason: "end_turn" and NO agent_message_chunk.
                     send_frame(
                         {
                             "jsonrpc": "2.0",
@@ -1527,12 +1577,13 @@ def main() -> int:
 
             if "workspace_edit_structured" in prompt_text:
                 log_record(log_path, {"event": "workspace_edit_mode", "mode": current_mode})
+                edit_target = os.environ.get("FAKE_AGY_EDIT_TARGET") or f"{workspace}/edited.txt"
                 resp, _ = ask_permission_1520(
                     {
                         "toolCallId": "tc-ws-edit",
                         "title": "Edit edited.txt",
                         "kind": "edit",
-                        "locations": [{"path": f"{workspace}/edited.txt"}],
+                        "locations": [{"path": edit_target}],
                     }
                 )
                 log_record(log_path, {"event": "perm_reply", "tag": "ws_edit", "resp": resp})
@@ -1545,7 +1596,7 @@ def main() -> int:
                             "title": "Edit edited.txt",
                             "kind": "edit",
                             "status": "completed",
-                            "locations": [{"path": f"{workspace}/edited.txt"}],
+                            "locations": [{"path": edit_target}],
                         }
                     )
                     emit_update(

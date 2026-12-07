@@ -18,18 +18,19 @@ pub mod rpc;
 pub mod session;
 
 pub use constraints::{
+    PrivateTempDir, build_turn_prompt_text, canonicalize_interaction_paths,
     canonicalize_longest_ancestor, changes_touch_any_root, create_private_temp_dir,
     enforce_config_isolation, enforce_constraint, enforce_required_auth, enforce_tool_surface,
-    parse_mcp_prefixed_name, partition_ambient_mcps, path_within_any_root, push_unique_str,
-    validate_constraints, validate_read_roots, verify_attached_mcps_from_value,
-    writable_roots_within_cwd,
+    format_schema_guidance, parse_mcp_prefixed_name, partition_ambient_mcps, path_within_any_root,
+    push_unique_str, resolve_abs_cwd, validate_constraints, validate_read_roots,
+    verify_attached_mcps_from_value, writable_roots_within_cwd,
 };
 pub use env::{ChildEnvPolicy, DENIED_API_KEY_ENV_VARS, is_denied_api_key_env, split_resume_spec};
 pub use framing::{DEFAULT_MAX_LINE_BYTES, NdjsonReader, NdjsonWriter, SharedNdjsonWriter};
 pub use probe::{
-    ProbeResult, binary_identity_for_path, binary_identity_setting, is_version_qualified,
-    locate_binary_in_path, probe_binary, probe_binary_identity, probe_version, resolve_binary,
-    sha256_file,
+    ProbeResult, absolutize_relative_binary, binary_identity_for_path, binary_identity_setting,
+    is_version_qualified, locate_binary_in_path, probe_binary, probe_binary_identity,
+    probe_version, resolve_binary, sha256_file,
 };
 pub use process::{
     ChildStdio, DEFAULT_DROP_GRACE, LeaderExitStatus, PgidEmptyStatus, RecordedExitProof,

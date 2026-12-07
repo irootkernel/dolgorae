@@ -139,7 +139,12 @@ fn map_tool_update(u: &Value, kind: &str, tid: String, known_mcps: &[String]) ->
     {
         details.paths_written = paths.clone();
         for n in [u.get("rawInput"), u.get("args")].into_iter().flatten() {
-            push_unique_str(&mut details.paths_written, json_str(n, MOVE_KEYS));
+            for k in MOVE_KEYS {
+                push_unique_str(
+                    &mut details.paths_written,
+                    n.get(*k).and_then(Value::as_str),
+                );
+            }
         }
     }
     if matches!(acp_kind.as_str(), "search" | "fetch") || raw_name == "search_web" {
@@ -255,7 +260,19 @@ pub(crate) fn classify_error_code(code: Option<&str>) -> DriverErrorKind {
 
 pub(crate) fn classify_rpc_error(method: &str, err: &Value) -> DriverError {
     let code = extract_native_code(err);
-    let kind = classify_error_code(code.as_deref());
+    let msg_l = json_str(err, &["message"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let kind = if code.as_deref() == Some("-32000")
+        && !msg_l.contains("mcp")
+        && (msg_l.contains("authentication")
+            || msg_l.contains("unauthenticated")
+            || msg_l.contains("unauthorized"))
+    {
+        DriverErrorKind::Auth
+    } else {
+        classify_error_code(code.as_deref())
+    };
     let detail = err
         .as_str()
         .map(str::to_owned)
@@ -557,7 +574,18 @@ fn extract_paths(val: &Value) -> Vec<String> {
 
 fn extract_file_changes(tc: &Value, kind: &str) -> Vec<FileChangeEntry> {
     let raw = tc.get("rawInput");
-    let mv = raw.and_then(|r| json_str(r, MOVE_KEYS)).map(str::to_owned);
+    let mv = raw.and_then(|r| {
+        let mut saw_blank = false;
+        for k in MOVE_KEYS {
+            if let Some(s) = r.get(*k).and_then(Value::as_str) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_owned());
+                }
+                saw_blank = true;
+            }
+        }
+        (kind == "move" && saw_blank).then(String::new)
+    });
     let diff = raw
         .and_then(|r| json_str(r, &["diff", "unified_diff"]))
         .map(str::to_owned);
@@ -599,6 +627,60 @@ mod tests {
         );
         assert_eq!(unknown.kind(), DriverErrorKind::ProviderErrorUnknown);
         assert_eq!(unknown.native_code(), Some("vendorFutureFault"));
+
+        let auth = classify_rpc_error(
+            "session/new",
+            &json!({"code": -32000, "message": "Authentication required"}),
+        );
+        assert_eq!(auth.kind(), DriverErrorKind::Auth);
+        assert_eq!(auth.native_code(), Some("-32000"));
+
+        let mcp_named_auth = classify_rpc_error(
+            "session/new",
+            &json!({"code": -32000, "message": "failed to attach MCP server 'auth_mcp'"}),
+        );
+        assert_eq!(mcp_named_auth.kind(), DriverErrorKind::ProviderErrorUnknown);
+        assert_eq!(mcp_named_auth.native_code(), Some("-32000"));
+
+        let mcp_unauth = classify_rpc_error(
+            "session/new",
+            &json!({"code": -32000, "message": "MCP server 'x' failed: Unauthorized"}),
+        );
+        assert_eq!(mcp_unauth.kind(), DriverErrorKind::ProviderErrorUnknown);
+        assert_eq!(mcp_unauth.native_code(), Some("-32000"));
+    }
+
+    #[test]
+    fn extract_file_changes_handles_blank_and_fallback_move_keys() {
+        let edit_blank = extract_file_changes(
+            &json!({"rawInput": {"path": "/ws/a.txt", "move_path": "  "}}),
+            "edit",
+        );
+        assert_eq!(edit_blank.len(), 1);
+        assert_eq!(edit_blank[0].move_path, None);
+
+        let fallback = extract_file_changes(
+            &json!({"rawInput": {"path": "/ws/a.txt", "move_path": "", "destination": "/out/b.txt"}}),
+            "move",
+        );
+        assert_eq!(fallback[0].move_path.as_deref(), Some("/out/b.txt"));
+
+        let move_blank = extract_file_changes(
+            &json!({"rawInput": {"path": "/ws/a.txt", "move_path": "  "}}),
+            "move",
+        );
+        assert_eq!(move_blank[0].move_path.as_deref(), Some(""));
+        let canon = canonicalize_interaction_paths(
+            std::path::Path::new("/ws"),
+            &InteractionKind::FileChangeApproval {
+                changes: move_blank,
+                reason: None,
+            },
+        );
+        assert!(matches!(
+            canon,
+            InteractionKind::FileChangeApproval { changes, .. } if changes.is_empty()
+        ));
     }
 
     #[test]

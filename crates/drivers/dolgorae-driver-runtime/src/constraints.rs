@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dolgorae_spi::{
     AttachedMcpServer, AuthMode, DriverError, DriverErrorKind, EffectiveAuthMode, EffectiveSetting,
-    EffectiveSettings, FileChangeEntry, INTERNAL_MAILBOX_MCP_SERVER, McpServerInjection,
-    SessionConstraints, validate_session_constraints,
+    EffectiveSettings, FileChangeEntry, INTERNAL_MAILBOX_MCP_SERVER, InteractionKind,
+    McpServerInjection, SessionConstraints, validate_session_constraints,
 };
 pub use dolgorae_spi::{enforce_config_isolation, enforce_constraint, enforce_tool_surface};
 use serde_json::Value;
@@ -236,6 +236,104 @@ pub fn changes_touch_any_root(
                     .as_deref()
                     .is_some_and(|m| path_within_any_root(workspace, Path::new(m), canon_roots))
         })
+}
+
+/// Canonicalizes `FileChangeApproval` target and `move_path` entries against `workspace`
+/// so symlinked workspace roots match and symlink escapes are caught before policy evaluation.
+/// Fails closed (returning an empty change list) if any target `path` or `move_path` is blank.
+pub fn canonicalize_interaction_paths(workspace: &Path, kind: &InteractionKind) -> InteractionKind {
+    let InteractionKind::FileChangeApproval { changes, reason } = kind else {
+        return kind.clone();
+    };
+    if changes.iter().any(|c| {
+        c.path.trim().is_empty() || c.move_path.as_deref().is_some_and(|m| m.trim().is_empty())
+    }) {
+        return InteractionKind::FileChangeApproval {
+            changes: Vec::new(),
+            reason: reason.clone(),
+        };
+    }
+    let resolve = |raw: &str| {
+        let p = Path::new(raw);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace.join(p)
+        };
+        canonicalize_longest_ancestor(&abs)
+            .to_string_lossy()
+            .into_owned()
+    };
+    InteractionKind::FileChangeApproval {
+        changes: changes
+            .iter()
+            .map(|c| FileChangeEntry {
+                path: resolve(&c.path),
+                move_path: c.move_path.as_deref().map(resolve),
+                kind: c.kind.clone(),
+                unified_diff: c.unified_diff.clone(),
+            })
+            .collect(),
+        reason: reason.clone(),
+    }
+}
+
+/// RAII guard that removes a private temporary directory on drop unless taken.
+pub struct PrivateTempDir(pub Option<PathBuf>);
+impl PrivateTempDir {
+    /// Removes the temporary directory immediately, returning `true` when absent or deleted.
+    pub fn remove_now(&mut self) -> bool {
+        self.0
+            .take()
+            .is_none_or(|d| std::fs::remove_dir_all(&d).is_ok() || !d.exists())
+    }
+}
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        if let Some(ref d) = self.0 {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// Formats prompt-validated JSON Schema guidance for drivers without native structured output.
+pub fn format_schema_guidance(schema: &Value) -> String {
+    let rendered = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+    format!(
+        "Output format requirement: Respond with valid JSON strictly conforming to the following JSON Schema (no markdown fences or extra prose):\n{rendered}"
+    )
+}
+
+/// Composes prompt text with optional per-turn schema guidance and attachment paths.
+pub fn build_turn_prompt_text(input: &dolgorae_spi::TurnInput) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = input.output_schema_override.as_ref() {
+        parts.push(format_schema_guidance(s));
+    }
+    parts.push(input.text.clone());
+    if !input.attachments.is_empty() {
+        let mut lines = vec!["Attached files:".to_owned()];
+        for att in &input.attachments {
+            let suf = att
+                .media_type
+                .as_deref()
+                .map_or(String::new(), |mt| format!(" ({mt})"));
+            lines.push(format!("- {}{suf}", att.path.display()));
+        }
+        parts.push(lines.join("\n"));
+    }
+    parts.join("\n\n")
+}
+
+/// Returns `ws` as an absolute path string without resolving symlinks so caller-visible
+/// working directory strings remain stable across symlinked workspace roots.
+pub fn resolve_abs_cwd(ws: &Path) -> String {
+    let p = if ws.is_absolute() {
+        ws.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| ws.to_path_buf(), |c| c.join(ws))
+    };
+    p.to_string_lossy().into_owned()
 }
 
 /// Appends a non-empty trimmed string to `out` if not already present.
@@ -548,6 +646,120 @@ mod tests {
         }
         assert!(validate_read_roots(&["   ".into()]).is_err());
         assert!(validate_read_roots(&["/definitely-missing-dg-root-133".into()]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonicalize_interaction_paths_handles_symlink_roots_escapes_moves_and_blanks() {
+        use dolgorae_spi::{AccessMode, ApprovalPolicy, AutoDecision, evaluate_interaction};
+        let base = std::env::temp_dir().join(format!("dg-cip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_ws = base.join("real_ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&real_ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canon_ws = canonicalize_longest_ancestor(&real_ws);
+
+        // Non-FileChangeApproval passes through unchanged.
+        let cmd = InteractionKind::CommandApproval {
+            command: vec!["echo".into()],
+            cwd: None,
+            reason: None,
+        };
+        assert_eq!(canonicalize_interaction_paths(&canon_ws, &cmd), cmd);
+
+        // Blank path or move_path fails closed (empty changes -> Deny under AutoApproveScoped).
+        for entry in [
+            FileChangeEntry {
+                path: "   ".into(),
+                move_path: None,
+                kind: "edit".into(),
+                unified_diff: None,
+            },
+            FileChangeEntry {
+                path: "ok.txt".into(),
+                move_path: Some("".into()),
+                kind: "move".into(),
+                unified_diff: None,
+            },
+        ] {
+            let k = InteractionKind::FileChangeApproval {
+                changes: vec![entry],
+                reason: None,
+            };
+            let canon = canonicalize_interaction_paths(&canon_ws, &k);
+            assert!(matches!(
+                evaluate_interaction(
+                    &canon,
+                    AccessMode::WorkspaceWrite,
+                    ApprovalPolicy::AutoApproveScoped,
+                    &canon_ws,
+                    false
+                ),
+                AutoDecision::Deny { .. }
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            // Symlinked workspace root matches canonical workspace.
+            let link_ws = base.join("link_ws");
+            std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+            let in_ws = InteractionKind::FileChangeApproval {
+                changes: vec![FileChangeEntry {
+                    path: link_ws.join("new.txt").to_string_lossy().into_owned(),
+                    move_path: Some("renamed.txt".into()),
+                    kind: "move".into(),
+                    unified_diff: None,
+                }],
+                reason: None,
+            };
+            let canon_in = canonicalize_interaction_paths(&canon_ws, &in_ws);
+            assert_eq!(
+                evaluate_interaction(
+                    &canon_in,
+                    AccessMode::WorkspaceWrite,
+                    ApprovalPolicy::AutoApproveScoped,
+                    &canon_ws,
+                    false
+                ),
+                AutoDecision::Allow
+            );
+
+            // Symlink escape inside workspace (and via move_path) is caught and denied.
+            let escape_link = real_ws.join("escape");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            for entry in [
+                FileChangeEntry {
+                    path: "escape/pwn.txt".into(),
+                    move_path: None,
+                    kind: "edit".into(),
+                    unified_diff: None,
+                },
+                FileChangeEntry {
+                    path: "ok.txt".into(),
+                    move_path: Some("escape/moved.txt".into()),
+                    kind: "move".into(),
+                    unified_diff: None,
+                },
+            ] {
+                let k = InteractionKind::FileChangeApproval {
+                    changes: vec![entry],
+                    reason: None,
+                };
+                let canon = canonicalize_interaction_paths(&canon_ws, &k);
+                assert!(matches!(
+                    evaluate_interaction(
+                        &canon,
+                        AccessMode::WorkspaceWrite,
+                        ApprovalPolicy::AutoApproveScoped,
+                        &canon_ws,
+                        false
+                    ),
+                    AutoDecision::Deny { .. }
+                ));
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -155,17 +155,20 @@ async fn unconstrained_session_preserves_legacy_argv_params_and_default_mode() {
     s2.close().await.expect("close s2");
 
     let records = read_wire_log(&log);
-    let argvs: Vec<&Value> = records
-        .iter()
-        .filter(|r| r["event"] == "argv")
-        .map(|r| &r["argv"])
-        .collect();
-    assert_eq!(argvs.len(), 2);
-    for argv in argvs {
+    let expected_cwd = fs::canonicalize(dir.path()).expect("canonicalize workspace");
+    let spawn_recs: Vec<&Value> = records.iter().filter(|r| r["event"] == "argv").collect();
+    assert_eq!(spawn_recs.len(), 2);
+    for rec in spawn_recs {
         assert_eq!(
-            *argv,
+            rec["argv"],
             json!(["acp", "--stdio", "--process-per-session"]),
             "unconstrained session must emit exact legacy argv"
+        );
+        let logged_cwd = PathBuf::from(rec["cwd"].as_str().expect("spawn cwd logged"));
+        assert_eq!(
+            fs::canonicalize(&logged_cwd).unwrap_or(logged_cwd),
+            expected_cwd,
+            "spawn cwd must match canonical spec.workspace to prevent parent AGENTS.md leakage"
         );
     }
     assert!(
@@ -188,7 +191,7 @@ async fn config_isolation_wires_gemini_dir_0700_and_cleans_up_on_close_drop_and_
     let bin = dir.make_wrapper("agy-iso.sh", &[("FAKE_AGY_LOG", &log.to_string_lossy())]);
     let driver = AgyDriver::with_binary(bin);
 
-    // 0. config_isolation: required(true) fails with Unsupported (Group 1 unverified until TASK-114).
+    // 0. config_isolation: required(true) fails with Unsupported (Group 1 remains unverified on Agy).
     let mut req_spec = base_spec(
         dir.path().to_path_buf(),
         AccessMode::WorkspaceWrite,
@@ -598,7 +601,7 @@ async fn read_roots_add_dir_validation_isolation_gate_and_write_denial() {
         Err(DriverError::InvalidConfig(_))
     ));
 
-    // Required read_roots fails with Unsupported until TASK-114 verifies unprompted bypasses & --sandbox.
+    // Required read_roots fails with Unsupported (Agy lacks provider-enforced read_roots isolation).
     let mut req_rr = base_spec(ws.clone(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
     req_rr.constraints.config_isolation = Some(Constraint::optional(true));
     req_rr.constraints.read_roots = Some(Constraint::required(vec![
@@ -659,8 +662,12 @@ async fn read_roots_add_dir_validation_isolation_gate_and_write_denial() {
     let _ = drain_turn(&mut rx).await;
     session.close().await.expect("close");
 
+    let canon_ro = fs::canonicalize(&ro).expect("canon ro");
     let recs = read_wire_log(&log);
-    assert_eq!(recs[0]["parsed"]["add_dirs"], json!([ro_str]));
+    assert_eq!(
+        recs[0]["parsed"]["add_dirs"],
+        json!([canon_ro.to_string_lossy()])
+    );
     let reply_opt = |tag: &str| {
         recs.iter()
             .find(|r| r["event"] == "perm_reply" && r["tag"] == tag)
@@ -687,7 +694,6 @@ async fn read_roots_add_dir_validation_isolation_gate_and_write_denial() {
 
     // Under Interactive policy too, writes targeting read_roots (canonical symlink, symlink+..,
     // and dangling symlink) MUST still be hard-denied without escalating to the caller.
-    let canon_ro = fs::canonicalize(&ro).expect("canon ro");
     let log_int = dir.path().join("rr-int.jsonl");
     let bin_int = dir.make_wrapper(
         "agy-rr-int.sh",
@@ -1006,4 +1012,253 @@ async fn restricted_tool_surface_enforces_prompt_denials_across_policies() {
 
 fn expected_edits_map<'a>(items: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     items.to_vec()
+}
+
+#[tokio::test]
+async fn config_isolation_optional_falls_back_on_32000_auth_while_required_fails_closed() {
+    let dir = TempDirGuard::new("iso-auth-fb");
+    let log_opt = dir.path().join("opt.jsonl");
+    let bin_opt = dir.make_wrapper(
+        "agy-opt.sh",
+        &[
+            ("FAKE_AGY_LOG", &log_opt.to_string_lossy()),
+            ("FAKE_AGY_AUTH_REQUIRED_ON_GEMINI_DIR", "1"),
+        ],
+    );
+    let mut opt_spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    opt_spec.constraints.config_isolation = Some(Constraint::optional(true));
+    let session = AgyDriver::with_binary(bin_opt)
+        .start_session(opt_spec)
+        .await
+        .expect("optional config_isolation must fall back unisolated on -32000 Auth");
+    let eff = session.effective_settings();
+    assert_eq!(
+        eff.config_isolation.group_1.evidence,
+        SettingEvidence::Unverified
+    );
+    let g1 = eff.config_isolation.group_1.value.as_ref().expect("g1");
+    assert!(
+        !g1.isolated && !g1.hooks_removed && !g1.plugins_removed && !g1.user_mcp_servers_removed
+    );
+    assert_eq!(
+        eff.config_isolation.group_2.evidence,
+        SettingEvidence::Unverified
+    );
+    let g2 = eff.config_isolation.group_2.value.as_ref().expect("g2");
+    assert!(!g2.instructions_removed && !g2.memory_removed && !g2.skills_removed);
+    session.close().await.expect("close fallback session");
+
+    let opt_recs = read_wire_log(&log_opt);
+    let opt_spawns: Vec<&Value> = opt_recs.iter().filter(|r| r["event"] == "argv").collect();
+    assert_eq!(
+        opt_spawns.len(),
+        2,
+        "optional fallback must spawn exactly twice"
+    );
+    let first_dir = PathBuf::from(
+        opt_spawns[0]["parsed"]["gemini_dir"]
+            .as_str()
+            .expect("first attempt must pass --gemini-dir"),
+    );
+    assert_eq!(
+        opt_spawns[0]["parsed"]["include_default_customizations"],
+        json!(false)
+    );
+    assert!(
+        !first_dir.exists(),
+        "failed isolated attempt must remove temp --gemini-dir before unisolated retry"
+    );
+    assert_eq!(
+        opt_spawns[1]["prev_gemini_dir_exists"],
+        json!(false),
+        "first temp --gemini-dir must already be removed before second process spawns"
+    );
+    assert!(opt_spawns[1]["parsed"]["gemini_dir"].is_null());
+    assert!(opt_spawns[1]["parsed"]["include_default_customizations"].is_null());
+
+    // Non-session-open RPC `-32000 Auth` (e.g., `session/set_mode` after `session/new` succeeded)
+    // MUST NOT fall back unisolated even when `config_isolation` is optional(true).
+    let log_mode = dir.path().join("set-mode-auth.jsonl");
+    let bin_mode = dir.make_wrapper(
+        "agy-set-mode-auth.sh",
+        &[
+            ("FAKE_AGY_LOG", &log_mode.to_string_lossy()),
+            ("FAKE_AGY_SET_MODE_AUTH_ERR", "1"),
+        ],
+    );
+    let mut mode_spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    mode_spec.constraints.config_isolation = Some(Constraint::optional(true));
+    let mode_err = AgyDriver::with_binary(bin_mode)
+        .start_session(mode_spec)
+        .await
+        .err()
+        .expect("set_mode -32000 Auth must fail without unisolated retry");
+    assert!(matches!(
+        &mode_err,
+        DriverError::Classified {
+            kind: DriverErrorKind::Auth,
+            native_code,
+            ..
+        } if native_code.as_deref() == Some("-32000")
+    ));
+    let mode_recs = read_wire_log(&log_mode);
+    let mode_spawns: Vec<&Value> = mode_recs.iter().filter(|r| r["event"] == "argv").collect();
+    assert_eq!(
+        mode_spawns.len(),
+        1,
+        "post-session/new -32000 Auth must never retry unisolated"
+    );
+    let mode_dir = PathBuf::from(
+        mode_spawns[0]["parsed"]["gemini_dir"]
+            .as_str()
+            .expect("mode attempt passed --gemini-dir"),
+    );
+    assert!(
+        !mode_dir.exists(),
+        "failed set_mode attempt must remove temp dir"
+    );
+
+    // Required config_isolation MUST stay fail-closed with no unisolated retry.
+    let log_req = dir.path().join("req.jsonl");
+    let bin_req = dir.make_wrapper(
+        "agy-req.sh",
+        &[
+            ("FAKE_AGY_LOG", &log_req.to_string_lossy()),
+            ("FAKE_AGY_AUTH_REQUIRED_ON_GEMINI_DIR", "1"),
+        ],
+    );
+    let mut req_spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    req_spec.constraints.config_isolation = Some(Constraint::required(true));
+    let err = AgyDriver::with_binary(bin_req)
+        .start_session(req_spec)
+        .await
+        .err()
+        .expect("required config_isolation must fail closed on -32000 Auth");
+    assert!(
+        matches!(
+            &err,
+            DriverError::Classified {
+                kind: DriverErrorKind::Auth,
+                native_code,
+                ..
+            } if native_code.as_deref() == Some("-32000")
+        ),
+        "expected classified -32000 Auth, got {err:?}"
+    );
+    let req_recs = read_wire_log(&log_req);
+    let req_spawns: Vec<&Value> = req_recs.iter().filter(|r| r["event"] == "argv").collect();
+    assert_eq!(
+        req_spawns.len(),
+        1,
+        "required config_isolation must never retry unisolated"
+    );
+    let req_dir = PathBuf::from(
+        req_spawns[0]["parsed"]["gemini_dir"]
+            .as_str()
+            .expect("required attempt passed --gemini-dir"),
+    );
+    assert!(
+        !req_dir.exists(),
+        "failed required attempt must remove temp dir"
+    );
+}
+
+#[tokio::test]
+async fn symlinked_workspace_canonicalizes_cwd_and_auto_approves_scoped_edits() {
+    let dir = TempDirGuard::new("symlink-ws");
+    let real_ws = dir.path().join("real_ws");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&real_ws).expect("create real_ws");
+    fs::create_dir_all(&outside).expect("create outside");
+    let link_ws = dir.path().join("link_ws");
+    std::os::unix::fs::symlink(&real_ws, &link_ws).expect("symlink workspace");
+    std::os::unix::fs::symlink(&outside, real_ws.join("escape_link")).expect("symlink escape");
+    let canon_ws = fs::canonicalize(&real_ws).expect("canonicalize real_ws");
+
+    // 1. Canonical path, 2. Link-form path (exercises session.rs canonicalize_interaction_paths),
+    // 3. In-workspace symlink escaping outside (must be denied).
+    for (tag, target, expected_decision) in [
+        (
+            "canon",
+            canon_ws.join("edited.txt").to_string_lossy().into_owned(),
+            "allow_once",
+        ),
+        (
+            "link_form",
+            link_ws.join("edited.txt").to_string_lossy().into_owned(),
+            "allow_once",
+        ),
+        (
+            "escape",
+            real_ws
+                .join("escape_link/pwn.txt")
+                .to_string_lossy()
+                .into_owned(),
+            "deny_once",
+        ),
+    ] {
+        let log = dir.path().join(format!("symlink_ws_{tag}.jsonl"));
+        let bin = dir.make_wrapper(
+            &format!("agy-symlink-ws-{tag}.sh"),
+            &[
+                ("FAKE_AGY_LOG", &log.to_string_lossy()),
+                ("FAKE_AGY_WORKSPACE", &canon_ws.to_string_lossy()),
+                ("FAKE_AGY_EDIT_TARGET", &target),
+            ],
+        );
+        let spec = base_spec(
+            link_ws.clone(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        let mut s = AgyDriver::with_binary(bin)
+            .start_session(spec)
+            .await
+            .expect("start symlinked workspace session");
+        let eff = s.effective_settings();
+        assert_eq!(
+            eff.working_directory.value.as_deref(),
+            Some(link_ws.to_string_lossy().as_ref())
+        );
+        let mut rx = s.take_events().expect("events");
+        s.send_turn(plain_turn("workspace_edit_structured"))
+            .await
+            .expect("turn");
+        let mut resolved = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                NormalizedEvent::InteractionResolved { decision_id, .. } => {
+                    resolved.push(decision_id)
+                }
+                NormalizedEvent::TurnCompleted { status, .. } => {
+                    assert_eq!(status, TurnTerminalStatus::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        s.close().await.expect("close");
+        assert!(
+            resolved
+                .iter()
+                .any(|d| d.as_deref() == Some(expected_decision)),
+            "case={tag} target={target} expected {expected_decision}; resolved={resolved:?}"
+        );
+    }
 }

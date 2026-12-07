@@ -54,12 +54,22 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   and shared constraint conformance plus isolated live `codex-cli 0.172.0`
   verification and version qualification (`qualified_versions: ["0.172.0"]`,
   `TASK-127`).
-- `agy-acp` and `claude-wire`: offline fake-stdio tests, opt-in live `probe()`
-  tests, and direct live CLI protocol characterization (`TASK-105`); full
-  contract conformance and end-to-end live driver verification with qualified
-  version registration are scheduled in `EPIC-029` (`TASK-113`, `TASK-133`,
-  `TASK-114`) for `agy-acp` and `EPIC-030` (`TASK-116`, `TASK-134`, `TASK-117`)
-  for `claude-wire`.
+- `agy-acp`: offline fake-stdio tests, direct live CLI protocol
+  characterization (`TASK-105`), shared runtime port (`TASK-112`), base
+  contract conformance (`TASK-113`), session constraint contract and shared
+  constraint conformance (`TASK-133`), and authorized live `agy 1.5.25`
+  verification and version qualification (`qualified_versions: ["1.5.25"]`,
+  `TASK-114`; `write_scope`, `read_scope`, `read_roots`, `network_access`,
+  `non_persistent_history`, `config_isolation` — with optional `-32000 Auth`
+  unisolated fallback reporting all-`false`/`unverified` — `tool_surface`, and
+  `supports_caller_mcp_attach_verification() == false` remain honestly
+  unverified/fail-closed on `agy 1.5.25`; residual saved permission grants and
+  file-backed OAuth isolation are tracked in `DF-V2-008`).
+- `claude-wire`: offline fake-stdio tests, opt-in live `probe()` tests, and
+  direct live CLI protocol characterization (`TASK-105`); full contract
+  conformance and end-to-end live driver verification with qualified version
+  registration are scheduled in `EPIC-030` (`TASK-115`, `TASK-116`,
+  `TASK-134`, `TASK-117`).
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

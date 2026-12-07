@@ -489,7 +489,7 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
         "fake-agy-id.py",
         &[("FAKE_AGY_SCENARIO", "basic"), ("FAKE_AGY_RESUME", "1")],
         None,
-        Some("agy 1.5.19-probed"),
+        Some("1.5.25-probed"),
     );
     let expected_path = fs::canonicalize(&wrapper)
         .expect("canonicalize wrapper")
@@ -499,7 +499,7 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
 
     let driver = AgyDriver::with_binary(wrapper);
 
-    // Without prior probe(): version falls back to initialize.agentInfo.version normalized to "agy <ver>".
+    // Without prior probe(): version falls back to trimmed initialize.agentInfo.version.
     let s1 = driver
         .start_session(base_spec(dir.to_path_buf()))
         .await
@@ -510,14 +510,14 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     let val1 = id1.value.expect("driver_binary value");
     assert_eq!(val1.path.as_deref(), Some(expected_path.as_str()));
     assert_eq!(val1.sha256.as_deref(), Some(expected_sha.as_str()));
-    assert_eq!(val1.version.as_deref(), Some("agy 1.5.20-fake"));
+    assert_eq!(val1.version.as_deref(), Some("1.5.25-fake"));
     assert!(!val1.qualified);
     s1.close().await.expect("close s1");
 
     // After probe(): cached `--version` output overrides initialize.agentInfo.version, and
-    // resume_session reports the same cached identity and ExitProof; qualified_versions stays empty until TASK-114.
+    // resume_session reports the same cached identity and ExitProof.
     let caps = driver.probe().await.expect("probe");
-    assert!(caps.qualified_versions.is_empty());
+    assert_eq!(caps.qualified_versions, vec!["1.5.25".to_owned()]);
     let s2 = driver
         .start_session(base_spec(dir.to_path_buf()))
         .await
@@ -527,7 +527,7 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     let val2 = id2.value.expect("probed driver_binary value");
     assert_eq!(val2.path.as_deref(), Some(expected_path.as_str()));
     assert_eq!(val2.sha256.as_deref(), Some(expected_sha.as_str()));
-    assert_eq!(val2.version.as_deref(), Some("agy 1.5.19-probed"));
+    assert_eq!(val2.version.as_deref(), Some("1.5.25-probed"));
     assert!(!val2.qualified);
     s2.close().await.expect("close s2");
 
@@ -553,4 +553,46 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     let proof3 = s3.close().await.expect("close resumed s3");
     assert!(proof3.pgid.is_some());
     assert_eq!(proof3.pgid_empty, PgidEmptyStatus::Empty);
+
+    // Qualified live version ("1.5.25") matches identically with and without prior probe().
+    let qual_wrapper = make_wrapper(
+        &dir,
+        "fake-agy-qualified.py",
+        &[
+            ("FAKE_AGY_SCENARIO", "basic"),
+            ("FAKE_AGY_VERSION", "1.5.25"),
+        ],
+        None,
+        None,
+    );
+    let qual_driver = AgyDriver::with_binary(qual_wrapper);
+    let sq1 = qual_driver
+        .start_session(base_spec(dir.to_path_buf()))
+        .await
+        .expect("start qualified without probe");
+    let qval1 = sq1
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("qualified value without probe");
+    assert_eq!(qval1.version.as_deref(), Some("1.5.25"));
+    assert!(qval1.qualified);
+    sq1.close().await.expect("close sq1");
+
+    let qcaps = qual_driver.probe().await.expect("probe qualified");
+    assert_eq!(qcaps.cli_version.as_deref(), Some("1.5.25"));
+    assert_eq!(qcaps.qualified_versions, vec!["1.5.25".to_owned()]);
+    let sq2 = qual_driver
+        .start_session(base_spec(dir.to_path_buf()))
+        .await
+        .expect("start qualified after probe");
+    let qval2 = sq2
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("qualified value after probe");
+    assert_eq!(qval2.version.as_deref(), Some("1.5.25"));
+    assert!(qval2.qualified);
+    assert_eq!(qval1, qval2);
+    sq2.close().await.expect("close sq2");
 }

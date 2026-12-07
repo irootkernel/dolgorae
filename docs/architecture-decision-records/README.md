@@ -164,12 +164,16 @@ classes:
    tools are removed or denied); and Agy uses `default` mode with
    `session/request_permission` denial, which applies only to requests that
    actually reach ACP (without `--gemini-dir` isolation, user permission
-   settings may pre-allow edits before ACP prompts, and OS-level confinement
-   under `--sandbox` remains `unobserved` until evaluated in `TASK-114`). Where
+   settings may pre-allow edits before ACP prompts, and `TASK-114` verified
+   live on `agy 1.5.25` that `--sandbox` still permits `/tmp` and `$TMPDIR`
+   shell writes and user-setting-dependent network egress). Where
    a bypass path remains possible on a provider, a `required: true` constraint
    fails creation and a `required: false` constraint proceeds with
    `"evidence": "unverified"`. Similarly, Agy cannot remove `search_web`, and
-   `invoke_subagent` on Agy ran without a permission prompt in `TASK-105`.
+   `invoke_subagent` on Agy starts without a permission prompt (though
+   `TASK-114` confirmed child `write_file`, `run_command`, and outside
+   `read_file` calls propagate to parent ACP `session/request_permission`;
+   subagent network egress remains `unobserved`).
 
 #### 2. Ninth Crate (`dolgorae-driver-runtime`), Guard Rules, and Uniform Driver Layout
 
@@ -287,17 +291,19 @@ classes:
     config, while `functions.exec` remains declared in a V8 isolate (no direct
     filesystem, shell, or network access; its reach through additional attached
     host or MCP tools remains `unobserved`).
-  - Agy exposes no tool-removal flag; both `search_web` and `invoke_subagent`
-    executed without `session/request_permission`, while file edits and shell
-    commands prompted (only for requests reaching ACP; without `--gemini-dir`
-    isolation user permission settings may pre-allow edits, and `--sandbox`
-    OS-level confinement remains `unobserved` until `TASK-114`).
+  - Agy exposes no tool-removal flag; `search_web`, in-workspace/`--add-dir`
+    reads, and `invoke_subagent` start without `session/request_permission`,
+    while file edits, shell commands, and child subagent `write_file` /
+    `run_command` / outside-workspace `read_file` calls prompt on parent ACP
+    (only for requests reaching ACP; without `--gemini-dir` isolation user
+    permission settings may pre-allow edits, and `TASK-114` confirmed live on
+    `agy 1.5.25` that `--sandbox` still permits `/tmp` and `$TMPDIR` shell
+    writes and user-setting-dependent network egress).
   - Whenever a remaining native tool outside the requested surface, a possible
     prompt bypass (such as unisolated Agy user permission settings), or an
-    unobserved provider boundary (such as whether Codex `functions.exec` itself
-    can bypass provider-side tool or sandbox constraints beyond calling
-    caller-declared MCP tools, to be verified in `TASK-127`; Agy's unprompted
-    `invoke_subagent`; or Agy `--sandbox` until `TASK-114`) prevents
+    unverified provider boundary (such as Agy's unprompted
+    `read`/`search_web`/`invoke_subagent` or `/tmp`/`$TMPDIR`-permitting
+    `--sandbox`, confirmed live on `agy 1.5.25` in `TASK-114`) prevents
     guaranteeing the requested effect on provider built-in tools, the
     constraint is treated as unenforced: session creation fails when
     `required: true`, and proceeds with `"evidence": "unverified"` when
@@ -335,10 +341,22 @@ classes:
       auto-memory and hosted connector behavior under `--setting-sources ""`
       remains `unobserved` and is verified when wired in `TASK-134`).
     - Agy uses `--gemini-dir` with `--include-default-customizations=false`
-      (removing `~/.gemini` rules, skills, and plugins while keeping Google
-      OAuth; separate hooks, connectors, or memory outside `--gemini-dir`
-      remain `unobserved`, so isolation is wired in `TASK-133` with `unverified`
-      Group 1/Group 2 status and verified live in `TASK-114`).
+      (and `cmd.current_dir(&spec.workspace)`). Direct CLI probes and
+      `TASK-114` live driver tests on `agy 1.5.25` confirmed that this excludes
+      `~/.gemini/config/` (user rules, skills, plugins, ambient MCP servers,
+      and user `hooks.json`) when Keychain supplies silent sign-in, while
+      workspace-local `.agents/hooks.json` still fires,
+      `--include-default-customizations=false` alone does not exclude
+      `~/.gemini/config/`, and file-backed
+      `~/.gemini/antigravity-cli/antigravity-oauth-token` sessions fail
+      `-32000` (`Auth`) under `--gemini-dir <tmp>`. For optional isolation
+      (`config_isolation: { value: true, required: false }`), `driver-agy-acp`
+      tries `--gemini-dir` first and, only on `-32000` (`Auth`), cleans up the
+      temp dir and retries once unisolated while reporting Group 1 and Group 2
+      all-`false` and `unverified`; `required: true` remains strictly
+      fail-closed without retrying. Isolation therefore stays `unverified` and
+      saved user permission-grant / file-backed OAuth residuals are tracked in
+      `docs/deferred-feedback/README.md` (`DF-V2-008`).
 - **Web search option**: Web search is a separate per-session option that a
   restricted tool surface leaves off unless requested. A provider that cannot
   remove it (`agy` `search_web`) reports it as present (`web_search` effective

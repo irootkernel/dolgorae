@@ -187,6 +187,31 @@ development commits.
   `search_web` decoupling, extended `ToolActivity` fields, and shared constraint
   conformance suite coverage (scenarios `11`–`18` and negative controls,
   honoring Agy's currently unverified capability flags).
+- Qualify `agy 1.5.25` in `driver-agy-acp` (`QUALIFIED_VERSIONS = &["1.5.25"]`)
+  after authorized opt-in live verification (`live_agy_acp_smoke` across
+  `probe`, turn, interactive approval, interrupt, and resume plus
+  `tests/live_agy_constraints.rs` covering `driver_binary` parity, `ReadOnly`
+  and `DF-V2-002` isolation/hooks, `--sandbox` `/tmp`/`$TMPDIR`/network
+  boundaries, `read_roots`, `invoke_subagent` parent-ACP permission
+  propagation, unattended workspace editing with strict raw prompt-validated
+  `output_schema`, caller MCP silent `allow_once`, and `search_web` activity):
+  set child `current_dir(&spec.workspace)` (absolutizing multi-component
+  relative binary paths in `dolgorae-driver-runtime` and adding `cwd` context
+  to spawn errors) to prevent daemon-CWD `AGENTS.md` leakage, canonicalize
+  `workspace`, `--add-dir` paths, and `FileChangeApproval` target paths via
+  `canonicalize_longest_ancestor` / shared `canonicalize_interaction_paths` in
+  `dolgorae-driver-runtime` so symlinked workspaces (such as macOS `/var ->
+  /private/var`) auto-approve in-workspace edits under `auto_approve_scoped`,
+  align `initialize.agentInfo.version` with plain semver `agy --version`
+  (`"1.5.25"`), classify ACP `-32000: Authentication required` (excluding MCP
+  errors) as `DriverErrorKind::Auth`, add single-retry unisolated fallback for
+  `config_isolation: { value: true, required: false }` on `-32000 Auth`
+  (keeping `required: true` fail-closed), calibrate `fake_agy_acp.py` to
+  `1.5.25`, and document all live-confirmed `agy 1.5.25` limitations and
+  `DF-V2-008` residuals honestly (`--gemini-dir` file-backed OAuth `-32000`
+  limitation, unverified saved user permission grants, workspace
+  `.agents/hooks.json`, `--sandbox` `/tmp`/`$TMPDIR` writes, status-less
+  `session/new` MCP attach, and flat `mcp_<server>_<tool>` naming).
 
 ### Changed
 

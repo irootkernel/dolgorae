@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dolgorae_driver_runtime::{ChildEnvPolicy, probe_binary, resolve_binary, split_resume_spec};
+use dolgorae_driver_runtime::{
+    ChildEnvPolicy, absolutize_relative_binary, probe_binary, resolve_binary, split_resume_spec,
+};
 use dolgorae_spi::{
     AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession,
     OutputSchemaSupport, ResumeSpec, SessionSpec, SettingScope, WebToolMode,
@@ -24,8 +26,8 @@ pub use session::AgySession;
 /// Stable driver identifier for the Agy ACP driver.
 pub const DRIVER_ID: &str = "agy-acp";
 
-/// Plain list of live-verified Agy CLI versions (populated in `TASK-114`).
-pub const QUALIFIED_VERSIONS: &[&str] = &[];
+/// Plain list of live-verified Agy CLI versions.
+pub const QUALIFIED_VERSIONS: &[&str] = &["1.5.25"];
 
 /// Convenience alias for `AgyAcpDriver`.
 pub type AgyDriver = AgyAcpDriver;
@@ -54,7 +56,7 @@ impl AgyAcpDriver {
     /// Creates a driver targeting an explicit binary path (useful for testing).
     pub fn with_binary(binary: PathBuf) -> Self {
         Self {
-            binary,
+            binary: absolutize_relative_binary(binary),
             probed_version: Arc::new(Mutex::new(None)),
         }
     }
@@ -74,8 +76,9 @@ impl AgentDriver for AgyAcpDriver {
     }
 
     fn supports_caller_mcp_attach_verification(&self) -> bool {
-        // `agy 1.5.20` omits `mcpServers` attach status from `session/new`; keep
-        // CoreEngine failing closed pre-spawn until TASK-114 live verification.
+        // Live `agy 1.5.25` omits `mcpServers` attach status from `session/new`
+        // and silently accepts a nonexistent MCP binary, so CoreEngine must fail
+        // closed pre-spawn for caller MCP verification.
         false
     }
 

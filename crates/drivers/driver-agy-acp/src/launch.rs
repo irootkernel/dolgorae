@@ -1,7 +1,7 @@
 //! Subprocess launch, child environment hygiene, constraint wiring, and ACP v1 handshake.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -18,15 +18,6 @@ use crate::{DRIVER_ID, QUALIFIED_VERSIONS};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
-
-fn normalize_agent_version(ver: &str) -> String {
-    let t = ver.trim();
-    if t.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        format!("agy {t}")
-    } else {
-        t.to_owned()
-    }
-}
 
 fn is_mcp_attach_rpc_error(err: &DriverError) -> bool {
     use DriverErrorKind as K;
@@ -81,13 +72,12 @@ fn build_tool_surface(spec: &SessionSpec) -> EffectiveSetting<ToolSurfaceReport>
     EffectiveSetting::unverified(Some(rep))
 }
 
-struct TempDirCleanup(Option<PathBuf>);
-impl Drop for TempDirCleanup {
-    fn drop(&mut self) {
-        if let Some(ref d) = self.0 {
-            let _ = std::fs::remove_dir_all(d);
-        }
-    }
+fn is_auth_32000(err: &DriverError) -> bool {
+    matches!(
+        err,
+        DriverError::Classified { kind: DriverErrorKind::Auth, native_code: Some(c), .. }
+            if c == "-32000"
+    )
 }
 
 pub(crate) async fn launch_session(
@@ -96,100 +86,115 @@ pub(crate) async fn launch_session(
     cached_version: Option<String>,
     spec: SessionSpec,
 ) -> Result<AgySession, DriverError> {
-    let (rr_disp, rr_canon) = match spec.constraints.read_roots.as_ref() {
+    let (_, rr_canon) = match spec.constraints.read_roots.as_ref() {
         Some(rr) if !rr.value.is_empty() => validate_read_roots(&rr.value)?,
         _ => (Vec::new(), Vec::new()),
     };
-    let mut iso_guard = TempDirCleanup(
-        spec.constraints
-            .isolates_config()
-            .then(|| create_private_temp_dir("dolgorae-agy-gemini"))
-            .transpose()?,
-    );
+    let mut use_iso = spec.constraints.isolates_config();
+    let opt_iso = spec
+        .constraints
+        .config_isolation
+        .is_some_and(|c| c.value && !c.required);
+    loop {
+        let mut iso_guard = PrivateTempDir(
+            use_iso
+                .then(|| create_private_temp_dir("dolgorae-agy-gemini"))
+                .transpose()?,
+        );
 
-    let mut cmd = Command::new(binary);
-    cmd.args(["acp", "--stdio", "--process-per-session"]);
-    if let Some(ref dir) = iso_guard.0 {
-        cmd.arg("--gemini-dir")
-            .arg(dir)
-            .arg("--include-default-customizations=false");
-    }
-    for root in &rr_disp {
-        cmd.arg("--add-dir").arg(root);
-    }
-    if spec.constraints.write_scope.is_some()
-        || spec.constraints.network_access.is_some_and(|n| !n.value)
-    {
-        cmd.arg("--sandbox");
-    }
-    ChildEnvPolicy::from_session_env(&spec.env)
-        .deny_key("GOOGLE_GENAI_USE_VERTEXAI")
-        .apply_to_tokio(&mut cmd);
+        let mut cmd = Command::new(binary);
+        cmd.current_dir(&spec.workspace)
+            .args(["acp", "--stdio", "--process-per-session"]);
+        if let Some(ref dir) = iso_guard.0 {
+            cmd.args(["--gemini-dir"])
+                .arg(dir)
+                .arg("--include-default-customizations=false");
+        }
+        for root in &rr_canon {
+            cmd.arg("--add-dir").arg(root);
+        }
+        if spec.constraints.write_scope.is_some()
+            || spec.constraints.network_access.is_some_and(|n| !n.value)
+        {
+            cmd.arg("--sandbox");
+        }
+        ChildEnvPolicy::from_session_env(&spec.env)
+            .deny_key("GOOGLE_GENAI_USE_VERTEXAI")
+            .apply_to_tokio(&mut cmd);
 
-    let (process, stdio) = spawn_process_group(&mut cmd)?;
+        let (process, stdio) = spawn_process_group(&mut cmd)?;
+        let (event_tx, event_rx) = event_channel(EVENT_CHANNEL_CAPACITY);
+        let stderr_tail = StderrTail::new();
+        let shared = Arc::new(SessionShared {
+            writer: SharedNdjsonWriter::new(stdio.stdin, "session stdin is closed"),
+            rpc: RpcCorrelator::new(),
+            pending: StdMutex::new(PendingInteractionTable::default()),
+            active_turn: StdMutex::new(None),
+            effort: StdMutex::new(EffortState::default()),
+            emit_mu: AsyncMutex::new(()),
+            submitting: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            event_tx,
+            workspace: canonicalize_longest_ancestor(&spec.workspace),
+            access: spec.access,
+            read_only: spec.constraints.is_read_only(spec.access),
+            approval_policy: spec.approval_policy,
+            native_tools: spec
+                .constraints
+                .tool_surface
+                .as_ref()
+                .map(|t| t.value.native_tools),
+            allowed_mcp_servers: mcp_allow_rule_servers(&spec.mcp_servers),
+            read_roots: rr_canon.clone(),
+            stderr_tail: stderr_tail.clone(),
+        });
 
-    let (event_tx, event_rx) = event_channel(EVENT_CHANNEL_CAPACITY);
-    let stderr_tail = StderrTail::new();
-    let shared = Arc::new(SessionShared {
-        writer: SharedNdjsonWriter::new(stdio.stdin, "session stdin is closed"),
-        rpc: RpcCorrelator::new(),
-        pending: StdMutex::new(PendingInteractionTable::default()),
-        active_turn: StdMutex::new(None),
-        effort: StdMutex::new(EffortState::default()),
-        emit_mu: AsyncMutex::new(()),
-        submitting: AtomicBool::new(false),
-        closed: AtomicBool::new(false),
-        event_tx,
-        workspace: spec.workspace.clone(),
-        access: spec.access,
-        read_only: spec.constraints.is_read_only(spec.access),
-        approval_policy: spec.approval_policy,
-        native_tools: spec
-            .constraints
-            .tool_surface
-            .as_ref()
-            .map(|t| t.value.native_tools),
-        allowed_mcp_servers: mcp_allow_rule_servers(&spec.mcp_servers),
-        read_roots: rr_canon,
-        stderr_tail: stderr_tail.clone(),
-    });
+        let mut tasks = Vec::new();
+        if let Some(stderr) = stdio.stderr {
+            tasks.push(stderr_tail.spawn_drain(stderr, DRIVER_ID));
+        }
+        tasks.push(tokio::spawn(run_stdout_reader(
+            stdio.stdout,
+            Arc::clone(&shared),
+        )));
 
-    // Start drainer and stdout reader before `initialize` so interleaved notifications never deadlock RPC waiters.
-    let mut tasks = Vec::new();
-    if let Some(stderr) = stdio.stderr {
-        tasks.push(stderr_tail.spawn_drain(stderr, DRIVER_ID));
-    }
-    tasks.push(tokio::spawn(run_stdout_reader(
-        stdio.stdout,
-        Arc::clone(&shared),
-    )));
-
-    let hs = run_handshake(
-        &shared,
-        binary,
-        &spec,
-        resume_id.as_deref(),
-        cached_version,
-        rr_disp,
-    );
-    match hs.await {
-        Ok((provider_session_id, caps, session_caps, effective_settings)) => Ok(AgySession {
-            provider_session_id,
-            supports_close: caps.supports_close,
-            session_caps,
-            effective_settings,
-            events: Some(event_rx),
-            shared,
-            process,
-            close_rpc_done: OnceCell::new(),
-            tasks: AsyncMutex::new(tasks),
-            isolated_config_dir: iso_guard.0.take(),
-        }),
-        Err(err) => {
-            shared.writer.try_close();
-            let _ = process.shutdown(CLOSE_GRACE).await;
-            tasks.into_iter().for_each(|t| t.abort());
-            Err(err)
+        let mut can_retry = false;
+        let hs = run_handshake(
+            &shared,
+            binary,
+            &spec,
+            resume_id.as_deref(),
+            cached_version.clone(),
+            rr_canon.is_empty(),
+            use_iso,
+            &mut can_retry,
+        );
+        match hs.await {
+            Ok((provider_session_id, caps, session_caps, effective_settings)) => {
+                return Ok(AgySession {
+                    provider_session_id,
+                    supports_close: caps.supports_close,
+                    session_caps,
+                    effective_settings,
+                    events: Some(event_rx),
+                    shared,
+                    process,
+                    close_rpc_done: OnceCell::new(),
+                    tasks: AsyncMutex::new(tasks),
+                    isolated_config_dir: iso_guard.0.take(),
+                });
+            }
+            Err(err) => {
+                shared.writer.try_close();
+                let proof = process.shutdown(CLOSE_GRACE).await;
+                tasks.into_iter().for_each(|t| t.abort());
+                let ok = iso_guard.remove_now() && proof.pgid_empty != PgidEmptyStatus::NotEmpty;
+                if use_iso && opt_iso && can_retry && ok {
+                    use_iso = false;
+                    continue;
+                }
+                return Err(err);
+            }
         }
     }
 }
@@ -201,13 +206,16 @@ type HandshakeOut = (
     EffectiveSettings,
 );
 
+#[allow(clippy::too_many_arguments)]
 async fn run_handshake(
     shared: &SessionShared,
     binary: &Path,
     spec: &SessionSpec,
     resume_id: Option<&str>,
     cached_version: Option<String>,
-    rr_disp: Vec<String>,
+    no_read_roots: bool,
+    isolated: bool,
+    can_retry: &mut bool,
 ) -> Result<HandshakeOut, DriverError> {
     let init = shared.rpc("initialize", build_initialize_params()).await?;
     let caps = parse_session_caps(&init);
@@ -230,7 +238,10 @@ async fn run_handshake(
         Err(e) if has_caller_mcps && is_mcp_attach_rpc_error(&e) => {
             return Err(DriverError::Unsupported(e.to_string()));
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            *can_retry = isolated && is_auth_32000(&e);
+            return Err(e);
+        }
     };
     let sid = json_str(&session_res, &["sessionId"])
         .filter(|s| !s.is_empty())
@@ -282,24 +293,22 @@ async fn run_handshake(
         init.get("agentInfo")
             .and_then(|i| json_str(i, &["version"]))
             .filter(|v| !v.trim().is_empty())
-            .map(normalize_agent_version)
+            .map(|v| v.trim().to_owned())
     });
     let bin_id = binary_identity_for_path(binary, ver, QUALIFIED_VERSIONS).await;
-    let read_roots = if rr_disp.is_empty() {
+    let read_roots = if no_read_roots {
         EffectiveSetting::dolgorae_enforced(Vec::new())
     } else {
         EffectiveSetting::unverified_null()
     };
-    let g1 = ConfigIsolationGroup1 {
-        plugins_removed: true,
-        user_mcp_servers_removed: true,
-        ..Default::default()
-    };
-    let g2 = ConfigIsolationGroup2 {
-        instructions_removed: true,
-        skills_removed: true,
-        ..Default::default()
-    };
+    let (mut g1, mut g2) = (
+        ConfigIsolationGroup1::default(),
+        ConfigIsolationGroup2::default(),
+    );
+    if isolated {
+        (g1.plugins_removed, g1.user_mcp_servers_removed) = (true, true);
+        (g2.instructions_removed, g2.skills_removed) = (true, true);
+    }
     let mut eff = EffectiveSettings {
         working_directory: EffectiveSetting::reported_or_unverified(
             json_str_owned(&session_res, &["cwd"]),

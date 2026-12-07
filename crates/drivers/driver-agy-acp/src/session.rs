@@ -528,13 +528,8 @@ impl<W: AsyncWrite + Unpin + Send> SessionShared<W> {
         {
             return AutoDecision::Allow;
         }
-        evaluate_interaction(
-            &p.kind,
-            access,
-            self.approval_policy,
-            &self.workspace,
-            false,
-        )
+        let kind = canonicalize_interaction_paths(&self.workspace, &p.kind);
+        evaluate_interaction(&kind, access, self.approval_policy, &self.workspace, false)
     }
 }
 

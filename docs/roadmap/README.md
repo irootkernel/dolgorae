@@ -60,7 +60,11 @@ post-creation.
 `EPIC-036` changes one more thing for a session that requests nothing. From
 `TASK-139`, every provider process spawn enforces the `AQUARIUM_CONTEXT`
 environment rule (setting it when the session supplies a value and removing any
-inherited value otherwise, including on session-less probes).
+inherited value otherwise, including on session-less probes). In `TASK-114`,
+`driver-agy-acp` also sets child `current_dir(&spec.workspace)` and canonicalizes
+`FileChangeApproval` target paths so parent-CWD `AGENTS.md` files do not leak
+and symlinked workspace roots match under `auto_approve_scoped` (preserving the
+exact legacy argv and caller `cwd` in `session/new`).
 Everything else in `EPIC-036` and `EPIC-037` is additive, so Gul needs no
 change.
 
@@ -802,29 +806,75 @@ and `driver-codex-app` passing all offline unit/integration/conformance suites).
 
 ### TASK-114: Verify the Agy Driver Against the Live CLI
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-133`.
 
-Extend the opt-in live test from `probe()` to a turn, an approval, an
-interrupt, and a resume. Report how `read_only` is enforced. Resolve
-`DF-V2-002`: confirm that configuration isolation closes the path by which
-user-level permission settings pre-allow edits, evaluate `--sandbox` (including
-whether `--sandbox` and path checks confine `/tmp` and `$TMPDIR` writes), and
-state the residual risk for a session that does not request isolation. Compare
-the effective settings report with what the provider did and run the
-workspace-editing session, as `TASK-127` does for Codex. The structured final
-output matters most here, because Agy has no native output schema. Check
-whether the sub-agent tools (`invoke_subagent`) ask for permission or can
-bypass write, shell, or network boundaries. Correct the fake wherever the
-live run shows a difference that `TASK-113` and `TASK-133` did not cover.
-Re-evaluate `supports_caller_mcp_attach_verification()`, confirm whether live
-`agy 1.5.24+` emits structured provider MCP server-identity metadata without
-ambient prefix collisions, and re-evaluate promoting `read_roots`,
-`tool_surface`, and `config_isolation` from `unverified` based on observed CLI
-behavior. Enter the verified Agy CLI version in the driver's qualified version
-list.
+Completed authorized live verification of `driver-agy-acp` against installed
+`agy 1.5.25` using isolated temporary workspaces (under `std::env::temp_dir()`
+and `/private/var/tmp` in `live_agy_03`) and RAII `/tmp` probes without
+touching `~/.dolgorae` or editing user configuration/credential files in
+`~/.gemini` (non-isolated sessions still persist provider-managed conversation
+history because `agy 1.5.25` has no non-persistent mode). Extended
+`live_agy_acp_smoke` (`tests/acp_conformance.rs`) across `probe()`, turn,
+interactive `FileChangeApproval`, `interrupt_turn()`
+(`TurnTerminalStatus::Interrupted`), `close()`, and `resume_session()` recalling
+turn-1 state, and added `tests/live_agy_constraints.rs` (5 opt-in live tests
+`live_agy_01`–`live_agy_05`). Calibrated `driver-agy-acp` (`2,194 / 2,200`
+production lines; `dolgorae-driver-runtime` `1,983 / 2,000` with shared
+`canonicalize_interaction_paths`, `absolutize_relative_binary`, `PrivateTempDir`,
+`resolve_abs_cwd`, `build_turn_prompt_text`, and `format_schema_guidance`) and
+`fake_agy_acp.py` to live `1.5.25` findings: registered
+`QUALIFIED_VERSIONS = &["1.5.25"]`, removed the false `"agy "` prefix from
+`initialize.agentInfo.version` so `driver_binary.version` matches `"1.5.25"`
+with and without `probe()`, added `cmd.current_dir(&spec.workspace)` (and
+absolutized multi-component relative binary overrides in `resolve_binary` /
+`with_binary`, with spawn `cwd` context in `spawn_process_group`) to prevent
+daemon-CWD `AGENTS.md` leakage, canonicalized `shared.workspace`, `--add-dir`
+arguments, and `FileChangeApproval` target paths via
+`canonicalize_longest_ancestor` / `canonicalize_interaction_paths` (while
+preserving caller `cwd` in `session/new`, and preserving fallback `MOVE_KEYS` /
+fail-closed blank `move` destinations) so macOS symlinked workspaces (`/var ->
+/private/var`) auto-approve in-workspace edits under `auto_approve_scoped` with
+zero caller round trips (verified live in `live_agy_04` alongside strict raw
+prompt-validated `output_schema` JSON with exact keys), classified ACP
+`-32000: Authentication required` (excluding MCP errors) as
+`DriverErrorKind::Auth`, and added single-retry unisolated fallback for
+`config_isolation: { value: true, required: false }` on `-32000` `Auth`
+(removing the temp dir and reporting Group 1 & Group 2 all-`false`/`unverified`,
+while keeping `required: true` strictly fail-closed). Verified live boundaries
+and recorded remaining `DF-V2-002` residuals in active `DF-V2-008`
+(`docs/deferred-feedback/README.md`): `ReadOnly` enforces
+`session/set_mode("default")` + driver-side `FileChangeApproval` hard-deny
+(blocking `write_file` even when workspace `.agents/hooks.json` `PreToolUse`
+returns `{"decision":"allow"}`); direct CLI probes confirmed `--gemini-dir
+<tmp> --include-default-customizations=false` + `current_dir` excludes
+`~/.gemini/config/` (rules, skills, plugins, ambient MCPs, user `hooks.json`)
+under Keychain sign-in, while workspace-local `.agents/hooks.json` still runs,
+`--include-default-customizations=false` alone does not exclude
+`~/.gemini/config/`, file-backed
+`~/.gemini/antigravity-cli/antigravity-oauth-token` fails `-32000` (`Auth`)
+under `--gemini-dir <tmp>`, and real saved user permission grants ("Always
+Allow") under `--gemini-dir` remain unverified (`DF-V2-008`); `--sandbox`
+blocks outside-`$TMPDIR` and `read_roots` shell writes (and default-mode
+workspace shell writes) yet permits `/tmp` and `$TMPDIR` shell writes and
+user-setting-dependent network egress; `invoke_subagent` starts unprompted
+while child `write_file`, `run_command`, and outside-workspace `read_file`
+calls each propagate to parent ACP `session/request_permission` and fail when
+denied (subagent network egress remains `unobserved`); `session/new` still
+silently accepts nonexistent MCP binaries without attach status and emits flat
+`mcp_<server>_<tool>` without structured server metadata, so
+`supports_caller_mcp_attach_verification()` remains `false` and `write_scope`,
+`read_scope`, `read_roots`, `network_access`, `non_persistent_history`,
+`config_isolation`, and `tool_surface` stay honestly `unverified`. Synchronized
+`docs/specs/README.md`, `docs/protocol/drivers-v2.md`,
+`docs/architecture-decision-records/README.md`,
+`docs/deferred-feedback/README.md`, `CHANGELOG.md`, and
+`skills/use-dolgorae/SKILL.md`.
 
-Verification: an authorized opt-in live run passes; `make test` passes.
+Verification: authorized opt-in live re-run (`DOLGORAE_LIVE_SMOKE=1 cargo test
+-p driver-agy-acp -- --ignored --test-threads=1`: all 6 live tests passed —
+`live_agy_acp_smoke` and `live_agy_01`–`live_agy_05`) and full `make test`
+passed.
 
 Epic acceptance: `driver-agy-acp` passes the shared suite and an authorized
 live run; its `read_only` enforcement level is reported truthfully; its

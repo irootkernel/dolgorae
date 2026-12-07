@@ -12,7 +12,8 @@ use std::time::Duration;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AttachmentRef, DecisionKind, DriverError,
     EventReceiver, InteractionAnswer, InteractionKind, McpServerInjection, NormalizedEvent,
-    ResumeSpec, SessionSpec, ToolActivityStatus, TurnInput, TurnTerminalStatus,
+    PgidEmptyStatus, ResumeSpec, SessionConstraints, SessionSpec, ToolActivityStatus, TurnInput,
+    TurnTerminalStatus,
 };
 use driver_agy_acp::{AgyAcpDriver, AgyDriver};
 use serde_json::{Value, json};
@@ -123,7 +124,7 @@ async fn probe_available_missing_and_failing_binaries() {
     let h = TestHarness::new("basic", &[]);
     let caps = h.driver().probe().await.expect("probe ok");
     assert!(caps.available);
-    assert_eq!(caps.cli_version.as_deref(), Some("agy 1.5.20-fake"));
+    assert_eq!(caps.cli_version.as_deref(), Some("1.5.25-fake"));
     assert!(!caps.native_output_schema);
     assert!(caps.supports_effort);
     assert!(caps.supports_interactive_approval);
@@ -1419,11 +1420,273 @@ async fn live_agy_acp_smoke() {
     if std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() != Ok("1") {
         return;
     }
+
+    struct LiveTempDir(PathBuf);
+    impl LiveTempDir {
+        fn new() -> Self {
+            let p =
+                std::env::temp_dir().join(format!("dolgorae-live-agy-smoke-{}", Uuid::now_v7()));
+            fs::create_dir_all(&p).expect("create live smoke workspace");
+            Self(p)
+        }
+    }
+    impl Drop for LiveTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn next_live_event(rx: &mut EventReceiver, timeout: Duration) -> NormalizedEvent {
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .expect("live smoke event timeout")
+            .expect("live smoke event stream closed unexpectedly")
+    }
+
+    let ws = LiveTempDir::new();
     let driver = AgyDriver::new();
+
+    // 1. probe()
     let caps = driver.probe().await.expect("live probe");
+    eprintln!(
+        "[LIVE-SMOKE] probe: available={}, cli_version={:?}, qualified_versions={:?}",
+        caps.available, caps.cli_version, caps.qualified_versions
+    );
     assert!(
         caps.available,
         "agy binary must be available for live smoke"
     );
     assert!(!caps.native_output_schema);
+    assert_eq!(caps.qualified_versions, vec!["1.5.25".to_owned()]);
+
+    // 2. start_session() using the existing Agy subscription login read-only
+    let mut spec = base_spec(&ws.0);
+    spec.role_instructions = Some(
+        "You are running inside a verification smoke test. Follow instructions concisely and use your native write_file tool directly when asked to create a file.".to_owned(),
+    );
+    spec.effort = Some("low".to_owned());
+    spec.access = AccessMode::WorkspaceWrite;
+    spec.approval_policy = ApprovalPolicy::Interactive;
+
+    let mut session = driver
+        .start_session(spec)
+        .await
+        .expect("live start_session");
+    let provider_session_id = session.provider_session_id().to_owned();
+    assert!(!provider_session_id.is_empty());
+    let mut rx = session.take_events().expect("take events");
+    let live_timeout = Duration::from_secs(120);
+
+    // 3. Normal turn with recallable token
+    let token = format!("AGY_SMOKE_TOKEN_{}", Uuid::now_v7().simple());
+    session
+        .send_turn(TurnInput {
+            text: format!(
+                "Remember this exact token for later in this conversation: {token}. Reply with ONLY that exact token."
+            ),
+            effort: Some("low".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn 1");
+    let mut t1_text = String::new();
+    loop {
+        match next_live_event(&mut rx, live_timeout).await {
+            NormalizedEvent::AssistantMessage { text, .. } => t1_text.push_str(&text),
+            NormalizedEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnTerminalStatus::Completed);
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason, .. } => {
+                panic!("session closed unexpectedly during turn 1: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!("[LIVE-SMOKE] turn 1 reply: {t1_text}");
+    assert!(
+        t1_text.contains(&token),
+        "turn 1 reply must contain {token}, got: {t1_text:?}"
+    );
+
+    // 4. Interactive approval: FileChangeApproval -> allow_once -> file created
+    let created_file = ws.0.join("smoke_approved.txt");
+    session
+        .send_turn(TurnInput {
+            text: format!(
+                "Use your file writing tool (`write_file`) to create `{}` containing exactly `SMOKE_APPROVED_114`. After creating it, reply with DONE.",
+                created_file.display()
+            ),
+            effort: Some("low".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn 2");
+    let mut saw_file_approval = false;
+    loop {
+        match next_live_event(&mut rx, live_timeout).await {
+            NormalizedEvent::InteractionRequested { request } => {
+                eprintln!("[LIVE-SMOKE] interaction requested: {request:?}");
+                let is_file = matches!(request.kind, InteractionKind::FileChangeApproval { .. });
+                let decision_id = if is_file {
+                    saw_file_approval = true;
+                    request
+                        .decisions
+                        .iter()
+                        .find(|d| d.kind == DecisionKind::AllowOnce)
+                        .map(|d| d.decision_id.clone())
+                        .unwrap_or_else(|| "allow_once".to_owned())
+                } else {
+                    request
+                        .decisions
+                        .iter()
+                        .find(|d| d.kind == DecisionKind::DenyOnce)
+                        .map(|d| d.decision_id.clone())
+                        .unwrap_or_else(|| "deny_once".to_owned())
+                };
+                session
+                    .answer_interaction(InteractionAnswer {
+                        interaction_id: request.interaction_id,
+                        decision_id,
+                        answers: BTreeMap::new(),
+                        payload: None,
+                    })
+                    .await
+                    .expect("answer interactive approval");
+            }
+            NormalizedEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnTerminalStatus::Completed);
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason, .. } => {
+                panic!("session closed unexpectedly during turn 2: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_file_approval,
+        "expected FileChangeApproval interaction during turn 2"
+    );
+    let created_body = fs::read_to_string(&created_file)
+        .expect("approved write_file must create smoke_approved.txt");
+    assert!(
+        created_body.contains("SMOKE_APPROVED_114"),
+        "unexpected smoke_approved.txt content: {created_body:?}"
+    );
+
+    // 5. interrupt_turn() -> TurnCompleted(Interrupted)
+    let ack3 = session
+        .send_turn(TurnInput {
+            text: "Write a very long, exhaustive 300-paragraph essay explaining every integer from 1 to 300, one full paragraph per integer, without skipping any numbers.".to_owned(),
+            effort: Some("high".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn 3");
+    let mut cancelled = false;
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let wait = if cancelled {
+            live_timeout
+        } else {
+            cancel_deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+        match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Some(NormalizedEvent::TextDelta { .. })) if !cancelled => {
+                session
+                    .interrupt_turn(&ack3.turn_id)
+                    .await
+                    .expect("interrupt_turn after delta");
+                cancelled = true;
+            }
+            Ok(Some(NormalizedEvent::TurnCompleted { status, .. })) => {
+                eprintln!("[LIVE-SMOKE] turn 3 completed with status={status:?}");
+                assert_eq!(
+                    status,
+                    TurnTerminalStatus::Interrupted,
+                    "interrupted turn must report TurnTerminalStatus::Interrupted"
+                );
+                break;
+            }
+            Ok(Some(NormalizedEvent::SessionClosed { reason, .. })) => {
+                panic!("session closed unexpectedly during interrupt turn: {reason:?}");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("event stream closed unexpectedly during interrupt turn"),
+            Err(_) if !cancelled => {
+                session
+                    .interrupt_turn(&ack3.turn_id)
+                    .await
+                    .expect("interrupt_turn while thinking");
+                cancelled = true;
+            }
+            Err(_) => panic!("timed out waiting for TurnCompleted(Interrupted)"),
+        }
+    }
+
+    // 6. close()
+    let proof = session.close().await.expect("live close");
+    eprintln!("[LIVE-SMOKE] close proof: {proof:?}");
+    assert!(proof.pgid.is_some());
+    assert!(matches!(
+        proof.pgid_empty,
+        PgidEmptyStatus::Empty | PgidEmptyStatus::Unknown
+    ));
+
+    // 7. resume_session() recalling turn-1 token
+    let mut resumed = driver
+        .resume_session(ResumeSpec {
+            provider_session_id,
+            workspace: ws.0.clone(),
+            role_instructions: None,
+            model: None,
+            effort: Some("low".to_owned()),
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints::default(),
+        })
+        .await
+        .expect("live resume_session");
+    let mut rx_resumed = resumed.take_events().expect("take resumed events");
+    resumed
+        .send_turn(TurnInput {
+            text: "What was the exact token I asked you to remember in my first message? Reply with ONLY that exact token.".to_owned(),
+            effort: Some("low".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send resumed recall turn");
+    let mut recall_text = String::new();
+    loop {
+        match next_live_event(&mut rx_resumed, live_timeout).await {
+            NormalizedEvent::AssistantMessage { text, .. } => recall_text.push_str(&text),
+            NormalizedEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnTerminalStatus::Completed);
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason, .. } => {
+                panic!("resumed session closed unexpectedly: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!("[LIVE-SMOKE] resumed recall reply: {recall_text}");
+    assert!(
+        recall_text.contains(&token),
+        "resumed session must recall turn-1 token {token}, got: {recall_text:?}"
+    );
+    let resumed_proof = resumed.close().await.expect("close resumed session");
+    assert!(resumed_proof.pgid.is_some());
+    assert!(matches!(
+        resumed_proof.pgid_empty,
+        PgidEmptyStatus::Empty | PgidEmptyStatus::Unknown
+    ));
 }

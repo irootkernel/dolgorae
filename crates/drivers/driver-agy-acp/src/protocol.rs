@@ -1,9 +1,8 @@
 //! ACP v1 JSON-RPC 2.0 wire builders, capability parsing, auth/MCP inspection, and mode selection.
 
 use std::collections::HashMap;
-use std::path::Path;
 
-use dolgorae_driver_runtime::{json_arr, json_str, verify_attached_mcps_from_value};
+use dolgorae_driver_runtime::*;
 use dolgorae_spi::*;
 use serde_json::{Value, json};
 
@@ -318,42 +317,6 @@ pub(crate) fn build_session_meta(role: Option<&str>, schema: Option<&Value>) -> 
     }
     (!parts.is_empty())
         .then(|| json!({"antigravity": {"systemPrompt": {"append": parts.join("\n\n")}}}))
-}
-
-pub(crate) fn build_turn_prompt_text(input: &TurnInput) -> String {
-    let mut parts = Vec::new();
-    if let Some(s) = input.output_schema_override.as_ref() {
-        parts.push(format_schema_guidance(s));
-    }
-    parts.push(input.text.clone());
-    if !input.attachments.is_empty() {
-        let mut lines = vec!["Attached files:".to_owned()];
-        for att in &input.attachments {
-            let suf = att
-                .media_type
-                .as_deref()
-                .map_or(String::new(), |mt| format!(" ({mt})"));
-            lines.push(format!("- {}{suf}", att.path.display()));
-        }
-        parts.push(lines.join("\n"));
-    }
-    parts.join("\n\n")
-}
-
-fn format_schema_guidance(schema: &Value) -> String {
-    let rendered = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
-    format!(
-        "Output format requirement: Respond with valid JSON strictly conforming to the following JSON Schema (no markdown fences or extra prose):\n{rendered}"
-    )
-}
-
-pub(crate) fn resolve_abs_cwd(ws: &Path) -> String {
-    let p = if ws.is_absolute() {
-        ws.to_path_buf()
-    } else {
-        std::env::current_dir().map_or_else(|_| ws.to_path_buf(), |c| c.join(ws))
-    };
-    p.to_string_lossy().into_owned()
 }
 
 pub(crate) fn perm_outcome(opt_id: Option<&str>) -> Value {

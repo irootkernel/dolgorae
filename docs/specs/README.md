@@ -354,8 +354,8 @@ flags from Stage 1:
   - `qualified_versions`: plain list of verified provider CLI version strings
     (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
     and receives versions only after end-to-end live driver verification passes
-    (`codex-app` lists `["0.172.0"]` after `TASK-127`; Agy follows in
-    `TASK-114` and Claude in `TASK-117`).
+    (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
+    `["1.5.25"]` after `TASK-114`, and Claude follows in `TASK-117`).
 
 ### 11.2 Driver Invariants
 
@@ -629,11 +629,13 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   On Codex, `workspace_only` sets
   `sandbox_workspace_write.exclude_slash_tmp = true` and
   `exclude_tmpdir_env_var = true`; on Claude, `--restricted` confines file
-  tools to the workspace and `--add-dir` directories; on Agy, driver path-check
-  denial covers ACP edit prompts targeting outside paths, while OS-level
-  `/tmp` and `$TMPDIR` boundaries across Agy modes remain `unobserved` in
-  `docs/protocol/drivers-v2.md` row 15 and follow the `required` /
-  `"evidence": "unverified"` rule until verified in `TASK-114`.
+  tools to the workspace and `--add-dir` directories; on Agy (`1.5.25`),
+  `TASK-114` verified live that driver path-check denial covers ACP edit
+  prompts targeting outside paths while `--sandbox` blocks outside-`$TMPDIR`
+  and `read_roots` shell writes (and default-mode workspace shell writes) yet
+  still permits `/tmp` and `$TMPDIR` shell writes (and user-setting-dependent
+  shell network egress), so `write_scope`, `read_scope`, and `network_access`
+  remain honestly `"evidence": "unverified"` (`required: true` fails creation).
 - **Tool surface judged by effect**: Native tools outside the requested surface
   are either removed or contained so they cannot write outside the write scope,
   run commands, or use the network. `tool_surface`, `write_scope`, and
@@ -651,14 +653,27 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
     by default unless `--tools` re-adds them (and leaves `WebSearch` and
     sub-agents unless `--tools` omits them); satisfaction is evaluated against
     the effective final tool list.
-  - On Agy, permission-prompt denial applies only to requests reaching ACP
-    (without `--gemini-dir` isolation, user permission settings may pre-allow
-    edits; `search_web` and `invoke_subagent` ran without prompts in
-    `TASK-105`; `--sandbox` OS confinement stays `unobserved` until
-    `TASK-114`).
+  - On Agy (`1.5.25`), `TASK-114` verified live that permission-prompt denial
+    applies to requests reaching ACP (including `write_file`, `run_command`,
+    and outside-workspace `read_file` calls propagated from child
+    `invoke_subagent` runs; subagent network egress remains `unobserved`),
+    while in-workspace/`--add-dir` `read`, `search_web`, and `invoke_subagent`
+    start without prompts, `--sandbox` still permits `/tmp` and `$TMPDIR`
+    writes, workspace-local `.agents/hooks.json` still runs under
+    `--gemini-dir` isolation, and `--gemini-dir <tmp>` fails with `-32000`
+    (`Auth`) when host OAuth relies on file-backed
+    `~/.gemini/antigravity-cli/antigravity-oauth-token`. For
+    `config_isolation: { value: true, required: false }`, `driver-agy-acp`
+    attempts `--gemini-dir <tmp> --include-default-customizations=false` first
+    and, only on `-32000` (`Auth`), cleans up the temporary directory and
+    retries once without `--gemini-dir` while reporting both Group 1 and Group
+    2 as all-`false` and `"evidence": "unverified"` (`required: true` stays
+    fail-closed without retrying; residual saved user permission grants and
+    file-backed OAuth isolation are tracked in `DF-V2-008`).
   - Whenever remaining native tools outside the requested surface,
-    prompt-bypass paths, or unobserved provider boundaries (such as Agy's
-    unprompted `invoke_subagent` or Agy `--sandbox` until `TASK-114`) prevent
+    prompt-bypass paths, or unverified provider boundaries (including Agy
+    `1.5.25`'s prompt-free `read`/`search_web`/`invoke_subagent` and
+    `/tmp`/`$TMPDIR`-permitting `--sandbox`) prevent
     guaranteeing the requested effect on provider built-in tools, the
     constraint is treated as unenforced (`required: true` fails creation;
     `required: false` reports `"evidence": "unverified"`). On `codex-app`
@@ -701,10 +716,14 @@ workspace-editing verification).*
     expands file access to `<dir>` for both reads and writes
     (`docs/protocol/drivers-v2.md` row 19); read-only enforcement depends on
     driver-side denial of observed write approval requests targeting `<dir>`
-    (`TASK-134`, `TASK-133`). On Agy specifically, without `--gemini-dir`
-    isolation user permission settings may pre-allow edits before ACP prompts,
-    and OS-level confinement (`--sandbox`) remains `unobserved` until
-    `TASK-114`.
+    (`TASK-134`, `TASK-133`). On Agy `1.5.25`, `TASK-114` confirmed live
+    (`AutoApproveScoped`; offline tests cover all three approval policies) that
+    `--add-dir` allows prompt-free reads while driver-side `FileChangeApproval`
+    hard-deny blocks native writes into `read_roots`, yet Agy exposes no native
+    read-only mount flag and non-sandboxed shell commands or unisolated user
+    permission grants can bypass ACP prompts, so `read_roots` stays
+    `features.read_roots = false` and `"evidence": "unverified"` for non-empty
+    lists.
   - Wherever a provider or driver cannot reliably block writes to attached
     `read_roots` (including `codex-app` `0.172.0`, which exposes no native
     read-only root attachment parameter on `thread/start`, or any unisolated
@@ -754,9 +773,12 @@ workspace-editing verification).*
   "unverified"`. Native file deletion is not required and is reported
   separately in the per-driver feature list. Codex applies the configuration in
   `TASK-124` and `TASK-125` and completed live end-to-end verification on
-  `codex-cli 0.172.0` in `TASK-127`; Agy wires it in `TASK-133` and verifies it
-  live in `TASK-114`, and Claude wires it in `TASK-134` and verifies it in
-  `TASK-117`.
+  `codex-cli 0.172.0` in `TASK-127`; Agy wired it in `TASK-133` and verified
+  unattended workspace edits, strict raw `output_schema`, and optional
+  `WorkspaceFiles` `tool_surface` live on `agy 1.5.25` in `TASK-114`
+  (`live_agy_04`; `write_scope`, `config_isolation`, `tool_surface`, and
+  `web_search = false` remain honestly `"unverified"` on `agy 1.5.25`), and
+  Claude wires it in `TASK-134` and verifies it in `TASK-117`.
 
 ### 13.5 Non-Persistent Provider History
 
@@ -815,13 +837,14 @@ workspace-editing verification).*
   `requested_schema`) and URL elicitations (`mode: "url"`) are not bypassed and
   continue through normal `approval_policy` evaluation. Undeclared ambient MCP
   servers do not match the `allow` rule and remain subject to the session's
-  `approval_policy` (on Agy, where `agy 1.5.20` identifies MCP tool calls only
-  via flat single-underscore `mcp_<server>_<tool>` names without a separate
-  server-identity field, an unremoved ambient server whose name collides with a
-  declared server or `"dolgorae"` or shares a `<server>_*` prefix remains a
-  documented protocol-namespace residual until `TASK-114` live verification
-  confirms provider server metadata or verified `config_isolation` closes
-  ambient MCPs). Because caller-supplied MCP servers execute outside the
+  `approval_policy` (on Agy, where `TASK-114` confirmed live on `agy 1.5.25`
+  that MCP tool calls are still identified only via flat single-underscore
+  `mcp_<server>_<tool>` names without a separate server-identity field and
+  `session/new` silently accepts missing MCP binaries without attach status, an
+  unremoved ambient server whose name collides with a declared server or
+  `"dolgorae"` or shares a `<server>_*` prefix remains a documented
+  protocol-namespace residual and `supports_caller_mcp_attach_verification()`
+  remains `false`). Because caller-supplied MCP servers execute outside the
   provider sandbox on all three providers (`docs/protocol/drivers-v2.md` row
   16), `allow` governs approval bypass only and makes no claim of provider
   sandbox enforcement over external MCP server side effects.

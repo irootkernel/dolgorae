@@ -136,7 +136,7 @@ impl ConformanceDriverFactory for AgyConformanceFactory {
     fn expectations(&self) -> ConformanceExpectations {
         let efforts = vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()];
         ConformanceExpectations {
-            expected_cli_version: Some("agy 1.5.20-fake".to_owned()),
+            expected_cli_version: Some("1.5.25-fake".to_owned()),
             features: DriverFeatures {
                 output_schema: OutputSchemaSupport::PromptValidated,
                 model_scope: SettingScope::Session,
@@ -831,7 +831,7 @@ async fn denied_permission_without_output_reports_completed_and_keeps_session_us
         !evs1
             .iter()
             .any(|e| matches!(e, NormalizedEvent::AssistantMessage { .. })),
-        "agy 1.5.20 denial emits no AssistantMessage: {evs1:?}"
+        "agy 1.5.25 denial emits no AssistantMessage: {evs1:?}"
     );
     assert!(
         evs1.iter().any(|e| matches!(
@@ -883,7 +883,7 @@ async fn session_capabilities_reflect_dynamic_resume_and_effort_advertisement() 
     let driver = AgyDriver::with_binary(no_resume_bin);
     let probe_caps = driver.probe().await.expect("probe");
     assert_eq!(probe_caps.features.resume, Some(true));
-    assert!(probe_caps.qualified_versions.is_empty());
+    assert_eq!(probe_caps.qualified_versions, vec!["1.5.25".to_owned()]);
 
     let session = driver
         .start_session(AgyConformanceFactory::new().session_spec(

@@ -63,9 +63,14 @@ pub fn spawn_process_group(
         .process_group(0);
 
     let prog = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let cwd_ctx = cmd
+        .as_std()
+        .get_current_dir()
+        .map(|d| format!(" (cwd '{}')", d.display()))
+        .unwrap_or_default();
     let mut child = cmd
         .spawn()
-        .map_err(|e| DriverError::Unavailable(format!("spawn '{prog}': {e}")))?;
+        .map_err(|e| DriverError::Unavailable(format!("spawn '{prog}'{cwd_ctx}: {e}")))?;
     let pgid = child.id();
 
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {

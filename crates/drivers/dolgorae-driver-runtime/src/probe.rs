@@ -26,11 +26,26 @@ pub struct ProbeResult {
 }
 
 /// Resolves a binary path from `env_override` when set and non-empty, else `default_name`.
+///
+/// Relative paths containing directory components (for example `./bin/tool`) are absolutized
+/// against the current working directory so subprocess launches with `Command::current_dir(...)`
+/// still resolve the intended executable.
 pub fn resolve_binary(env_override: &str, default_name: &str) -> PathBuf {
-    std::env::var_os(env_override)
+    let raw = std::env::var_os(env_override)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(default_name))
+        .unwrap_or_else(|| PathBuf::from(default_name));
+    absolutize_relative_binary(raw)
+}
+
+/// Absolutizes relative binary paths with multiple path components while leaving bare command
+/// names (for `PATH` lookup) and already-absolute paths unchanged.
+pub fn absolutize_relative_binary(path: PathBuf) -> PathBuf {
+    if !path.is_absolute() && path.components().count() > 1 {
+        std::path::absolute(&path).unwrap_or(path)
+    } else {
+        path
+    }
 }
 
 /// Resolves `binary` to an executable file, searching `PATH` for bare command names.
@@ -355,5 +370,24 @@ mod tests {
         assert_eq!(sha256_file(&big).expect("streaming sha256"), expected_big);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absolutize_relative_binary_resolves_multi_component_relative_paths_only() {
+        assert_eq!(
+            absolutize_relative_binary(PathBuf::from("agy")),
+            PathBuf::from("agy")
+        );
+        let abs = PathBuf::from("/usr/local/bin/agy");
+        assert_eq!(absolutize_relative_binary(abs.clone()), abs);
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(
+            absolutize_relative_binary(PathBuf::from("./bin/agy")),
+            cwd.join("bin/agy")
+        );
+        assert_eq!(
+            absolutize_relative_binary(PathBuf::from("tools/fake-agy")),
+            cwd.join("tools/fake-agy")
+        );
     }
 }
