@@ -653,7 +653,7 @@ driver cannot meet has been reported to Master.
 
 ## EPIC-029: Agy Adapter Verification and Gap Closure
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-034`.
 
 Goal: Bring `driver-agy-acp` onto the shared runtime, close its contract gaps,
@@ -880,6 +880,15 @@ Epic acceptance: `driver-agy-acp` passes the shared suite and an authorized
 live run; its `read_only` enforcement level is reported truthfully; its
 effective settings report matches what the live run observed; and every
 constraint it cannot meet has been reported to Master.
+
+Whole-epic validation (`038c86ab..b4a75d6`): completed cold validation and
+remediated cross-task path, auth-mode, top-level JSON-RPC `-32000`, live
+binary-version precedence, echoed-setting truthfulness, and MCP secret-leak
+conformance controls (`b4a75d6`), verified with full `make test` exit `0`
+(`driver-agy-acp = 2,195 / 2,200`, `dolgorae-driver-runtime = 1,993 / 2,000`,
+`CORE GROUP = 15,597 / 22,000`), authorized `agy 1.5.25` live runs, the
+maintained cross-provider constraint and `unverified` support matrix in
+`docs/protocol/drivers-v2.md` §4.0, and residual tracking in `DF-V2-008`.
 
 ## EPIC-030: Claude Adapter Verification and Gap Closure
 

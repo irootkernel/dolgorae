@@ -20,7 +20,7 @@ Checked protocol artifacts in `docs/protocol/`:
 
 - [openapi-v2.yaml](protocol/openapi-v2.yaml): UDS HTTP/1.1 JSON + SSE API contract.
 - [mcp-v2.md](protocol/mcp-v2.md): External Host Mode and Scoped Actor Mode MCP tool contracts.
-- [drivers-v2.md](protocol/drivers-v2.md): Verified Tier-1 CLI protocol mappings and runtime quirks.
+- [drivers-v2.md](protocol/drivers-v2.md): Verified Tier-1 CLI protocol mappings, cross-provider constraint/`unverified` support matrix, and runtime quirks.
 
 ## Roadmap Identity
 

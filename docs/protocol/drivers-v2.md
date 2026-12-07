@@ -624,6 +624,89 @@ exhaustion, or live rate limiting) were not provoked and are marked
 `unobserved` sub-items, CLI `--help` / JSON Schema declarations, and planned
 driver behavior.
 
+### 4.0 Cross-Provider Constraint & `unverified` Support Matrix
+
+This section is the maintained side-by-side summary of what each Tier-1 driver
+currently enforces, reports as `unverified`, or rejects with
+`501 DRIVER_UNSUPPORTED`, derived from the live CLI observations in §4.1–§4.3
+and each driver's `AgentDriver` / `DriverSession` implementation.
+
+How to read statuses:
+
+- `provider_reported`: the provider CLI/protocol confirmed the effective value.
+- `dolgorae_enforced`: Dolgorae enforced and verified the effective value (or
+  the safe empty state such as `read_roots: []`).
+- `unverified`: neither the provider nor Dolgorae can guarantee or verify the
+  constraint. When requested with `{ required: true }`, Dolgorae fails closed
+  with `501 DRIVER_UNSUPPORTED`; when requested with `{ required: false }` or
+  omitted, the session proceeds best-effort and records
+  `evidence: "unverified"` on `effective_settings`.
+- `unsupported`: fails closed (`501 DRIVER_UNSUPPORTED`) regardless of runtime
+  observation (for example, `CoreEngine` pre-spawn rejection of caller
+  `mcp_servers` when `supports_caller_mcp_attach_verification() == false`, or
+  requesting `web_search: { value: false, required: true }` on `agy-acp`).
+- `unported (EPIC-030)`: `driver-claude-wire` has not yet been ported onto
+  `dolgorae-driver-runtime` and the `EPIC-034` constraint contract; its runtime
+  `DriverSession::effective_settings()` defaults to `unverified` (`auth_mode:
+  unknown`) even where §4.2 recorded raw CLI support on `claude 2.1.332`.
+
+**Maintenance rule**: update this matrix whenever any driver changes constraint
+enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
+`QUALIFIED_VERSIONS` (next scheduled update: `EPIC-030` for
+`driver-claude-wire`).
+
+#### Side-by-Side Capability & Constraint Summary
+
+| Setting / Capability | `driver-codex-app` (`codex-cli 0.172.0`) | `driver-agy-acp` (`agy 1.5.25`) | `driver-claude-wire` (current unported; `EPIC-030` pending) |
+| --- | --- | --- | --- |
+| `qualified_versions` | `["0.172.0"]` | `["1.5.25"]` | `[]` (`unported`) |
+| `auth_mode` (pre-creation) | `provider_reported` (`account/read`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `unported` (`unknown`/`unverified`; `claude auth status --json` wired in `TASK-134`) |
+| `write_scope` (`none`, `workspace_only`) | `provider_reported` (`readOnly`, or `workspaceWrite` with `excludeSlashTmp`, `excludeTmpdirEnvVar`, and `writableRoots` inside `cwd`) | `unverified` (`--sandbox` allows `/tmp` & `$TMPDIR` shell writes; native `write_file` runs outside terminal sandbox; ACP omits sandbox report) | `unported` (`unverified`; `--restricted` / sandbox wiring in `EPIC-030`) |
+| `read_scope` (`workspace_only`) | `unverified` (outside-workspace and `/tmp` reads follow OS permissions) | `unverified` (unisolated `~/.gemini` allowed prompt-free outside reads; `--gemini-dir` restores `acp:read` prompts, but no enforceable contract) | `unported` (`unverified`; `--restricted` wiring in `EPIC-030`) |
+| `read_roots` (non-empty list) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; best-effort `--add-dir` + driver write deny under `required: false`) | `unported` (`unverified`; `--add-dir` + write deny in `TASK-134`) |
+| `network_access` (`false` / `true`) | `provider_reported` (`sandbox.networkAccess`; `unverified` if omitted) | `unverified` (no network flag/ACP report; `--sandbox` network blocking depends on `--gemini-dir` vs host `~/.gemini` settings) | `unported` (`unverified`) |
+| `non_persistent_history` (`true`) | `provider_reported` (`features = true`; `thread.ephemeral`; sub-agents fail on ephemeral threads) | `unverified` (`features = false`; no ephemeral mode on `agy 1.5.25`) | `unported` (`unverified`; `--no-session-persistence` wired in `TASK-134`) |
+| `tool_surface` | `dolgorae_enforced` (`enforcer: provider`; `unverified` if ambient MCP discovery fails or `none` conflicts with non-RO `write_scope`) | `unverified` (`enforcer: dolgorae`; no native tool removal; `read`, `search_web`, `invoke_subagent` start unprompted) | `unported` (`unverified`; `--tools` / `--restricted` wired in `TASK-134`) |
+| `config_isolation` Group 1 (hooks, plugins, user MCPs; gates `required: true`) | `dolgorae_enforced` (`isolated: true` when ambient MCP discovery succeeds; `unverified` if discovery fails/truncates) | `unverified` (workspace `.agents/hooks.json` still runs; file OAuth fails `-32000 Auth` under `--gemini-dir`; `DF-V2-008`) | `unported` (`unverified`; `--setting-sources ""` + `--strict-mcp-config` in `TASK-134`) |
+| `config_isolation` Group 2 (instructions, memory, skills) | `isolated: false` (`memory_removed: true`, `instructions_removed: false`, `skills_removed: false`; `provider_reported` when observed, else `unverified`) | `unverified` (`isolated: false`; `--gemini-dir` excludes `~/.gemini/config/` under Keychain, falls back unisolated on optional `-32000 Auth`) | `unported` (`unverified`) |
+| `web_search` & `web_tool_mode` | `provider_reported` (`true`/`false`; `search_and_fetch`) | `provider_reported(true)` only (`search_only`); `web_search: false` is `unsupported` under `required: true` (`unverified` mismatch under `required: false`) | `unported` (`unverified`; `WebSearch`/`WebFetch` control in `TASK-134`) |
+| Caller `mcp_servers` attach verification | `provider_reported` (`mcpServerStatus/list` + `tool_count`; `mcp_allow_enforcer: dolgorae`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`; silent `allow_once` verified directly) | `unsupported` (`supports_caller_mcp_attach_verification() == false` until `TASK-134` wires `mcp_status`) |
+| `output_schema` | `native_per_turn` (`native_enforcement: true`, `provider_reported`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) | `unported` (`native_output_schema: true` legacy flag; `OutputSchemaSupport` updated in `EPIC-030`) |
+| `model_scope` / `effort_scope` | `per_turn` / `per_turn` | `session` / `session` (turn-level overrides restore session baseline) | `unported` (`set_model` session / `--effort` launch; updated in `EPIC-030`) |
+| `resume` / `workspace_file_deletion` | `true` (non-ephemeral) / `true` | `true` / `false` (no native file-delete tool) | `true` (legacy) / `unported` (`false` in §4.2) |
+
+#### Consolidated `unverified` & Unsupported Function List by Provider
+
+**`driver-codex-app` (`codex-cli 0.172.0`)**
+
+| Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
+| --- | --- | --- | --- |
+| `read_scope` | `unverified` (`required: true` → `501`) | Provider OS sandbox does not restrict outside-workspace or `/tmp` reads. | Reads follow OS permissions. Promote when Codex adds enforceable read-scope containment and reports it on `thread/start`. |
+| `read_roots` (non-empty) | `unverified` (`features.read_roots = false`; `required: true` → `501`) | `thread/start` lacks a read-only directory mount parameter (`writable_roots` grants writes). | Proceeds without read-root allowlist enforcement (`[]` is `dolgorae_enforced([])`). Promote when Codex exposes native read-only roots. |
+| `config_isolation` Group 2 (`instructions`, `skills`) | `isolated: false` (`provider_reported` when `instructionSources` and `skills/list` succeed; else `unverified`) | Per-thread config removes hooks, plugins, memory, and user MCPs (Group 1 passes `required: true`), while `~/.codex/AGENTS.md` and shared skills stay loaded. | Reports `loaded_instruction_sources` and `remaining_skills` truthfully. Promote when Codex supports per-thread disabling of global instructions and skills without losing auth. |
+| Conditional `unverified` fallbacks | `unverified` on missing/failed provider RPC signals | `thread/start` omitting `sandbox`/`ephemeral`, `config/read` or `mcpServerStatus/list` failing/truncating, `tool_surface: none` under non-RO `write_scope` (`apply_patch` conflict), or `account/read` `-32601`/unrecognized `account.type`. | Fails closed under `required: true`; degrades truthfully to `unverified` under `required: false`. |
+
+**`driver-agy-acp` (`agy 1.5.25`)**
+
+| Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
+| --- | --- | --- | --- |
+| `write_scope` | `unverified` (`required: true` → `501`) | `--sandbox` allows `/tmp` and `$TMPDIR` shell writes (`TMP_WRITE_RC=0`, `TMPDIR_WRITE_RC=0`), native `write_file` runs outside the terminal sandbox, and ACP omits effective sandbox status. | Passes `--sandbox`; under `ReadOnly`, selects `default` mode and hard-denies `FileChangeApproval`. Promote when Agy excludes `/tmp`/`$TMPDIR`, sandboxes native `write_file`, and reports effective sandbox state in ACP. |
+| `read_scope` | `unverified` (`required: true` → `501`) | Unisolated `~/.gemini` settings allowed prompt-free outside-workspace `read_file` for parent and `invoke_subagent`; ACP exposes no enforceable read-scope contract. | Passing `--gemini-dir` restores `acp:read` prompts for parent and subagents; workspace and `--add-dir` reads stay prompt-free. Promote when Agy enforces and reports read-scope boundaries natively. |
+| `read_roots` (non-empty) | `unverified` (`features.read_roots = false`; `required: true` → `501`) | No native read-only mount flag; non-sandboxed shell or unisolated user permission grants can bypass ACP prompts. | Passes `--add-dir` for prompt-free reads and hard-denies `FileChangeApproval` writes targeting `read_roots` (`[]` is `dolgorae_enforced([])`). Promote when Agy adds native read-only mounts enforced across shell and native tools. |
+| `network_access` | `unverified` (`required: true` → `501`) | No dedicated network-disable flag or ACP report; `--sandbox` blocks shell egress in empty `--gemini-dir` (`EPERM`) but follows host `~/.gemini` settings when unisolated (`NET_RC=0`), and subagent network egress is `unobserved`. | Passes `--sandbox` when `network_access: false` is requested. Promote when Agy provides deterministic network blocking independent of user config and reports it in ACP. |
+| `non_persistent_history` | `unverified` (`features.non_persistent_history = false`; `required: true` → `501`) | `agy 1.5.25` has no ephemeral/non-persistent session flag or ACP parameter. | Runs normal persistent resumable sessions. Promote when Agy adds a native non-persistent session mode. |
+| `config_isolation` (Group 1 & Group 2) | `unverified` (`required: true` → `501`; residual tracked in `DF-V2-008`) | `--gemini-dir <tmp> --include-default-customizations=false` excludes `~/.gemini/config/` under Keychain auth, but workspace `.agents/hooks.json` still runs (`hooks_removed: false`), file-backed OAuth fails `session/new` with `-32000 Auth`, ACP omits removal status, and saved user `"Always Allow"` write grants under `--gemini-dir` remain unverified (`DF-V2-008`). | Under `optional(true)`, attempts `--gemini-dir` first and falls back once unisolated strictly on top-level `-32000 Auth` (reporting Group 1 & 2 all-`false` + `unverified`); never copies/symlinks OAuth token files. Promote when Agy disables workspace hooks, decouples file OAuth from `--gemini-dir`, and reports isolation state in ACP. |
+| `tool_surface` | `unverified` (`required: true` → `501`) | No launch flag or RPC removes built-in tools; `read` (workspace/`--add-dir`), `search_web`, and `invoke_subagent` start without prompting. | Denies disallowed prompted tool categories via ACP permission callbacks (`enforcer: dolgorae`). Promote when Agy exposes native per-session tool removal/allowlists. |
+| `web_search: false` | `unsupported` under `required: true` (`501`); `unverified` mismatch under `required: false` | Built-in `search_web` cannot be disabled (`web_tool_mode: search_only`). | Under `required: false`, proceeds with `web_search` marked `unverified` (`value: true`) without downgrading `tool_surface` or `network_access`. Promote when Agy adds a flag/RPC to disable `search_web`. |
+| Caller `mcp_servers` attach verification | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`) | `session/new` silently accepts nonexistent MCP binaries, returns no attach status, and exposes only flat `mcp_<server>_<tool>` names without structured server identity. | Internal `"dolgorae"` mailbox MCP works; caller-declared MCPs remain blocked at `CoreEngine` until Agy reports structured per-server attach status and identity. |
+| Native `output_schema` & `workspace_file_deletion` | `prompt_validated` (`native_enforcement: false`); `workspace_file_deletion: false` | ACP v1 lacks a native `outputSchema` parameter and Agy has no native file-delete tool. | Enforces strict JSON schema via appended system-prompt instructions + core validation (`dolgorae_enforced`). |
+
+**`driver-claude-wire` (`claude 2.1.332` — unported; scheduled for `EPIC-030`)**
+
+| Function / Constraint | Current Status | Cause | Planned Resolution |
+| --- | --- | --- | --- |
+| All 8 `SessionConstraints`, `auth_mode`, `DriverFeatures`, `qualified_versions`, caller `mcp_servers` attach verification | `unported (EPIC-030)` (`effective_settings` defaults to `unverified` / `auth_mode: unknown`; `supports_caller_mcp_attach_verification() == false`) | `driver-claude-wire` has not yet been ported onto `dolgorae-driver-runtime` or wired to the `EPIC-034` constraint contract. | `EPIC-030` (`TASK-115`–`TASK-117`, `TASK-134`) will wire `claude 2.1.332` controls already observed in §4.2 (`--no-session-persistence`, `--json-schema`, `--tools`, `--restricted`, `--setting-sources ""`, `--strict-mcp-config`, `mcp_status`, `claude auth status --json`, `--add-dir`) and populate this section with live-verified results. |
+
 ### 4.1 Codex (`codex-cli 0.172.0`)
 
 | Dimension | Version | Status | Verified behavior |
