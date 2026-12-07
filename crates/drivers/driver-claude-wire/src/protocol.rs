@@ -1,32 +1,35 @@
 //! Claude Code `stream-json` NDJSON wire frame encoders and low-level decoders.
 
-use dolgorae_driver_runtime::{json_arr, json_str, json_u64};
-use dolgorae_spi::TurnInput;
+use dolgorae_driver_runtime::{build_turn_prompt_text, json_arr, json_str, json_u64};
+use dolgorae_spi::{InteractionAnswer, TurnInput};
 use serde_json::{Value, json};
 
 pub(crate) const ALLOW_ONCE: &str = "allow_once";
 pub(crate) const DENY_ONCE: &str = "deny_once";
 pub(crate) const DENY_SESSION: &str = "deny_session";
 pub(crate) const CANCEL: &str = "cancel";
+pub(crate) const SUBMIT: &str = "submit";
 
 pub(crate) fn encode_control_request(request_id: &str, subtype: &str) -> Value {
     json!({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype}})
 }
 
-pub(crate) fn encode_user_turn(session_id: &str, input: &TurnInput) -> Value {
-    let mut content = input.text.clone();
-    if !input.attachments.is_empty() {
-        content.push_str("\n\nAttached files:");
-        for att in &input.attachments {
-            content.push_str(&format!("\n- {}", att.path.display()));
-            if let Some(mt) = &att.media_type {
-                content.push_str(&format!(" ({mt})"));
-            }
-        }
-    }
-    if let Some(schema) = &input.output_schema_override {
-        content.push_str(&format!("\n\nRespond matching JSON schema:\n{schema}"));
-    }
+pub(crate) fn encode_user_turn(
+    session_id: &str,
+    input: &TurnInput,
+    include_schema_guidance: bool,
+) -> Value {
+    let content = if include_schema_guidance {
+        build_turn_prompt_text(input)
+    } else {
+        let stripped = TurnInput {
+            text: input.text.clone(),
+            effort: None,
+            attachments: input.attachments.clone(),
+            output_schema_override: None,
+        };
+        build_turn_prompt_text(&stripped)
+    };
     json!({
         "type": "user",
         "message": {"role": "user", "content": content},
@@ -35,12 +38,12 @@ pub(crate) fn encode_user_turn(session_id: &str, input: &TurnInput) -> Value {
     })
 }
 
-/// Builds an allow `control_response`; `updatedInput` is mandatory on Claude Code.
-pub(crate) fn encode_allow_response(native_id: &str, original_input: &Value) -> Value {
-    let updated = if original_input.is_null() {
-        json!({})
+/// Builds an allow `control_response`; `updatedInput` MUST be a JSON object on Claude Code.
+pub(crate) fn encode_allow_response(native_id: &str, updated_input: &Value) -> Value {
+    let updated = if updated_input.is_object() {
+        updated_input.clone()
     } else {
-        original_input.clone()
+        json!({})
     };
     json!({
         "type": "control_response",
@@ -50,6 +53,46 @@ pub(crate) fn encode_allow_response(native_id: &str, original_input: &Value) -> 
             "response": {"behavior": "allow", "updatedInput": updated},
         },
     })
+}
+
+/// Constructs the `updatedInput` object for an allow/submit `control_response`.
+/// Only `AskUserQuestion` attaches mapped `answers` (keyed by question text); all
+/// other tool approvals echo `original_input` verbatim without modifying tool args.
+pub(crate) fn build_updated_input(
+    original_input: &Value,
+    is_user_question: bool,
+    question_meta: &[(String, String, bool)],
+    answer: &InteractionAnswer,
+) -> Value {
+    let mut updated = if original_input.is_object() {
+        original_input.clone()
+    } else {
+        json!({})
+    };
+    if is_user_question
+        && !answer.answers.is_empty()
+        && let Some(map) = updated.as_object_mut()
+    {
+        let mut mapped = serde_json::Map::new();
+        for (key, vals) in &answer.answers {
+            let found = question_meta
+                .iter()
+                .find(|(id, q, _)| id == key || q == key);
+            let (out_key, multi) = match found {
+                Some((_, q, m)) if !q.is_empty() => (q.clone(), *m),
+                Some((_, _, m)) => (key.clone(), *m),
+                None => (key.clone(), false),
+            };
+            let v = if multi || vals.len() > 1 {
+                json!(vals)
+            } else {
+                json!(vals.first().map(String::as_str).unwrap_or(""))
+            };
+            mapped.insert(out_key, v);
+        }
+        map.insert("answers".to_owned(), Value::Object(mapped));
+    }
+    updated
 }
 
 pub(crate) fn encode_deny_response(native_id: &str, reason: &str) -> Value {

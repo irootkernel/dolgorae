@@ -267,7 +267,7 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, or scoped actor attempting to attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |

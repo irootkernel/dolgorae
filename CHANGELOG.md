@@ -219,6 +219,29 @@ development commits.
   diagnostics, and streaming SHA-256 `driver_binary` identity reporting (with
   `probe_version` fallback when launching without prior `probe()`) while
   preserving Stage-1 `stream-json` behavior.
+- Conform `driver-claude-wire` and `dolgorae-core` to the base driver contract:
+  align `fake_claude.py` with observed `claude 2.1.332` behavior (strict argv
+  validation rejecting unknown flags and `-p --output-format stream-json`
+  without `--verbose`, default `on_first_turn` `system/init` timing and fields,
+  `can_use_tool` `request_id`/`updatedInput` validation, `--json-schema`-gated
+  `structured_output`, `error_during_execution` interrupt results, and
+  `set_model`/`set_permission_mode`/`mcp_status`/`auth status --json` hooks),
+  populate structured `DriverFeatures` (`OutputSchemaSupport::NativeSessionOnly`,
+  session-scoped model/effort, `WebToolMode::SearchOnly`) and
+  `SessionCapabilities`, enforce the Section 9 `output_schema_override` rule
+  across both `dolgorae-core` (`400 BAD_REQUEST` on bound-session conflict
+  before turn reservation and Core JSON Schema validation on unbound sessions)
+  and `driver-claude-wire` (`InvalidConfig` on conflict and prompt-validated
+  guidance when unbound), report per-turn effort as `effort_applied: Some(false)`
+  without failing, extend `can_use_tool` interactions (`CommandApproval`,
+  canonicalized `FileChangeApproval`, `McpElicitation`, `UserQuestion`,
+  `PermissionRequest`), enforce single-active-turn, failed-submission,
+  process-exit and fatal-framing ordering (`TurnCompleted(Failed)` before
+  `SessionClosed`), pre-init EOF `ProcessExited` classification with
+  `stderr_tail`, guarded `error_during_execution` interrupt mapping,
+  denial-completed turns, and `DriverErrorKind` classification preserving
+  `native_code`, and pass all 10 shared `dolgorae-driver-runtime` base
+  conformance scenarios plus negative controls.
 
 ### Changed
 

@@ -1,7 +1,6 @@
 //! Subprocess launch, private `--mcp-config` file lifecycle, child environment hygiene,
 //! initialize handshake, and binary identity probing for Claude Code `stream-json`.
 
-use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,13 +11,8 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use dolgorae_driver_runtime::{
-    ChildEnvPolicy, PrivateTempDir, SharedNdjsonWriter, StderrTail, binary_identity_for_path,
-    binary_identity_setting, create_private_temp_dir, probe_version, spawn_process_group,
-};
-use dolgorae_spi::{
-    AccessMode, DriverError, EffectiveSettings, McpServerInjection, SessionSpec, event_channel,
-};
+use dolgorae_driver_runtime::*;
+use dolgorae_spi::*;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -31,6 +25,7 @@ use crate::{DRIVER_ID, PROBE_TIMEOUT, QUALIFIED_VERSIONS};
 const EVENT_CAP: usize = 256;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const EARLY_SID_WAIT: Duration = Duration::from_millis(25);
+const STDERR_FLUSH_WAIT: Duration = Duration::from_millis(100);
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 const READ_ONLY_DISALLOWED: [&str; 4] = ["Edit", "Write", "NotebookEdit", "MultiEdit"];
@@ -62,23 +57,18 @@ impl McpConfigGuard {
         fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700))?;
 
         let file_path = dir_path.join("mcp-config.json");
-        let mut map = Map::new();
-        for srv in servers {
-            let env: Map<String, Value> = srv
-                .env
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            map.insert(
-                srv.name.clone(),
-                json!({
-                    "type": "stdio",
-                    "command": srv.command.to_string_lossy(),
-                    "args": srv.args,
-                    "env": env,
-                }),
-            );
-        }
+        let map: Map<String, Value> = servers
+            .iter()
+            .map(|s| {
+                let env: Map<_, _> = s
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                let v = json!({"type": "stdio", "command": s.command.to_string_lossy(), "args": s.args, "env": env});
+                (s.name.clone(), v)
+            })
+            .collect();
         let bytes = serde_json::to_vec(&json!({"mcpServers": map}))
             .map_err(|e| DriverError::InvalidConfig(format!("encode mcp config: {e}")))?;
 
@@ -205,23 +195,27 @@ pub(crate) async fn launch_session(
     let fallback_sid = session_mode.session_id().to_owned();
     let (event_tx, event_rx) = event_channel(EVENT_CAP);
     let stderr_tail = StderrTail::new();
+    let canon_ws = canonicalize_longest_ancestor(&spec.workspace);
+    let requested_effort = spec.effort.filter(|s| !s.is_empty());
     let shared = Arc::new(SharedState {
         writer: SharedNdjsonWriter::new(stdio.stdin, "claude stdin closed"),
         event_tx,
-        workspace: spec.workspace,
+        emit_mu: AsyncMutex::new(()),
+        workspace: canon_ws,
         access: spec.access,
         approval_policy: spec.approval_policy,
+        session_output_schema: spec.output_schema,
         session_id: StdMutex::new(fallback_sid),
         active_turn: StdMutex::new(None),
-        pending: StdMutex::new(HashMap::new()),
+        pending: StdMutex::new(PendingInteractionTable::default()),
+        submitting: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         stderr_tail: stderr_tail.clone(),
     });
 
-    let mut tasks = Vec::new();
-    if let Some(stderr_pipe) = stdio.stderr {
-        tasks.push(stderr_tail.spawn_drain(stderr_pipe, DRIVER_ID));
-    }
+    let mut stderr_task = stdio
+        .stderr
+        .map(|pipe| stderr_tail.spawn_drain(pipe, DRIVER_ID));
 
     let init_id = Uuid::now_v7().to_string();
     let (init_tx, init_rx) = oneshot::channel();
@@ -231,14 +225,26 @@ pub(crate) async fn launch_session(
         responder: Some(init_tx),
         sid_tx: Some(sid_tx),
     };
-    tasks.push(tokio::spawn(run_stdout_reader(
-        stdio.stdout,
-        Arc::clone(&shared),
-        hs,
-    )));
+    let stdout_task = tokio::spawn(run_stdout_reader(stdio.stdout, Arc::clone(&shared), hs));
 
     let init_frame = encode_control_request(&init_id, "initialize");
+    async fn pre_init_exit(
+        stderr_task: &mut Option<tokio::task::JoinHandle<()>>,
+        shared: &SharedState,
+    ) -> DriverError {
+        if let Some(handle) = stderr_task.take() {
+            let _ = tokio::time::timeout(STDERR_FLUSH_WAIT, handle).await;
+        }
+        let msg = match shared.stderr_tail.last_line() {
+            Some(tail) => format!("claude exited before initialize: {tail}"),
+            None => "claude exited before initialize".to_owned(),
+        };
+        DriverError::ProcessExited(msg)
+    }
     let init_err = match shared.write_frame(&init_frame).await {
+        Err(DriverError::Io(_)) | Err(DriverError::ProcessExited(_)) => {
+            Some(pre_init_exit(&mut stderr_task, &shared).await)
+        }
         Err(e) => Some(e),
         Ok(()) => match tokio::time::timeout(INIT_TIMEOUT, init_rx).await {
             Ok(Ok(Ok(sid))) => {
@@ -249,14 +255,8 @@ pub(crate) async fn launch_session(
                 }
                 None
             }
-            Ok(Ok(Err(m))) => Some(DriverError::Protocol(format!("init failed: {m}"))),
-            Ok(Err(_)) => {
-                let msg = match shared.stderr_tail.last_line() {
-                    Some(tail) => format!("claude exited before initialize: {tail}"),
-                    None => "claude exited before initialize".to_owned(),
-                };
-                Some(DriverError::ProcessExited(msg))
-            }
+            Ok(Ok(Err(err))) => Some(err),
+            Ok(Err(_)) => Some(pre_init_exit(&mut stderr_task, &shared).await),
             Err(_) => Some(DriverError::Timeout(
                 "claude initialize timed out".to_owned(),
             )),
@@ -266,9 +266,17 @@ pub(crate) async fn launch_session(
         shared.closed.store(true, Ordering::SeqCst);
         shared.writer.try_close();
         let _ = process.shutdown(CLOSE_GRACE).await;
-        tasks.into_iter().for_each(|t| t.abort());
+        stdout_task.abort();
+        if let Some(handle) = stderr_task {
+            handle.abort();
+        }
         mcp_config.cleanup();
         return Err(err);
+    }
+
+    let mut tasks = vec![stdout_task];
+    if let Some(handle) = stderr_task {
+        tasks.push(handle);
     }
 
     let version = resolve_version(binary, probed_version).await;
@@ -277,10 +285,20 @@ pub(crate) async fn launch_session(
         driver_binary: binary_identity_setting(bin_id),
         ..EffectiveSettings::default()
     };
+    let session_caps = SessionCapabilities {
+        resume: Some(true),
+        model_scope: SettingScope::Session,
+        effort_scope: SettingScope::Session,
+        output_schema: OutputSchemaSupport::NativeSessionOnly,
+        models: Vec::new(),
+        modes: Vec::new(),
+        default_effort: requested_effort,
+    };
 
     let provider_session_id = lock_std(&shared.session_id).clone();
     Ok(ClaudeSession {
         provider_session_id,
+        session_caps,
         effective_settings,
         events: Some(event_rx),
         shared,
@@ -320,8 +338,23 @@ mod tests {
         .expect("args");
         assert!(!args.iter().any(|a| a == "--bare"));
         assert!(!args.iter().any(|a| a == "--session-id"));
+        assert!(args.iter().any(|a| a == "-p"));
         assert!(args.iter().any(|a| a == "--verbose"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
+        assert!(args.iter().any(|a| a == "--include-partial-messages"));
+        assert!(args.iter().any(|a| a == "--replay-user-messages"));
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--mcp-config", "/tmp/p/mcp.json"])
+        );
         assert!(
             args.windows(2)
                 .any(|w| w == ["--permission-mode", "manual"])

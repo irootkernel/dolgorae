@@ -933,22 +933,44 @@ and `test-e2e`, with `driver-claude-wire` passing 3 unit tests, 12 unmodified
 
 ### TASK-116: Conform the Claude Driver to the Base Contract
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-115`.
 
-Make the Claude fake reject unexpected arguments and align it with the
-`TASK-105` observations first, so that the suite runs against observed
-behavior. Extend the interaction kinds and decision options to what `TASK-105`
-observed. Apply a per-turn effort, or report it as not applied without failing
-the turn. Enforce the Section 9 `output_schema_override` rule (prompt
-instructions plus core validation when no launch `--json-schema` is bound; fail
-closed with `BAD_REQUEST` when a conflicting per-turn override targets a
-session already launched with `--json-schema`). Stop a second turn from overwriting the active one. Emit no
-`turn_started` for a submission that fails to reach the process. Close an open
-turn when the process exits. Classify errors.
-
-Verification: the base scenarios of the shared conformance suite pass against
-the aligned Claude fake.
+Aligned `crates/drivers/driver-claude-wire/tests/fake_claude.py` with `TASK-105`
+live `claude 2.1.332` observations (strict argv validation rejecting unknown
+flags and `-p --output-format stream-json` without `--verbose`, `--mcp-config` /
+`--strict-mcp-config` parsing, default `init_mode = "on_first_turn"` with
+per-turn `system/init` re-emission and realistic fields, `can_use_tool`
+`request_id` and mandatory dict `updatedInput` validation with denial-completed
+explanations, `stop_reason` and `--json-schema`-gated `structured_output`,
+`result(subtype: "error_during_execution", is_error: true, result: null)` on
+interrupt while staying usable, `set_model`/`set_permission_mode`/`mcp_status`/
+`auth status --json`, deterministic base conformance triggers, and all 5
+preserved synthetic scenarios while keeping all 12 `fake_stdio.rs` tests green).
+Conformed `driver-claude-wire` and `dolgorae-core` to the base driver contract:
+structured `DriverFeatures` (`OutputSchemaSupport::NativeSessionOnly`,
+session-scoped model/effort, `WebToolMode::SearchOnly`) and `SessionCapabilities`,
+Section 9 `output_schema_override` enforcement across both `dolgorae-core`
+(`400 BAD_REQUEST` on bound-session conflict before turn reservation; Core
+`validate_json_schema` on unbound sessions) and `driver-claude-wire`
+(`DriverError::InvalidConfig` on conflict; `build_turn_prompt_text` guidance on
+unbound sessions; no duplicate guidance on identical override), non-failing
+per-turn effort reporting (`effort_applied: Some(false)`), extended interaction
+kinds (`CommandApproval`, canonicalized `FileChangeApproval`, `McpElicitation`,
+`UserQuestion`, `PermissionRequest`), §11.2 single-active-turn,
+failed-submission (`TurnStarted` gated on delivery and synchronous rejection),
+process-exit and fatal framing error ordering (`TurnCompleted(Failed)` strictly
+before `SessionClosed`), interrupt (`error_during_execution` mapped to
+`Interrupted` only when interrupted), pre-init EOF `DriverError::ProcessExited`
+classification with `stderr_tail`, and §11.3 `DriverErrorKind` classification
+preserving `native_code`. Added `crates/drivers/driver-claude-wire/tests/conformance.rs`
+passing all 10 shared `dolgorae-driver-runtime` base conformance scenarios, 4
+negative controls, and dedicated `TASK-116` tests, plus Core truth-table tests
+in `crates/dolgorae-core/tests/core_engine_tests.rs`, while keeping
+`driver-claude-wire` at `1,794 / 2,200` production lines and
+`dolgorae-driver-runtime` unchanged at `1,993 / 2,000`. Synchronized
+`docs/protocol/drivers-v2.md`, `skills/use-dolgorae/SKILL.md`, and
+`CHANGELOG.md`.
 
 ### TASK-134: Meet the Session Constraint Contract on Claude
 

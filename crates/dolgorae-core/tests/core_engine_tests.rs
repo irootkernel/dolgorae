@@ -4124,3 +4124,443 @@ async fn stale_generation_timeout_does_not_clobber_resumed_generation() {
         .expect("resumed session must accept new turn");
     assert_eq!(accepted.turn_id, "turn-1");
 }
+
+#[tokio::test]
+async fn native_session_only_output_schema_override_truth_table() {
+    let home = TempDir::new("schema-override-home");
+    let ws = TempDir::new("schema-override-ws");
+    let features = DriverFeatures {
+        output_schema: dolgorae_spi::OutputSchemaSupport::NativeSessionOnly,
+        ..DriverFeatures::default()
+    };
+    let session_caps = SessionCapabilities {
+        resume: Some(true),
+        output_schema: dolgorae_spi::OutputSchemaSupport::NativeSessionOnly,
+        ..SessionCapabilities::default()
+    };
+    let drv = MockDriver::with_contract(
+        "mock-claude-like",
+        true,
+        true,
+        true,
+        features,
+        session_caps,
+        Some(false),
+    );
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![drv.clone()],
+    )
+    .await
+    .unwrap();
+
+    let schema_a = json!({
+        "type": "object",
+        "required": ["ok"],
+        "properties": { "ok": { "type": "boolean" } }
+    });
+    let schema_b = json!({
+        "type": "object",
+        "required": ["verdict"],
+        "properties": { "verdict": { "enum": ["pass", "fail"] } }
+    });
+
+    // === Part 1: Session WITH bound output_schema = Some(schema_a) ===
+    let mut bound_req = base_create_req(ws.path(), "mock-claude-like");
+    bound_req.output_schema = Some(schema_a.clone());
+    let bound_snap = engine
+        .create_session(&CallerContext::ExternalHost, bound_req)
+        .await
+        .unwrap();
+    let bound_ctrl = drv.last_control();
+
+    // Row 4: Conflicting override (Some(schema_a) + Some(schema_b)) fails closed with 400 BAD_REQUEST
+    // BEFORE turn reservation, leaving active_turn_id == None and sending 0 turns to driver.
+    let err = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &bound_snap.session_id,
+            SubmitTurnRequest {
+                text: "conflict".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: Some(schema_b.clone()),
+            },
+        )
+        .await
+        .expect_err("conflicting output_schema_override must return 400 BAD_REQUEST");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(bound_ctrl.received_turns.lock().unwrap().is_empty());
+    let after_conflict = engine
+        .get_session(&CallerContext::ExternalHost, &bound_snap.session_id)
+        .await
+        .unwrap();
+    assert!(after_conflict.active_turn_id.is_none());
+
+    // Row 2: Bound schema + no override succeeds; Core skips prompt-validated schema_validation.
+    let t_no_override = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &bound_snap.session_id,
+            SubmitTurnRequest {
+                text: "native bound".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+    bound_ctrl
+        .emit(NormalizedEvent::AssistantMessage {
+            turn_id: t_no_override.turn_id.clone(),
+            item_id: Some("a-bound-1".to_owned()),
+            text: "non-json prose accompanied by structured_output".to_owned(),
+            structured_output: Some(json!({"ok": true})),
+        })
+        .await;
+    bound_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: t_no_override.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    wait_for_condition(|| async {
+        engine
+            .get_session(&CallerContext::ExternalHost, &bound_snap.session_id)
+            .await
+            .is_ok_and(|s| s.active_turn_id.is_none())
+    })
+    .await;
+
+    // Row 3: Identical override (Some(schema_a) + Some(schema_a)) succeeds without Core re-validation.
+    let t_identical = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &bound_snap.session_id,
+            SubmitTurnRequest {
+                text: "identical override".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: Some(schema_a.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    bound_ctrl
+        .emit(NormalizedEvent::AssistantMessage {
+            turn_id: t_identical.turn_id.clone(),
+            item_id: Some("a-bound-2".to_owned()),
+            text: "prose".to_owned(),
+            structured_output: Some(json!({"ok": true})),
+        })
+        .await;
+    bound_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: t_identical.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    wait_for_condition(|| async {
+        engine
+            .get_session(&CallerContext::ExternalHost, &bound_snap.session_id)
+            .await
+            .is_ok_and(|s| s.active_turn_id.is_none())
+    })
+    .await;
+
+    let bound_page = engine
+        .get_timeline(
+            &CallerContext::ExternalHost,
+            &bound_snap.session_id,
+            None,
+            20,
+        )
+        .await
+        .unwrap();
+    let bound_msgs: Vec<_> = bound_page
+        .items
+        .iter()
+        .filter(|i| i.kind == "assistant_message")
+        .collect();
+    assert_eq!(bound_msgs.len(), 2);
+    for msg in bound_msgs {
+        assert!(
+            msg.payload.as_ref().unwrap()["schema_validation"].is_null(),
+            "bound NativeSessionOnly turns must not run Core prompt-validated schema_validation"
+        );
+    }
+
+    // === Part 2: Session WITHOUT bound output_schema (None) ===
+    let unbound_req = base_create_req(ws.path(), "mock-claude-like");
+    let unbound_snap = engine
+        .create_session(&CallerContext::ExternalHost, unbound_req)
+        .await
+        .unwrap();
+    let unbound_ctrl = drv.last_control();
+
+    // Row 1: (None, None) -> normal turn, no Core schema validation.
+    let t_plain = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &unbound_snap.session_id,
+            SubmitTurnRequest {
+                text: "plain".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+    unbound_ctrl
+        .emit(NormalizedEvent::AssistantMessage {
+            turn_id: t_plain.turn_id.clone(),
+            item_id: Some("a-plain".to_owned()),
+            text: "just prose".to_owned(),
+            structured_output: None,
+        })
+        .await;
+    unbound_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: t_plain.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    wait_for_condition(|| async {
+        engine
+            .get_session(&CallerContext::ExternalHost, &unbound_snap.session_id)
+            .await
+            .is_ok_and(|s| s.active_turn_id.is_none())
+    })
+    .await;
+
+    // Row 5a: (None, Some(schema_b)) with invalid JSON -> Core validation catches it!
+    let t_bad_json = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &unbound_snap.session_id,
+            SubmitTurnRequest {
+                text: "bad json".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: Some(schema_b.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    unbound_ctrl
+        .emit(NormalizedEvent::AssistantMessage {
+            turn_id: t_bad_json.turn_id.clone(),
+            item_id: Some("a-bad-json".to_owned()),
+            text: "not valid json".to_owned(),
+            structured_output: None,
+        })
+        .await;
+    unbound_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: t_bad_json.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    wait_for_condition(|| async {
+        engine
+            .get_session(&CallerContext::ExternalHost, &unbound_snap.session_id)
+            .await
+            .is_ok_and(|s| s.active_turn_id.is_none())
+    })
+    .await;
+
+    // Row 5b: (None, Some(schema_b)) with schema mismatch -> Core validation catches it!
+    let t_mismatch = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &unbound_snap.session_id,
+            SubmitTurnRequest {
+                text: "mismatch".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: Some(schema_b.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    unbound_ctrl
+        .emit(NormalizedEvent::AssistantMessage {
+            turn_id: t_mismatch.turn_id.clone(),
+            item_id: Some("a-mismatch".to_owned()),
+            text: r#"{"verdict":"maybe"}"#.to_owned(),
+            structured_output: None,
+        })
+        .await;
+    unbound_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: t_mismatch.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    wait_for_condition(|| async {
+        engine
+            .get_session(&CallerContext::ExternalHost, &unbound_snap.session_id)
+            .await
+            .is_ok_and(|s| s.active_turn_id.is_none())
+    })
+    .await;
+
+    // Row 5c: (None, Some(schema_b)) with valid JSON matching schema -> validated: true!
+    let t_valid = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &unbound_snap.session_id,
+            SubmitTurnRequest {
+                text: "valid".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: Some(schema_b.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    unbound_ctrl
+        .emit(NormalizedEvent::AssistantMessage {
+            turn_id: t_valid.turn_id.clone(),
+            item_id: Some("a-valid".to_owned()),
+            text: r#"{"verdict":"pass"}"#.to_owned(),
+            structured_output: None,
+        })
+        .await;
+    unbound_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: t_valid.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    wait_for_condition(|| async {
+        engine
+            .get_session(&CallerContext::ExternalHost, &unbound_snap.session_id)
+            .await
+            .is_ok_and(|s| s.active_turn_id.is_none())
+    })
+    .await;
+
+    let unbound_page = engine
+        .get_timeline(
+            &CallerContext::ExternalHost,
+            &unbound_snap.session_id,
+            None,
+            20,
+        )
+        .await
+        .unwrap();
+    let msg_for = |tid: &str| {
+        unbound_page
+            .items
+            .iter()
+            .find(|i| i.kind == "assistant_message" && i.turn_id.as_deref() == Some(tid))
+            .expect("assistant_message")
+            .payload
+            .as_ref()
+            .unwrap()
+    };
+    assert!(msg_for(&t_plain.turn_id)["schema_validation"].is_null());
+    assert_eq!(
+        msg_for(&t_bad_json.turn_id)["schema_validation"]["validated"],
+        json!(false)
+    );
+    assert_eq!(
+        msg_for(&t_mismatch.turn_id)["schema_validation"]["validated"],
+        json!(false)
+    );
+    assert_eq!(
+        msg_for(&t_valid.turn_id)["schema_validation"]["validated"],
+        json!(true)
+    );
+    assert_eq!(
+        msg_for(&t_valid.turn_id)["structured_output"],
+        json!({"verdict": "pass"})
+    );
+
+    // 3. Resume retains NativeSessionOnly conflict guard (F13).
+    drop(engine);
+    let engine_resumed = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![drv.clone()],
+    )
+    .await
+    .unwrap();
+    let resumed = engine_resumed
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &bound_snap.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resume bound session");
+    let err_after_resume = engine_resumed
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &resumed.session_id,
+            SubmitTurnRequest {
+                text: "conflict after resume".into(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: Some(schema_b.clone()),
+            },
+        )
+        .await
+        .expect_err("resumed NativeSessionOnly session must still reject conflicting override");
+    assert_eq!(err_after_resume.code, ErrorCode::BadRequest);
+
+    // 4. NativePerTurn driver (e.g. Codex) still accepts a different output_schema_override (F13).
+    let pt_features = DriverFeatures {
+        output_schema: dolgorae_spi::OutputSchemaSupport::NativePerTurn,
+        ..DriverFeatures::default()
+    };
+    let pt_session_caps = SessionCapabilities {
+        resume: Some(true),
+        output_schema: dolgorae_spi::OutputSchemaSupport::NativePerTurn,
+        ..SessionCapabilities::default()
+    };
+    let pt_drv = MockDriver::with_contract(
+        "mock-per-turn",
+        true,
+        true,
+        true,
+        pt_features,
+        pt_session_caps,
+        Some(true),
+    );
+    let pt_home = TempDir::new("schema-override-pt-home");
+    let engine_pt = CoreEngine::new(
+        CoreConfig::new(pt_home.path().to_path_buf()),
+        vec![pt_drv.clone()],
+    )
+    .await
+    .unwrap();
+    let mut pt_req = base_create_req(ws.path(), "mock-per-turn");
+    pt_req.output_schema = Some(schema_a);
+    let pt_snap = engine_pt
+        .create_session(&CallerContext::ExternalHost, pt_req)
+        .await
+        .expect("create NativePerTurn session");
+    let pt_turn = engine_pt
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &pt_snap.session_id,
+            SubmitTurnRequest {
+                text: "per-turn different override".into(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: Some(schema_b),
+            },
+        )
+        .await
+        .expect("NativePerTurn must accept differing per-turn output_schema_override");
+    assert!(!pt_turn.turn_id.is_empty());
+}

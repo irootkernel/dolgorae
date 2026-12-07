@@ -65,11 +65,17 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `supports_caller_mcp_attach_verification() == false` remain honestly
   unverified/fail-closed on `agy 1.5.25`; residual saved permission grants and
   file-backed OAuth isolation are tracked in `DF-V2-008`).
-- `claude-wire`: offline fake-stdio tests, opt-in live `probe()` tests, and
-  direct live CLI protocol characterization (`TASK-105`); full contract
-  conformance and end-to-end live driver verification with qualified version
-  registration are scheduled in `EPIC-030` (`TASK-115`, `TASK-116`,
-  `TASK-134`, `TASK-117`).
+- `claude-wire`: offline fake-stdio tests, opt-in live `probe()` tests, direct
+  live CLI protocol characterization (`TASK-105`), shared runtime port
+  (`TASK-115`, populating `effective_settings().driver_binary`, child API-key
+  scrubbing, and real `ExitProof`), and base contract conformance (`TASK-116`,
+  populating structured `DriverFeatures` and `SessionCapabilities`, enforcing
+  Section 9 `output_schema_override` across Core and driver, reporting per-turn
+  effort as `effort_applied: false`, extending interaction kinds, classifying
+  errors preserving `native_code`, and passing all 10 shared base conformance
+  scenarios); session constraint enforcement (`TASK-134`) and end-to-end live
+  driver verification with qualified version registration (`TASK-117`) remain
+  scheduled in `EPIC-030`.
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

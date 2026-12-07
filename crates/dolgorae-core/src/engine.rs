@@ -14,11 +14,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AuthMode, DriverError,
-    DriverErrorKind, DriverFeatures, DriverSession, EffectiveSetting, EffectiveSettings,
-    EventReceiver, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer, McpServerInjection,
-    NormalizedEvent, OutputSchemaReport, ResumeSpec, SessionConstraints, SessionSpec,
-    SettingEvidence, SettingScope, ToolActivityOutcome, ToolActivityStatus, TurnInput, WriteScope,
+    AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AuthMode, DriverCapabilities,
+    DriverError, DriverErrorKind, DriverFeatures, DriverSession, EffectiveSetting,
+    EffectiveSettings, EventReceiver, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer,
+    McpServerInjection, NormalizedEvent, OutputSchemaReport, OutputSchemaSupport, ResumeSpec,
+    SessionCapabilities, SessionConstraints, SessionSpec, SettingEvidence, SettingScope,
+    ToolActivityOutcome, ToolActivityStatus, TurnInput, WriteScope,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -52,6 +53,7 @@ type LiveTurnHandle = (
     Arc<Box<dyn DriverSession>>,
     u64,
     SettingScope,
+    OutputSchemaSupport,
     PendingEffortSlot,
     PendingPlaceholderSlot,
 );
@@ -82,6 +84,7 @@ struct LiveSession {
     answer_lock: Arc<tokio::sync::Mutex<()>>,
     generation: u64,
     effort_scope: SettingScope,
+    output_schema_support: OutputSchemaSupport,
     pending_effort: PendingEffortSlot,
     pending_placeholder: PendingPlaceholderSlot,
     drain_handle: JoinHandle<()>,
@@ -230,6 +233,7 @@ impl EngineInner {
                 Arc::clone(&l.driver_session),
                 l.generation,
                 l.effort_scope,
+                l.output_schema_support,
                 Arc::clone(&l.pending_effort),
                 Arc::clone(&l.pending_placeholder),
             )
@@ -243,12 +247,14 @@ impl EngineInner {
             .map(|l| (Arc::clone(&l.driver_session), Arc::clone(&l.answer_lock)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_live_session(
         self: &Arc<Self>,
         session_id: String,
         generation: u64,
         root_session_id: String,
-        native_output_schema: bool,
+        output_schema_support: OutputSchemaSupport,
+        has_session_output_schema: bool,
         effort_scope: SettingScope,
         mut driver_session: Box<dyn DriverSession>,
     ) {
@@ -269,7 +275,8 @@ impl EngineInner {
                     sid_clone,
                     root_session_id,
                     generation,
-                    native_output_schema,
+                    output_schema_support,
+                    has_session_output_schema,
                     pending_for_drain,
                     placeholder_for_drain,
                     rx,
@@ -286,6 +293,7 @@ impl EngineInner {
                 answer_lock: Arc::new(tokio::sync::Mutex::new(())),
                 generation,
                 effort_scope,
+                output_schema_support,
                 pending_effort,
                 pending_placeholder,
                 drain_handle,
@@ -715,6 +723,8 @@ impl CoreEngine {
         } else {
             caps.effort_scope()
         };
+        let output_schema_support = resolve_output_schema_support(&session_caps, &caps);
+        let has_session_output_schema = output_schema.is_some();
 
         let effective_settings = match assemble_and_verify_effective_settings(
             driver_session.effective_settings(),
@@ -774,7 +784,8 @@ impl CoreEngine {
             session_id.clone(),
             snapshot.session_generation,
             root_session_id,
-            native_output_schema,
+            output_schema_support,
+            has_session_output_schema,
             effort_scope,
             driver_session,
         );
@@ -1007,6 +1018,7 @@ impl CoreEngine {
         } else {
             caps.effort_scope()
         };
+        let output_schema_support = resolve_output_schema_support(&session_caps, &caps);
         let effective_settings = match assemble_and_verify_effective_settings(
             driver_session.effective_settings(),
             &rec.constraints,
@@ -1063,7 +1075,8 @@ impl CoreEngine {
             session_id.to_owned(),
             snapshot.session_generation,
             snapshot.root_session_id.clone(),
-            native_output_schema,
+            output_schema_support,
+            rec.output_schema.is_some(),
             effort_scope,
             driver_session,
         );
@@ -1178,10 +1191,28 @@ impl CoreEngine {
         let rec = self.inner.store.get_session_record(session_id).await?;
         authorize_direct_child(caller, &rec.snapshot, "submit_turn")?;
 
-        let (driver_session, generation, effort_scope, pending_effort, pending_placeholder) =
-            self.inner.get_live_turn_handle(session_id).ok_or_else(|| {
-                CoreError::snapshot_conflict("session is not attached to a live driver")
-            })?;
+        let (
+            driver_session,
+            generation,
+            effort_scope,
+            output_schema_support,
+            pending_effort,
+            pending_placeholder,
+        ) = self.inner.get_live_turn_handle(session_id).ok_or_else(|| {
+            CoreError::snapshot_conflict("session is not attached to a live driver")
+        })?;
+
+        if output_schema_support == OutputSchemaSupport::NativeSessionOnly
+            && let (Some(bound), Some(override_schema)) = (
+                rec.output_schema.as_ref(),
+                req.output_schema_override.as_ref(),
+            )
+            && override_schema != bound
+        {
+            return Err(CoreError::bad_request(
+                "output_schema_override conflicts with session-level output_schema on a session-scoped driver",
+            ));
+        }
 
         let (inline_text, input_artifact) =
             match self.inner.artifacts.spill_inline_text(req.text.clone())? {
@@ -1861,7 +1892,8 @@ async fn drain_driver_events(
     session_id: String,
     root_session_id: String,
     generation: u64,
-    native_output_schema: bool,
+    output_schema_support: OutputSchemaSupport,
+    has_session_output_schema: bool,
     pending_effort: PendingEffortSlot,
     pending_placeholder: PendingPlaceholderSlot,
     mut rx: EventReceiver,
@@ -2036,7 +2068,12 @@ async fn drain_driver_events(
                 mut structured_output,
             } => {
                 let mut schema_validation: Option<SchemaValidationResult> = None;
-                if !native_output_schema {
+                let requires_core_validation = match output_schema_support {
+                    OutputSchemaSupport::NativePerTurn => false,
+                    OutputSchemaSupport::NativeSessionOnly => !has_session_output_schema,
+                    OutputSchemaSupport::PromptValidated | OutputSchemaSupport::Unknown => true,
+                };
+                if requires_core_validation {
                     match inner
                         .store
                         .get_turn_output_schema(&session_id, &turn_id)
@@ -2603,6 +2640,21 @@ fn validate_session_request_constraints(
         ));
     }
     Ok(())
+}
+
+fn resolve_output_schema_support(
+    session_caps: &SessionCapabilities,
+    caps: &DriverCapabilities,
+) -> OutputSchemaSupport {
+    if session_caps.output_schema != OutputSchemaSupport::Unknown {
+        session_caps.output_schema
+    } else if caps.features.output_schema != OutputSchemaSupport::Unknown {
+        caps.features.output_schema
+    } else if caps.native_session_output_schema() {
+        OutputSchemaSupport::NativePerTurn
+    } else {
+        OutputSchemaSupport::PromptValidated
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

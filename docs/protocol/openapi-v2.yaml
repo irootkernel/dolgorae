@@ -307,6 +307,8 @@ paths:
                   effort_applied:
                     type: boolean
                     description: Whether a caller-requested per-turn effort was applied (`false` when the driver cannot apply per-turn effort; omitted when no per-turn effort was requested or unverified).
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
         "409":
           $ref: "#/components/responses/ErrorResponse"
         "413":

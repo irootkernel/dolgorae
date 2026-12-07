@@ -1,0 +1,911 @@
+//! Shared base driver conformance suite executed against `ClaudeWireDriver` + `fake_claude.py`,
+//! plus Claude-level negative-control tests and TASK-116 base-contract verification tests.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dolgorae_driver_runtime::conformance::{
+    ConformanceDriverFactory, ConformanceExpectations, ConformancePrompts, ExpectedClassifiedError,
+    run_all_base_scenarios, run_seeded_env_subtest, scenario_05_process_exit_ordering_invariant,
+    scenario_06_failed_submission_invariant,
+    scenario_08_approval_policies_and_denial_completed_turn,
+    scenario_09_classified_errors_and_native_code,
+};
+use dolgorae_driver_runtime::format_schema_guidance;
+use dolgorae_spi::{
+    AccessMode, AgentDriver, ApprovalPolicy, DriverCapabilities, DriverError, DriverErrorKind,
+    DriverSession, EffectiveSettings, EventReceiver, EventSender, ExitProof, InteractionAnswer,
+    NormalizedEvent, OutputSchemaSupport, ResumeSpec, SessionCapabilities, SessionSpec,
+    SettingScope, TurnAck, TurnInput, TurnTerminalStatus, event_channel,
+};
+use driver_claude_wire::{ClaudeWireDriver, DRIVER_ID, driver_features};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn fake_claude_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fake_claude.py")
+}
+
+struct TempWs(PathBuf);
+
+impl TempWs {
+    fn new(label: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("dolgorae-claude-conf-{label}-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).expect("create temp ws");
+        Self(dir)
+    }
+
+    fn read_stdin_user_turns(&self) -> Vec<Value> {
+        let Ok(raw) = fs::read_to_string(self.0.join(".fake_claude_stdin.jsonl")) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("parse stdin line"))
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("user"))
+            .collect()
+    }
+}
+
+impl Drop for TempWs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ClaudeConformanceFactory;
+
+impl ConformanceDriverFactory for ClaudeConformanceFactory {
+    fn driver_id(&self) -> &'static str {
+        DRIVER_ID
+    }
+
+    fn fake_binary(&self) -> PathBuf {
+        fake_claude_bin()
+    }
+
+    fn driver_for_binary(&self, binary: PathBuf) -> Box<dyn AgentDriver> {
+        Box::new(ClaudeWireDriver::with_binary(binary))
+    }
+
+    fn session_spec(
+        &self,
+        workspace: PathBuf,
+        access: AccessMode,
+        approval_policy: ApprovalPolicy,
+    ) -> SessionSpec {
+        SessionSpec {
+            workspace,
+            role_instructions: Some("Be concise.".to_owned()),
+            model: Some("sonnet".to_owned()),
+            effort: Some("medium".to_owned()),
+            access,
+            approval_policy,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: Default::default(),
+        }
+    }
+
+    fn prompts(&self) -> ConformancePrompts {
+        ConformancePrompts {
+            basic_stream: "basic_stream".to_owned(),
+            simple_ok: "simple_ok".to_owned(),
+            interruptible: "interrupt_me".to_owned(),
+            crash_mid_turn: "crash_now".to_owned(),
+            ack_then_exit: Some("ack_then_exit".to_owned()),
+            reject_submission: "reject_submission".to_owned(),
+            slow_turn_ack: Some("slow_turn_ack".to_owned()),
+            approval_all: "interactive_all".to_owned(),
+            auto_scoped_mix: "auto_scoped_mix".to_owned(),
+            readonly_file_change: "readonly_file".to_owned(),
+            classified_errors: "classified_errors".to_owned(),
+            spawn_grandchild: "spawn_grandchild".to_owned(),
+            turn_effort: Some("high".to_owned()),
+            grandchild_pid_prefix: "GRANDCHILD_PID=".to_owned(),
+        }
+    }
+
+    fn expectations(&self) -> ConformanceExpectations {
+        ConformanceExpectations {
+            expected_cli_version: Some("2.1.332 (Fake Claude Code)".to_owned()),
+            features: driver_features(),
+            session_capabilities: SessionCapabilities {
+                resume: Some(true),
+                model_scope: SettingScope::Session,
+                effort_scope: SettingScope::Session,
+                output_schema: OutputSchemaSupport::NativeSessionOnly,
+                models: Vec::new(),
+                modes: Vec::new(),
+                default_effort: Some("medium".to_owned()),
+            },
+            per_turn_effort_applied: Some(false),
+            expected_structured_output: Some(json!({"ok": true})),
+            rejected_submission_error: Some((
+                DriverErrorKind::Quota,
+                Some("quota_exceeded".to_owned()),
+            )),
+            classified_errors: vec![
+                ExpectedClassifiedError {
+                    kind: DriverErrorKind::Auth,
+                    native_code: Some("authentication_error".to_owned()),
+                    will_retry: Some(false),
+                },
+                ExpectedClassifiedError {
+                    kind: DriverErrorKind::RateLimit,
+                    native_code: Some("rate_limit_error".to_owned()),
+                    will_retry: Some(true),
+                },
+                ExpectedClassifiedError {
+                    kind: DriverErrorKind::ProviderErrorUnknown,
+                    native_code: Some("vendor_future_fault".to_owned()),
+                    will_retry: Some(false),
+                },
+            ],
+            verifies_grandchild_reap: true,
+            expects_process_exit_proof: true,
+            os_sandboxed: false,
+            resume_session_id: "sess-resumed-conformance".to_owned(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_passes_all_ten_shared_base_conformance_scenarios() {
+    if !run_seeded_env_subtest("claude_passes_all_ten_shared_base_conformance_scenarios")
+        .expect("seeded env subtest must succeed")
+    {
+        return;
+    }
+    let factory = ClaudeConformanceFactory;
+    run_all_base_scenarios(&factory)
+        .await
+        .expect("driver-claude-wire must pass all 10 shared base conformance scenarios");
+}
+
+// =========================================================================
+// Negative controls: prove violated invariants fail the conformance suite.
+// =========================================================================
+
+#[derive(Clone, Copy)]
+enum FaultInjection {
+    DropTurnCompletedFailedOnEof,
+    EmitTurnStartedOnRejectedSubmission,
+    RewriteDenialCompletedToFailed,
+    DropNativeCodeOnUnknown,
+}
+
+struct SabotagedClaudeFactory {
+    fault: FaultInjection,
+}
+
+impl SabotagedClaudeFactory {
+    fn new(fault: FaultInjection) -> Self {
+        Self { fault }
+    }
+}
+
+impl ConformanceDriverFactory for SabotagedClaudeFactory {
+    fn driver_id(&self) -> &'static str {
+        ClaudeConformanceFactory.driver_id()
+    }
+
+    fn fake_binary(&self) -> PathBuf {
+        ClaudeConformanceFactory.fake_binary()
+    }
+
+    fn driver_for_binary(&self, binary: PathBuf) -> Box<dyn AgentDriver> {
+        Box::new(SabotagedDriver {
+            inner: ClaudeWireDriver::with_binary(binary),
+            fault: self.fault,
+        })
+    }
+
+    fn session_spec(
+        &self,
+        workspace: PathBuf,
+        access: AccessMode,
+        approval_policy: ApprovalPolicy,
+    ) -> SessionSpec {
+        ClaudeConformanceFactory.session_spec(workspace, access, approval_policy)
+    }
+
+    fn prompts(&self) -> ConformancePrompts {
+        ClaudeConformanceFactory.prompts()
+    }
+
+    fn expectations(&self) -> ConformanceExpectations {
+        ClaudeConformanceFactory.expectations()
+    }
+}
+
+struct SabotagedDriver {
+    inner: ClaudeWireDriver,
+    fault: FaultInjection,
+}
+
+#[async_trait]
+impl AgentDriver for SabotagedDriver {
+    fn driver_id(&self) -> &'static str {
+        self.inner.driver_id()
+    }
+
+    async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
+        self.inner.probe().await
+    }
+
+    async fn start_session(
+        &self,
+        spec: SessionSpec,
+    ) -> Result<Box<dyn DriverSession>, DriverError> {
+        let sess = self.inner.start_session(spec).await?;
+        Ok(Box::new(SabotagedSession::wrap(sess, self.fault)))
+    }
+
+    async fn resume_session(
+        &self,
+        spec: ResumeSpec,
+    ) -> Result<Box<dyn DriverSession>, DriverError> {
+        let sess = self.inner.resume_session(spec).await?;
+        Ok(Box::new(SabotagedSession::wrap(sess, self.fault)))
+    }
+}
+
+struct SabotagedSession {
+    inner: Box<dyn DriverSession>,
+    fault: FaultInjection,
+    inject_tx: EventSender,
+    filtered_rx: Option<EventReceiver>,
+}
+
+impl SabotagedSession {
+    fn wrap(mut inner: Box<dyn DriverSession>, fault: FaultInjection) -> Self {
+        let (tx, rx) = event_channel(256);
+        let inject_tx = tx.clone();
+        if let Some(mut inner_rx) = inner.take_events() {
+            tokio::spawn(async move {
+                let mut saw_denial = false;
+                while let Some(ev) = inner_rx.recv().await {
+                    if let NormalizedEvent::InteractionResolved {
+                        decision_id: Some(ref d),
+                        ..
+                    } = ev
+                        && (d.contains("deny") || d.contains("cancel"))
+                    {
+                        saw_denial = true;
+                    }
+                    let forwarded = match (fault, ev) {
+                        (
+                            FaultInjection::DropTurnCompletedFailedOnEof,
+                            NormalizedEvent::TurnCompleted {
+                                status: TurnTerminalStatus::Failed,
+                                ..
+                            },
+                        ) => continue,
+                        (
+                            FaultInjection::RewriteDenialCompletedToFailed,
+                            NormalizedEvent::TurnCompleted {
+                                turn_id,
+                                status: TurnTerminalStatus::Completed,
+                                error,
+                            },
+                        ) => {
+                            let status = if saw_denial {
+                                saw_denial = false;
+                                TurnTerminalStatus::Failed
+                            } else {
+                                TurnTerminalStatus::Completed
+                            };
+                            NormalizedEvent::TurnCompleted {
+                                turn_id,
+                                status,
+                                error,
+                            }
+                        }
+                        (
+                            FaultInjection::DropNativeCodeOnUnknown,
+                            NormalizedEvent::Error {
+                                turn_id,
+                                message,
+                                will_retry,
+                                error_kind: DriverErrorKind::ProviderErrorUnknown,
+                                ..
+                            },
+                        ) => NormalizedEvent::Error {
+                            turn_id,
+                            message,
+                            will_retry,
+                            error_kind: DriverErrorKind::ProviderErrorUnknown,
+                            native_code: None,
+                        },
+                        (_, other) => other,
+                    };
+                    if tx.send(forwarded).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Self {
+            inner,
+            fault,
+            inject_tx,
+            filtered_rx: Some(rx),
+        }
+    }
+}
+
+#[async_trait]
+impl DriverSession for SabotagedSession {
+    fn provider_session_id(&self) -> &str {
+        self.inner.provider_session_id()
+    }
+
+    fn session_capabilities(&self) -> SessionCapabilities {
+        self.inner.session_capabilities()
+    }
+
+    fn effective_settings(&self) -> EffectiveSettings {
+        self.inner.effective_settings()
+    }
+
+    fn take_events(&mut self) -> Option<EventReceiver> {
+        self.filtered_rx.take()
+    }
+
+    async fn send_turn(&self, input: TurnInput) -> Result<TurnAck, DriverError> {
+        let res = self.inner.send_turn(input).await;
+        if res.is_err()
+            && matches!(
+                self.fault,
+                FaultInjection::EmitTurnStartedOnRejectedSubmission
+            )
+        {
+            let _ = self
+                .inject_tx
+                .send(NormalizedEvent::TurnStarted {
+                    turn_id: "spurious-turn".to_owned(),
+                })
+                .await;
+        }
+        res
+    }
+
+    async fn interrupt_turn(&self, turn_id: &str) -> Result<(), DriverError> {
+        self.inner.interrupt_turn(turn_id).await
+    }
+
+    async fn answer_interaction(&self, answer: InteractionAnswer) -> Result<(), DriverError> {
+        self.inner.answer_interaction(answer).await
+    }
+
+    async fn close(&self) -> Result<ExitProof, DriverError> {
+        self.inner.close().await
+    }
+}
+
+#[tokio::test]
+async fn claude_negative_control_violated_invariants_fail_conformance_suite() {
+    let eof_err = scenario_05_process_exit_ordering_invariant(&SabotagedClaudeFactory::new(
+        FaultInjection::DropTurnCompletedFailedOnEof,
+    ))
+    .await
+    .expect_err("dropping TurnCompleted(Failed) on EOF must fail conformance");
+    assert_eq!(eof_err.scenario, "05_process_exit_ordering_invariant");
+    assert!(
+        eof_err
+            .message
+            .contains("did not emit TurnCompleted(Failed)"),
+        "unexpected failure: {eof_err}"
+    );
+
+    let submit_err = scenario_06_failed_submission_invariant(&SabotagedClaudeFactory::new(
+        FaultInjection::EmitTurnStartedOnRejectedSubmission,
+    ))
+    .await
+    .expect_err("emitting TurnStarted on rejected submission must fail conformance");
+    assert_eq!(submit_err.scenario, "06_failed_submission_invariant");
+    assert!(
+        submit_err
+            .message
+            .contains("failed submission must emit no TurnStarted/TurnCompleted"),
+        "unexpected failure: {submit_err}"
+    );
+
+    let denial_err = scenario_08_approval_policies_and_denial_completed_turn(
+        &SabotagedClaudeFactory::new(FaultInjection::RewriteDenialCompletedToFailed),
+    )
+    .await
+    .expect_err("rewriting denial-completed turn to Failed must fail conformance");
+    assert_eq!(
+        denial_err.scenario,
+        "08_approval_policies_and_denial_completed_turn"
+    );
+    assert!(
+        denial_err
+            .message
+            .contains("denial-completed turn must emit TurnCompleted(Completed)"),
+        "unexpected failure: {denial_err}"
+    );
+
+    let err_code_err = scenario_09_classified_errors_and_native_code(&SabotagedClaudeFactory::new(
+        FaultInjection::DropNativeCodeOnUnknown,
+    ))
+    .await
+    .expect_err("dropping native_code on ProviderErrorUnknown must fail conformance");
+    assert_eq!(
+        err_code_err.scenario,
+        "09_classified_errors_and_native_code"
+    );
+    assert!(
+        err_code_err
+            .message
+            .contains("fall back to ProviderErrorUnknown with native_code preserved"),
+        "unexpected failure: {err_code_err}"
+    );
+}
+
+// =========================================================================
+// Dedicated TASK-116 contract tests
+// =========================================================================
+
+async fn collect_until_done(rx: &mut EventReceiver) -> Vec<NormalizedEvent> {
+    let mut events = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event channel closed");
+        let done = matches!(
+            ev,
+            NormalizedEvent::TurnCompleted { .. } | NormalizedEvent::SessionClosed { .. }
+        );
+        events.push(ev);
+        if done {
+            return events;
+        }
+    }
+}
+
+#[test]
+fn fake_claude_strict_argv_rejects_unknown_flags_and_missing_verbose() {
+    let bin = fake_claude_bin();
+
+    // Unknown flag -> exit 1 + stderr error.
+    let out = Command::new(&bin)
+        .args(["-p", "--verbose", "--bogus-unknown-flag"])
+        .output()
+        .expect("run fake_claude");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown option"),
+        "expected unknown option error, got: {stderr}"
+    );
+
+    // -p --output-format stream-json without --verbose -> exit 1 + stderr error.
+    let out2 = Command::new(&bin)
+        .args(["-p", "--output-format", "stream-json"])
+        .output()
+        .expect("run fake_claude without verbose");
+    assert_eq!(out2.status.code(), Some(1));
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("--verbose"),
+        "expected --verbose requirement error, got: {stderr2}"
+    );
+
+    // auth status --json -> exit 0 + subscription JSON.
+    let out3 = Command::new(&bin)
+        .args(["auth", "status", "--json"])
+        .output()
+        .expect("run fake_claude auth status");
+    assert!(out3.status.success());
+    let auth_json: Value = serde_json::from_slice(&out3.stdout).expect("parse auth json");
+    assert_eq!(auth_json["loggedIn"], json!(true));
+}
+
+#[tokio::test]
+async fn section9_output_schema_override_conflict_identical_and_prompt_fallback() {
+    let schema_a =
+        json!({"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}});
+    let schema_b = json!({"type": "object", "required": ["verdict"], "properties": {"verdict": {"type": "string"}}});
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+
+    // 1. Bound session (has --json-schema): conflicting override fails closed before turn reservation.
+    let ws1 = TempWs::new("schema-bound");
+    let mut spec1 = ClaudeConformanceFactory.session_spec(
+        ws1.0.clone(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    spec1.output_schema = Some(schema_a.clone());
+    let mut sess1 = driver.start_session(spec1).await.expect("start bound");
+    let mut rx1 = sess1.take_events().expect("events");
+
+    let err = sess1
+        .send_turn(TurnInput {
+            text: "simple_ok".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: Some(schema_b.clone()),
+        })
+        .await
+        .expect_err("conflicting override must fail closed with InvalidConfig");
+    assert!(matches!(err, DriverError::InvalidConfig(_)), "got {err:?}");
+    assert!(
+        ws1.read_stdin_user_turns().is_empty(),
+        "conflicting override must not write any user frame to stdin"
+    );
+
+    // Identical override succeeds without duplicating schema guidance in user message content.
+    let ack = sess1
+        .send_turn(TurnInput {
+            text: "basic_stream".to_owned(),
+            effort: Some("high".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: Some(schema_a.clone()),
+        })
+        .await
+        .expect("identical override must succeed");
+    assert_eq!(ack.effort_applied, Some(false));
+    let evs1 = collect_until_done(&mut rx1).await;
+    assert!(evs1.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::AssistantMessage {
+            structured_output: Some(so),
+            ..
+        } if so == &json!({"ok": true})
+    )));
+    let turns1 = ws1.read_stdin_user_turns();
+    assert_eq!(turns1.len(), 1);
+    assert_eq!(
+        turns1[0]["message"]["content"].as_str(),
+        Some("basic_stream"),
+        "identical override must not append duplicate prompt guidance"
+    );
+    sess1.close().await.expect("close bound");
+
+    // 2. Unbound session (no --json-schema): per-turn override appends prompt guidance and omits fabricated structured_output.
+    let ws2 = TempWs::new("schema-unbound");
+    let spec2 = ClaudeConformanceFactory.session_spec(
+        ws2.0.clone(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    let mut sess2 = driver.start_session(spec2).await.expect("start unbound");
+    let mut rx2 = sess2.take_events().expect("events");
+
+    let ack2 = sess2
+        .send_turn(TurnInput {
+            text: "basic_stream".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: Some(schema_b.clone()),
+        })
+        .await
+        .expect("unbound per-turn override must succeed");
+    assert_eq!(ack2.effort_applied, None);
+    let evs2 = collect_until_done(&mut rx2).await;
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::AssistantMessage {
+            structured_output: None,
+            ..
+        }
+    )));
+    let turns2 = ws2.read_stdin_user_turns();
+    assert_eq!(turns2.len(), 1);
+    let sent_content = turns2[0]["message"]["content"].as_str().unwrap_or("");
+    let expected_guidance = format_schema_guidance(&schema_b);
+    assert!(
+        sent_content.contains(&expected_guidance),
+        "expected schema guidance in prompt, got: {sent_content}"
+    );
+    sess2.close().await.expect("close unbound");
+}
+
+#[tokio::test]
+async fn error_during_execution_without_interrupt_maps_to_failed_not_interrupted() {
+    let ws = TempWs::new("err-no-int");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let mut sess = driver
+        .start_session(ClaudeConformanceFactory.session_spec(
+            ws.0.clone(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("start");
+    let mut rx = sess.take_events().expect("events");
+
+    let ack = sess
+        .send_turn(TurnInput {
+            text: "error_without_interrupt".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send");
+    let evs = collect_until_done(&mut rx).await;
+
+    let err_idx = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::Error {
+                    turn_id: Some(tid),
+                    error_kind: DriverErrorKind::ProviderErrorUnknown,
+                    native_code: Some(code),
+                    ..
+                } if tid == &ack.turn_id && code == "tool_loop_aborted"
+            )
+        })
+        .expect("expected classified NormalizedEvent::Error");
+    let tc_idx = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::TurnCompleted {
+                    turn_id,
+                    status: TurnTerminalStatus::Failed,
+                    ..
+                } if turn_id == &ack.turn_id
+            )
+        })
+        .expect("error_during_execution without interrupt MUST map to Failed, not Interrupted");
+    assert!(err_idx < tc_idx);
+    sess.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn fatal_framing_error_mid_turn_closes_turn_failed_before_session_closed() {
+    let ws = TempWs::new("framing-err");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let mut sess = driver
+        .start_session(ClaudeConformanceFactory.session_spec(
+            ws.0.clone(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("start");
+    let mut rx = sess.take_events().expect("events");
+
+    let ack = sess
+        .send_turn(TurnInput {
+            text: "oversized_line_mid_turn".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send");
+
+    let mut evs = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timeout waiting for SessionClosed")
+            .expect("channel closed");
+        let done = matches!(ev, NormalizedEvent::SessionClosed { .. });
+        evs.push(ev);
+        if done {
+            break;
+        }
+    }
+
+    let err_idx = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::Error {
+                    error_kind: DriverErrorKind::Protocol,
+                    ..
+                }
+            )
+        })
+        .expect("expected Protocol NormalizedEvent::Error on fatal framing error");
+    let tc_idx = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::TurnCompleted {
+                    turn_id,
+                    status: TurnTerminalStatus::Failed,
+                    ..
+                } if turn_id == &ack.turn_id
+            )
+        })
+        .expect("expected TurnCompleted(Failed) on fatal framing error");
+    let sc_idx = evs
+        .iter()
+        .position(|e| matches!(e, NormalizedEvent::SessionClosed { .. }))
+        .expect("expected SessionClosed");
+    assert!(err_idx < tc_idx && tc_idx < sc_idx, "ordering: {evs:?}");
+
+    let post = sess
+        .send_turn(TurnInput {
+            text: "simple_ok".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await;
+    assert!(
+        post.is_err(),
+        "send_turn after fatal framing error must fail"
+    );
+    sess.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn pre_init_eof_classifies_as_process_exited_with_stderr_tail() {
+    let ws = TempWs::new("pre-init-eof");
+    fs::write(
+        ws.0.join(".fake_claude_mode.json"),
+        serde_json::to_vec(&json!({
+            "pre_init_exit": true,
+            "pre_init_stderr": "auth boot failed\n"
+        }))
+        .unwrap(),
+    )
+    .expect("write mode");
+
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let err = match driver
+        .start_session(ClaudeConformanceFactory.session_spec(
+            ws.0.clone(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+    {
+        Ok(_) => panic!("pre-init EOF must fail start_session"),
+        Err(err) => err,
+    };
+    match err {
+        DriverError::ProcessExited(msg) => {
+            assert!(
+                msg.contains("auth boot failed"),
+                "expected stderr_tail in ProcessExited message, got: {msg}"
+            );
+        }
+        other => panic!("expected DriverError::ProcessExited, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn interrupt_wrong_turn_id_and_drains_pending_interaction_and_denies_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Interrupt with wrong turn_id fails; real interrupt drains pending interaction before Interrupted.
+    let ws = TempWs::new("int-drain");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let mut sess = driver
+        .start_session(ClaudeConformanceFactory.session_spec(
+            ws.0.clone(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start");
+    let mut events = sess.take_events().expect("stream");
+    let ack = sess
+        .send_turn(TurnInput {
+            text: "interactive_all".into(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send interactive_all");
+
+    // Wait for first InteractionRequested.
+    let mut seen_iid = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await
+            && let NormalizedEvent::InteractionRequested { request } = ev
+        {
+            seen_iid = Some(request.interaction_id);
+            break;
+        }
+    }
+    let iid = seen_iid.expect("expected InteractionRequested");
+
+    // Wrong turn_id rejected without disturbing active turn.
+    let wrong = sess.interrupt_turn("wrong-turn-id").await;
+    assert!(matches!(wrong, Err(DriverError::InvalidConfig(_))));
+
+    // Correct turn_id interrupts and drains pending interaction strictly before TurnCompleted(Interrupted).
+    sess.interrupt_turn(&ack.turn_id).await.expect("interrupt");
+    let mut resolved_idx = None;
+    let mut completed_idx = None;
+    let mut idx = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+            Ok(Some(NormalizedEvent::InteractionResolved {
+                interaction_id,
+                decision_id,
+                ..
+            })) if interaction_id == iid && decision_id.is_none() => {
+                resolved_idx = Some(idx);
+            }
+            Ok(Some(NormalizedEvent::TurnCompleted { status, .. })) => {
+                assert_eq!(status, TurnTerminalStatus::Interrupted);
+                completed_idx = Some(idx);
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+        idx += 1;
+    }
+    assert!(
+        resolved_idx.is_some() && completed_idx.is_some() && resolved_idx < completed_idx,
+        "pending interaction must drain with decision_id=None before TurnCompleted(Interrupted)"
+    );
+    sess.close().await.expect("close");
+
+    // 2. Symlink inside workspace pointing outside workspace is hard-denied under auto_approve_scoped.
+    let ws2 = TempWs::new("sym-ws");
+    let outside = TempWs::new("sym-out");
+    let target = outside.0.join("secret.txt");
+    fs::write(&target, "outside").expect("write target");
+    let link = ws2.0.join("escape.txt");
+    symlink(&target, &link).expect("symlink");
+    let mut sess2 = driver
+        .start_session(ClaudeConformanceFactory.session_spec(
+            ws2.0.clone(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        ))
+        .await
+        .expect("start ws2");
+    let mut evs2 = sess2.take_events().expect("stream2");
+    sess2
+        .send_turn(TurnInput {
+            text: format!(
+                "SCENARIO:can_use_tool:Edit:{}",
+                json!({"file_path": link.display().to_string()})
+            ),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send symlink edit");
+    let mut resolved_decision = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), evs2.recv()).await {
+            Ok(Some(NormalizedEvent::InteractionResolved { decision_id, .. })) => {
+                resolved_decision = decision_id;
+            }
+            Ok(Some(NormalizedEvent::TurnCompleted { .. })) => break,
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert_eq!(
+        resolved_decision.as_deref(),
+        Some("deny_once"),
+        "symlink escaping workspace must be denied under auto_approve_scoped"
+    );
+    sess2.close().await.expect("close ws2");
+}
