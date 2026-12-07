@@ -192,7 +192,7 @@ impl<W: AsyncWrite + Unpin + Send> SessionShared<W> {
         &self,
         sid: &str,
         effort: &str,
-    ) -> Result<String, EffortRpcError> {
+    ) -> Result<Option<String>, EffortRpcError> {
         let p = json!({"sessionId": sid, "configId": "thought_level", "value": effort});
         let req = |id| self.write_rpc_req(id, "session/set_config_option", p.clone());
         match self
@@ -201,9 +201,7 @@ impl<W: AsyncWrite + Unpin + Send> SessionShared<W> {
             .await
             .map_err(EffortRpcError::Fatal)?
         {
-            Ok(res) => {
-                Ok(extract_thought_level_current_value(&res).unwrap_or_else(|| effort.to_owned()))
-            }
+            Ok(res) => Ok(extract_thought_level_current_value(&res)),
             Err(e) if matches!(e.get("code").and_then(Value::as_i64), Some(-32601 | -32602)) => {
                 Err(EffortRpcError::Ignorable)
             }
@@ -220,8 +218,8 @@ impl<W: AsyncWrite + Unpin + Send> SessionShared<W> {
     async fn apply_effort(&self, sid: &str, val: &str) -> Result<Option<String>, DriverError> {
         match self.set_effort(sid, val).await {
             Ok(a) => {
-                self.effort_state().current = Some(a.clone());
-                Ok(Some(a))
+                self.effort_state().current = a.clone();
+                Ok(a)
             }
             Err(EffortRpcError::Ignorable) => Ok(None),
             Err(EffortRpcError::Fatal(e)) => {

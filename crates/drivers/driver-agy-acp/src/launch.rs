@@ -72,12 +72,9 @@ fn build_tool_surface(spec: &SessionSpec) -> EffectiveSetting<ToolSurfaceReport>
     EffectiveSetting::unverified(Some(rep))
 }
 
-fn is_auth_32000(err: &DriverError) -> bool {
-    matches!(
-        err,
-        DriverError::Classified { kind: DriverErrorKind::Auth, native_code: Some(c), .. }
-            if c == "-32000"
-    )
+fn is_auth_32000(method: &str, err: &DriverError) -> bool {
+    matches!(err, DriverError::Classified { kind: DriverErrorKind::Auth, message, .. }
+        if message.starts_with(&format!("rpc '{method}': JSON-RPC error -32000:")))
 }
 
 pub(crate) async fn launch_session(
@@ -239,7 +236,7 @@ async fn run_handshake(
             return Err(DriverError::Unsupported(e.to_string()));
         }
         Err(e) => {
-            *can_retry = isolated && is_auth_32000(&e);
+            *can_retry = isolated && is_auth_32000(method, &e);
             return Err(e);
         }
     };
@@ -264,19 +261,19 @@ async fn run_handshake(
         let r = shared
             .rpc("session/set_mode", json!({"sessionId": sid, "modeId": mid}))
             .await?;
-        mode = extract_current_mode(&r).or(Some(mid));
+        mode = extract_current_mode(&r);
     }
     if let Some(m) = spec.model.as_deref() {
         let r = shared
             .rpc("session/set_model", json!({"sessionId": sid, "modelId": m}))
             .await?;
-        model = extract_current_model(&r).or_else(|| Some(m.to_owned()));
+        model = extract_current_model(&r);
     }
 
     let effort_ok = session_caps.effort_scope != SettingScope::Unsupported;
     let base_effort = if let Some(eff) = spec.effort.as_deref() {
         match shared.set_effort(&sid, eff).await {
-            Ok(a) => Some(a),
+            Ok(a) => a,
             Err(EffortRpcError::Ignorable) => {
                 return Err(DriverError::InvalidConfig(format!(
                     "rejected effort '{eff}'"
@@ -287,24 +284,24 @@ async fn run_handshake(
     } else {
         session_caps.default_effort.clone()
     };
-    shared.init_effort(effort_ok, base_effort.clone());
+    shared.init_effort(
+        effort_ok,
+        base_effort.clone().or_else(|| spec.effort.clone()),
+    );
 
-    let ver = cached_version.or_else(|| {
-        init.get("agentInfo")
-            .and_then(|i| json_str(i, &["version"]))
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| v.trim().to_owned())
-    });
+    let ver = init
+        .get("agentInfo")
+        .and_then(|i| json_str(i, &["version"]))
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_owned())
+        .or(cached_version);
     let bin_id = binary_identity_for_path(binary, ver, QUALIFIED_VERSIONS).await;
     let read_roots = if no_read_roots {
         EffectiveSetting::dolgorae_enforced(Vec::new())
     } else {
         EffectiveSetting::unverified_null()
     };
-    let (mut g1, mut g2) = (
-        ConfigIsolationGroup1::default(),
-        ConfigIsolationGroup2::default(),
-    );
+    let (mut g1, mut g2): (ConfigIsolationGroup1, ConfigIsolationGroup2) = Default::default();
     if isolated {
         (g1.plugins_removed, g1.user_mcp_servers_removed) = (true, true);
         (g2.instructions_removed, g2.skills_removed) = (true, true);

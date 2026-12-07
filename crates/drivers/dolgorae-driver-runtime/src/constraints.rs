@@ -345,6 +345,16 @@ pub fn push_unique_str(out: &mut Vec<String>, val: Option<&str>) {
     }
 }
 
+/// Appends a present file path verbatim (preserving whitespace and blank entries so policy
+/// canonicalization fails closed on blank targets) if not already present.
+pub fn push_unique_path(out: &mut Vec<String>, val: Option<&str>) {
+    if let Some(s) = val
+        && !out.iter().any(|e| e == s)
+    {
+        out.push(s.to_owned());
+    }
+}
+
 /// Parses `mcp__<server>__<tool>` or `mcp_<server>_<tool>` (with optional `"Run "` prefix),
 /// matching longest-first against `known_mcps` so underscored server names split accurately.
 pub fn parse_mcp_prefixed_name(text: &str, known_mcps: &[String]) -> Option<(String, String)> {

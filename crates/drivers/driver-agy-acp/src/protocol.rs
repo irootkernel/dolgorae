@@ -147,12 +147,18 @@ pub(crate) fn parse_auth_mode(session_res: &Value) -> (EffectiveAuthMode, Option
     let Some(ag) = session_res.pointer("/_meta/antigravity") else {
         return (EffectiveAuthMode::unknown(), None);
     };
-    let explicit = json_str(ag, &["authMode", "auth_mode", "authMethod", "auth_method"]);
     let tier = ag.get("tier");
-    let tid = tier.and_then(|t| t.as_str().or_else(|| json_str(t, &["id", "type", "kind"])));
-    let tname = tier.and_then(|t| json_str(t, &["name", "label"]));
+    let cands = ["authMode", "auth_mode", "authMethod", "auth_method"]
+        .into_iter()
+        .filter_map(|k| ag.get(k).and_then(Value::as_str))
+        .chain(tier.and_then(Value::as_str))
+        .chain(
+            ["id", "type", "kind", "name", "label"]
+                .into_iter()
+                .filter_map(|k| tier.and_then(|t| t.get(k)).and_then(Value::as_str)),
+        );
     let (mut seen, mut conflict) = (None, false);
-    for cand in [explicit, tid, tname].into_iter().flatten() {
+    for cand in cands {
         let Some((mode, code)) = classify_auth_token(cand) else {
             continue;
         };
@@ -402,6 +408,11 @@ mod tests {
             EffectiveAuthMode::provider_reported(AuthMode::UsageBilled)
         );
         assert_eq!(c3.as_deref(), Some("Gemini API Key"));
+        let (billed_shadow, billed_code) = parse_auth_mode(
+            &json!({"_meta": {"antigravity": {"authMode": "subscription", "authMethod": "gemini-api-key"}}}),
+        );
+        assert_eq!(billed_shadow.value, AuthMode::UsageBilled);
+        assert_eq!(billed_code.as_deref(), Some("gemini-api-key"));
     }
 
     #[test]

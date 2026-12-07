@@ -514,9 +514,11 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     assert!(!val1.qualified);
     s1.close().await.expect("close s1");
 
-    // After probe(): cached `--version` output overrides initialize.agentInfo.version, and
-    // resume_session reports the same cached identity and ExitProof.
+    // After probe(): running child's initialize.agentInfo.version takes precedence over cached
+    // `--version` so a binary upgrade between probe() and start_session() never masks the live
+    // child's version, and resume_session reports the same identity and ExitProof.
     let caps = driver.probe().await.expect("probe");
+    assert_eq!(caps.cli_version.as_deref(), Some("1.5.25-probed"));
     assert_eq!(caps.qualified_versions, vec!["1.5.25".to_owned()]);
     let s2 = driver
         .start_session(base_spec(dir.to_path_buf()))
@@ -527,7 +529,7 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     let val2 = id2.value.expect("probed driver_binary value");
     assert_eq!(val2.path.as_deref(), Some(expected_path.as_str()));
     assert_eq!(val2.sha256.as_deref(), Some(expected_sha.as_str()));
-    assert_eq!(val2.version.as_deref(), Some("1.5.25-probed"));
+    assert_eq!(val2.version.as_deref(), Some("1.5.25-fake"));
     assert!(!val2.qualified);
     s2.close().await.expect("close s2");
 

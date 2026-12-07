@@ -373,6 +373,10 @@ impl AgentDriver for SabotagedAgyDriver {
         self.inner.driver_id()
     }
 
+    fn supports_caller_mcp_attach_verification(&self) -> bool {
+        self.inner.supports_caller_mcp_attach_verification()
+    }
+
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         self.inner.probe().await
     }
@@ -670,6 +674,10 @@ async fn agy_negative_control_violated_invariants_fail_conformance_suite() {
     assert_eq!(
         leak_err.scenario,
         "16_caller_mcp_attachment_allow_rule_and_secret_redaction"
+    );
+    assert!(
+        leak_err.message.contains("secret leaked into event"),
+        "expected secret-leak failure message, got: {leak_err}"
     );
 
     let ta_err = scenario_17_extended_tool_activity_record(&SabotagedAgyFactory::new(

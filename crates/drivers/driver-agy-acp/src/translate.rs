@@ -263,7 +263,7 @@ pub(crate) fn classify_rpc_error(method: &str, err: &Value) -> DriverError {
     let msg_l = json_str(err, &["message"])
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let kind = if code.as_deref() == Some("-32000")
+    let kind = if json_i64(err, &["code"]) == Some(-32000)
         && !msg_l.contains("mcp")
         && (msg_l.contains("authentication")
             || msg_l.contains("unauthenticated")
@@ -556,17 +556,17 @@ fn extract_exit_status(u: &Value) -> Option<i32> {
 fn extract_paths(val: &Value) -> Vec<String> {
     let mut paths = Vec::new();
     for l in json_arr(val, "locations") {
-        push_unique_str(&mut paths, json_str(l, &["path"]));
+        push_unique_path(&mut paths, json_str(l, &["path"]));
     }
     for c in json_arr(val, "content") {
-        push_unique_str(&mut paths, json_str(c, &["path"]));
+        push_unique_path(&mut paths, json_str(c, &["path"]));
     }
     for node in [val.get("rawInput"), val.get("args")].into_iter().flatten() {
         for k in PATH_KEYS {
-            push_unique_str(&mut paths, node.get(*k).and_then(Value::as_str));
+            push_unique_path(&mut paths, node.get(*k).and_then(Value::as_str));
         }
         for p in json_arr(node, "paths") {
-            push_unique_str(&mut paths, p.as_str());
+            push_unique_path(&mut paths, p.as_str());
         }
     }
     paths
@@ -648,6 +648,28 @@ mod tests {
         );
         assert_eq!(mcp_unauth.kind(), DriverErrorKind::ProviderErrorUnknown);
         assert_eq!(mcp_unauth.native_code(), Some("-32000"));
+
+        let auth_nested = classify_rpc_error(
+            "session/new",
+            &json!({"code": -32000, "message": "Authentication required", "data": {"code": "login_needed"}}),
+        );
+        assert_eq!(auth_nested.kind(), DriverErrorKind::Auth);
+        assert_eq!(auth_nested.native_code(), Some("login_needed"));
+        assert!(auth_nested.to_string().contains("JSON-RPC error -32000:"));
+
+        let spoofed_nested = classify_rpc_error(
+            "session/new",
+            &json!({"code": -32099, "message": "Authentication required", "data": {"code": "-32000"}}),
+        );
+        assert_eq!(spoofed_nested.kind(), DriverErrorKind::ProviderErrorUnknown);
+    }
+
+    #[test]
+    fn extract_paths_preserves_leading_and_trailing_whitespace() {
+        let paths = extract_paths(&json!({
+            "locations": [{"path": "/ws/file.txt "}, {"path": "   "}]
+        }));
+        assert_eq!(paths, vec!["/ws/file.txt ".to_owned(), "   ".to_owned()]);
     }
 
     #[test]

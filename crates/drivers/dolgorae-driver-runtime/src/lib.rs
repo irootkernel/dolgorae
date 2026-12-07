@@ -22,7 +22,7 @@ pub use constraints::{
     canonicalize_longest_ancestor, changes_touch_any_root, create_private_temp_dir,
     enforce_config_isolation, enforce_constraint, enforce_required_auth, enforce_tool_surface,
     format_schema_guidance, parse_mcp_prefixed_name, partition_ambient_mcps, path_within_any_root,
-    push_unique_str, resolve_abs_cwd, validate_constraints, validate_read_roots,
+    push_unique_path, push_unique_str, resolve_abs_cwd, validate_constraints, validate_read_roots,
     verify_attached_mcps_from_value, writable_roots_within_cwd,
 };
 pub use env::{ChildEnvPolicy, DENIED_API_KEY_ENV_VARS, is_denied_api_key_env, split_resume_spec};
