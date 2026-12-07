@@ -2998,6 +2998,11 @@ async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
                     g.write_scope.evidence = SettingEvidence::Unverified;
                     g.network_access.evidence = SettingEvidence::Unverified;
                     g.read_roots.evidence = SettingEvidence::Unverified;
+                    g.config_isolation.group_1.evidence = SettingEvidence::Unverified;
+                    if let Some(ref mut g1) = g.config_isolation.group_1.value {
+                        g1.isolated = false;
+                        g1.plugins_removed = false;
+                    }
                 }
                 let _ = tx
                     .send(NormalizedEvent::TurnStarted {
@@ -3098,13 +3103,21 @@ async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
             let ro = self.ro_str.clone();
             Box::pin(async move {
                 let (tx, rx) = event_channel(32);
-                let eff = EffectiveSettings {
+                let g1 = dolgorae_spi::ConfigIsolationGroup1 {
+                    isolated: true,
+                    hooks_removed: true,
+                    plugins_removed: true,
+                    user_mcp_servers_removed: true,
+                    ..Default::default()
+                };
+                let mut eff = EffectiveSettings {
                     write_scope: EffectiveSetting::dolgorae_enforced(WriteScope::WorkspaceOnly),
                     network_access: EffectiveSetting::dolgorae_enforced(false),
                     read_roots: EffectiveSetting::dolgorae_enforced(vec![ro]),
                     auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
                     ..EffectiveSettings::default()
                 };
+                eff.config_isolation.group_1 = EffectiveSetting::dolgorae_enforced(g1);
                 Ok(Box::new(MutatingSettingsSession {
                     prov_id: "prov-mut-1".into(),
                     effective: Arc::new(Mutex::new(eff)),
@@ -3153,11 +3166,16 @@ async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
     req.constraints.write_scope = Some(Constraint::optional(WriteScope::WorkspaceOnly));
     req.constraints.network_access = Some(Constraint::optional(false));
     req.constraints.read_roots = Some(Constraint::optional(vec![ro_str]));
+    req.constraints.config_isolation = Some(Constraint::required(true));
     let created = engine
         .create_session(&CallerContext::ExternalHost, req)
         .await
         .unwrap();
     let sid = created.session_id.clone();
+    assert_eq!(
+        created.effective_settings.config_isolation.group_1.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
     assert_eq!(
         created.effective_settings.write_scope.evidence,
         SettingEvidence::DolgoraeEnforced
@@ -3212,6 +3230,24 @@ async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
         after_turn.effective_settings.read_roots.evidence,
         SettingEvidence::Unverified
     );
+    assert_eq!(
+        after_turn
+            .effective_settings
+            .config_isolation
+            .group_1
+            .evidence,
+        SettingEvidence::Unverified
+    );
+    let g1_after = after_turn
+        .effective_settings
+        .config_isolation
+        .group_1
+        .value
+        .as_ref()
+        .expect("group_1 value preserved");
+    assert!(!g1_after.isolated);
+    assert!(!g1_after.plugins_removed);
+    assert!(g1_after.user_mcp_servers_removed);
 
     let closed = engine
         .close_session(&CallerContext::ExternalHost, &sid)

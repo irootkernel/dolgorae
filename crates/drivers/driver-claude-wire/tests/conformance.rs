@@ -161,7 +161,7 @@ impl ConformanceDriverFactory for ClaudeConformanceFactory {
 
     fn expectations(&self) -> ConformanceExpectations {
         ConformanceExpectations {
-            expected_cli_version: Some("2.1.332 (Fake Claude Code)".to_owned()),
+            expected_cli_version: Some("2.1.337-fake (Fake Claude Code)".to_owned()),
             features: driver_features(),
             session_capabilities: SessionCapabilities {
                 resume: Some(true),
@@ -219,7 +219,7 @@ impl ConstraintConformanceFactory for ClaudeConformanceFactory {
             supports_write_scope_workspace_only: true,
             supports_network_access_disable: true,
             supports_ephemeral: true,
-            supports_config_isolation_g1: false,
+            supports_config_isolation_g1: true,
             supports_workspace_files_surface: true,
             supports_web_search_disable: true,
             supports_web_search_urls: true,

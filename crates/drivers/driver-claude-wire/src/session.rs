@@ -1,28 +1,24 @@
 //! Active Claude Code `stream-json` subprocess session lifecycle and event pump.
 
+use crate::launch::{CLOSE_GRACE, McpConfigGuard, is_usage_billed_key_source};
+use crate::protocol::*;
+use crate::translate::*;
+use async_trait::async_trait;
+use dolgorae_driver_runtime::*;
+use dolgorae_spi::*;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
-
-use async_trait::async_trait;
-use dolgorae_driver_runtime::*;
-use dolgorae_spi::*;
-use serde_json::{Map, Value};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
-
-use crate::launch::{CLOSE_GRACE, McpConfigGuard, is_usage_billed_key_source};
-use crate::protocol::*;
-use crate::translate::*;
-
 const TASK_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 const SUBMIT_ACCEPT_WINDOW: Duration = Duration::from_millis(80);
-
 pub(crate) fn lock_std<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -62,8 +58,8 @@ pub(crate) struct SharedState {
     pub(crate) emit_mu: AsyncMutex<()>,
     pub(crate) workspace: PathBuf,
     pub(crate) access: AccessMode,
-    pub(crate) read_only: bool,
     pub(crate) restricted: bool,
+    pub(crate) web_search_decoupled: bool,
     pub(crate) approval_policy: ApprovalPolicy,
     pub(crate) read_roots: Vec<PathBuf>,
     pub(crate) allowed_mcp_servers: Vec<String>,
@@ -95,10 +91,9 @@ impl Drop for SendGuard<'_> {
 }
 impl SharedState {
     fn check_open(&self) -> Result<(), DriverError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(DriverError::ProcessExited("session closed".into()));
-        }
-        Ok(())
+        (!self.closed.load(Ordering::Acquire))
+            .then_some(())
+            .ok_or_else(|| DriverError::ProcessExited("session closed".into()))
     }
     fn active_tid(&self) -> Option<String> {
         lock_std(&self.active_turn)
@@ -213,26 +208,21 @@ impl DriverSession for ClaudeSession {
     async fn send_turn(&self, input: TurnInput) -> Result<TurnAck, DriverError> {
         let s = &self.shared;
         s.check_open()?;
-        let with_schema = match (
-            s.session_output_schema.as_ref(),
-            input.output_schema_override.as_ref(),
-        ) {
-            (Some(b), Some(o)) if o != b => {
-                return Err(DriverError::InvalidConfig(
-                    "output_schema_override conflicts with session-level output_schema".into(),
-                ));
-            }
-            (None, Some(_)) => true,
-            _ => false,
-        };
+        if let (Some(b), Some(o)) = (&s.session_output_schema, &input.output_schema_override)
+            && o != b
+        {
+            return Err(DriverError::InvalidConfig(
+                "output_schema_override conflicts with session-level output_schema".into(),
+            ));
+        }
+        let with_schema =
+            s.session_output_schema.is_none() && input.output_schema_override.is_some();
         let busy = || DriverError::InvalidConfig("another turn is already active".into());
         if s.submitting.swap(true, Ordering::SeqCst) {
             return Err(busy());
         }
         let mut guard = SendGuard(s, None);
-        let effort_applied = input.effort.as_ref().map(|_| false);
-        let tid = Uuid::now_v7().to_string();
-        let sid = lock_std(&s.session_id).clone();
+        let (tid, sid) = (Uuid::now_v7().to_string(), lock_std(&s.session_id).clone());
         let ((otx, mut orx), (wtx, wrx)) = (oneshot::channel(), oneshot::channel());
         {
             let mut active = lock_std(&s.active_turn);
@@ -248,8 +238,10 @@ impl DriverSession for ClaudeSession {
             });
         }
         guard.1 = Some(tid.clone());
-        let frame = encode_user_turn(&sid, &input, with_schema);
-        if let Err(err) = s.write_frame(&frame).await {
+        if let Err(err) = s
+            .write_frame(&encode_user_turn(&sid, &input, with_schema))
+            .await
+        {
             let _ = wtx.send(false);
             return Err(err);
         }
@@ -263,39 +255,38 @@ impl DriverSession for ClaudeSession {
         let _ = wtx.send(true);
         let ack = TurnAck {
             turn_id: tid,
-            effort_applied,
+            effort_applied: input.effort.as_ref().map(|_| false),
         };
         match tokio::time::timeout(SUBMIT_ACCEPT_WINDOW, &mut orx).await {
             Ok(Ok(Ok(()))) => Ok(ack),
+            Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err(DriverError::ProcessExited(
                 "session closed before turn accepted".into(),
             )),
-            Ok(Ok(Err(err))) => Err(err),
             Err(_) => {
                 let _g = s.emit_mu.lock().await;
                 if s.ensure_started().await {
                     return Ok(ack);
                 }
                 drop(_g);
-                if let Ok(Err(err)) = orx.try_recv() {
-                    return Err(err);
-                }
-                Ok(ack)
+                orx.try_recv()
+                    .ok()
+                    .and_then(Result::err)
+                    .map_or(Ok(ack), Err)
             }
         }
     }
     async fn interrupt_turn(&self, turn_id: &str) -> Result<(), DriverError> {
-        use DriverError as De;
         let s = &self.shared;
         s.check_open()?;
         let _g = s.emit_mu.lock().await;
         let active_id = {
-            let mut active = lock_std(&s.active_turn);
-            let t = active
+            let mut a = lock_std(&s.active_turn);
+            let t = a
                 .as_mut()
-                .ok_or_else(|| De::InvalidConfig("no active turn to interrupt".into()))?;
+                .ok_or_else(|| DriverError::InvalidConfig("no active turn to interrupt".into()))?;
             if !turn_id.is_empty() && t.turn_id != turn_id {
-                return Err(De::InvalidConfig(format!(
+                return Err(DriverError::InvalidConfig(format!(
                     "turn '{turn_id}' is not active '{}'",
                     t.turn_id
                 )));
@@ -303,8 +294,12 @@ impl DriverSession for ClaudeSession {
             t.interrupted = true;
             t.turn_id.clone()
         };
-        let frame = encode_control_request(&Uuid::now_v7().to_string(), "interrupt");
-        let res = s.write_frame(&frame).await;
+        let res = s
+            .write_frame(&encode_control_request(
+                &Uuid::now_v7().to_string(),
+                "interrupt",
+            ))
+            .await;
         if res.is_err()
             && let Some(t) = lock_std(&s.active_turn)
                 .as_mut()
@@ -366,32 +361,27 @@ impl Drop for ClaudeSession {
 }
 pub(crate) async fn run_stdout_reader(stdout: ChildStdout, s: Arc<SharedState>) {
     let mut lines = NdjsonReader::with_max_line_bytes(stdout, DEFAULT_MAX_LINE_BYTES);
-    let (mut read_err, mut fatal_proto, mut kill_reason) = (None, None, None);
+    let (mut err_msg, mut fatal_proto) = (None, None);
     loop {
         match lines.next_line().await {
-            Ok(Some(raw)) => {
-                let t = raw.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Value>(t) {
-                    Ok(frame) => {
-                        if let Some(reason) = handle_frame(&s, frame).await {
-                            kill_reason = Some(reason);
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "ignoring malformed claude stdout frame");
-                        let _g = s.emit_mu.lock().await;
-                        s.emit_u(NormalizedEvent::unknown(
-                            "malformed_json",
-                            Some(Value::String(t.into())),
-                        ))
-                        .await;
+            Ok(Some(raw)) if raw.trim().is_empty() => continue,
+            Ok(Some(raw)) => match serde_json::from_str::<Value>(raw.trim()) {
+                Ok(frame) => {
+                    if let Some(reason) = handle_frame(&s, frame).await {
+                        err_msg = Some(reason);
+                        break;
                     }
                 }
-            }
+                Err(err) => {
+                    warn!(error = %err, "ignoring malformed claude stdout frame");
+                    let _g = s.emit_mu.lock().await;
+                    s.emit_u(NormalizedEvent::unknown(
+                        "malformed_json",
+                        Some(Value::String(raw.trim().into())),
+                    ))
+                    .await;
+                }
+            },
             Ok(None) => break,
             Err(DriverError::Protocol(err)) => {
                 warn!(error = %err, "fatal claude stdout framing error");
@@ -399,7 +389,7 @@ pub(crate) async fn run_stdout_reader(stdout: ChildStdout, s: Arc<SharedState>) 
                 break;
             }
             Err(e) => {
-                read_err = Some(e.to_string());
+                err_msg = Some(format!("stdout read error: {e}"));
                 break;
             }
         }
@@ -412,14 +402,13 @@ pub(crate) async fn run_stdout_reader(stdout: ChildStdout, s: Arc<SharedState>) 
         let _ = tx.send(Err(err));
     }
     let was_closed = s.closed.swap(true, Ordering::SeqCst);
-    let reason = kill_reason
+    let reason = err_msg
         .or_else(|| was_closed.then(|| "session closed".into()))
         .or_else(|| {
             fatal_proto
                 .as_ref()
                 .map(|e| format!("stdout framing error: {e}"))
         })
-        .or_else(|| read_err.map(|e| format!("stdout read error: {e}")))
         .or_else(|| {
             s.stderr_tail
                 .last_line()
@@ -466,7 +455,6 @@ pub(crate) async fn run_stdout_reader(stdout: ChildStdout, s: Arc<SharedState>) 
 async fn handle_frame(s: &SharedState, frame: Value) -> Option<String> {
     use NormalizedEvent as Ev;
     match json_str(&frame, &["type"]).unwrap_or("untagged") {
-        "keep_alive" => {}
         "system" if json_str(&frame, &["subtype"]) == Some("init") => {
             if let Some(sid) = json_str(&frame, &["session_id"]).filter(|v| !v.is_empty()) {
                 *lock_std(&s.session_id) = sid.into();
@@ -484,12 +472,14 @@ async fn handle_frame(s: &SharedState, frame: Value) -> Option<String> {
                 s.mcp_config.cleanup();
                 let _g = s.emit_mu.lock().await;
                 let msg = "usage-billed authentication detected post-creation".to_owned();
-                let mut tid = None;
                 let active = lock_std(&s.active_turn).take();
-                if let Some(mut turn) = active {
-                    s.start_taken_turn(&mut turn).await;
-                    tid = Some(turn.turn_id);
-                }
+                let tid = match active {
+                    Some(mut turn) => {
+                        s.start_taken_turn(&mut turn).await;
+                        Some(turn.turn_id)
+                    }
+                    None => None,
+                };
                 s.emit_u(Ev::error(
                     tid.clone(),
                     msg.clone(),
@@ -510,7 +500,7 @@ async fn handle_frame(s: &SharedState, frame: Value) -> Option<String> {
             }
             reconcile_init_settings(s, &frame);
         }
-        "system" => {}
+        "keep_alive" | "system" => {}
         "control_response" => handle_control_response(s, &frame),
         "control_request" => handle_control_request(s, frame).await,
         "control_cancel_request" => {
@@ -526,11 +516,11 @@ async fn handle_frame(s: &SharedState, frame: Value) -> Option<String> {
             if let Some((item_id, delta)) = parse_stream_text_delta(&frame) {
                 let _g = s.emit_mu.lock().await;
                 s.ensure_started().await;
-                let tid = lock_std(&s.active_turn).as_mut().map(|t| {
+                let active = lock_std(&s.active_turn).as_mut().map(|t| {
                     t.streamed_text.push_str(&delta);
                     t.turn_id.clone()
                 });
-                if let Some(turn_id) = tid {
+                if let Some(turn_id) = active {
                     s.emit_u(Ev::TextDelta {
                         turn_id,
                         item_id,
@@ -543,24 +533,31 @@ async fn handle_frame(s: &SharedState, frame: Value) -> Option<String> {
         "assistant" | "user" | "error" => {
             let _g = s.emit_mu.lock().await;
             s.ensure_started().await;
-            let ty = json_str(&frame, &["type"]).unwrap_or("");
-            let evs = if ty == "error" {
-                vec![parse_error_frame(&frame, s.active_tid())]
-            } else if let Some(t) = lock_std(&s.active_turn).as_mut() {
-                if ty == "assistant" {
-                    let (txt, evs) = parse_assistant_blocks(&frame, &t.turn_id, &mut t.tool_calls);
-                    if !txt.is_empty() {
-                        if !t.assistant_text.is_empty() {
-                            t.assistant_text.push('\n');
+            let evs = match json_str(&frame, &["type"]) {
+                Some("error") => vec![parse_error_frame(&frame, s.active_tid())],
+                Some("assistant") => lock_std(&s.active_turn)
+                    .as_mut()
+                    .map_or_else(Vec::new, |t| {
+                        let (txt, evs) =
+                            parse_assistant_blocks(&frame, &t.turn_id, &mut t.tool_calls);
+                        if !txt.is_empty() {
+                            if !t.assistant_text.is_empty() {
+                                t.assistant_text.push('\n');
+                            }
+                            t.assistant_text.push_str(&txt);
                         }
-                        t.assistant_text.push_str(&txt);
-                    }
-                    evs
-                } else {
-                    parse_user_tool_results(&frame, &t.turn_id, &t.tool_calls, &mut t.denied_tools)
-                }
-            } else {
-                Vec::new()
+                        evs
+                    }),
+                _ => lock_std(&s.active_turn)
+                    .as_mut()
+                    .map_or_else(Vec::new, |t| {
+                        parse_user_tool_results(
+                            &frame,
+                            &t.turn_id,
+                            &t.tool_calls,
+                            &mut t.denied_tools,
+                        )
+                    }),
             };
             s.emit_all(evs).await;
         }
@@ -582,24 +579,23 @@ async fn handle_frame(s: &SharedState, frame: Value) -> Option<String> {
                 return None;
             }
             s.start_taken_turn(&mut turn).await;
-            let flushed = flush_denied_tool_activities(
+            let mut evs = flush_denied_tool_activities(
                 &turn.turn_id,
                 &mut turn.denied_tools,
                 &turn.tool_calls,
             );
-            s.emit_all(flushed).await;
             let fb = if turn.assistant_text.is_empty() {
                 &turn.streamed_text
             } else {
                 &turn.assistant_text
             };
-            s.emit_all(parse_result_events(
+            evs.extend(parse_result_events(
                 &frame,
                 &turn.turn_id,
                 fb,
                 turn.interrupted,
-            ))
-            .await;
+            ));
+            s.emit_all(evs).await;
         }
         other => {
             let et = other.to_owned();
@@ -623,29 +619,23 @@ fn reconcile_init_settings(s: &SharedState, frame: &Value) {
         );
     }
     let init_tools = json_arr(frame, "tools");
-    let has_tool = |name: &str| init_tools.iter().any(|v| v.as_str() == Some(name));
+    let has = |n: &str| init_tools.iter().any(|v| v.as_str() == Some(n));
     let (ws_bad, bash, wf) = (
-        eff.web_search.value == Some(false) && has_tool("WebSearch"),
-        s.restricted && has_tool("Bash"),
-        s.restricted && has_tool("WebFetch"),
+        eff.web_search.value == Some(false) && has("WebSearch"),
+        s.restricted && has("Bash"),
+        s.restricted && has("WebFetch"),
     );
     let uv = SettingEvidence::Unverified;
     if ws_bad {
         warn!("claude system/init exposed WebSearch despite web_search=false");
         eff.web_search = EffectiveSetting::unverified(Some(true));
     }
-    if ws_bad || bash || wf {
-        if eff.network_access.value == Some(false) {
-            eff.network_access.evidence = uv;
-        }
-        let non_full = eff
-            .tool_surface
-            .value
-            .as_ref()
-            .is_some_and(|t| t.native_tools != Some(NativeToolGroup::Full));
-        if ((bash || wf) && eff.tool_surface.value.is_some()) || (ws_bad && non_full) {
-            eff.tool_surface.evidence = uv;
-        }
+    let net_bad = (ws_bad && !s.web_search_decoupled) || bash || wf;
+    if net_bad && eff.network_access.value == Some(false) {
+        eff.network_access.evidence = uv;
+    }
+    if net_bad && s.restricted && eff.tool_surface.value.is_some() {
+        eff.tool_surface.evidence = uv;
     }
     if bash {
         warn!("claude system/init exposed Bash under restricted mode");
@@ -659,17 +649,33 @@ fn reconcile_init_settings(s: &SharedState, frame: &Value) {
             eff.read_roots.evidence = uv;
         }
     }
+    let g = &mut eff.config_isolation.group_1;
+    if let Some(g1) = g.value.as_mut().filter(|v| v.isolated) {
+        let plug_leak = json_arr(frame, "plugins").iter().any(|p| {
+            json_str(p, &["path"]) != Some("builtin")
+                && !json_str(p, &["source"]).is_some_and(|x| x.ends_with("@builtin"))
+        }) || init_tools
+            .iter()
+            .any(|t| t.as_str().is_some_and(|x| x.starts_with("mcp__claude_ai_")));
+        let mcp_leak = json_arr(frame, "mcp_servers").iter().any(|m| {
+            json_str(m, &["name"]).is_some_and(|n| {
+                n != INTERNAL_MAILBOX_MCP_SERVER && !s.allowed_mcp_servers.iter().any(|a| a == n)
+            })
+        });
+        if plug_leak || mcp_leak {
+            g.evidence = uv;
+            (g1.isolated, g1.plugins_removed, g1.user_mcp_servers_removed) =
+                (false, !plug_leak, !mcp_leak);
+        }
+    }
     if let Some(ref mut attached) = eff.mcp_servers.value {
         for srv in attached.iter_mut().filter(|srv| srv.tool_count == 0) {
             let pfx = format!("mcp__{}__", srv.name);
-            let cnt = init_tools
+            srv.tool_count = init_tools
                 .iter()
                 .filter_map(Value::as_str)
                 .filter(|t| t.starts_with(&pfx))
                 .count();
-            if cnt > 0 {
-                srv.tool_count = cnt;
-            }
         }
     }
 }
@@ -747,11 +753,6 @@ async fn handle_control_request(s: &SharedState, frame: Value) {
         return;
     }
     let eval_k = canonicalize_interaction_paths(&s.workspace, &built.request.kind);
-    let acc = if s.read_only {
-        AccessMode::ReadOnly
-    } else {
-        s.access
-    };
     let dec = if let InteractionKind::FileChangeApproval { changes, .. } = &built.request.kind
         && changes_touch_any_root(&s.workspace, changes, &s.read_roots)
     {
@@ -759,7 +760,7 @@ async fn handle_control_request(s: &SharedState, frame: Value) {
             reason: "writes to read_roots are denied".into(),
         }
     } else {
-        evaluate_interaction(&eval_k, acc, s.approval_policy, &s.workspace, false)
+        evaluate_interaction(&eval_k, s.access, s.approval_policy, &s.workspace, false)
     };
     let tuid = json_str(req, &["tool_use_id"])
         .filter(|v| !v.is_empty())
@@ -773,22 +774,22 @@ async fn handle_control_request(s: &SharedState, frame: Value) {
             q_meta: built.q_meta,
             deny_info: (tuid.clone(), tool.to_owned(), denied_tpl.clone()),
         };
-        let entry = PendingInteractionEntry {
-            wire_key: native_id.clone(),
-            turn_id: tid.clone(),
-            allowed_decisions: built.allowed_decisions,
-            state,
-        };
-        lock_std(&s.pending).insert(iid.clone(), entry);
+        lock_std(&s.pending).insert(
+            iid.clone(),
+            PendingInteractionEntry {
+                wire_key: native_id.clone(),
+                turn_id: tid.clone(),
+                allowed_decisions: built.allowed_decisions,
+                state,
+            },
+        );
     }
     s.emit_u(Ev::InteractionRequested {
         request: built.request,
     })
     .await;
-    if is_ask {
-        return;
-    }
     let (reply, dec_id) = match dec {
+        AutoDecision::Ask => return,
         AutoDecision::Allow => (encode_allow_response(&native_id, &orig), ALLOW_ONCE),
         AutoDecision::Deny { reason } => {
             if let Some(turn) = lock_std(&s.active_turn).as_mut() {
@@ -798,7 +799,6 @@ async fn handle_control_request(s: &SharedState, frame: Value) {
             }
             (encode_deny_response(&native_id, &reason), DENY_ONCE)
         }
-        AutoDecision::Ask => unreachable!(),
     };
     let _ = s.write_frame(&reply).await;
     s.emit_u(Ev::interaction_resolved(iid, tid, Some(dec_id.into())))

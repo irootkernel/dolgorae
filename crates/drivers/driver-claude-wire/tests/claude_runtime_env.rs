@@ -458,7 +458,7 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     let caps = driver_probed.probe().await.expect("probe");
     assert!(caps.available);
     assert_eq!(caps.cli_version.as_deref(), Some("2.1.332 (Claude Test)"));
-    assert!(caps.qualified_versions.is_empty());
+    assert_eq!(caps.qualified_versions, vec!["2.1.337"]);
 
     let s3 = driver_probed
         .start_session(base_spec(dir.to_path_buf()))

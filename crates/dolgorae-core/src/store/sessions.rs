@@ -465,6 +465,12 @@ impl Store {
             {
                 merged.read_roots.evidence = SettingEvidence::Unverified;
             }
+            if latest.config_isolation.group_1.evidence == SettingEvidence::Unverified
+                && merged.config_isolation.group_1.evidence != SettingEvidence::Unverified
+                && latest.config_isolation.group_1.value.is_some()
+            {
+                merged.config_isolation.group_1 = latest.config_isolation.group_1.clone();
+            }
             let effective_settings_json = serde_json::to_string(&merged).map_err(ser_err)?;
             let now = now_rfc3339();
             tx.execute(

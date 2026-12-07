@@ -31,14 +31,15 @@ pub(crate) fn encode_user_turn(sid: &str, input: &TurnInput, with_schema: bool) 
 fn ctrl_ok(id: &str, body: Value) -> Value {
     json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": body}})
 }
+fn obj_or_empty(v: &Value) -> Value {
+    if v.is_object() { v.clone() } else { json!({}) }
+}
 /// Encodes an allow `control_response`; `updatedInput` MUST be a JSON object on Claude Code.
 pub(crate) fn encode_allow_response(id: &str, upd: &Value) -> Value {
-    let u = if upd.is_object() {
-        upd.clone()
-    } else {
-        json!({})
-    };
-    ctrl_ok(id, json!({"behavior": "allow", "updatedInput": u}))
+    ctrl_ok(
+        id,
+        json!({"behavior": "allow", "updatedInput": obj_or_empty(upd)}),
+    )
 }
 /// Encodes a deny `control_response` (`interrupt: false`).
 pub(crate) fn encode_deny_response(id: &str, reason: &str) -> Value {
@@ -58,11 +59,7 @@ pub(crate) fn build_updated_input(
     q_meta: Option<&[(String, String, bool)]>,
     answer: &InteractionAnswer,
 ) -> Value {
-    let mut upd = if orig.is_object() {
-        orig.clone()
-    } else {
-        json!({})
-    };
+    let mut upd = obj_or_empty(orig);
     if let Some(q_meta) = q_meta
         && !answer.answers.is_empty()
         && let Some(map) = upd.as_object_mut()

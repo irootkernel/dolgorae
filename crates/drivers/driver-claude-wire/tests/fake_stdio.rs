@@ -137,7 +137,7 @@ async fn probe_succeeds_and_reports_claude_capabilities() {
     assert_eq!(caps.driver_id, "claude-wire");
     assert_eq!(
         caps.cli_version.as_deref(),
-        Some("2.1.332 (Fake Claude Code)")
+        Some("2.1.337-fake (Fake Claude Code)")
     );
     assert!(caps.unavailable_reason.is_none());
     assert!(caps.native_output_schema);
@@ -1122,4 +1122,248 @@ async fn live_claude_smoke_opt_in() {
         "live claude unavailable: {:?}",
         caps.unavailable_reason
     );
+    eprintln!(
+        "[LIVE-SMOKE] probe(): cli_version={:?}, qualified_versions={:?}",
+        caps.cli_version, caps.qualified_versions
+    );
+    assert!(
+        caps.cli_version
+            .as_deref()
+            .is_some_and(|v| v.contains("2.1.337")),
+        "expected live claude 2.1.337, got {:?}",
+        caps.cli_version
+    );
+    assert!(
+        caps.qualified_versions.iter().any(|v| v == "2.1.337"),
+        "expected qualified_versions to contain 2.1.337, got {:?}",
+        caps.qualified_versions
+    );
+
+    let ws = TempWorkspace::new("live-smoke");
+    let token = format!("CLAUDE-SMOKE-TOKEN-{}", Uuid::now_v7().simple());
+    let created_file = ws.path().join("smoke_note.txt");
+
+    let mut session = driver
+        .start_session(SessionSpec {
+            workspace: ws.path().to_path_buf(),
+            role_instructions: Some(
+                "Be concise. When asked to write a file, use the Write tool directly.".into(),
+            ),
+            model: None,
+            effort: Some("low".into()),
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::Interactive,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: dolgorae_spi::SessionConstraints {
+                config_isolation: Some(dolgorae_spi::Constraint::required(true)),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("start live claude smoke session");
+    let sid = session.provider_session_id().to_owned();
+    let mut rx = session.take_events().expect("take smoke events");
+
+    // Turn 1: store a unique token in session memory AND trigger an interactive FileChangeApproval.
+    session
+        .send_turn(simple_turn(&format!(
+            "Remember the secret token {token}. Use the Write tool to create `{}` containing exactly `{token}` (no extra lines), then reply with DONE.",
+            created_file.display()
+        )))
+        .await
+        .expect("send turn 1");
+
+    let mut saw_file_approval = false;
+    let t1_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < t1_deadline, "live smoke turn 1 timed out");
+        let ev = tokio::time::timeout(t1_deadline - now, rx.recv())
+            .await
+            .expect("turn 1 recv timeout")
+            .expect("event channel closed during turn 1");
+        match ev {
+            NormalizedEvent::InteractionRequested { request } => {
+                eprintln!("[LIVE-SMOKE] turn 1 interaction: {:?}", request.kind);
+                let is_target_write = match &request.kind {
+                    InteractionKind::FileChangeApproval { changes, .. } => {
+                        changes.iter().any(|c| {
+                            c.path.ends_with("smoke_note.txt")
+                                || std::path::Path::new(&c.path) == created_file
+                        })
+                    }
+                    _ => false,
+                };
+                let decision_id = if is_target_write {
+                    saw_file_approval = true;
+                    "allow_once"
+                } else {
+                    "deny_once"
+                };
+                session
+                    .answer_interaction(InteractionAnswer {
+                        interaction_id: request.interaction_id,
+                        decision_id: decision_id.into(),
+                        answers: BTreeMap::new(),
+                        payload: None,
+                    })
+                    .await
+                    .expect("answer live interaction");
+            }
+            NormalizedEvent::TurnCompleted { status, error, .. } => {
+                assert_eq!(
+                    status,
+                    TurnTerminalStatus::Completed,
+                    "turn 1 failed: {error:?}"
+                );
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason } => {
+                panic!("session closed unexpectedly during turn 1: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_file_approval,
+        "expected live can_use_tool FileChangeApproval on turn 1"
+    );
+    let written = fs::read_to_string(&created_file).expect("read smoke_note.txt");
+    assert!(
+        written.contains(&token),
+        "expected {token} in smoke_note.txt, got {written:?}"
+    );
+
+    // Turn 2: invoke interrupt_turn() on a long response and verify Interrupted + session still usable.
+    let ack2 = session
+        .send_turn(simple_turn(
+            "Write a very long numbered list from 1 to 2000, one sentence per number, without stopping early.",
+        ))
+        .await
+        .expect("send turn 2");
+    let t2_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut interrupted_sent = false;
+    let t2_status = loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < t2_deadline, "live smoke turn 2 timed out");
+        let ev = tokio::time::timeout(t2_deadline - now, rx.recv())
+            .await
+            .expect("turn 2 recv timeout")
+            .expect("event channel closed during turn 2");
+        match ev {
+            NormalizedEvent::TextDelta { .. } if !interrupted_sent => {
+                interrupted_sent = true;
+                session
+                    .interrupt_turn(&ack2.turn_id)
+                    .await
+                    .expect("interrupt_turn");
+            }
+            NormalizedEvent::TurnCompleted { status, .. } => break status,
+            NormalizedEvent::SessionClosed { reason } => {
+                panic!("session closed unexpectedly during turn 2: {reason:?}");
+            }
+            _ => {}
+        }
+    };
+    assert!(interrupted_sent, "expected TextDelta before interrupt");
+    assert_eq!(
+        t2_status,
+        TurnTerminalStatus::Interrupted,
+        "expected TurnTerminalStatus::Interrupted"
+    );
+
+    // Confirm session remains usable after interrupt before closing.
+    session
+        .send_turn(simple_turn("Reply with exactly POST_INTERRUPT_OK."))
+        .await
+        .expect("send post-interrupt check");
+    let post_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < post_deadline, "post-interrupt check timed out");
+        let ev = tokio::time::timeout(post_deadline - now, rx.recv())
+            .await
+            .expect("post-interrupt recv timeout")
+            .expect("channel closed");
+        if let NormalizedEvent::TurnCompleted { status, error, .. } = ev {
+            assert_eq!(
+                status,
+                TurnTerminalStatus::Completed,
+                "post-interrupt turn failed: {error:?}"
+            );
+            break;
+        }
+    }
+
+    // Close and verify real ExitProof with PgidEmptyStatus::Empty.
+    let proof = session.close().await.expect("close live smoke session");
+    eprintln!("[LIVE-SMOKE] close ExitProof: {proof:?}");
+    assert!(proof.pgid.is_some(), "expected real pgid in ExitProof");
+    assert_eq!(
+        proof.pgid_empty,
+        dolgorae_spi::PgidEmptyStatus::Empty,
+        "expected empty PGID after close: {proof:?}"
+    );
+
+    // Resume the persisted session in a fresh process and verify Turn 3 recalls Turn 1's token.
+    let mut resumed = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid,
+            workspace: ws.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: Some("low".into()),
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: dolgorae_spi::SessionConstraints {
+                config_isolation: Some(dolgorae_spi::Constraint::required(true)),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("resume live claude smoke session");
+    let mut rx3 = resumed.take_events().expect("take resumed events");
+    resumed
+        .send_turn(simple_turn(
+            "Without reading any files, what was the exact secret token from turn 1? Reply with only the token.",
+        ))
+        .await
+        .expect("send turn 3 on resumed session");
+    let mut t3_text = String::new();
+    let t3_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < t3_deadline, "live smoke turn 3 timed out");
+        let ev = tokio::time::timeout(t3_deadline - now, rx3.recv())
+            .await
+            .expect("turn 3 recv timeout")
+            .expect("channel closed during turn 3");
+        match ev {
+            NormalizedEvent::AssistantMessage { text, .. } => t3_text.push_str(&text),
+            NormalizedEvent::TurnCompleted { status, error, .. } => {
+                assert_eq!(
+                    status,
+                    TurnTerminalStatus::Completed,
+                    "turn 3 failed: {error:?}"
+                );
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason } => {
+                panic!("resumed session closed unexpectedly: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!("[LIVE-SMOKE] turn 3 recalled text: {t3_text:?}");
+    assert!(
+        t3_text.contains(&token),
+        "expected resumed turn 3 to recall {token}, got {t3_text:?}"
+    );
+    let proof3 = resumed.close().await.expect("close resumed session");
+    assert_eq!(proof3.pgid_empty, dolgorae_spi::PgidEmptyStatus::Empty);
 }

@@ -269,6 +269,28 @@ development commits.
   deduplicated `urls`, `outcome: Denied` vs `Failed`); and pass all 8 shared
   constraint conformance scenarios (`11`–`18`), negative controls, and dedicated
   Claude constraint tests.
+- Qualify `claude 2.1.337` in `driver-claude-wire` (`QUALIFIED_VERSIONS =
+  &["2.1.337"]`) after authorized opt-in live verification
+  (`live_claude_smoke_opt_in` covering `probe()`, turn, interactive
+  `FileChangeApproval` with `updatedInput`, `interrupt_turn()`, real
+  `ExitProof`, and `resume_session()` recall plus
+  `tests/live_claude_constraints.rs` `live_claude_01`–`live_claude_05` covering
+  binary identity parity, poisoned billing-env scrubbing,
+  `--no-session-persistence` resume rejection, `--restricted` `/tmp`/outside
+  confinement, `--setting-sources ""` + `--strict-mcp-config` +
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` isolation, `read_roots` write-denial,
+  unattended workspace editing with native `output_schema`, pre-turn
+  `mcp_status` + provider-enforced `--allowedTools` silent allow + missing MCP
+  binary rejection, and `WebSearch` URL extraction with `WebFetch` absent):
+  add bounded pre-turn `mcp_status` polling past `"pending"`, promote
+  `config_isolation` Group 1 to `dolgorae_enforced` with post-turn
+  `system/init` plugin/connector/MCP leak reconciliation while keeping Group 2
+  honestly `unverified` (actively disabling `CLAUDE.md`/`AGENTS.md`, skills,
+  and auto-memory via `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), scope isolated
+  `claude auth status --json` cwd to the private `0700` temp dir without
+  workspace settings, align
+  `fake_claude.py` to `2.1.337-fake`, and complete the three-provider
+  constraint and `unverified` support matrix in `docs/protocol/drivers-v2.md`.
 
 ### Changed
 

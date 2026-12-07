@@ -1030,18 +1030,47 @@ and added post-creation `effective_settings` snapshot persistence in
 
 ### TASK-117: Verify the Claude Driver Against the Live CLI
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-134`.
 
-Confirm every launch argument against the live CLI. Extend the opt-in live test
-from `probe()` to a turn, an approval, an interrupt, and a resume. Compare the
-effective settings report with what the provider did and run the
-workspace-editing session, as `TASK-127` does for Codex. Correct the fake
-wherever the live run shows a difference that `TASK-116` and `TASK-134` did
-not cover. Enter the verified Claude CLI version in the driver's qualified
-version list.
-
-Verification: an authorized opt-in live run passes; `make test` passes.
+Verified `driver-claude-wire` end-to-end against installed live `claude 2.1.337`
+in isolated temporary workspaces under `DOLGORAE_LIVE_SMOKE=1` (6/6 live tests
+passing serially: extended `live_claude_smoke_opt_in` covering `probe()`, turn
+1 interactive `can_use_tool` `FileChangeApproval` with `updatedInput`, turn 2
+`interrupt_turn()` + post-interrupt usability, `close()` real `ExitProof` with
+`PgidEmptyStatus::Empty`, and `resume_session()` token recall; plus
+`tests/live_claude_constraints.rs` `live_claude_01`–`live_claude_05` covering
+with/without-`probe()` binary identity parity, poisoned billing-env scrubbing,
+`--no-session-persistence` resume rejection, `--restricted` workspace vs
+outside/`/tmp` confinement, `--setting-sources ""` + `--strict-mcp-config` +
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` Group 1 & Group 2 isolation, `read_roots`
+prompt-free `Read` + driver-side `FileChangeApproval` write denial, unattended
+workspace editing with native `output_schema`, pre-turn `mcp_status` polling +
+provider-enforced `--allowedTools mcp__live_echo__*` silent allow under
+`AutoDeny` + nonexistent MCP binary `Unsupported` failure, and `WebSearch`
+`PermissionRequest` + `query` + deduplicated `urls` with `WebFetch` absent).
+Calibrated `driver-claude-wire` for live `2.1.337` behavior: added bounded
+pre-turn `mcp_status` polling past initial `"pending"` status, promoted
+`config_isolation.group_1` to `dolgorae_enforced` with post-turn `system/init`
+leak reconciliation (after proving live removal of hooks, user MCPs,
+user/marketplace plugins, and hosted `claude.ai` connectors), passed
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` when isolated while keeping
+`config_isolation.group_2` honestly `unverified` (no protocol-level
+instruction/memory confirmation), scoped `claude auth status --json` cwd to the
+private `0700` temp dir without workspace settings when isolated/restricted so
+workspace `apiKeyHelper` does
+not false-fail isolated OAuth sessions while remaining caught on unconstrained
+sessions, registered `QUALIFIED_VERSIONS = &["2.1.337"]`, aligned
+`tests/fake_claude.py` (`"2.1.337-fake"`, `FAKE_CLAUDE_MCP_PENDING_POLLS`,
+`FAKE_CLAUDE_LEAK_PLUGIN`, `disable_auto_memory`), flipped
+`supports_config_isolation_g1: true` in `tests/conformance.rs`, extended
+`dolgorae-core` `Store::update_session_effective_settings` to persist post-turn
+`config_isolation.group_1` leak downgrades, kept `driver-claude-wire` at
+`2,199 / 2,200` production lines and `dolgorae-driver-runtime` unchanged at
+`1,993 / 2,000`, and synchronized `docs/protocol/drivers-v2.md` (§2, §4.0
+three-provider matrix, §4.2, §5.2, §7),
+`docs/architecture-decision-records/README.md`, `docs/specs/README.md`,
+`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`.
 
 Epic acceptance: `driver-claude-wire` passes the shared suite and an authorized
 live run with verified launch arguments; its effective settings report matches

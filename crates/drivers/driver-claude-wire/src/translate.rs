@@ -13,30 +13,36 @@ pub(crate) struct BuiltInteraction {
     pub(crate) allowed_decisions: Vec<String>,
     pub(crate) q_meta: Option<Vec<(String, String, bool)>>,
 }
-#[derive(Clone, Copy, Default)]
-enum PathRole {
-    #[default]
-    None,
-    Read,
-    Write,
-}
 #[derive(Clone, Default)]
 pub(crate) struct ActiveToolCall {
     pub(crate) tool_name: String,
     pub(crate) mcp_server: Option<String>,
     pub(crate) paths: Vec<String>,
-    role: PathRole,
+    /// `Some(false)` = read, `Some(true)` = write, `None` = neither.
+    pub(crate) is_write: Option<bool>,
     pub(crate) query: Option<String>,
     pub(crate) urls: Vec<String>,
     pub(crate) command: Option<String>,
 }
 fn parse_questions(input: &Value) -> (Vec<UserQuestionItem>, Vec<(String, String, bool)>) {
+    let raw = json_arr(input, "questions");
+    let fb;
+    let items: &[Value] = if raw.is_empty() {
+        let q = json_str(input, &["question", "prompt", "message"]).unwrap_or("Provide answer");
+        fb = [serde_json::json!({"id": "q-0", "header": "Question", "question": q})];
+        &fb
+    } else {
+        raw
+    };
     let (mut out, mut meta) = (Vec::new(), Vec::new());
-    for (i, q) in json_arr(input, "questions").iter().enumerate() {
+    for (i, q) in items.iter().enumerate() {
         let id = json_str_owned(q, &["id"]).unwrap_or_else(|| format!("q-{i}"));
         let question: String = json_str(q, &["question", "prompt"]).unwrap_or("").into();
-        let multi = json_bool(q, &["multiSelect", "multi_select"]);
-        meta.push((id.clone(), question.clone(), multi));
+        meta.push((
+            id.clone(),
+            question.clone(),
+            json_bool(q, &["multiSelect", "multi_select"]),
+        ));
         let options = json_arr(q, "options")
             .iter()
             .filter_map(|o| {
@@ -46,29 +52,14 @@ fn parse_questions(input: &Value) -> (Vec<UserQuestionItem>, Vec<(String, String
                 })
             })
             .collect();
-        let allows_other =
-            json_opt_bool(q, &["allows_other", "is_other", "isOther"]).unwrap_or(true);
         out.push(UserQuestionItem {
             id,
             header: json_str_owned(q, &["header"]),
             question,
             options,
-            allows_other,
+            allows_other: json_opt_bool(q, &["allows_other", "is_other", "isOther"])
+                .unwrap_or(true),
             is_secret: json_bool(q, &["is_secret", "isSecret"]),
-        });
-    }
-    if out.is_empty() {
-        let q: String = json_str(input, &["question", "prompt", "message"])
-            .unwrap_or("Provide answer")
-            .into();
-        meta.push(("q-0".into(), q.clone(), false));
-        out.push(UserQuestionItem {
-            id: "q-0".into(),
-            header: Some("Question".into()),
-            question: q,
-            options: Vec::new(),
-            allows_other: true,
-            is_secret: false,
         });
     }
     (out, meta)
@@ -240,10 +231,10 @@ fn tool_ev(
         _ => ToolActivityStatus::Failed,
     };
     let paths = call.map(|c| c.paths.clone()).unwrap_or_default();
-    let (paths_read, paths_written) = match call.map(|c| c.role) {
-        Some(PathRole::Read) => (paths.clone(), Vec::new()),
-        Some(PathRole::Write) => (Vec::new(), paths.clone()),
-        _ => (Vec::new(), Vec::new()),
+    let (paths_read, paths_written) = match call.and_then(|c| c.is_write) {
+        Some(false) => (paths.clone(), Vec::new()),
+        Some(true) => (Vec::new(), paths.clone()),
+        None => (Vec::new(), Vec::new()),
     };
     let mcp_server = call
         .and_then(|c| c.mcp_server.clone())
@@ -290,12 +281,12 @@ pub(crate) fn parse_assistant_blocks(
                 };
                 match name.as_str() {
                     "Read" | "Glob" | "Grep" | "LS" => {
-                        call.role = PathRole::Read;
+                        call.is_write = Some(false);
                         if name == "Grep" {
                             call.query = json_str_owned(inp, &["pattern"]);
                         }
                     }
-                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => call.role = PathRole::Write,
+                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => call.is_write = Some(true),
                     "Bash" => call.command = json_str_owned(inp, &["command"]),
                     "WebSearch" => call.query = json_str_owned(inp, &["query"]),
                     "WebFetch" => push_unique_str(&mut call.urls, json_str(inp, &["url"])),
@@ -402,39 +393,6 @@ pub(crate) fn classify_error(
     message: &str,
 ) -> (DriverErrorKind, Option<String>) {
     use DriverErrorKind as K;
-    const CODES: &[(&str, K)] = &[
-        (
-            "invalid_api_key|authentication_error|unauthorized|usage_billed|login_required|auth_required|401",
-            K::Auth,
-        ),
-        (
-            "insufficient_quota|quota_exceeded|billing_error|credit_balance",
-            K::Quota,
-        ),
-        (
-            "rate_limit_error|rate_limit|overloaded_error|too_many_requests|429",
-            K::RateLimit,
-        ),
-        (
-            "invalid_request_error|invalid_config|unknown_flag",
-            K::InvalidConfig,
-        ),
-        (
-            "protocol_error|malformed_control_response|framing_error",
-            K::Protocol,
-        ),
-        ("timeout|request_timeout|timed_out", K::Timeout),
-        ("process_exit|process_exited", K::ProcessExit),
-    ];
-    const PHRASES: &[(&str, K)] = &[
-        (
-            "invalid api key|not logged in|usage_billed|authentication_error",
-            K::Auth,
-        ),
-        ("credit balance|quota exceeded|insufficient quota", K::Quota),
-        ("rate limit|overloaded", K::RateLimit),
-        ("unknown option|unknown flag", K::InvalidConfig),
-    ];
     let preserved = native_code
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -444,45 +402,69 @@ pub(crate) fn classify_error(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let m = message.to_ascii_lowercase();
-    let lookup = |tbl: &[(&str, K)], pred: &dyn Fn(&str) -> bool| {
-        tbl.iter()
-            .find_map(|&(p, k)| p.split('|').any(pred).then_some(k))
-            .unwrap_or(K::ProviderErrorUnknown)
-    };
     let kind = if !(c.is_empty() || c == "error" || c.starts_with("error_")) {
-        if c == "invalid_request_error" && m.contains("credit balance") {
-            K::Quota
-        } else {
-            lookup(CODES, &|x| c == x)
+        match c.as_str() {
+            "invalid_api_key"
+            | "authentication_error"
+            | "unauthorized"
+            | "usage_billed"
+            | "login_required"
+            | "auth_required"
+            | "401" => K::Auth,
+            "insufficient_quota" | "quota_exceeded" | "billing_error" | "credit_balance" => {
+                K::Quota
+            }
+            "invalid_request_error" if m.contains("credit balance") => K::Quota,
+            "rate_limit_error" | "rate_limit" | "overloaded_error" | "too_many_requests"
+            | "429" => K::RateLimit,
+            "invalid_request_error" | "invalid_config" | "unknown_flag" => K::InvalidConfig,
+            "protocol_error" | "malformed_control_response" | "framing_error" => K::Protocol,
+            "timeout" | "request_timeout" | "timed_out" => K::Timeout,
+            "process_exit" | "process_exited" => K::ProcessExit,
+            _ => K::ProviderErrorUnknown,
         }
+    } else if [
+        "invalid api key",
+        "not logged in",
+        "usage_billed",
+        "authentication_error",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+    {
+        K::Auth
+    } else if ["credit balance", "quota exceeded", "insufficient quota"]
+        .iter()
+        .any(|p| m.contains(p))
+    {
+        K::Quota
+    } else if m.contains("rate limit") || m.contains("overloaded") {
+        K::RateLimit
+    } else if m.contains("unknown option") || m.contains("unknown flag") {
+        K::InvalidConfig
     } else {
-        lookup(PHRASES, &|x| m.contains(x))
+        K::ProviderErrorUnknown
     };
     (kind, preserved)
 }
-fn non_empty_str(v: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|k| v.get(*k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
-        .map(str::to_owned)
-}
-fn non_empty_code(v: &Value, keys: &[&str]) -> Option<String> {
+fn non_empty_val(v: &Value, keys: &[&str], num: bool) -> Option<String> {
     keys.iter().find_map(|k| match v.get(*k)? {
         Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        Value::Number(n) => Some(n.to_string()),
+        Value::Number(n) if num => Some(n.to_string()),
         _ => None,
     })
 }
 pub(crate) fn extract_error_code(frame: &Value) -> Option<String> {
     let err = frame.get("error");
-    non_empty_code(frame, &["error_code", "code"])
-        .or_else(|| err.and_then(|e| non_empty_code(e, &["type", "code"])))
-        .or_else(|| non_empty_str(frame, &["subtype"]).filter(|s| s != "success"))
+    non_empty_val(frame, &["error_code", "code"], true)
+        .or_else(|| err.and_then(|e| non_empty_val(e, &["type", "code"], true)))
+        .or_else(|| non_empty_val(frame, &["subtype"], false).filter(|s| s != "success"))
 }
 pub(crate) fn extract_error_message(frame: &Value) -> Option<String> {
     let err_msg = frame
         .get("error")
-        .and_then(|e| non_empty_str(e, &["message"]));
-    if let Some(s) = non_empty_str(frame, &["error"]).or(err_msg) {
+        .and_then(|e| non_empty_val(e, &["message"], false));
+    if let Some(s) = non_empty_val(frame, &["error"], false).or(err_msg) {
         return Some(s);
     }
     let parts: Vec<&str> = json_arr(frame, "errors")
@@ -493,9 +475,9 @@ pub(crate) fn extract_error_message(frame: &Value) -> Option<String> {
         return Some(parts.join("; "));
     }
     let res = json_bool(frame, &["is_error"])
-        .then(|| non_empty_str(frame, &["result"]))
+        .then(|| non_empty_val(frame, &["result"], false))
         .flatten();
-    non_empty_str(frame, &["message"]).or(res)
+    non_empty_val(frame, &["message"], false).or(res)
 }
 pub(crate) fn classify_frame_error(frame: &Value, default_msg: &str) -> DriverError {
     let msg = extract_error_message(frame).unwrap_or_else(|| default_msg.into());

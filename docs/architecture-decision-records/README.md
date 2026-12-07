@@ -336,11 +336,18 @@ classes:
       per-thread overrides remains `unobserved`); that separate-home mechanism
       is documented as an observed baseline option, while `TASK-125` delivers
       per-thread isolation with explicit Group 1 and Group 2 reporting.
-    - Claude uses `--setting-sources ""` with `--strict-mcp-config` (removing
-      hooks, `CLAUDE.md`, plugins, and skills while keeping OAuth; separate
-      auto-memory and hosted connector behavior under `--setting-sources ""`
-      remains `unobserved` pre-live in `TASK-134` and is live-verified in
-      `TASK-117`).
+    - Claude uses `--setting-sources ""` with `--strict-mcp-config` and
+      `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. Live `TASK-117` verification on
+      `claude 2.1.337` confirmed that `--setting-sources ""` +
+      `--strict-mcp-config` removes workspace hooks, workspace `apiKeyHelper`,
+      user MCP servers, user/marketplace plugins, and hosted `claude.ai`
+      connectors (`mcp__claude_ai_*`, leaving only `@builtin` plugins) while
+      keeping OAuth subscription login (`config_isolation.group_1` =
+      `dolgorae_enforced` with post-turn `system/init` leak downgrade), and that
+      `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` removes the auto-memory prompt section
+      alongside `CLAUDE.md`/`AGENTS.md`/skills suppression (Group 2 remains
+      reported `unverified` because `claude 2.1.337` emits no protocol-level
+      instruction/memory confirmation on `initialize` or `system/init`).
     - Agy uses `--gemini-dir` with `--include-default-customizations=false`
       (and `cmd.current_dir(&spec.workspace)`). Direct CLI probes and
       `TASK-114` live driver tests on `agy 1.5.25` confirmed that this excludes

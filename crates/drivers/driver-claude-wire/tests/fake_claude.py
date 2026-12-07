@@ -233,6 +233,10 @@ def main() -> int:
         if any(a != "--json" for a in rest):
             sys.stderr.write(f"error: unknown auth status option '{rest}'\n")
             return 1
+        cwd_log = os.environ.get("FAKE_CLAUDE_AUTH_CWD_LOG", "").strip()
+        if cwd_log:
+            with open(cwd_log, "a", encoding="utf-8") as fh:
+                fh.write(os.getcwd() + "\n")
         auth_mode = os.environ.get("FAKE_CLAUDE_AUTH_MODE", "").strip()
         if auth_mode == "api_key":
             emit(
@@ -287,7 +291,7 @@ def main() -> int:
         if os.environ.get("FAKE_CLAUDE_FAIL_VERSION") == "1":
             sys.stderr.write("version check failed\n")
             return 1
-        sys.stdout.write("2.1.332 (Fake Claude Code)\n")
+        sys.stdout.write("2.1.337-fake (Fake Claude Code)\n")
         sys.stdout.flush()
         return 0
 
@@ -356,10 +360,18 @@ def main() -> int:
     if os.environ.get("FAKE_CLAUDE_FORCE_INIT_BASH") == "1" and "Bash" not in tools_list:
         tools_list.append("Bash")
     if (
-        os.environ.get("FAKE_CLAUDE_UNREMOVABLE_WEB_SEARCH") == "1"
+        (
+            os.environ.get("FAKE_CLAUDE_UNREMOVABLE_WEB_SEARCH") == "1"
+            or os.environ.get("FAKE_CLAUDE_FORCE_INIT_WEB_SEARCH") == "1"
+        )
         and "WebSearch" not in tools_list
     ):
         tools_list.append("WebSearch")
+    if (
+        os.environ.get("FAKE_CLAUDE_LEAK_CONNECTOR") == "1"
+        and "mcp__claude_ai_demo__search" not in tools_list
+    ):
+        tools_list.append("mcp__claude_ai_demo__search")
     if has_json_schema and "StructuredOutput" not in tools_list:
         tools_list.append("StructuredOutput")
 
@@ -375,7 +387,27 @@ def main() -> int:
         split_tool_list([os.environ.get("FAKE_CLAUDE_ATTACH_FAILED", "")])
     ) | set(mode.get("attach_failed", []))
 
+    pending_polls_left = int(os.environ.get("FAKE_CLAUDE_MCP_PENDING_POLLS") or "0")
+
     def emit_system_init() -> None:
+        plugins = [
+            {
+                "name": "cc-plugin-agents-md",
+                "path": "builtin",
+                "source": "cc-plugin-agents-md@builtin",
+            }
+        ]
+        if os.environ.get("FAKE_CLAUDE_LEAK_PLUGIN") == "1":
+            plugins.append(
+                {
+                    "name": "user-leak-plugin",
+                    "path": "/tmp/user-plugin",
+                    "source": "user-leak-plugin@marketplace",
+                }
+            )
+        init_mcps = [{"name": name, "status": "connected"} for name in mcp_server_names]
+        if os.environ.get("FAKE_CLAUDE_LEAK_MCP") == "1":
+            init_mcps.append({"name": "ambient_user_mcp", "status": "connected"})
         emit(
             {
                 "type": "system",
@@ -385,10 +417,9 @@ def main() -> int:
                 "permissionMode": current_perm_mode,
                 "model": current_model,
                 "tools": tools_list,
-                "mcp_servers": [
-                    {"name": name, "status": "connected"} for name in mcp_server_names
-                ],
-                "claude_code_version": "2.1.332-fake",
+                "mcp_servers": init_mcps,
+                "plugins": plugins,
+                "claude_code_version": "2.1.337-fake",
             }
         )
 
@@ -400,6 +431,7 @@ def main() -> int:
         "restricted": "--restricted" in bools,
         "no_session_persistence": "--no-session-persistence" in bools,
         "setting_sources": singles.get("--setting-sources"),
+        "disable_auto_memory": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
         "add_dirs": variadics.get("--add-dir", []),
         "tools": tools_list,
         "allowed_tools": allowed_patterns,
@@ -499,6 +531,9 @@ def main() -> int:
                 )
             elif subtype == "mcp_status":
                 servers_out = []
+                is_pending_poll = pending_polls_left > 0
+                if pending_polls_left > 0:
+                    pending_polls_left -= 1
                 for name in mcp_server_names:
                     if name in attach_failed:
                         servers_out.append(
@@ -507,6 +542,13 @@ def main() -> int:
                                 "status": "failed",
                                 "error": f"failed to attach {name}",
                                 "tools": [],
+                            }
+                        )
+                    elif is_pending_poll:
+                        servers_out.append(
+                            {
+                                "name": name,
+                                "status": "pending",
                             }
                         )
                     else:

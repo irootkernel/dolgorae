@@ -626,18 +626,23 @@ async fn constrained_surface_config_isolation_and_extended_tool_activity_details
     );
     assert_eq!(
         eff.config_isolation.group_1.evidence,
-        SettingEvidence::Unverified
+        SettingEvidence::DolgoraeEnforced
     );
+    let g1 = eff.config_isolation.group_1.value.as_ref().unwrap();
+    assert!(g1.isolated && g1.hooks_removed && g1.plugins_removed && g1.user_mcp_servers_removed);
     assert_eq!(
         eff.config_isolation.group_2.evidence,
         SettingEvidence::Unverified
     );
+    let g2 = eff.config_isolation.group_2.value.as_ref().unwrap();
+    assert!(g2.isolated && g2.instructions_removed && g2.memory_removed && g2.skills_removed);
     assert_eq!(s.session_capabilities().resume, Some(false));
 
     let startup = ws.read_startup();
     assert_eq!(startup["restricted"], json!(true));
     assert_eq!(startup["no_session_persistence"], json!(true));
     assert_eq!(startup["setting_sources"], json!(""));
+    assert_eq!(startup["disable_auto_memory"], json!("1"));
     assert_eq!(startup["tools"], json!(["WebSearch"]));
 
     // Run extended tool activity and verify every field precisely.
@@ -895,4 +900,255 @@ async fn launch_cancellation_invalid_mcp_name_bedrock_auth_and_init_bash_downgra
     assert_eq!(eff.network_access.evidence, SettingEvidence::Unverified);
     assert_eq!(eff.read_roots.evidence, SettingEvidence::Unverified);
     s.close().await.expect("close bash downgrade session");
+
+    // 5. mcp_status transient "pending" polls transition cleanly to "connected" (TASK-117 live delta).
+    let base_pend = TempDir::new("mcp-pending-poll");
+    let ws_pend = base_pend.path().join("ws");
+    fs::create_dir_all(&ws_pend).unwrap();
+    let bin_pend = base_pend.make_wrapper("mcp-pend.sh", &[("FAKE_CLAUDE_MCP_PENDING_POLLS", "2")]);
+    let drv_pend = ClaudeWireDriver::with_binary(bin_pend);
+    let mut pspec = base_spec(
+        &ws_pend,
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    pspec.mcp_servers.push(McpServerInjection {
+        name: "slow_srv".into(),
+        command: PathBuf::from("/bin/echo"),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    });
+    let s_pend = drv_pend
+        .start_session(pspec)
+        .await
+        .expect("transient pending mcp_status must succeed after bounded re-poll");
+    let eff_pend = s_pend.effective_settings();
+    assert_eq!(
+        eff_pend.mcp_servers.evidence,
+        SettingEvidence::ProviderReported
+    );
+    let attached = eff_pend.mcp_servers.value.as_ref().unwrap();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].name, "slow_srv");
+    assert!(attached[0].attached);
+    assert_eq!(attached[0].tool_count, 2);
+    s_pend.close().await.expect("close pending mcp session");
+
+    // 6. system/init leaking non-builtin plugin downgrades config_isolation.group_1 to Unverified.
+    let base_leak = TempDir::new("init-plugin-leak");
+    let ws_leak = base_leak.path().join("ws");
+    fs::create_dir_all(&ws_leak).unwrap();
+    let bin_leak = base_leak.make_wrapper("leak-plug.sh", &[("FAKE_CLAUDE_LEAK_PLUGIN", "1")]);
+    let drv_leak = ClaudeWireDriver::with_binary(bin_leak);
+    let mut lspec = base_spec(
+        &ws_leak,
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    lspec.constraints.config_isolation = Some(Constraint::required(true));
+    let mut s_leak = drv_leak
+        .start_session(lspec)
+        .await
+        .expect("start isolated session before plugin leak");
+    assert_eq!(
+        s_leak
+            .effective_settings()
+            .config_isolation
+            .group_1
+            .evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    let mut rx_leak = s_leak.take_events().unwrap();
+    s_leak
+        .send_turn(turn("simple_ok"))
+        .await
+        .expect("send turn");
+    let _ = drain_until_closed_or_completed(&mut rx_leak, false).await;
+    let eff_leak = s_leak.effective_settings();
+    assert_eq!(
+        eff_leak.config_isolation.group_1.evidence,
+        SettingEvidence::Unverified
+    );
+    let g1_leak = eff_leak.config_isolation.group_1.value.as_ref().unwrap();
+    assert!(!g1_leak.isolated);
+    assert!(!g1_leak.plugins_removed);
+    s_leak.close().await.expect("close plugin leak session");
+
+    // 7. Post-turn system/init WebSearch exposure (FAKE_CLAUDE_FORCE_INIT_WEB_SEARCH=1):
+    //    (a) decoupled (web_search: optional(false)) downgrades ONLY web_search while keeping
+    //        network_access, tool_surface, and config_isolation.group_1 (with internal mailbox
+    //        "dolgorae") DolgoraeEnforced;
+    //    (b) undecoupled (web_search: None) downgrades web_search, network_access, AND tool_surface (M1/L1).
+    let base_dec = TempDir::new("init-ws-decoupled");
+    let ws_dec = base_dec.path().join("ws");
+    fs::create_dir_all(&ws_dec).unwrap();
+    let bin_dec =
+        base_dec.make_wrapper("init-ws.sh", &[("FAKE_CLAUDE_FORCE_INIT_WEB_SEARCH", "1")]);
+    let drv_dec = ClaudeWireDriver::with_binary(bin_dec);
+    let mut dspec = base_spec(
+        &ws_dec,
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    dspec.mcp_servers.push(McpServerInjection {
+        name: dolgorae_spi::INTERNAL_MAILBOX_MCP_SERVER.into(),
+        command: PathBuf::from("/bin/echo"),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    });
+    dspec.constraints.config_isolation = Some(Constraint::required(true));
+    dspec.constraints.network_access = Some(Constraint::required(false));
+    dspec.constraints.web_search = Some(Constraint::optional(false));
+    dspec.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    let mut s_dec = drv_dec
+        .start_session(dspec)
+        .await
+        .expect("decoupled web_search + internal mailbox session must start");
+    assert_eq!(s_dec.effective_settings().web_search.value, Some(false));
+    let mut rx_dec = s_dec.take_events().unwrap();
+    s_dec.send_turn(turn("simple_ok")).await.expect("send turn");
+    let _ = drain_until_closed_or_completed(&mut rx_dec, false).await;
+    let eff_dec = s_dec.effective_settings();
+    assert_eq!(eff_dec.web_search.evidence, SettingEvidence::Unverified);
+    assert_eq!(eff_dec.web_search.value, Some(true));
+    assert_eq!(
+        eff_dec.network_access.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert_eq!(
+        eff_dec.tool_surface.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert_eq!(
+        eff_dec.config_isolation.group_1.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    s_dec.close().await.expect("close decoupled session");
+
+    let mut uspec = base_spec(
+        &ws_dec,
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    uspec.constraints.network_access = Some(Constraint::optional(false));
+    uspec.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    let mut s_undec = drv_dec
+        .start_session(uspec)
+        .await
+        .expect("undecoupled session must start before post-turn WebSearch leak");
+    assert_eq!(s_undec.effective_settings().web_search.value, Some(false));
+    let mut rx_undec = s_undec.take_events().unwrap();
+    s_undec
+        .send_turn(turn("simple_ok"))
+        .await
+        .expect("send turn");
+    let _ = drain_until_closed_or_completed(&mut rx_undec, false).await;
+    let eff_undec = s_undec.effective_settings();
+    assert_eq!(eff_undec.web_search.evidence, SettingEvidence::Unverified);
+    assert_eq!(
+        eff_undec.network_access.evidence,
+        SettingEvidence::Unverified
+    );
+    assert_eq!(eff_undec.tool_surface.evidence, SettingEvidence::Unverified);
+    s_undec.close().await.expect("close undecoupled session");
+
+    // 8. config_isolation: required(false) stays DolgoraeEnforced (isolated=false) even when plugins
+    //    are present in system/init (M2), while hosted connector & undeclared MCP leaks downgrade
+    //    isolated sessions cleanly (L6), and auth status cwd scoping isolates vs unconstrained (L6).
+    let mut no_iso = base_spec(
+        &ws_leak,
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    no_iso.constraints.config_isolation = Some(Constraint::required(false));
+    let mut s_no_iso = drv_leak
+        .start_session(no_iso)
+        .await
+        .expect("start config_isolation: required(false) session");
+    let mut rx_no_iso = s_no_iso.take_events().unwrap();
+    s_no_iso
+        .send_turn(turn("simple_ok"))
+        .await
+        .expect("send turn");
+    let _ = drain_until_closed_or_completed(&mut rx_no_iso, false).await;
+    let g1_no_iso = &s_no_iso.effective_settings().config_isolation.group_1;
+    assert_eq!(g1_no_iso.evidence, SettingEvidence::DolgoraeEnforced);
+    assert!(!g1_no_iso.value.as_ref().unwrap().isolated);
+    s_no_iso.close().await.expect("close no_iso session");
+
+    for (env_k, expect_plug_removed, expect_mcp_removed) in [
+        ("FAKE_CLAUDE_LEAK_CONNECTOR", false, true),
+        ("FAKE_CLAUDE_LEAK_MCP", true, false),
+    ] {
+        let bin_l = base_leak.make_wrapper(&format!("{env_k}.sh"), &[(env_k, "1")]);
+        let drv_l = ClaudeWireDriver::with_binary(bin_l);
+        let mut spec_l = base_spec(
+            &ws_leak,
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoDeny,
+        );
+        spec_l.constraints.config_isolation = Some(Constraint::required(true));
+        let mut s_l = drv_l.start_session(spec_l).await.expect("start leak test");
+        let mut rx_l = s_l.take_events().unwrap();
+        s_l.send_turn(turn("simple_ok")).await.expect("send turn");
+        let _ = drain_until_closed_or_completed(&mut rx_l, false).await;
+        let g1_l = &s_l.effective_settings().config_isolation.group_1;
+        assert_eq!(g1_l.evidence, SettingEvidence::Unverified, "{env_k}");
+        let v = g1_l.value.as_ref().unwrap();
+        assert!(!v.isolated, "{env_k}");
+        assert_eq!(v.plugins_removed, expect_plug_removed, "{env_k}");
+        assert_eq!(v.user_mcp_servers_removed, expect_mcp_removed, "{env_k}");
+        s_l.close().await.expect("close leak test");
+    }
+
+    let cwd_log = base_leak.path().join("auth_cwd.log");
+    let bin_cwd = base_leak.make_wrapper(
+        "auth-cwd.sh",
+        &[("FAKE_CLAUDE_AUTH_CWD_LOG", cwd_log.to_str().unwrap())],
+    );
+    let drv_cwd = ClaudeWireDriver::with_binary(bin_cwd);
+    let ws_canon = fs::canonicalize(&ws_leak).unwrap();
+    // (a) unconstrained -> spec.workspace; (b) isolated -> temp dir; (c) restricted-only -> temp dir.
+    let s_u = drv_cwd
+        .start_session(base_spec(
+            &ws_leak,
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("unconstrained auth cwd");
+    s_u.close().await.unwrap();
+    let mut iso_c = base_spec(&ws_leak, AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    iso_c.constraints.config_isolation = Some(Constraint::required(true));
+    let s_i = drv_cwd
+        .start_session(iso_c)
+        .await
+        .expect("isolated auth cwd");
+    s_i.close().await.unwrap();
+    let mut res_c = base_spec(
+        &ws_leak,
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    res_c.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
+    let s_r = drv_cwd
+        .start_session(res_c)
+        .await
+        .expect("restricted auth cwd");
+    s_r.close().await.unwrap();
+    let logged: Vec<String> = fs::read_to_string(&cwd_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(logged.len(), 3);
+    assert_eq!(PathBuf::from(&logged[0]), ws_canon);
+    assert_ne!(PathBuf::from(&logged[1]), ws_canon);
+    assert_ne!(PathBuf::from(&logged[2]), ws_canon);
 }

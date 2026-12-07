@@ -65,25 +65,30 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `supports_caller_mcp_attach_verification() == false` remain honestly
   unverified/fail-closed on `agy 1.5.25`; residual saved permission grants and
   file-backed OAuth isolation are tracked in `DF-V2-008`).
-- `claude-wire`: offline fake-stdio tests, opt-in live `probe()` tests, direct
-  live CLI protocol characterization (`TASK-105`), shared runtime port
-  (`TASK-115`, populating `effective_settings().driver_binary`, child API-key
-  scrubbing, and real `ExitProof`), base contract conformance (`TASK-116`,
-  populating structured `DriverFeatures` and `SessionCapabilities`, enforcing
-  Section 9 `output_schema_override` across Core and driver, reporting per-turn
-  effort as `effort_applied: false`, extending interaction kinds, classifying
-  errors preserving `native_code`, and passing all 10 shared base conformance
-  scenarios), and pre-live session constraint enforcement (`TASK-134`: Claude
-  billing/cloud env scrubbing across all spawns, pre-creation `claude auth
-  status --json` plus post-creation `system/init` `usage_billed` kill-switch
-  with core `effective_settings` snapshot persistence, constrained
-  `--restricted`/`--tools`/`--add-dir`/`--setting-sources ""`/`--no-session-persistence`
-  launch flags with unconstrained parity, pre-turn `mcp_status` attach
-  verification + `--allowedTools` provider `allow`, `read_roots` write-denial
-  across all approval policies, honest pre-live `config_isolation` `unverified`
-  reporting, extended `ToolActivity`, and all 8 shared constraint conformance
-  scenarios + negative controls); end-to-end live driver verification and
-  qualified version registration (`TASK-117`) remain scheduled in `EPIC-030`.
+- `claude-wire`: offline fake-stdio tests, direct live CLI protocol
+  characterization (`TASK-105`), shared runtime port (`TASK-115`), base
+  contract conformance (`TASK-116`, structured `DriverFeatures` and
+  `SessionCapabilities`, Section 9 `output_schema_override` enforcement across
+  Core and driver, non-failing per-turn effort `effort_applied: false`,
+  extended interactions, classified errors preserving `native_code`, and all 10
+  shared base conformance scenarios), session constraint contract (`TASK-134`,
+  Claude billing/cloud env scrubbing, pre-creation `claude auth status --json`
+  plus post-creation `system/init` `usage_billed` kill-switch with core
+  `effective_settings` snapshot persistence, constrained launch flags with
+  unconstrained parity, pre-turn `mcp_status` attach verification +
+  `--allowedTools` provider `allow`, `read_roots` write-denial across all
+  approval policies, extended `ToolActivity`, and all 8 shared constraint
+  conformance scenarios + negative controls), and authorized live `claude
+  2.1.337` verification and version qualification (`qualified_versions:
+  ["2.1.337"]`, `TASK-117`: bounded pre-turn `mcp_status` polling past
+  `"pending"`, promoted `config_isolation` Group 1 `dolgorae_enforced` after
+  confirming removal of hooks, user MCPs, user/marketplace plugins, and hosted
+  `claude.ai` connectors with post-turn `system/init` cross-check,
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` for Group 2 while keeping Group 2
+  `evidence: "unverified"` due to absent protocol confirmation, and full
+  end-to-end live verification of unattended workspace editing with native
+  `output_schema`, `read_roots`, caller MCP silent allow, `WebSearch`, and
+  non-persistent history).
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

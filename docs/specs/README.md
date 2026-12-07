@@ -355,7 +355,8 @@ flags from Stage 1:
     (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
     and receives versions only after end-to-end live driver verification passes
     (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
-    `["1.5.25"]` after `TASK-114`, and Claude follows in `TASK-117`).
+    `["1.5.25"]` after `TASK-114`, and `claude-wire` lists `["2.1.337"]` after
+    `TASK-117`).
 
 ### 11.2 Driver Invariants
 
@@ -778,7 +779,14 @@ workspace-editing verification).*
   `WorkspaceFiles` `tool_surface` live on `agy 1.5.25` in `TASK-114`
   (`live_agy_04`; `write_scope`, `config_isolation`, `tool_surface`, and
   `web_search = false` remain honestly `"unverified"` on `agy 1.5.25`), and
-  Claude wires it in `TASK-134` and verifies it in `TASK-117`.
+  Claude wired it in `TASK-134` and completed live end-to-end verification on
+  `claude 2.1.337` in `TASK-117` (`live_claude_04`, with `write_scope`,
+  `read_scope`, `read_roots`, `network_access`, `tool_surface`, `web_search`,
+  `config_isolation.group_1`, `non_persistent_history`, and native
+  `output_schema` enforced; `config_isolation.group_2` actively disabled via
+  `--setting-sources ""` + `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` while remaining
+  honestly `"unverified"` for lack of protocol-level instruction/memory
+  confirmation).
 
 ### 13.5 Non-Persistent Provider History
 
