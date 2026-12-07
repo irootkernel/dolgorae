@@ -242,6 +242,33 @@ development commits.
   denial-completed turns, and `DriverErrorKind` classification preserving
   `native_code`, and pass all 10 shared `dolgorae-driver-runtime` base
   conformance scenarios plus negative controls.
+- Implement the `EPIC-034` session constraint contract in `driver-claude-wire`
+  and post-creation `effective_settings` snapshot persistence in `dolgorae-core`:
+  scrub Claude billing/cloud override environment variables
+  (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+  `CLAUDE_CODE_USE_FOUNDRY`) alongside the five shared API-key variables across
+  probe, `claude auth status --json`, start, and resume spawns; enforce
+  subscription-only auth pre-creation via `claude auth status --json` and add a
+  post-creation `system/init` `usage_billed` kill-switch that updates live
+  `effective_settings`, refuses further turns, emits `Error(Auth)` →
+  `TurnCompleted(Failed)` → `SessionClosed`, and persists live
+  `effective_settings` updates via `Store::update_session_effective_settings`
+  on `Error(Auth)`, `TurnCompleted`, `SessionClosed`, and `close_session`
+  (`SCHEMA_VERSION = 3` unchanged); preserve legacy unconstrained launch argv while mapping
+  constrained sessions to `--restricted`, `--setting-sources ""`,
+  `--no-session-persistence` (`session_capabilities.resume = false`),
+  `--add-dir` (`read_roots` with driver-side `FileChangeApproval` write denial
+  across all approval policies), `--tools`, `--allowedTools mcp__<server>__*`
+  (`mcp_allow_enforcer: provider` plus silent fallback excluding undeclared
+  ambient MCPs and form/URL elicitations), and `--disallowedTools`; flip
+  `supports_caller_mcp_attach_verification()` to `true` with pre-turn
+  `mcp_status` verification and full child/temp-dir cleanup on failure; report
+  unobserved pre-live `config_isolation` hosted connectors/auto-memory honestly
+  as `unverified` and keep 3-way `web_search` decoupling; populate extended
+  `ToolActivity` fields (`mcp_server`, `paths_read`, `paths_written`, `query`,
+  deduplicated `urls`, `outcome: Denied` vs `Failed`); and pass all 8 shared
+  constraint conformance scenarios (`11`–`18`), negative controls, and dedicated
+  Claude constraint tests.
 
 ### Changed
 

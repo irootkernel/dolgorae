@@ -32,6 +32,13 @@ const API_KEY_VARS: [&str; 5] = [
     "CLAUDE_API_KEY",
 ];
 
+const CLAUDE_EXTRA_DENY_VARS: [&str; 4] = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -96,6 +103,10 @@ keys = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "CLAUDE_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
     "AQUARIUM_CONTEXT",
     "DOLGORAE_ACTOR_TOKEN",
     "DOLGORAE_LEAK",
@@ -142,6 +153,9 @@ import json, signal, subprocess, sys, time
 
 if "--version" in sys.argv[1:]:
     print("2.1.332 (Fake Ignore-Term)")
+    sys.exit(0)
+if len(sys.argv) >= 3 and sys.argv[1] == "auth" and sys.argv[2] == "status":
+    print(json.dumps({{"loggedIn": True, "authMethod": "claude.ai", "apiKeySource": "none"}}))
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -210,6 +224,9 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
         for key in API_KEY_VARS {
             cmd.env(key, format!("sk-poison-{key}"));
         }
+        for key in CLAUDE_EXTRA_DENY_VARS {
+            cmd.env(key, format!("poison-{key}"));
+        }
         cmd.args([
             "--exact",
             "strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_start_and_resume",
@@ -222,7 +239,7 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
             "seeded --exact child filter matched zero tests"
         );
         let dumped = fs::read_to_string(&dump_file).expect("read child dump_file");
-        assert_eq!(dumped.lines().count(), 7, "expected 7 spawn dump lines");
+        assert_eq!(dumped.lines().count(), 12, "expected 12 spawn dump lines");
         return;
     }
 
@@ -253,7 +270,7 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
     start_spec
         .env
         .insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
-    for key in API_KEY_VARS {
+    for key in API_KEY_VARS.into_iter().chain(CLAUDE_EXTRA_DENY_VARS) {
         start_spec
             .env
             .insert(key.to_owned(), format!("sk-spec-{key}"));
@@ -274,7 +291,7 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
     let mut resume_env = BTreeMap::new();
     resume_env.insert("AQUARIUM_CONTEXT".to_owned(), resume_ctx.to_owned());
     resume_env.insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
-    for key in API_KEY_VARS {
+    for key in API_KEY_VARS.into_iter().chain(CLAUDE_EXTRA_DENY_VARS) {
         resume_env.insert(key.to_owned(), format!("sk-resume-{key}"));
     }
     let s3 = driver
@@ -333,10 +350,10 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid json"))
         .collect();
-    assert_eq!(records.len(), 7, "expected 7 spawns: {records:?}");
+    assert_eq!(records.len(), 12, "expected 12 spawns: {records:?}");
 
     for (idx, rec) in records.iter().enumerate() {
-        for key in API_KEY_VARS {
+        for key in API_KEY_VARS.into_iter().chain(CLAUDE_EXTRA_DENY_VARS) {
             assert!(
                 rec[key].is_null(),
                 "spawn #{idx} leaked {key}: {}",
@@ -358,29 +375,23 @@ async fn strips_all_five_api_keys_and_enforces_aquarium_context_across_probe_sta
         assert_eq!(rec["has_path"], true, "spawn #{idx} must preserve PATH");
     }
 
-    assert!(
-        records[0]["AQUARIUM_CONTEXT"].is_null(),
-        "probe strips context"
-    );
-    assert_eq!(records[1]["AQUARIUM_CONTEXT"], start_ctx);
-    assert!(
-        records[2]["AQUARIUM_CONTEXT"].is_null(),
-        "empty start strips context"
-    );
-    assert_eq!(records[3]["AQUARIUM_CONTEXT"], resume_ctx);
-    assert!(
-        records[4]["AQUARIUM_CONTEXT"].is_null(),
-        "empty resume strips context"
-    );
-    assert!(
-        records[5]["AQUARIUM_CONTEXT"].is_null(),
-        "unprobed start strips context"
-    );
-    assert!(
-        records[6]["AQUARIUM_CONTEXT"].is_null(),
-        "fallback --version probe strips context"
-    );
-    assert_eq!(records[6]["args"], serde_json::json!(["--version"]));
+    // Spawn order:
+    // 0: probe --version
+    // 1: s1 auth status --json, 2: s1 session (start_ctx)
+    // 3: s2 auth status --json, 4: s2 session (empty env)
+    // 5: s3 auth status --json, 6: s3 resume (resume_ctx)
+    // 7: s4 auth status --json, 8: s4 resume (empty env)
+    // 9: s5 auth status --json, 10: s5 session, 11: fallback --version
+    for idx in [0, 1, 3, 4, 5, 7, 8, 9, 10, 11] {
+        assert!(
+            records[idx]["AQUARIUM_CONTEXT"].is_null(),
+            "spawn #{idx} must strip inherited AQUARIUM_CONTEXT: {}",
+            records[idx]
+        );
+    }
+    assert_eq!(records[2]["AQUARIUM_CONTEXT"], start_ctx);
+    assert_eq!(records[6]["AQUARIUM_CONTEXT"], resume_ctx);
+    assert_eq!(records[11]["args"], serde_json::json!(["--version"]));
 }
 
 #[tokio::test]
@@ -479,13 +490,23 @@ async fn effective_settings_reports_driver_binary_identity_with_and_without_prob
     assert_eq!(id4.value, Some(val1));
     s4.close().await.expect("close s4");
 
-    let probed_spawns = fs::read_to_string(&dump_file)
+    let probed_records: Vec<Value> = fs::read_to_string(&dump_file)
         .expect("read spawns")
         .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json"))
+        .collect();
+    let version_spawns = probed_records
+        .iter()
+        .filter(|r| r["args"] == serde_json::json!(["--version"]))
         .count();
     assert_eq!(
-        probed_spawns, 3,
-        "expected exactly 1 probe + 1 start + 1 resume spawn (cached version reused)"
+        version_spawns, 1,
+        "expected exactly 1 --version spawn after probe() (cached version reused): {probed_records:?}"
+    );
+    assert_eq!(
+        probed_records.len(),
+        5,
+        "expected 1 --version + 2 auth status + 2 session spawns: {probed_records:?}"
     );
 }
 

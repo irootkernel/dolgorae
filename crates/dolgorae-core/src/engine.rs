@@ -265,6 +265,7 @@ impl EngineInner {
         let _ = self.broadcast_sender(&session_id);
 
         let weak = Arc::downgrade(self);
+        let driver_weak = Arc::downgrade(&driver_arc);
         let sid_clone = session_id.clone();
         let pending_for_drain = Arc::clone(&pending_effort);
         let placeholder_for_drain = Arc::clone(&pending_placeholder);
@@ -272,6 +273,7 @@ impl EngineInner {
             if let Some(rx) = event_rx {
                 drain_driver_events(
                     weak,
+                    driver_weak,
                     sid_clone,
                     root_session_id,
                     generation,
@@ -1132,6 +1134,15 @@ impl CoreEngine {
                     "driver session close returned error"
                 ),
             }
+            let latest = live.driver_session.effective_settings();
+            if let Err(err) = self
+                .inner
+                .store
+                .update_session_effective_settings(session_id, live.generation, &latest)
+                .await
+            {
+                tracing::warn!(session_id = %session_id, %err, "store error updating effective_settings on close_session");
+            }
         }
 
         let (snap, evs) = self
@@ -1889,6 +1900,7 @@ const MAX_CONSECUTIVE_STORE_ERRORS: u32 = 3;
 #[allow(clippy::too_many_arguments)]
 async fn drain_driver_events(
     weak: Weak<EngineInner>,
+    driver_session: Weak<Box<dyn DriverSession>>,
     session_id: String,
     root_session_id: String,
     generation: u64,
@@ -2231,6 +2243,16 @@ async fn drain_driver_events(
                 status,
                 error,
             } => {
+                if let Some(drv) = driver_session.upgrade() {
+                    let latest = drv.effective_settings();
+                    if let Err(err) = inner
+                        .store
+                        .update_session_effective_settings(&session_id, generation, &latest)
+                        .await
+                    {
+                        tracing::warn!(session_id = %session_id, %err, "store error updating effective_settings on turn_completed");
+                    }
+                }
                 let pending_ph = pending_placeholder
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2258,6 +2280,18 @@ async fn drain_driver_events(
                 error_kind,
                 native_code,
             } => {
+                if error_kind == DriverErrorKind::Auth
+                    && let Some(drv) = driver_session.upgrade()
+                {
+                    let latest = drv.effective_settings();
+                    if let Err(err) = inner
+                        .store
+                        .update_session_effective_settings(&session_id, generation, &latest)
+                        .await
+                    {
+                        tracing::warn!(session_id = %session_id, %err, "store error updating effective_settings on auth error");
+                    }
+                }
                 match inner
                     .store
                     .append_durable_event(NewDurableEvent {
@@ -2288,6 +2322,16 @@ async fn drain_driver_events(
             }
             NormalizedEvent::SessionClosed { reason } => {
                 explicitly_closed = true;
+                if let Some(drv) = driver_session.upgrade() {
+                    let latest = drv.effective_settings();
+                    if let Err(err) = inner
+                        .store
+                        .update_session_effective_settings(&session_id, generation, &latest)
+                        .await
+                    {
+                        tracing::warn!(session_id = %session_id, %err, "store error updating effective_settings on session_closed");
+                    }
+                }
                 inner.remove_live_if_generation(&session_id, generation);
                 match inner
                     .store

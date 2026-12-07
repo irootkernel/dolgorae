@@ -974,40 +974,59 @@ in `crates/dolgorae-core/tests/core_engine_tests.rs`, while keeping
 
 ### TASK-134: Meet the Session Constraint Contract on Claude
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-116`.
 
-Meet the `EPIC-034` contract in `driver-claude-wire`. Isolate configuration by
-loading no user setting sources. Limit the native tools to an exact list and
-confine file tools to the workspace with restricted mode. Let the provider
-allow the tools of a declared MCP server and of Dolgorae's own mailbox server,
-and report that enforcement as provider-enforced. Determine the authentication
-mode before session creation returns, by the mechanism `TASK-105` confirmed,
-stripping Claude-specific billing/cloud override environment variables
-(`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
-`CLAUDE_CODE_USE_FOUNDRY`) alongside the five shared API-key variables across
-probe, auth-status, start, and resume spawns, and failing creation when
-pre-session auth reports usage-billed authentication.
-Because the session start event (`system/init`) arrives only after the first
-turn is submitted, populate pre-turn effective settings from sources verified
-before turn 1 (`claude auth status --json`, `mcp_status` for attached server
-list and connection status, and launch CLI flags `--tools`, `--restricted`,
-`--setting-sources ""`, `--strict-mcp-config`), report any sub-field that
-cannot be confirmed before turn 1 (such as `system/init` MCP tool names or
-unobserved hosted-connector/auto-memory isolation under `--setting-sources ""`)
-as `"evidence": "unverified"` and fail creation before returning whenever a
-`required: true` constraint cannot be established pre-turn, then re-check
-`system/init` as soon as it arrives after the first turn is submitted
-(updating/surfacing any discrepancy and immediately failing the active turn
-with a classified `auth` error, updating snapshot `auth_mode` to `usage_billed`, closing the session, and refusing further turns
-if `usage_billed` is detected post-creation). Attach read roots, fill the whole tool activity
-record from `TASK-136`, including the paths a completed call touched, and
-request non-persistent history, each by the mechanism `TASK-105` observed or
-as unverified where there is none.
+Implemented the `EPIC-034` session constraint contract in `driver-claude-wire`
+and added post-creation `effective_settings` snapshot persistence in
+`dolgorae-core`:
 
-Verification: the constraint scenarios of the shared conformance suite pass
-against the Claude fake; a session that requests no constraint sends the same
-launch arguments as before.
+- **Billing/cloud env scrubbing & two-phase `usage_billed` enforcement**:
+  defined `CLAUDE_ENV_DENYLIST` (`ANTHROPIC_AUTH_TOKEN`,
+  `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+  `CLAUDE_CODE_USE_FOUNDRY`) scrubbed alongside the five shared API-key
+  variables across `probe()`, `claude auth status --json`, `start_session()`,
+  and `resume_session()`. Added pre-creation `claude auth status --json`
+  parsing (failing closed via `enforce_required_auth` on `usage_billed`;
+  reporting `unknown`/`unverified` when unavailable or unrecognized), and
+  re-checking `system/init` `apiKeySource` post-creation to update live
+  `effective_settings.auth_mode = UsageBilled`, refuse further `send_turn`,
+  emit `Error(Auth)` → `TurnCompleted(Failed)` → `SessionClosed`, and persist
+  live `effective_settings` updates in `dolgorae-core` on `Error(Auth)`,
+  `TurnCompleted`, `SessionClosed`, and `close_session`
+  (`Store::update_session_effective_settings`, `drain_driver_events`, and
+  `close_session`, with integration test coverage and `SCHEMA_VERSION = 3`
+  unchanged).
+- **Unconstrained parity & constrained flag mapping**: preserved legacy Stage-1
+  launch argv when `constraints == SessionConstraints::default()` and no MCP
+  servers are declared; wired `--restricted`, `--setting-sources ""`,
+  `--no-session-persistence` (`session_capabilities.resume = Some(false)`),
+  `--add-dir` per canonicalized `read_roots` entry, comma-separated `--tools`,
+  comma-separated `--allowedTools mcp__<server>__*`, and `--disallowedTools`.
+  Hard-denied `FileChangeApproval` writes targeting `read_roots` across all
+  approval policies (`Interactive`, `AutoDeny`, `AutoApproveScoped`), reported
+  unobserved pre-live `config_isolation` Group 1/Group 2 sub-fields honestly as
+  `unverified`, applied 3-way `web_search` decoupling, and validated all
+  constraints before session creation/resume returns.
+- **Caller `mcp_servers` verification & extended `ToolActivity`**: flipped
+  `supports_caller_mcp_attach_verification() -> true`, added pre-turn
+  `control_request` `mcp_status` verification via
+  `verify_attached_mcps_from_value` (failing closed with child teardown and
+  temp-dir cleanup on failure) plus `--allowedTools` provider `allow`
+  (`mcp_allow_enforcer: Provider`) and silent driver fallback (never bypassing
+  undeclared ambient MCPs or form/URL elicitations). Extended `ToolActivity`
+  with `mcp_server`, `paths_read`, `paths_written`, `query`, deduplicated
+  `urls`, and `outcome: Denied` (with `denied: Some(...)`) vs `Failed`
+  (`denied: None`).
+- **Conformance & line budgets**: implemented shared constraint conformance
+  scenarios `11`–`18` and negative controls in `tests/conformance.rs`, extended
+  `tests/fake_claude.py`, and added `tests/claude_constraints.rs`. Kept
+  `driver-claude-wire` at `2,190 / 2,200` production lines (10 lines headroom
+  for `TASK-117`), `dolgorae-driver-runtime` unchanged at `1,993 / 2,000`, and
+  `CORE GROUP TOTAL` at `15,797 / 22,000`. Synchronized
+  `docs/protocol/drivers-v2.md`, `docs/protocol/mcp-v2.md`,
+  `docs/architecture-decision-records/README.md`,
+  `skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`.
 
 ### TASK-117: Verify the Claude Driver Against the Live CLI
 

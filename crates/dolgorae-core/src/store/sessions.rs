@@ -376,6 +376,110 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn update_session_effective_settings(
+        &self,
+        session_id: &str,
+        session_generation: u64,
+        latest: &EffectiveSettings,
+    ) -> Result<(), CoreError> {
+        use dolgorae_spi::{AuthMode, SettingEvidence};
+        let sid = session_id.to_owned();
+        let latest = latest.clone();
+        let gen_i64 = session_generation as i64;
+        self.with_tx(move |tx| {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT effective_settings_json
+                     FROM sessions
+                     WHERE session_id = ?1 AND session_generation = ?2",
+                    params![sid, gen_i64],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(existing_json) = existing else {
+                return Ok(());
+            };
+            let mut merged: EffectiveSettings =
+                serde_json::from_str(&existing_json).map_err(ser_err)?;
+            if latest.auth_mode.value == AuthMode::UsageBilled
+                || latest.auth_mode.evidence != SettingEvidence::Unverified
+            {
+                merged.auth_mode = latest.auth_mode;
+            }
+            if latest.model.evidence == SettingEvidence::ProviderReported
+                && latest.model.value.is_some()
+            {
+                merged.model = latest.model.clone();
+            }
+            if let (Some(dst), Some(src)) = (
+                merged.approval_behavior.value.as_mut(),
+                latest.approval_behavior.value.as_ref(),
+            ) && src.provider_policy.is_some()
+            {
+                dst.provider_policy = src.provider_policy.clone();
+            }
+            if let (Some(dst), Some(src)) = (
+                merged.mcp_servers.value.as_mut(),
+                latest.mcp_servers.value.as_ref(),
+            ) {
+                for d in dst.iter_mut() {
+                    if let Some(s) = src.iter().find(|s| s.name == d.name && s.tool_count > 0) {
+                        d.tool_count = s.tool_count;
+                    }
+                }
+            }
+            if latest.web_search.evidence == SettingEvidence::Unverified
+                && latest.web_search.value == Some(true)
+                && merged.web_search.value == Some(false)
+            {
+                merged.web_search = latest.web_search.clone();
+            }
+            if latest.tool_surface.evidence == SettingEvidence::Unverified
+                && merged.tool_surface.evidence != SettingEvidence::Unverified
+                && latest.tool_surface.value.is_some()
+            {
+                merged.tool_surface.evidence = SettingEvidence::Unverified;
+            }
+            if latest.write_scope.evidence == SettingEvidence::Unverified
+                && merged.write_scope.evidence != SettingEvidence::Unverified
+                && latest.write_scope.value.is_some()
+            {
+                merged.write_scope.evidence = SettingEvidence::Unverified;
+            }
+            if latest.read_scope.evidence == SettingEvidence::Unverified
+                && merged.read_scope.evidence != SettingEvidence::Unverified
+                && latest.read_scope.value.is_some()
+            {
+                merged.read_scope.evidence = SettingEvidence::Unverified;
+            }
+            if latest.network_access.evidence == SettingEvidence::Unverified
+                && merged.network_access.evidence != SettingEvidence::Unverified
+                && latest.network_access.value.is_some()
+            {
+                merged.network_access.evidence = SettingEvidence::Unverified;
+            }
+            if latest.read_roots.evidence == SettingEvidence::Unverified
+                && merged.read_roots.evidence != SettingEvidence::Unverified
+                && latest.read_roots.value.is_some()
+            {
+                merged.read_roots.evidence = SettingEvidence::Unverified;
+            }
+            let effective_settings_json = serde_json::to_string(&merged).map_err(ser_err)?;
+            let now = now_rfc3339();
+            tx.execute(
+                "UPDATE sessions
+                 SET effective_settings_json = ?1,
+                     updated_at = ?2
+                 WHERE session_id = ?3 AND session_generation = ?4",
+                params![effective_settings_json, now, sid, gen_i64],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn close_or_fail_session(
         &self,
         session_id: &str,

@@ -339,7 +339,8 @@ classes:
     - Claude uses `--setting-sources ""` with `--strict-mcp-config` (removing
       hooks, `CLAUDE.md`, plugins, and skills while keeping OAuth; separate
       auto-memory and hosted connector behavior under `--setting-sources ""`
-      remains `unobserved` and is verified when wired in `TASK-134`).
+      remains `unobserved` pre-live in `TASK-134` and is live-verified in
+      `TASK-117`).
     - Agy uses `--gemini-dir` with `--include-default-customizations=false`
       (and `cmd.current_dir(&spec.workspace)`). Direct CLI probes and
       `TASK-114` live driver tests on `agy 1.5.25` confirmed that this excludes

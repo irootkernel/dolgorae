@@ -1,42 +1,31 @@
 //! Tier-1 structured driver for Claude Code (`stream-json` + `--permission-prompts host`).
-//!
-//! Uses `dolgorae-driver-runtime` for child env hygiene, bounded NDJSON framing,
-//! PGID supervision/reaper teardown, and binary identity probing. Synthesizes UUID v7
-//! `turn_id`s per turn, keeps MCP secrets in a `0600` file inside a `0700` temp dir
-//! (never `--bare`), and evaluates `can_use_tool` with `os_sandboxed = false`.
 
 mod launch;
 mod protocol;
 mod session;
 mod translate;
 
+use crate::launch::SessionMode;
+use async_trait::async_trait;
+use dolgorae_driver_runtime::{
+    absolutize_relative_binary, probe_binary, resolve_binary, split_resume_spec,
+};
+use dolgorae_spi::*;
+pub use session::ClaudeSession;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-use async_trait::async_trait;
-use dolgorae_driver_runtime::{
-    absolutize_relative_binary, probe_version, resolve_binary, split_resume_spec,
-};
-use dolgorae_spi::*;
 use uuid::Uuid;
-
-pub use session::ClaudeSession;
-
-use crate::launch::SessionMode;
-
-/// Stable driver identifier for the Claude Code `stream-json` driver.
 pub const DRIVER_ID: &str = "claude-wire";
-
-/// Environment variable overriding the Claude Code executable path.
 pub const CLAUDE_BIN_ENV: &str = "DOLGORAE_CLAUDE_BIN";
-
-/// Plain list of live-verified Claude Code CLI versions (populated in `TASK-117`).
+pub const CLAUDE_ENV_DENYLIST: [&str; 4] = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
 pub const QUALIFIED_VERSIONS: &[&str] = &[];
-
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Structured capability declarations for `driver-claude-wire`.
 pub fn driver_features() -> DriverFeatures {
     DriverFeatures {
         output_schema: OutputSchemaSupport::NativeSessionOnly,
@@ -46,35 +35,26 @@ pub fn driver_features() -> DriverFeatures {
         mcp_injection: Some(true),
         resume: Some(true),
         non_persistent_history: Some(true),
-        read_roots: Some(false),
+        read_roots: Some(true),
         web_tool_mode: WebToolMode::SearchOnly,
         workspace_file_deletion: Some(false),
     }
 }
-
-/// Tier-1 structured driver for Claude Code `stream-json` wire protocol.
 #[derive(Debug, Clone)]
 pub struct ClaudeWireDriver {
     binary: PathBuf,
     probed_version: Arc<Mutex<Option<String>>>,
 }
-
-/// Convenience alias for `ClaudeWireDriver`.
 pub type ClaudeDriver = ClaudeWireDriver;
-
 impl Default for ClaudeWireDriver {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl ClaudeWireDriver {
-    /// Resolves `DOLGORAE_CLAUDE_BIN` or falls back to `"claude"`.
     pub fn new() -> Self {
         Self::with_binary(resolve_binary(CLAUDE_BIN_ENV, "claude"))
     }
-
-    /// Binds the driver to an explicit executable path (used for fake-stdio tests).
     pub fn with_binary(binary: PathBuf) -> Self {
         Self {
             binary: absolutize_relative_binary(binary),
@@ -82,24 +62,19 @@ impl ClaudeWireDriver {
         }
     }
 }
-
 #[async_trait]
 impl AgentDriver for ClaudeWireDriver {
     fn driver_id(&self) -> &'static str {
         DRIVER_ID
     }
-
     fn supports_caller_mcp_attach_verification(&self) -> bool {
-        false
+        true
     }
-
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let p = probe_version(&self.binary, PROBE_TIMEOUT).await;
+        let env = launch::claude_env_policy(None);
+        let p = probe_binary(&self.binary, &["--version"], PROBE_TIMEOUT, &env).await;
         if let Some(ref ver) = p.cli_version {
-            *self
-                .probed_version
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(ver.clone());
+            *session::lock_std(&self.probed_version) = Some(ver.clone());
         }
         Ok(DriverCapabilities::from_features(
             DRIVER_ID,
@@ -110,19 +85,17 @@ impl AgentDriver for ClaudeWireDriver {
             driver_features(),
         ))
     }
-
     async fn start_session(&self, s: SessionSpec) -> Result<Box<dyn DriverSession>, DriverError> {
-        let mode = SessionMode::Start(Uuid::now_v7().to_string());
+        let m = SessionMode::Start(Uuid::now_v7().to_string());
         Ok(Box::new(
-            launch::launch_session(&self.binary, mode, &self.probed_version, s).await?,
+            launch::launch_session(&self.binary, m, &self.probed_version, s).await?,
         ))
     }
-
     async fn resume_session(&self, s: ResumeSpec) -> Result<Box<dyn DriverSession>, DriverError> {
         let (rid, spec) = split_resume_spec(s);
-        let mode = SessionMode::Resume(rid);
+        let m = SessionMode::Resume(rid);
         Ok(Box::new(
-            launch::launch_session(&self.binary, mode, &self.probed_version, spec).await?,
+            launch::launch_session(&self.binary, m, &self.probed_version, spec).await?,
         ))
     }
 }
@@ -137,7 +110,7 @@ mod tests {
         assert_eq!(driver.driver_id(), "claude-wire");
         let alias = ClaudeDriver::with_binary(PathBuf::from("/nonexistent/claude"));
         assert_eq!(alias.driver_id(), "claude-wire");
-        assert!(!driver.supports_caller_mcp_attach_verification());
+        assert!(driver.supports_caller_mcp_attach_verification());
     }
 
     #[tokio::test]
@@ -259,7 +232,7 @@ mod tests {
             &q_in,
             None,
         );
-        assert!(built_q.is_user_question);
+        assert!(built_q.q_meta.is_some());
         match &built_q.request.kind {
             InteractionKind::UserQuestion { questions } => {
                 assert_eq!(questions.len(), 2);
@@ -277,12 +250,7 @@ mod tests {
             answers: answers.clone(),
             payload: Some(json!({"ignored": true})),
         };
-        let upd_q = protocol::build_updated_input(
-            &q_in,
-            built_q.is_user_question,
-            &built_q.question_meta,
-            &ans,
-        );
+        let upd_q = protocol::build_updated_input(&q_in, built_q.q_meta.as_deref(), &ans);
         assert_eq!(upd_q["answers"]["Which DB?"], json!("Postgres"));
         assert_eq!(upd_q["answers"]["Pick tags?"], json!(["a", "b"]));
         assert!(upd_q.get("elicitation_response").is_none());
@@ -298,7 +266,7 @@ mod tests {
         ] {
             let built =
                 translate::build_interaction_request("i-2".into(), "t-1".into(), tool, &orig, None);
-            assert!(!built.is_user_question);
+            assert!(built.q_meta.is_none());
             assert!(built.request.response_schema.is_none());
             match tool {
                 "Bash" => assert!(matches!(
@@ -318,12 +286,7 @@ mod tests {
                 )),
                 _ => unreachable!(),
             }
-            let upd = protocol::build_updated_input(
-                &orig,
-                built.is_user_question,
-                &built.question_meta,
-                &ans,
-            );
+            let upd = protocol::build_updated_input(&orig, built.q_meta.as_deref(), &ans);
             assert_eq!(upd, orig, "tool {tool} must not mutate updatedInput");
         }
     }

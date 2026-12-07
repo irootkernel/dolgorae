@@ -92,7 +92,7 @@ MCP tool errors mirror the HTTP status and `error.code` contract from
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Invalid arguments, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded/duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), empty `turn_id`, `session_generation == 0`, or contradictory `access` / `constraints.write_scope` on session creation or resume |
+| `BAD_REQUEST` | `400` | Invalid arguments, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded/duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, cross-tree access, disallowed sibling/peer delivery, or scoped actor attempting to attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |

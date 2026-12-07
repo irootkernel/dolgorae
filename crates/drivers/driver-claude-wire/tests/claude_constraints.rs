@@ -1,0 +1,898 @@
+//! Dedicated `TASK-134` constraint, auth kill-switch, `read_roots`, MCP cleanup,
+//! and extended `ToolActivity` integration tests for `driver-claude-wire`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use dolgorae_spi::{
+    AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DriverError, DriverErrorKind,
+    EventReceiver, McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent,
+    ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, ToolActivityOutcome,
+    ToolActivityStatus, ToolSurfaceConstraint, ToolSurfaceForm, TurnInput, TurnTerminalStatus,
+    WriteScope,
+};
+use driver_claude_wire::{CLAUDE_ENV_DENYLIST, ClaudeWireDriver};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let p =
+            std::env::temp_dir().join(format!("dolgorae-claude-c134-{label}-{}", Uuid::now_v7()));
+        fs::create_dir_all(&p).expect("mkdir");
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn read_startup(&self) -> Value {
+        let raw =
+            fs::read_to_string(self.0.join(".fake_claude_startup.json")).expect("read startup");
+        serde_json::from_str(&raw).expect("parse startup")
+    }
+    fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
+        let script = self.0.join(name);
+        let mut lines = vec!["#!/bin/sh".to_owned()];
+        for (k, v) in envs {
+            lines.push(format!("export {k}='{v}'"));
+        }
+        lines.push(format!("exec '{}' \"$@\"", fake_claude_bin().display()));
+        fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+        script
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fake_claude_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fake_claude.py")
+}
+
+fn base_spec(ws: &Path, access: AccessMode, policy: ApprovalPolicy) -> SessionSpec {
+    SessionSpec {
+        workspace: ws.to_path_buf(),
+        role_instructions: Some("Follow rules.".into()),
+        model: Some("sonnet".into()),
+        effort: Some("high".into()),
+        access,
+        approval_policy: policy,
+        output_schema: None,
+        mcp_servers: Vec::new(),
+        env: BTreeMap::new(),
+        constraints: SessionConstraints::default(),
+    }
+}
+
+fn turn(text: &str) -> TurnInput {
+    TurnInput {
+        text: text.into(),
+        effort: None,
+        attachments: Vec::new(),
+        output_schema_override: None,
+    }
+}
+
+async fn drain_until_closed_or_completed(
+    rx: &mut EventReceiver,
+    wait_closed: bool,
+) -> Vec<NormalizedEvent> {
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < deadline, "timed out draining events: {events:?}");
+        let ev = tokio::time::timeout(deadline - now, rx.recv())
+            .await
+            .expect("recv timeout")
+            .expect("channel closed");
+        let done = if wait_closed {
+            matches!(ev, NormalizedEvent::SessionClosed { .. })
+        } else {
+            matches!(
+                ev,
+                NormalizedEvent::TurnCompleted { .. } | NormalizedEvent::SessionClosed { .. }
+            )
+        };
+        events.push(ev);
+        if done {
+            return events;
+        }
+    }
+}
+
+#[tokio::test]
+async fn unconstrained_launch_argv_preserves_exact_stage1_parity() {
+    let ws = TempDir::new("unconstrained-parity");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+
+    // WorkspaceWrite unconstrained: exact legacy argv without any constraint flags.
+    let s1 = driver
+        .start_session(base_spec(
+            ws.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start unconstrained rw");
+    let startup1 = ws.read_startup();
+    let argv1: Vec<String> = startup1["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let sid1 = s1.provider_session_id().to_owned();
+    let mcp1 = startup1["mcp_config_path"].as_str().unwrap().to_owned();
+    assert_eq!(
+        argv1,
+        vec![
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--permission-prompts",
+            "host",
+            "--permission-prompt-tool",
+            "stdio",
+            "--permission-mode",
+            "manual",
+            "--model",
+            "sonnet",
+            "--effort",
+            "high",
+            "--append-system-prompt",
+            "Follow rules.",
+            "--session-id",
+            &sid1,
+            "--strict-mcp-config",
+            "--mcp-config",
+            &mcp1,
+        ]
+    );
+    s1.close().await.expect("close s1");
+
+    // ReadOnly unconstrained: adds only legacy --disallowedTools Edit Write NotebookEdit MultiEdit.
+    let s2 = driver
+        .start_session(base_spec(
+            ws.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("start unconstrained ro");
+    let startup2 = ws.read_startup();
+    let argv2: Vec<String> = startup2["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let sid2 = s2.provider_session_id().to_owned();
+    let mcp2 = startup2["mcp_config_path"].as_str().unwrap().to_owned();
+    assert_eq!(
+        argv2,
+        vec![
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--permission-prompts",
+            "host",
+            "--permission-prompt-tool",
+            "stdio",
+            "--permission-mode",
+            "manual",
+            "--model",
+            "sonnet",
+            "--effort",
+            "high",
+            "--append-system-prompt",
+            "Follow rules.",
+            "--session-id",
+            &sid2,
+            "--strict-mcp-config",
+            "--mcp-config",
+            &mcp2,
+            "--disallowedTools",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "MultiEdit",
+        ]
+    );
+    s2.close().await.expect("close s2");
+}
+
+#[tokio::test]
+async fn claude_billing_and_cloud_env_vars_are_stripped_across_all_four_spawn_paths() {
+    let dir = TempDir::new("cloud-env-strip");
+    let dump = dir.path().join("env.jsonl");
+    let wrapper = dir.make_wrapper(
+        "wrap.sh",
+        &[("FAKE_CLAUDE_ENV_DUMP", &dump.to_string_lossy())],
+    );
+    let driver = ClaudeWireDriver::with_binary(wrapper);
+
+    // Inject all 4 Claude-specific billing/cloud vars into spec.env for start & resume.
+    assert_eq!(
+        CLAUDE_ENV_DENYLIST,
+        [
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ]
+    );
+    let mut poisoned_env = BTreeMap::new();
+    for k in CLAUDE_ENV_DENYLIST {
+        poisoned_env.insert(k.to_owned(), format!("poison-{k}"));
+    }
+
+    let caps = driver.probe().await.expect("probe");
+    assert!(caps.available);
+
+    let mut s_spec = base_spec(dir.path(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    s_spec.env = poisoned_env.clone();
+    let s1 = driver.start_session(s_spec).await.expect("start");
+    let sid = s1.provider_session_id().to_owned();
+    s1.close().await.expect("close s1");
+
+    let s2 = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid,
+            workspace: dir.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: poisoned_env,
+            constraints: SessionConstraints::default(),
+        })
+        .await
+        .expect("resume");
+    s2.close().await.expect("close s2");
+
+    let records: Vec<Value> = fs::read_to_string(&dump)
+        .expect("read dump")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // 1 probe + 1 auth status (start) + 1 start + 1 auth status (resume) + 1 resume = 5 spawns.
+    assert_eq!(records.len(), 5, "expected 5 spawns: {records:?}");
+    for (idx, rec) in records.iter().enumerate() {
+        for key in CLAUDE_ENV_DENYLIST {
+            assert!(
+                rec[key].is_null(),
+                "spawn #{idx} leaked {key}: {}",
+                rec[key]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pre_creation_auth_modes_and_post_creation_system_init_usage_billed_kill_switch() {
+    let dir = TempDir::new("auth-modes");
+
+    // 1. Pre-creation api_key fails closed immediately with DriverErrorKind::Auth.
+    let bin_api = dir.make_wrapper("api-key.sh", &[("FAKE_CLAUDE_AUTH_MODE", "api_key")]);
+    let err = ClaudeWireDriver::with_binary(bin_api)
+        .start_session(base_spec(
+            dir.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .err()
+        .expect("api_key must fail closed");
+    assert_eq!(err.kind(), DriverErrorKind::Auth);
+    assert_eq!(err.native_code(), Some("ANTHROPIC_API_KEY"));
+
+    // 2. login_required reports provider_reported(LoginRequired).
+    let bin_login = dir.make_wrapper(
+        "login-req.sh",
+        &[("FAKE_CLAUDE_AUTH_MODE", "login_required")],
+    );
+    let s_login = ClaudeWireDriver::with_binary(bin_login)
+        .start_session(base_spec(
+            dir.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("login_required starts");
+    assert_eq!(
+        s_login.effective_settings().auth_mode.value,
+        AuthMode::LoginRequired
+    );
+    assert_eq!(
+        s_login.effective_settings().auth_mode.evidence,
+        SettingEvidence::ProviderReported
+    );
+    s_login.close().await.expect("close login");
+
+    // 3. unknown / subcommand failure reports unknown/unverified (never fabricates subscription).
+    for (name, mode) in [("unk.sh", "unknown"), ("fail.sh", "fail")] {
+        let bin = dir.make_wrapper(name, &[("FAKE_CLAUDE_AUTH_MODE", mode)]);
+        let s = ClaudeWireDriver::with_binary(bin)
+            .start_session(base_spec(
+                dir.path(),
+                AccessMode::ReadOnly,
+                ApprovalPolicy::AutoDeny,
+            ))
+            .await
+            .expect("unknown auth starts");
+        assert_eq!(s.effective_settings().auth_mode.value, AuthMode::Unknown);
+        assert_eq!(
+            s.effective_settings().auth_mode.evidence,
+            SettingEvidence::Unverified
+        );
+        s.close().await.expect("close unknown");
+    }
+
+    // 4. Post-creation system/init apiKeySource="ANTHROPIC_API_KEY" kill-switch:
+    //    emits Error(Auth) -> TurnCompleted(Failed) -> SessionClosed, updates live
+    //    effective_settings.auth_mode = UsageBilled (ProviderReported), refuses further send_turn!
+    let bin_post = dir.make_wrapper(
+        "post-billed.sh",
+        &[("FAKE_CLAUDE_INIT_API_KEY_SOURCE", "ANTHROPIC_API_KEY")],
+    );
+    let mut s_post = ClaudeWireDriver::with_binary(bin_post)
+        .start_session(base_spec(
+            dir.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .expect("start post-billed");
+    assert_eq!(
+        s_post.effective_settings().auth_mode.value,
+        AuthMode::Subscription
+    );
+    let mut rx = s_post.take_events().expect("take events");
+    let ack = s_post
+        .send_turn(turn("trigger turn 1 init"))
+        .await
+        .expect("turn 1 accepted");
+    let events = drain_until_closed_or_completed(&mut rx, true).await;
+
+    let err_idx = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::Error {
+                    turn_id: Some(tid),
+                    error_kind: DriverErrorKind::Auth,
+                    native_code: Some(code),
+                    will_retry: false,
+                    ..
+                } if tid == &ack.turn_id && code == "ANTHROPIC_API_KEY"
+            )
+        })
+        .unwrap_or_else(|| panic!("missing Auth error event: {events:?}"));
+    let tc_idx = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::TurnCompleted {
+                    turn_id,
+                    status: TurnTerminalStatus::Failed,
+                    ..
+                } if turn_id == &ack.turn_id
+            )
+        })
+        .unwrap_or_else(|| panic!("missing TurnCompleted(Failed): {events:?}"));
+    let closed_idx = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NormalizedEvent::SessionClosed {
+                    reason: Some(r)
+                } if r.contains("usage_billed")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing SessionClosed(usage_billed): {events:?}"));
+    assert!(err_idx < tc_idx && tc_idx < closed_idx);
+
+    let live_eff = s_post.effective_settings();
+    assert_eq!(live_eff.auth_mode.value, AuthMode::UsageBilled);
+    assert_eq!(
+        live_eff.auth_mode.evidence,
+        SettingEvidence::ProviderReported
+    );
+
+    // Post-creation usage_billed kill-switch must already have cleaned up the 0700/0600 MCP dir before SessionClosed.
+    let post_startup = dir.read_startup();
+    let post_mcp_dir = PathBuf::from(post_startup["mcp_dir_path"].as_str().unwrap());
+    assert!(
+        !post_mcp_dir.exists(),
+        "post-creation usage_billed must remove MCP temp dir before SessionClosed"
+    );
+
+    let second_err = s_post
+        .send_turn(turn("must fail"))
+        .await
+        .expect_err("further send_turn must be refused");
+    assert!(matches!(second_err, DriverError::ProcessExited(_)));
+    let _ = s_post.close().await;
+}
+
+#[tokio::test]
+async fn read_roots_denies_direct_dotdot_symlink_and_dangling_symlink_writes_under_all_policies() {
+    let base = TempDir::new("read-roots-deny");
+    let ws = base.path().join("ws");
+    let ro = base.path().join("ro");
+    let ro_in_ws = ws.join("ro_in_ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ro).unwrap();
+    fs::create_dir_all(&ro_in_ws).unwrap();
+    fs::write(ro.join("existing.txt"), "immutable").unwrap();
+    fs::write(ro_in_ws.join("nested.txt"), "immutable-in-ws").unwrap();
+    symlink(ro.join("existing.txt"), ws.join("link_existing.txt")).unwrap();
+    symlink(ro.join("dangling_new.txt"), ws.join("link_dangling.txt")).unwrap();
+    symlink(ro.join("existing.txt"), ws.join("link_trailing ")).unwrap();
+
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let ro_str = ro.to_string_lossy().into_owned();
+    let ro_in_ws_str = ro_in_ws.to_string_lossy().into_owned();
+    let targets = [
+        ro.join("existing.txt").to_string_lossy().into_owned(),
+        "../ro/existing.txt".to_owned(),
+        "link_existing.txt".to_owned(),
+        "link_dangling.txt".to_owned(),
+        "link_trailing ".to_owned(),
+        "ro_in_ws/nested.txt".to_owned(),
+    ];
+
+    for policy in [
+        ApprovalPolicy::Interactive,
+        ApprovalPolicy::AutoDeny,
+        ApprovalPolicy::AutoApproveScoped,
+    ] {
+        let mut spec = base_spec(&ws, AccessMode::WorkspaceWrite, policy);
+        spec.constraints.read_roots = Some(Constraint::required(vec![
+            ro_str.clone(),
+            ro_in_ws_str.clone(),
+        ]));
+        let mut s = driver
+            .start_session(spec)
+            .await
+            .expect("start read_roots session");
+        let eff = s.effective_settings();
+        assert_eq!(eff.read_roots.evidence, SettingEvidence::DolgoraeEnforced);
+        assert_eq!(
+            eff.read_roots.value,
+            Some(vec![ro_str.clone(), ro_in_ws_str.clone()])
+        );
+
+        let startup: Value = serde_json::from_str(
+            &fs::read_to_string(ws.join(".fake_claude_startup.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(startup["restricted"], json!(true));
+        let add_dirs = startup["add_dirs"].as_array().unwrap();
+        assert_eq!(add_dirs.len(), 2);
+
+        let mut rx = s.take_events().unwrap();
+        for target in &targets {
+            s.send_turn(turn(&format!("write_path:{target}")))
+                .await
+                .expect("send write_path turn");
+            let events = drain_until_closed_or_completed(&mut rx, false).await;
+            let auto_denied = events.iter().any(|e| {
+                matches!(
+                    e,
+                    NormalizedEvent::InteractionResolved {
+                        decision_id: Some(d),
+                        ..
+                    } if d == "deny_once"
+                )
+            });
+            assert!(
+                auto_denied,
+                "policy {policy:?} must hard-deny write to '{target}' without asking caller: {events:?}"
+            );
+            let saw_result_deny = events.iter().any(|e| {
+                matches!(
+                    e,
+                    NormalizedEvent::AssistantMessage { text, .. } if text.contains("Write:deny")
+                )
+            });
+            assert!(
+                saw_result_deny,
+                "fake claude must receive deny for '{target}' under {policy:?}: {events:?}"
+            );
+        }
+        s.close().await.expect("close read_roots session");
+    }
+}
+
+#[tokio::test]
+async fn pre_turn_mcp_status_failure_cleans_up_temp_dir_and_tears_down_child() {
+    let dir = TempDir::new("mcp-attach-cleanup");
+    let bin = dir.make_wrapper(
+        "mcp-fail.sh",
+        &[("FAKE_CLAUDE_ATTACH_FAILED", "caller_mcp")],
+    );
+    let driver = ClaudeWireDriver::with_binary(bin);
+    let secret = "sk-mcp-secret-must-never-leak-134";
+    let mut env = BTreeMap::new();
+    env.insert("CALLER_SECRET".into(), secret.into());
+
+    let mut spec = base_spec(dir.path(), AccessMode::ReadOnly, ApprovalPolicy::AutoDeny);
+    spec.mcp_servers.push(McpServerInjection {
+        name: "caller_mcp".into(),
+        command: fake_claude_bin(),
+        args: vec!["--mcp-stub".into()],
+        env,
+    });
+
+    let err = driver
+        .start_session(spec)
+        .await
+        .err()
+        .expect("failed mcp_status must fail closed");
+    assert!(
+        matches!(err, DriverError::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains(secret),
+        "secret leaked into error: {err}"
+    );
+
+    let startup = dir.read_startup();
+    let mcp_file = PathBuf::from(startup["mcp_config_path"].as_str().unwrap());
+    let mcp_dir = PathBuf::from(startup["mcp_dir_path"].as_str().unwrap());
+    assert!(
+        !mcp_file.exists(),
+        "0600 mcp config file must be removed on mcp_status failure"
+    );
+    assert!(
+        !mcp_dir.exists(),
+        "0700 mcp config dir must be removed on mcp_status failure"
+    );
+    let pid = startup["pid"].as_u64().expect("child pid").to_string();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(
+        !alive,
+        "child pid {pid} must be terminated on mcp_status failure"
+    );
+}
+
+#[tokio::test]
+async fn constrained_surface_config_isolation_and_extended_tool_activity_details() {
+    let ws = TempDir::new("surface-and-tools");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+
+    // Verify tool_surface: none + optional config_isolation + web_search: true launch flags.
+    let mut spec = base_spec(
+        ws.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoApproveScoped,
+    );
+    spec.constraints.write_scope = Some(Constraint::required(WriteScope::WorkspaceOnly));
+    spec.constraints.tool_surface = Some(Constraint::required(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::None,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    spec.constraints.web_search = Some(Constraint::required(true));
+    spec.constraints.config_isolation = Some(Constraint::optional(true));
+    spec.constraints.non_persistent_history = Some(Constraint::required(true));
+
+    let mut s = driver.start_session(spec).await.expect("start constrained");
+    let eff = s.effective_settings();
+    assert_eq!(eff.tool_surface.evidence, SettingEvidence::DolgoraeEnforced);
+    let ts = eff.tool_surface.value.as_ref().unwrap();
+    assert_eq!(ts.form, ToolSurfaceForm::Removed);
+    assert_eq!(ts.remaining_native_tools, vec!["WebSearch"]);
+    assert_eq!(
+        eff.approval_behavior
+            .value
+            .as_ref()
+            .and_then(|a| a.mcp_allow_enforcer),
+        Some(McpAllowEnforcer::Provider)
+    );
+    assert_eq!(
+        eff.config_isolation.group_1.evidence,
+        SettingEvidence::Unverified
+    );
+    assert_eq!(
+        eff.config_isolation.group_2.evidence,
+        SettingEvidence::Unverified
+    );
+    assert_eq!(s.session_capabilities().resume, Some(false));
+
+    let startup = ws.read_startup();
+    assert_eq!(startup["restricted"], json!(true));
+    assert_eq!(startup["no_session_persistence"], json!(true));
+    assert_eq!(startup["setting_sources"], json!(""));
+    assert_eq!(startup["tools"], json!(["WebSearch"]));
+
+    // Run extended tool activity and verify every field precisely.
+    let mut rx = s.take_events().unwrap();
+    s.send_turn(turn("tool_activity_extended"))
+        .await
+        .expect("send extended");
+    let events = drain_until_closed_or_completed(&mut rx, false).await;
+
+    let find_completed = |id: &str| {
+        events
+            .iter()
+            .rev()
+            .find(|e| matches!(e, NormalizedEvent::ToolActivity { item_id, .. } if item_id == id))
+            .unwrap_or_else(|| panic!("missing ToolActivity '{id}': {events:?}"))
+    };
+    assert!(matches!(
+        find_completed("toolu_ext_read"),
+        NormalizedEvent::ToolActivity {
+            status: ToolActivityStatus::Completed,
+            paths_read,
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..
+        } if paths_read == &vec!["README.md".to_owned()]
+    ));
+    assert!(matches!(
+        find_completed("toolu_ext_edit"),
+        NormalizedEvent::ToolActivity {
+            status: ToolActivityStatus::Completed,
+            paths_written,
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..
+        } if paths_written == &vec!["src/lib.rs".to_owned()]
+    ));
+    assert!(matches!(
+        find_completed("toolu_ext_mcp"),
+        NormalizedEvent::ToolActivity {
+            mcp_server: Some(srv),
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..
+        } if srv == "caller_mcp"
+    ));
+    assert!(matches!(
+        find_completed("toolu_ext_web"),
+        NormalizedEvent::ToolActivity {
+            query: Some(q),
+            urls,
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..
+        } if q == "rust async traits"
+            && urls == &vec![
+                "https://docs.rs/async-trait".to_owned(),
+                "https://rust-lang.org".to_owned()
+            ]
+    ));
+    assert!(matches!(
+        find_completed("toolu_ext_denied"),
+        NormalizedEvent::ToolActivity {
+            status: ToolActivityStatus::Failed,
+            outcome: Some(ToolActivityOutcome::Denied),
+            denied: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        find_completed("toolu_ext_failed"),
+        NormalizedEvent::ToolActivity {
+            status: ToolActivityStatus::Failed,
+            outcome: Some(ToolActivityOutcome::Failed),
+            denied: None,
+            ..
+        }
+    ));
+    s.close().await.expect("close constrained");
+
+    // Verify read_scope: Unrestricted (required: true) succeeds without --restricted,
+    // and undecoupled network_access: required(false) fails closed when WebSearch is forced.
+    let ws_unres = TempDir::new("read-scope-unrestricted");
+    let mut unres_spec = base_spec(
+        ws_unres.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    unres_spec.constraints.read_scope =
+        Some(Constraint::required(dolgorae_spi::ReadScope::Unrestricted));
+    let s_unres = driver
+        .start_session(unres_spec)
+        .await
+        .expect("read_scope: Unrestricted (required) must succeed");
+    assert_eq!(
+        s_unres.effective_settings().read_scope,
+        dolgorae_spi::EffectiveSetting::dolgorae_enforced(dolgorae_spi::ReadScope::Unrestricted)
+    );
+    assert_eq!(ws_unres.read_startup()["restricted"], json!(false));
+    s_unres.close().await.expect("close unrestricted");
+
+    let ws_net = TempDir::new("net-undecoupled-ws");
+    let bin_ws = ws_net.make_wrapper(
+        "forced-ws.sh",
+        &[("FAKE_CLAUDE_UNREMOVABLE_WEB_SEARCH", "1")],
+    );
+    let drv_ws = ClaudeWireDriver::with_binary(bin_ws);
+    let mut net_spec = base_spec(
+        ws_net.path(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    net_spec.constraints.network_access = Some(Constraint::required(false));
+    let net_err =
+        drv_ws.start_session(net_spec).await.err().expect(
+            "undecoupled network_access: required(false) must fail when WebSearch is forced",
+        );
+    assert!(matches!(net_err, DriverError::Unsupported(_)));
+}
+
+#[tokio::test]
+async fn launch_cancellation_invalid_mcp_name_bedrock_auth_and_init_bash_downgrade() {
+    // 1. Pre-spawn MCP server name validation rejects delimiter/flag injection names (F2).
+    let ws_bad = TempDir::new("bad-mcp-name");
+    let drv = ClaudeWireDriver::with_binary(fake_claude_bin());
+    for bad_name in ["x,Write,y", "a__b", "_lead", "trail_", "bad space"] {
+        let mut spec = base_spec(
+            ws_bad.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        );
+        spec.mcp_servers.push(McpServerInjection {
+            name: bad_name.into(),
+            command: fake_claude_bin(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        });
+        let err = drv
+            .start_session(spec)
+            .await
+            .err()
+            .expect("invalid MCP server name must fail");
+        assert!(
+            matches!(err, DriverError::InvalidConfig(_)),
+            "expected InvalidConfig for '{bad_name}', got {err:?}"
+        );
+    }
+    assert!(
+        !ws_bad.path().join(".fake_claude_startup.json").exists(),
+        "invalid MCP server names must reject before spawning child"
+    );
+
+    // 2. Cloud-provider third-party / Bedrock auth mode rejected pre-creation (F7).
+    let ws_bed = TempDir::new("bedrock-auth");
+    let bin_bed = ws_bed.make_wrapper("bedrock.sh", &[("FAKE_CLAUDE_AUTH_MODE", "bedrock")]);
+    let drv_bed = ClaudeWireDriver::with_binary(bin_bed);
+    let bed_err = drv_bed
+        .start_session(base_spec(
+            ws_bed.path(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::AutoDeny,
+        ))
+        .await
+        .err()
+        .expect("bedrock auth must fail pre-creation");
+    assert_eq!(bed_err.kind(), DriverErrorKind::Auth);
+    assert!(
+        !ws_bed.path().join(".fake_claude_startup.json").exists(),
+        "bedrock auth rejection must happen before spawning session child"
+    );
+
+    // 3. Dropping start_session future mid-initialize tears down child and cleans up MCP dir (F1).
+    let ws_hang = TempDir::new("hang-init-cancel");
+    let bin_hang = ws_hang.make_wrapper("hang.sh", &[("FAKE_CLAUDE_HANG_INIT", "1")]);
+    let drv_hang = ClaudeWireDriver::with_binary(bin_hang);
+    let mut hang_spec = base_spec(
+        ws_hang.path(),
+        AccessMode::ReadOnly,
+        ApprovalPolicy::AutoDeny,
+    );
+    hang_spec.mcp_servers.push(McpServerInjection {
+        name: "cancel_mcp".into(),
+        command: fake_claude_bin(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    });
+    let mut fut = Box::pin(drv_hang.start_session(hang_spec));
+    let startup_path = ws_hang.path().join(".fake_claude_startup.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    tokio::select! {
+        _ = &mut fut => panic!("hung initialize should not complete"),
+        _ = async {
+            while !startup_path.exists() {
+                assert!(tokio::time::Instant::now() < deadline, "child never wrote startup");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        } => {}
+    }
+    drop(fut);
+    let startup = ws_hang.read_startup();
+    let mcp_dir = PathBuf::from(startup["mcp_dir_path"].as_str().unwrap());
+    let pid = startup["pid"].as_u64().expect("pid").to_string();
+    assert!(
+        !mcp_dir.exists(),
+        "0700 mcp temp dir must be cleaned up immediately on start_session drop"
+    );
+    let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < kill_deadline,
+            "hung child pid {pid} leaked after start_session cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 4. system/init exposing Bash under --restricted downgrades all 5 dependent settings (F5).
+    let base_bash = TempDir::new("init-bash-downgrade");
+    let ws_bash = base_bash.path().join("ws");
+    let ro_bash = base_bash.path().join("ro");
+    fs::create_dir_all(&ws_bash).unwrap();
+    fs::create_dir_all(&ro_bash).unwrap();
+    let bin_bash = base_bash.make_wrapper("force-bash.sh", &[("FAKE_CLAUDE_FORCE_INIT_BASH", "1")]);
+    let drv_bash = ClaudeWireDriver::with_binary(bin_bash);
+    let mut bspec = base_spec(
+        &ws_bash,
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::AutoDeny,
+    );
+    bspec.constraints.write_scope = Some(Constraint::optional(WriteScope::WorkspaceOnly));
+    bspec.constraints.read_scope =
+        Some(Constraint::optional(dolgorae_spi::ReadScope::WorkspaceOnly));
+    bspec.constraints.network_access = Some(Constraint::optional(false));
+    bspec.constraints.read_roots = Some(Constraint::optional(vec![
+        ro_bash.to_string_lossy().into_owned(),
+    ]));
+    bspec.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    let mut s = drv_bash
+        .start_session(bspec)
+        .await
+        .expect("start restricted session");
+    let mut rx = s.take_events().unwrap();
+    s.send_turn(turn("simple_ok")).await.expect("send turn");
+    let _ = drain_until_closed_or_completed(&mut rx, false).await;
+    let eff = s.effective_settings();
+    assert_eq!(eff.tool_surface.evidence, SettingEvidence::Unverified);
+    assert_eq!(eff.write_scope.evidence, SettingEvidence::Unverified);
+    assert_eq!(eff.read_scope.evidence, SettingEvidence::Unverified);
+    assert_eq!(eff.network_access.evidence, SettingEvidence::Unverified);
+    assert_eq!(eff.read_roots.evidence, SettingEvidence::Unverified);
+    s.close().await.expect("close bash downgrade session");
+}

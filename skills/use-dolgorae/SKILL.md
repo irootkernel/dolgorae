@@ -68,14 +68,22 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
 - `claude-wire`: offline fake-stdio tests, opt-in live `probe()` tests, direct
   live CLI protocol characterization (`TASK-105`), shared runtime port
   (`TASK-115`, populating `effective_settings().driver_binary`, child API-key
-  scrubbing, and real `ExitProof`), and base contract conformance (`TASK-116`,
+  scrubbing, and real `ExitProof`), base contract conformance (`TASK-116`,
   populating structured `DriverFeatures` and `SessionCapabilities`, enforcing
   Section 9 `output_schema_override` across Core and driver, reporting per-turn
   effort as `effort_applied: false`, extending interaction kinds, classifying
   errors preserving `native_code`, and passing all 10 shared base conformance
-  scenarios); session constraint enforcement (`TASK-134`) and end-to-end live
-  driver verification with qualified version registration (`TASK-117`) remain
-  scheduled in `EPIC-030`.
+  scenarios), and pre-live session constraint enforcement (`TASK-134`: Claude
+  billing/cloud env scrubbing across all spawns, pre-creation `claude auth
+  status --json` plus post-creation `system/init` `usage_billed` kill-switch
+  with core `effective_settings` snapshot persistence, constrained
+  `--restricted`/`--tools`/`--add-dir`/`--setting-sources ""`/`--no-session-persistence`
+  launch flags with unconstrained parity, pre-turn `mcp_status` attach
+  verification + `--allowedTools` provider `allow`, `read_roots` write-denial
+  across all approval policies, honest pre-live `config_isolation` `unverified`
+  reporting, extended `ToolActivity`, and all 8 shared constraint conformance
+  scenarios + negative controls); end-to-end live driver verification and
+  qualified version registration (`TASK-117`) remain scheduled in `EPIC-030`.
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

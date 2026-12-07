@@ -11,60 +11,61 @@ use crate::protocol::{ALLOW_ONCE, CANCEL, DENY_ONCE, DENY_SESSION, SUBMIT, extra
 pub(crate) struct BuiltInteraction {
     pub(crate) request: InteractionRequest,
     pub(crate) allowed_decisions: Vec<String>,
-    pub(crate) is_user_question: bool,
-    pub(crate) question_meta: Vec<(String, String, bool)>,
+    pub(crate) q_meta: Option<Vec<(String, String, bool)>>,
 }
-
-fn opts(spec: &[(&str, &str, DecisionKind)]) -> Vec<DecisionOption> {
-    spec.iter()
-        .map(|&(id, lbl, kind)| DecisionOption {
-            decision_id: id.into(),
-            label: lbl.into(),
-            kind,
-        })
-        .collect()
+#[derive(Clone, Copy, Default)]
+enum PathRole {
+    #[default]
+    None,
+    Read,
+    Write,
 }
-
-fn svec(items: &[&str]) -> Vec<String> {
-    items.iter().map(|&s| s.into()).collect()
+#[derive(Clone, Default)]
+pub(crate) struct ActiveToolCall {
+    pub(crate) tool_name: String,
+    pub(crate) mcp_server: Option<String>,
+    pub(crate) paths: Vec<String>,
+    role: PathRole,
+    pub(crate) query: Option<String>,
+    pub(crate) urls: Vec<String>,
+    pub(crate) command: Option<String>,
 }
-
 fn parse_questions(input: &Value) -> (Vec<UserQuestionItem>, Vec<(String, String, bool)>) {
-    let mut out = Vec::new();
-    let mut meta = Vec::new();
+    let (mut out, mut meta) = (Vec::new(), Vec::new());
     for (i, q) in json_arr(input, "questions").iter().enumerate() {
         let id = json_str_owned(q, &["id"]).unwrap_or_else(|| format!("q-{i}"));
         let question: String = json_str(q, &["question", "prompt"]).unwrap_or("").into();
         let multi = json_bool(q, &["multiSelect", "multi_select"]);
-        let allows_other = ["allows_other", "is_other", "isOther"]
-            .into_iter()
-            .find_map(|k| q.get(k).and_then(Value::as_bool))
-            .unwrap_or(true);
         meta.push((id.clone(), question.clone(), multi));
+        let options = json_arr(q, "options")
+            .iter()
+            .filter_map(|o| {
+                Some(QuestionOption {
+                    label: json_str_owned(o, &["label"])?,
+                    description: json_str_owned(o, &["description"]),
+                })
+            })
+            .collect();
+        let allows_other =
+            json_opt_bool(q, &["allows_other", "is_other", "isOther"]).unwrap_or(true);
         out.push(UserQuestionItem {
             id,
             header: json_str_owned(q, &["header"]),
             question,
-            options: json_arr(q, "options")
-                .iter()
-                .filter_map(|o| {
-                    Some(QuestionOption {
-                        label: json_str_owned(o, &["label"])?,
-                        description: json_str_owned(o, &["description"]),
-                    })
-                })
-                .collect(),
+            options,
             allows_other,
             is_secret: json_bool(q, &["is_secret", "isSecret"]),
         });
     }
     if out.is_empty() {
-        let q = json_str(input, &["question", "prompt", "message"]).unwrap_or("Provide answer");
-        meta.push(("q-0".into(), q.into(), false));
+        let q: String = json_str(input, &["question", "prompt", "message"])
+            .unwrap_or("Provide answer")
+            .into();
+        meta.push(("q-0".into(), q.clone(), false));
         out.push(UserQuestionItem {
             id: "q-0".into(),
             header: Some("Question".into()),
-            question: q.into(),
+            question: q,
             options: Vec::new(),
             allows_other: true,
             is_secret: false,
@@ -72,30 +73,30 @@ fn parse_questions(input: &Value) -> (Vec<UserQuestionItem>, Vec<(String, String
     }
     (out, meta)
 }
-
 pub(crate) fn build_interaction_request(
-    interaction_id: String,
-    turn_id: String,
-    tool_name: &str,
+    iid: String,
+    tid: String,
+    tool: &str,
     input: &Value,
     decision_reason: Option<String>,
 ) -> BuiltInteraction {
+    use DecisionKind as D;
+    use InteractionKind as Ik;
     let reason = decision_reason.or_else(|| json_str_owned(input, &["description"]));
-    let mut protected = false;
-    let (mut is_user_question, mut question_meta) = (false, Vec::new());
-    let mut decisions = opts(&[
-        (ALLOW_ONCE, "Allow once", DecisionKind::AllowOnce),
-        (DENY_ONCE, "Deny", DecisionKind::DenyOnce),
+    let (mut protected, mut q_meta) = (false, None);
+    let mut decisions = DecisionOption::list(&[
+        (ALLOW_ONCE, "Allow once", D::AllowOnce),
+        (DENY_ONCE, "Deny", D::DenyOnce),
     ]);
-    let mut allowed = svec(&[ALLOW_ONCE, DENY_ONCE, DENY_SESSION, CANCEL]);
-
-    let (kind, title) = match tool_name {
+    let to_vec = |xs: &[&str]| xs.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+    let mut allowed = to_vec(&[ALLOW_ONCE, DENY_ONCE, DENY_SESSION, CANCEL]);
+    let (kind, title) = match tool {
         "Bash" => {
             let cmd = json_str_owned(input, &["command"]);
             let title = cmd
                 .as_deref()
                 .map_or("Run Bash command".into(), |c| format!("Run command: {c}"));
-            let k = InteractionKind::CommandApproval {
+            let k = Ik::CommandApproval {
                 command: cmd.into_iter().collect(),
                 cwd: json_str_owned(input, &["cwd"]),
                 reason,
@@ -104,76 +105,62 @@ pub(crate) fn build_interaction_request(
         }
         "Edit" | "Write" | "NotebookEdit" | "MultiEdit" => {
             let paths = extract_file_paths(input);
-            let k = tool_name.to_ascii_lowercase();
+            let k = tool.to_ascii_lowercase();
             let changes = paths
                 .iter()
-                .map(|p| FileChangeEntry {
-                    path: p.clone(),
-                    move_path: None,
-                    kind: k.clone(),
-                    unified_diff: None,
-                })
+                .map(|p| FileChangeEntry::new(p.clone(), None, k.clone(), None))
                 .collect();
             let title = paths
                 .first()
-                .map_or(format!("{tool_name} file change"), |p| {
-                    format!("{tool_name}: {p}")
-                });
-            (
-                InteractionKind::FileChangeApproval { changes, reason },
-                title,
-            )
+                .map_or(format!("{tool} file change"), |p| format!("{tool}: {p}"));
+            (Ik::FileChangeApproval { changes, reason }, title)
         }
         "AskUserQuestion" => {
             let (questions, meta) = parse_questions(input);
-            is_user_question = true;
-            question_meta = meta;
-            protected = questions.iter().any(|q| q.is_secret);
+            (q_meta, protected) = (Some(meta), questions.iter().any(|q| q.is_secret));
             let title = questions
                 .first()
                 .and_then(|q| q.header.clone())
                 .unwrap_or_else(|| "User question".into());
-            decisions = opts(&[
-                (SUBMIT, "Submit", DecisionKind::Submit),
-                (CANCEL, "Cancel", DecisionKind::Cancel),
+            decisions = DecisionOption::list(&[
+                (SUBMIT, "Submit", D::Submit),
+                (CANCEL, "Cancel", D::Cancel),
             ]);
-            allowed = svec(&[SUBMIT, DENY_ONCE, DENY_SESSION, CANCEL]);
-            (InteractionKind::UserQuestion { questions }, title)
+            allowed = to_vec(&[SUBMIT, DENY_ONCE, DENY_SESSION, CANCEL]);
+            (Ik::UserQuestion { questions }, title)
         }
-        _ if tool_name.starts_with("mcp__")
-            && parse_mcp_prefixed_name(tool_name, &[]).is_some() =>
-        {
-            let (server_name, mcp_tool) = parse_mcp_prefixed_name(tool_name, &[]).unwrap();
-            let message = reason
-                .or_else(|| json_str_owned(input, &["message"]))
-                .unwrap_or_else(|| format!("Allow MCP tool {mcp_tool} on server {server_name}"));
-            decisions = opts(&[
-                (ALLOW_ONCE, "Allow once", DecisionKind::AllowOnce),
-                (DENY_ONCE, "Deny", DecisionKind::DenyOnce),
-                (CANCEL, "Cancel", DecisionKind::Cancel),
-            ]);
-            let title = format!("MCP {server_name}: {mcp_tool}");
-            let k = InteractionKind::McpElicitation {
-                server_name,
-                message,
-                requested_schema: None,
-            };
-            (k, title)
-        }
-        _ => (
-            InteractionKind::PermissionRequest {
-                permissions: vec![tool_name.into()],
-                reason,
-            },
-            format!("Allow tool {tool_name}"),
-        ),
+        _ => match parse_mcp_prefixed_name(tool, &[]) {
+            Some((srv, mtool)) => {
+                let msg = reason
+                    .or_else(|| json_str_owned(input, &["message"]))
+                    .unwrap_or_else(|| format!("Allow MCP tool {mtool} on server {srv}"));
+                decisions = DecisionOption::list(&[
+                    (ALLOW_ONCE, "Allow once", D::AllowOnce),
+                    (DENY_ONCE, "Deny", D::DenyOnce),
+                    (CANCEL, "Cancel", D::Cancel),
+                ]);
+                let title = format!("MCP {srv}: {mtool}");
+                let k = Ik::McpElicitation {
+                    server_name: srv,
+                    message: msg,
+                    requested_schema: None,
+                };
+                (k, title)
+            }
+            None => (
+                Ik::PermissionRequest {
+                    permissions: vec![tool.into()],
+                    reason,
+                },
+                format!("Allow tool {tool}"),
+            ),
+        },
     };
-
     let mut request = InteractionRequest::new(
-        interaction_id,
-        turn_id,
+        iid,
+        tid,
         kind,
-        format!("can_use_tool:{tool_name}"),
+        format!("can_use_tool:{tool}"),
         title,
         decisions,
     );
@@ -181,19 +168,108 @@ pub(crate) fn build_interaction_request(
     BuiltInteraction {
         request,
         allowed_decisions: allowed,
-        is_user_question,
-        question_meta,
+        q_meta,
     }
 }
-
+pub(crate) fn build_denied_tool_request(
+    tool: &str,
+    title: &str,
+    input: &Value,
+    reason: Option<String>,
+) -> DeniedToolRequest {
+    let paths = extract_file_paths(input);
+    let requested = match tool {
+        "Bash" => json_str_owned(input, &["command"]),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Read" | "Glob" | "Grep" | "LS" => {
+            (!paths.is_empty()).then(|| paths.join(", "))
+        }
+        "WebSearch" => json_str_owned(input, &["query"]),
+        "WebFetch" => json_str_owned(input, &["url"]),
+        _ => Some(tool.to_owned()),
+    };
+    DeniedToolRequest {
+        kind: tool.to_ascii_lowercase(),
+        title: (!title.is_empty()).then(|| title.to_owned()),
+        requested,
+        reason,
+    }
+}
+fn extract_urls(node: Option<&Value>, out: &mut Vec<String>) {
+    let Some(v) = node else { return };
+    match v {
+        Value::String(s) => {
+            for tok in s.split(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | ',' | ']' | '}')
+            }) {
+                if let Some(pos) = tok.find("https://").or_else(|| tok.find("http://")) {
+                    let mut clean = tok[pos..].trim_end_matches(['.', ';']);
+                    while clean.ends_with(')')
+                        && clean.matches(')').count() > clean.matches('(').count()
+                    {
+                        clean = &clean[..clean.len() - 1];
+                    }
+                    push_unique_str(out, Some(clean));
+                }
+            }
+        }
+        Value::Array(arr) => arr.iter().for_each(|i| extract_urls(Some(i), out)),
+        Value::Object(map) => {
+            for (k, c) in map {
+                if matches!(k.as_str(), "url" | "href" | "link") {
+                    push_unique_str(out, c.as_str());
+                } else {
+                    extract_urls(Some(c), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+fn tool_ev(
+    tid: &str,
+    id: String,
+    name: String,
+    out: ToolActivityOutcome,
+    call: Option<&ActiveToolCall>,
+    extra: (Option<String>, Vec<String>, Option<DeniedToolRequest>),
+) -> NormalizedEvent {
+    let (sum, urls, denied) = extra;
+    let st = match out {
+        ToolActivityOutcome::Started => ToolActivityStatus::Started,
+        ToolActivityOutcome::Completed => ToolActivityStatus::Completed,
+        _ => ToolActivityStatus::Failed,
+    };
+    let paths = call.map(|c| c.paths.clone()).unwrap_or_default();
+    let (paths_read, paths_written) = match call.map(|c| c.role) {
+        Some(PathRole::Read) => (paths.clone(), Vec::new()),
+        Some(PathRole::Write) => (Vec::new(), paths.clone()),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let mcp_server = call
+        .and_then(|c| c.mcp_server.clone())
+        .or_else(|| parse_mcp_prefixed_name(&name, &[]).map(|(s, _)| s));
+    let det = ToolActivityDetails {
+        mcp_server,
+        paths_read,
+        paths_written,
+        query: call.and_then(|c| c.query.clone()),
+        urls,
+        outcome: Some(out),
+        timestamp: None,
+        denied,
+    };
+    let cmd = call.and_then(|c| c.command.clone());
+    NormalizedEvent::tool_activity(tid.into(), id, name, st, sum, cmd, None, paths)
+        .with_tool_details(det)
+}
 pub(crate) fn parse_assistant_blocks(
     frame: &Value,
-    turn_id: &str,
-    tool_names: &mut HashMap<String, String>,
+    tid: &str,
+    calls: &mut HashMap<String, ActiveToolCall>,
 ) -> (String, Vec<NormalizedEvent>) {
-    let (mut text_out, mut events) = (String::new(), Vec::new());
+    let (mut text_out, mut evs) = (String::new(), Vec::new());
     let Some(msg) = frame.get("message") else {
-        return (text_out, events);
+        return (text_out, evs);
     };
     for b in json_arr(msg, "content") {
         match json_str(b, &["type"]) {
@@ -206,36 +282,54 @@ pub(crate) fn parse_assistant_blocks(
                 let id = json_str(b, &["id"]).unwrap_or("tool-unknown").to_owned();
                 let name = json_str(b, &["name"]).unwrap_or("unknown").to_owned();
                 let inp = b.get("input").unwrap_or(&Value::Null);
-                let cmd = (name == "Bash")
-                    .then(|| json_str(inp, &["command"]).map(str::to_owned))
-                    .flatten();
                 let paths = extract_file_paths(inp);
-                let sum = json_str(inp, &["description"])
-                    .map(str::to_owned)
-                    .or_else(|| cmd.clone())
-                    .or_else(|| paths.first().cloned());
-                tool_names.insert(id.clone(), name.clone());
-                events.push(NormalizedEvent::tool_activity(
-                    turn_id.into(),
-                    id,
-                    name,
-                    ToolActivityStatus::Started,
-                    sum,
-                    cmd,
-                    None,
+                let mut call = ActiveToolCall {
+                    tool_name: name.clone(),
                     paths,
+                    ..Default::default()
+                };
+                match name.as_str() {
+                    "Read" | "Glob" | "Grep" | "LS" => {
+                        call.role = PathRole::Read;
+                        if name == "Grep" {
+                            call.query = json_str_owned(inp, &["pattern"]);
+                        }
+                    }
+                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => call.role = PathRole::Write,
+                    "Bash" => call.command = json_str_owned(inp, &["command"]),
+                    "WebSearch" => call.query = json_str_owned(inp, &["query"]),
+                    "WebFetch" => push_unique_str(&mut call.urls, json_str(inp, &["url"])),
+                    _ if name.starts_with("mcp__") => {
+                        call.mcp_server = parse_mcp_prefixed_name(&name, &[]).map(|(s, _)| s)
+                    }
+                    _ => {}
+                }
+                let sum = json_str_owned(inp, &["description"])
+                    .or_else(|| call.command.clone())
+                    .or_else(|| call.query.clone())
+                    .or_else(|| call.urls.first().cloned())
+                    .or_else(|| call.paths.first().cloned());
+                let extra = (sum, call.urls.clone(), None);
+                evs.push(tool_ev(
+                    tid,
+                    id.clone(),
+                    name,
+                    ToolActivityOutcome::Started,
+                    Some(&call),
+                    extra,
                 ));
+                calls.insert(id, call);
             }
             _ => {}
         }
     }
-    (text_out, events)
+    (text_out, evs)
 }
-
 pub(crate) fn parse_user_tool_results(
     frame: &Value,
-    turn_id: &str,
-    tool_names: &HashMap<String, String>,
+    tid: &str,
+    calls: &HashMap<String, ActiveToolCall>,
+    denied: &mut HashMap<String, (String, DeniedToolRequest)>,
 ) -> Vec<NormalizedEvent> {
     let Some(msg) = frame.get("message") else {
         return Vec::new();
@@ -247,29 +341,42 @@ pub(crate) fn parse_user_tool_results(
             let id = json_str(b, &["tool_use_id"])
                 .unwrap_or("tool-unknown")
                 .to_owned();
-            let name = tool_names
-                .get(&id)
-                .cloned()
+            let (call, den) = (calls.get(&id), denied.remove(&id));
+            let name = call
+                .map(|c| c.tool_name.clone())
+                .or_else(|| den.as_ref().map(|(n, _)| n.clone()))
                 .unwrap_or_else(|| "tool".into());
-            let st = if json_bool(b, &["is_error"]) {
-                ToolActivityStatus::Failed
+            let mut urls = call.map(|c| c.urls.clone()).unwrap_or_default();
+            if matches!(name.as_str(), "WebSearch" | "WebFetch") {
+                extract_urls(b.get("content"), &mut urls);
+            }
+            let (out, dreq) = if let Some((_, d)) = den {
+                (ToolActivityOutcome::Denied, Some(d))
+            } else if json_bool(b, &["is_error"]) {
+                (ToolActivityOutcome::Failed, None)
             } else {
-                ToolActivityStatus::Completed
+                (ToolActivityOutcome::Completed, None)
             };
-            NormalizedEvent::tool_activity(
-                turn_id.into(),
-                id,
-                name,
-                st,
-                extract_summary(b.get("content")),
-                None,
-                None,
-                Vec::new(),
-            )
+            let extra = (extract_summary(b.get("content")), urls, dreq);
+            tool_ev(tid, id, name, out, call, extra)
         })
         .collect()
 }
-
+pub(crate) fn flush_denied_tool_activities(
+    tid: &str,
+    denied: &mut HashMap<String, (String, DeniedToolRequest)>,
+    calls: &HashMap<String, ActiveToolCall>,
+) -> Vec<NormalizedEvent> {
+    denied
+        .drain()
+        .map(|(id, (name, d))| {
+            let call = calls.get(&id);
+            let urls = call.map(|c| c.urls.clone()).unwrap_or_default();
+            let extra = (None, urls, Some(d));
+            tool_ev(tid, id, name, ToolActivityOutcome::Denied, call, extra)
+        })
+        .collect()
+}
 fn extract_summary(content: Option<&Value>) -> Option<String> {
     let raw = match content? {
         Value::String(s) if !s.is_empty() => s.clone(),
@@ -290,14 +397,44 @@ fn extract_summary(content: Option<&Value>) -> Option<String> {
         snippet
     })
 }
-
-/// Classifies Claude wire errors into [`DriverErrorKind`], preserving `native_code`.
-/// Specific native codes take precedence over message text; message phrases only apply
-/// when no specific code is present (or on generic `error_*` subtypes) and never yield `Timeout`.
 pub(crate) fn classify_error(
     native_code: Option<&str>,
     message: &str,
 ) -> (DriverErrorKind, Option<String>) {
+    use DriverErrorKind as K;
+    const CODES: &[(&str, K)] = &[
+        (
+            "invalid_api_key|authentication_error|unauthorized|usage_billed|login_required|auth_required|401",
+            K::Auth,
+        ),
+        (
+            "insufficient_quota|quota_exceeded|billing_error|credit_balance",
+            K::Quota,
+        ),
+        (
+            "rate_limit_error|rate_limit|overloaded_error|too_many_requests|429",
+            K::RateLimit,
+        ),
+        (
+            "invalid_request_error|invalid_config|unknown_flag",
+            K::InvalidConfig,
+        ),
+        (
+            "protocol_error|malformed_control_response|framing_error",
+            K::Protocol,
+        ),
+        ("timeout|request_timeout|timed_out", K::Timeout),
+        ("process_exit|process_exited", K::ProcessExit),
+    ];
+    const PHRASES: &[(&str, K)] = &[
+        (
+            "invalid api key|not logged in|usage_billed|authentication_error",
+            K::Auth,
+        ),
+        ("credit balance|quota exceeded|insufficient quota", K::Quota),
+        ("rate limit|overloaded", K::RateLimit),
+        ("unknown option|unknown flag", K::InvalidConfig),
+    ];
     let preserved = native_code
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -307,202 +444,134 @@ pub(crate) fn classify_error(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let m = message.to_ascii_lowercase();
-    let generic = c.is_empty() || c == "error" || c.starts_with("error_");
-    let has_msg = |keys: &str| keys.split('|').any(|k| m.contains(k));
-    let kind = if !generic {
-        match c.as_str() {
-            "invalid_api_key"
-            | "authentication_error"
-            | "unauthorized"
-            | "usage_billed"
-            | "login_required"
-            | "auth_required"
-            | "401" => DriverErrorKind::Auth,
-            "insufficient_quota" | "quota_exceeded" | "billing_error" | "credit_balance" => {
-                DriverErrorKind::Quota
-            }
-            "rate_limit_error" | "rate_limit" | "overloaded_error" | "too_many_requests"
-            | "429" => DriverErrorKind::RateLimit,
-            "invalid_request_error" if m.contains("credit balance") => DriverErrorKind::Quota,
-            "invalid_request_error" | "invalid_config" | "unknown_flag" => {
-                DriverErrorKind::InvalidConfig
-            }
-            "protocol_error" | "malformed_control_response" | "framing_error" => {
-                DriverErrorKind::Protocol
-            }
-            "timeout" | "request_timeout" | "timed_out" => DriverErrorKind::Timeout,
-            "process_exit" | "process_exited" => DriverErrorKind::ProcessExit,
-            _ => DriverErrorKind::ProviderErrorUnknown,
+    let lookup = |tbl: &[(&str, K)], pred: &dyn Fn(&str) -> bool| {
+        tbl.iter()
+            .find_map(|&(p, k)| p.split('|').any(pred).then_some(k))
+            .unwrap_or(K::ProviderErrorUnknown)
+    };
+    let kind = if !(c.is_empty() || c == "error" || c.starts_with("error_")) {
+        if c == "invalid_request_error" && m.contains("credit balance") {
+            K::Quota
+        } else {
+            lookup(CODES, &|x| c == x)
         }
-    } else if has_msg("invalid api key|not logged in|usage_billed|authentication_error") {
-        DriverErrorKind::Auth
-    } else if has_msg("credit balance|quota exceeded|insufficient quota") {
-        DriverErrorKind::Quota
-    } else if has_msg("rate limit|overloaded") {
-        DriverErrorKind::RateLimit
-    } else if has_msg("unknown option|unknown flag") {
-        DriverErrorKind::InvalidConfig
     } else {
-        DriverErrorKind::ProviderErrorUnknown
+        lookup(PHRASES, &|x| m.contains(x))
     };
     (kind, preserved)
 }
-
 fn non_empty_str(v: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| {
-        v.get(*k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })
+    keys.iter()
+        .find_map(|k| v.get(*k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_owned)
 }
-
 fn non_empty_code(v: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| {
-        let val = v.get(*k)?;
-        if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s.to_owned())
-        } else if let Some(n) = val.as_i64() {
-            Some(n.to_string())
-        } else {
-            val.as_u64().map(|n| n.to_string())
-        }
+    keys.iter().find_map(|k| match v.get(*k)? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
     })
 }
-
 pub(crate) fn extract_error_code(frame: &Value) -> Option<String> {
+    let err = frame.get("error");
     non_empty_code(frame, &["error_code", "code"])
-        .or_else(|| {
-            frame
-                .get("error")
-                .and_then(|e| non_empty_code(e, &["type", "code"]))
-        })
+        .or_else(|| err.and_then(|e| non_empty_code(e, &["type", "code"])))
         .or_else(|| non_empty_str(frame, &["subtype"]).filter(|s| s != "success"))
 }
-
 pub(crate) fn extract_error_message(frame: &Value) -> Option<String> {
-    if let Some(s) = non_empty_str(frame, &["error"]) {
-        return Some(s);
-    }
-    if let Some(s) = frame
+    let err_msg = frame
         .get("error")
-        .and_then(|e| non_empty_str(e, &["message"]))
-    {
+        .and_then(|e| non_empty_str(e, &["message"]));
+    if let Some(s) = non_empty_str(frame, &["error"]).or(err_msg) {
         return Some(s);
     }
     let parts: Vec<&str> = json_arr(frame, "errors")
         .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
         .collect();
     if !parts.is_empty() {
         return Some(parts.join("; "));
     }
-    non_empty_str(frame, &["message"]).or_else(|| {
-        json_bool(frame, &["is_error"])
-            .then(|| non_empty_str(frame, &["result"]))
-            .flatten()
-    })
+    let res = json_bool(frame, &["is_error"])
+        .then(|| non_empty_str(frame, &["result"]))
+        .flatten();
+    non_empty_str(frame, &["message"]).or(res)
 }
-
 pub(crate) fn classify_frame_error(frame: &Value, default_msg: &str) -> DriverError {
     let msg = extract_error_message(frame).unwrap_or_else(|| default_msg.into());
-    let code = extract_error_code(frame);
-    let (mut kind, native_code) = classify_error(code.as_deref(), &msg);
+    let (mut kind, code) = classify_error(extract_error_code(frame).as_deref(), &msg);
     if kind == DriverErrorKind::Timeout {
         kind = DriverErrorKind::ProviderErrorUnknown;
     }
-    DriverError::classified(kind, msg, native_code)
+    DriverError::classified(kind, msg, code)
 }
-
-pub(crate) fn parse_error_frame(frame: &Value, turn_id: Option<String>) -> NormalizedEvent {
+pub(crate) fn parse_error_frame(frame: &Value, tid: Option<String>) -> NormalizedEvent {
     let msg = extract_error_message(frame).unwrap_or_else(|| "claude provider error".into());
-    let code = extract_error_code(frame);
-    let (kind, native_code) = classify_error(code.as_deref(), &msg);
-    NormalizedEvent::error(
-        turn_id,
-        msg,
-        json_bool(frame, &["will_retry", "willRetry"]),
-        kind,
-        native_code,
-    )
+    let (kind, code) = classify_error(extract_error_code(frame).as_deref(), &msg);
+    let retry = json_bool(frame, &["will_retry", "willRetry"]);
+    NormalizedEvent::error(tid, msg, retry, kind, code)
 }
-
 pub(crate) fn parse_result_events(
     frame: &Value,
-    turn_id: &str,
-    fallback: &str,
-    was_interrupted: bool,
+    tid: &str,
+    fb: &str,
+    interrupted: bool,
 ) -> Vec<NormalizedEvent> {
-    let mut events = Vec::new();
-    let subtype = json_str(frame, &["subtype"]).unwrap_or("");
-    let is_error = json_bool(frame, &["is_error"]);
-    let raw_text = json_str(frame, &["result"]).unwrap_or_default();
-    let text = if raw_text.is_empty() {
-        fallback
-    } else {
-        raw_text
-    }
-    .to_owned();
+    let mut evs = Vec::new();
+    let sub = json_str(frame, &["subtype"]).unwrap_or("");
+    let is_err = json_bool(frame, &["is_error"]);
+    let raw = json_str(frame, &["result"]).unwrap_or_default();
+    let text = if raw.is_empty() { fb } else { raw }.to_owned();
     let structured = frame
         .get("structured_output")
         .filter(|v| !v.is_null())
         .cloned();
-
-    if !is_error && (!text.is_empty() || structured.is_some()) {
-        events.push(NormalizedEvent::assistant_message(
-            turn_id.into(),
+    if !is_err && (!text.is_empty() || structured.is_some()) {
+        evs.push(NormalizedEvent::assistant_message(
+            tid.into(),
             None,
             text,
             structured,
         ));
     }
     if let Some(metrics) = parse_usage(frame) {
-        events.push(NormalizedEvent::Usage {
-            turn_id: Some(turn_id.into()),
+        evs.push(NormalizedEvent::Usage {
+            turn_id: Some(tid.into()),
             metrics,
         });
     }
-    let (status, error) = if subtype == "success" && !is_error {
+    let (status, error) = if sub == "success" && !is_err {
         (TurnTerminalStatus::Completed, None)
-    } else if matches!(subtype, "interrupted" | "error_interrupted" | "cancelled")
-        || (was_interrupted && subtype == "error_during_execution")
+    } else if matches!(sub, "interrupted" | "error_interrupted" | "cancelled")
+        || (interrupted && sub == "error_during_execution")
     {
         (
             TurnTerminalStatus::Interrupted,
             extract_error_message(frame),
         )
     } else {
-        let fb = if subtype.is_empty() {
+        let d = if sub.is_empty() {
             "turn failed".into()
         } else {
-            format!("turn ended with subtype '{subtype}'")
+            format!("turn ended with subtype '{sub}'")
         };
-        let msg = extract_error_message(frame).unwrap_or(fb);
-        let code = extract_error_code(frame);
-        let (kind, native_code) = classify_error(code.as_deref(), &msg);
-        events.push(NormalizedEvent::error(
-            Some(turn_id.into()),
+        let msg = extract_error_message(frame).unwrap_or(d);
+        let (kind, nc) = classify_error(extract_error_code(frame).as_deref(), &msg);
+        evs.push(NormalizedEvent::error(
+            Some(tid.into()),
             msg.clone(),
             false,
             kind,
-            native_code,
+            nc,
         ));
         (TurnTerminalStatus::Failed, Some(msg))
     };
-    events.push(NormalizedEvent::turn_completed(
-        turn_id.into(),
-        status,
-        error,
-    ));
-    events
+    evs.push(NormalizedEvent::turn_completed(tid.into(), status, error));
+    evs
 }
-
 fn parse_usage(frame: &Value) -> Option<UsageMetrics> {
     let u = frame.get("usage");
-    let get = |keys: &[&str]| u.and_then(|o| json_u64(o, keys));
+    let get = |k: &[&str]| u.and_then(|o| json_u64(o, k));
     let m = UsageMetrics {
         input_tokens: get(&["input_tokens"]),
         output_tokens: get(&["output_tokens"]),

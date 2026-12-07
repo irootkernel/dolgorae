@@ -2697,3 +2697,528 @@ async fn task136_durable_tool_activity_records_read_write_web_mcp_legacy_and_den
         Some(5)
     );
 }
+
+#[tokio::test]
+async fn post_creation_usage_billed_persists_effective_settings_fails_session_and_rejects_turns() {
+    use dolgorae_core::{DriverErrorKind, SessionStatus, SubmitTurnRequest, TurnTerminalStatus};
+
+    struct PostCreationUsageBilledSession {
+        prov_id: String,
+        effective: Arc<Mutex<EffectiveSettings>>,
+        rx: Option<EventReceiver>,
+        tx: EventSender,
+    }
+
+    impl DriverSession for PostCreationUsageBilledSession {
+        fn provider_session_id(&self) -> &str {
+            &self.prov_id
+        }
+        fn session_capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::default()
+        }
+        fn effective_settings(&self) -> EffectiveSettings {
+            self.effective.lock().unwrap().clone()
+        }
+        fn take_events(&mut self) -> Option<EventReceiver> {
+            self.rx.take()
+        }
+        fn send_turn<'life0, 'async_trait>(
+            &'life0 self,
+            _input: TurnInput,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let eff = Arc::clone(&self.effective);
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                let tid = "turn-post-auth-1".to_owned();
+                {
+                    let mut guard = eff.lock().unwrap();
+                    guard.auth_mode = EffectiveAuthMode::provider_reported(AuthMode::UsageBilled);
+                }
+                let _ = tx
+                    .send(NormalizedEvent::TurnStarted {
+                        turn_id: tid.clone(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(NormalizedEvent::error(
+                        Some(tid.clone()),
+                        "usage-billed authentication detected post-creation".into(),
+                        false,
+                        DriverErrorKind::Auth,
+                        Some("ANTHROPIC_API_KEY".into()),
+                    ))
+                    .await;
+                let _ = tx
+                    .send(NormalizedEvent::turn_completed(
+                        tid.clone(),
+                        TurnTerminalStatus::Failed,
+                        Some("usage_billed detected post-creation".into()),
+                    ))
+                    .await;
+                let _ = tx
+                    .send(NormalizedEvent::SessionClosed {
+                        reason: Some("usage_billed detected post-creation".into()),
+                    })
+                    .await;
+                Ok(TurnAck::new(tid))
+            })
+        }
+        fn interrupt_turn<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _turn_id: &'life1 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn answer_interaction<'life0, 'async_trait>(
+            &'life0 self,
+            _answer: InteractionAnswer,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(ExitProof::unknown()) })
+        }
+    }
+
+    struct PostCreationUsageBilledDriver;
+    impl AgentDriver for PostCreationUsageBilledDriver {
+        fn driver_id(&self) -> &'static str {
+            "post-usage-billed-drv"
+        }
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Ok(DriverCapabilities::from_features(
+                    "post-usage-billed-drv",
+                    Some("1.0.0".into()),
+                    true,
+                    None,
+                    &[],
+                    DriverFeatures::default(),
+                ))
+            })
+        }
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                let (tx, rx) = event_channel(32);
+                let eff = EffectiveSettings {
+                    auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+                    ..EffectiveSettings::default()
+                };
+                Ok(Box::new(PostCreationUsageBilledSession {
+                    prov_id: "prov-post-auth-1".into(),
+                    effective: Arc::new(Mutex::new(eff)),
+                    rx: Some(rx),
+                    tx,
+                }) as Box<dyn DriverSession>)
+            })
+        }
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(DriverError::Unsupported("no resume".into())) })
+        }
+    }
+
+    let tmp = TempDir::new("post-usage-billed");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let engine = CoreEngine::new(
+        CoreConfig::new(home),
+        vec![Arc::new(PostCreationUsageBilledDriver) as Arc<dyn AgentDriver>],
+    )
+    .await
+    .unwrap();
+    let mut req = base_req(&ws, "post-usage-billed-drv", AccessMode::ReadOnly);
+    req.approval_policy = Some(ApprovalPolicy::AutoDeny);
+    req.output_schema = Some(json!({"type": "object"}));
+    let created = engine
+        .create_session(&CallerContext::ExternalHost, req)
+        .await
+        .unwrap();
+    let sid = created.session_id.clone();
+    assert_eq!(
+        created.effective_settings.auth_mode,
+        EffectiveAuthMode::provider_reported(AuthMode::Subscription)
+    );
+
+    let _turn = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &sid,
+            SubmitTurnRequest {
+                text: "trigger post-creation usage_billed".into(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let fetched = loop {
+        let snap = engine
+            .get_session(&CallerContext::ExternalHost, &sid)
+            .await
+            .unwrap();
+        if snap.status == SessionStatus::Failed {
+            break snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for session to transition to Failed: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(fetched.status, SessionStatus::Failed);
+    assert_eq!(
+        fetched.effective_settings.auth_mode,
+        EffectiveAuthMode::provider_reported(AuthMode::UsageBilled)
+    );
+    // Core-merged fields must survive post-creation auth/SessionClosed updates intact.
+    assert_eq!(
+        fetched.effective_settings.working_directory,
+        created.effective_settings.working_directory
+    );
+    assert_eq!(
+        fetched.effective_settings.output_schema,
+        created.effective_settings.output_schema
+    );
+    assert_eq!(
+        fetched.effective_settings.read_roots,
+        created.effective_settings.read_roots
+    );
+    assert_eq!(
+        fetched.effective_settings.mcp_servers,
+        created.effective_settings.mcp_servers
+    );
+
+    let rejected = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &sid,
+            SubmitTurnRequest {
+                text: "must be rejected".into(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect_err("subsequent submit_turn must be rejected on failed session");
+    assert_eq!(rejected.code, ErrorCode::SnapshotConflict);
+}
+
+#[tokio::test]
+async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
+    use dolgorae_core::{SubmitTurnRequest, TurnTerminalStatus};
+
+    struct MutatingSettingsSession {
+        prov_id: String,
+        effective: Arc<Mutex<EffectiveSettings>>,
+        rx: Option<EventReceiver>,
+        tx: EventSender,
+    }
+    impl DriverSession for MutatingSettingsSession {
+        fn provider_session_id(&self) -> &str {
+            &self.prov_id
+        }
+        fn effective_settings(&self) -> EffectiveSettings {
+            self.effective.lock().unwrap().clone()
+        }
+        fn take_events(&mut self) -> Option<EventReceiver> {
+            self.rx.take()
+        }
+        fn send_turn<'life0, 'async_trait>(
+            &'life0 self,
+            _input: TurnInput,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let tx = self.tx.clone();
+            let eff = Arc::clone(&self.effective);
+            Box::pin(async move {
+                {
+                    let mut g = eff.lock().unwrap();
+                    g.model = EffectiveSetting::provider_reported("claude-sonnet-live".into());
+                    g.write_scope.evidence = SettingEvidence::Unverified;
+                    g.network_access.evidence = SettingEvidence::Unverified;
+                    g.read_roots.evidence = SettingEvidence::Unverified;
+                }
+                let _ = tx
+                    .send(NormalizedEvent::TurnStarted {
+                        turn_id: "turn-mut-1".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(NormalizedEvent::turn_completed(
+                        "turn-mut-1".into(),
+                        TurnTerminalStatus::Completed,
+                        None,
+                    ))
+                    .await;
+                Ok(TurnAck::new("turn-mut-1"))
+            })
+        }
+        fn interrupt_turn<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _turn_id: &'life1 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn answer_interaction<'life0, 'async_trait>(
+            &'life0 self,
+            _answer: InteractionAnswer,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let eff = Arc::clone(&self.effective);
+            Box::pin(async move {
+                eff.lock().unwrap().model =
+                    EffectiveSetting::provider_reported("claude-sonnet-closed".into());
+                Ok(ExitProof::unknown())
+            })
+        }
+    }
+
+    struct MutatingSettingsDriver {
+        ro_str: String,
+    }
+    impl AgentDriver for MutatingSettingsDriver {
+        fn driver_id(&self) -> &'static str {
+            "mut-settings-drv"
+        }
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Ok(DriverCapabilities::from_features(
+                    "mut-settings-drv",
+                    Some("1.0.0".into()),
+                    true,
+                    None,
+                    &[],
+                    DriverFeatures {
+                        read_roots: Some(true),
+                        ..DriverFeatures::default()
+                    },
+                ))
+            })
+        }
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let ro = self.ro_str.clone();
+            Box::pin(async move {
+                let (tx, rx) = event_channel(32);
+                let eff = EffectiveSettings {
+                    write_scope: EffectiveSetting::dolgorae_enforced(WriteScope::WorkspaceOnly),
+                    network_access: EffectiveSetting::dolgorae_enforced(false),
+                    read_roots: EffectiveSetting::dolgorae_enforced(vec![ro]),
+                    auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+                    ..EffectiveSettings::default()
+                };
+                Ok(Box::new(MutatingSettingsSession {
+                    prov_id: "prov-mut-1".into(),
+                    effective: Arc::new(Mutex::new(eff)),
+                    rx: Some(rx),
+                    tx,
+                }) as Box<dyn DriverSession>)
+            })
+        }
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(DriverError::Unsupported("no resume".into())) })
+        }
+    }
+
+    let tmp = TempDir::new("mut-settings");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    let ro = tmp.path().join("ro");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ro).unwrap();
+    let ro_str = fs::canonicalize(&ro)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let engine = CoreEngine::new(
+        CoreConfig::new(home),
+        vec![Arc::new(MutatingSettingsDriver {
+            ro_str: ro_str.clone(),
+        }) as Arc<dyn AgentDriver>],
+    )
+    .await
+    .unwrap();
+    let mut req = base_req(&ws, "mut-settings-drv", AccessMode::WorkspaceWrite);
+    req.constraints.write_scope = Some(Constraint::optional(WriteScope::WorkspaceOnly));
+    req.constraints.network_access = Some(Constraint::optional(false));
+    req.constraints.read_roots = Some(Constraint::optional(vec![ro_str]));
+    let created = engine
+        .create_session(&CallerContext::ExternalHost, req)
+        .await
+        .unwrap();
+    let sid = created.session_id.clone();
+    assert_eq!(
+        created.effective_settings.write_scope.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert_eq!(
+        created.effective_settings.network_access.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert_eq!(
+        created.effective_settings.read_roots.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+
+    let _ = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &sid,
+            SubmitTurnRequest {
+                text: "mutate effective settings during turn".into(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let after_turn = loop {
+        let snap = engine
+            .get_session(&CallerContext::ExternalHost, &sid)
+            .await
+            .unwrap();
+        if snap.effective_settings.model.value.as_deref() == Some("claude-sonnet-live") {
+            break snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for TurnCompleted effective_settings refresh: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(
+        after_turn.effective_settings.write_scope.evidence,
+        SettingEvidence::Unverified
+    );
+    assert_eq!(
+        after_turn.effective_settings.network_access.evidence,
+        SettingEvidence::Unverified
+    );
+    assert_eq!(
+        after_turn.effective_settings.read_roots.evidence,
+        SettingEvidence::Unverified
+    );
+
+    let closed = engine
+        .close_session(&CallerContext::ExternalHost, &sid)
+        .await
+        .unwrap();
+    assert_eq!(
+        closed.effective_settings.model.value.as_deref(),
+        Some("claude-sonnet-closed")
+    );
+}

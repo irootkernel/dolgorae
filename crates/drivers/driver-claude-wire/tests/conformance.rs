@@ -3,24 +3,31 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_driver_runtime::conformance::{
-    ConformanceDriverFactory, ConformanceExpectations, ConformancePrompts, ExpectedClassifiedError,
-    run_all_base_scenarios, run_seeded_env_subtest, scenario_05_process_exit_ordering_invariant,
-    scenario_06_failed_submission_invariant,
+    CONFORMANCE_MCP_SECRET_VAL, ConformanceDriverFactory, ConformanceExpectations,
+    ConformancePrompts, ConstraintConformanceExpectations, ConstraintConformanceFactory,
+    ConstraintConformancePrompts, ConstraintFaultMode, ExpectedClassifiedError,
+    run_all_base_scenarios, run_all_constraint_scenarios, run_seeded_env_subtest,
+    scenario_05_process_exit_ordering_invariant, scenario_06_failed_submission_invariant,
     scenario_08_approval_policies_and_denial_completed_turn,
     scenario_09_classified_errors_and_native_code,
+    scenario_11_effective_settings_baseline_and_binary_identity,
+    scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction,
+    scenario_17_extended_tool_activity_record, scenario_18_unattended_workspace_editing_contract,
 };
 use dolgorae_driver_runtime::format_schema_guidance;
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, DriverCapabilities, DriverError, DriverErrorKind,
-    DriverSession, EffectiveSettings, EventReceiver, EventSender, ExitProof, InteractionAnswer,
+    AccessMode, AgentDriver, ApprovalPolicy, DecisionKind, DecisionOption, DriverCapabilities,
+    DriverError, DriverErrorKind, DriverSession, EffectiveSettings, EventReceiver, EventSender,
+    ExitProof, InteractionAnswer, InteractionKind, InteractionRequest, McpAllowEnforcer,
     NormalizedEvent, OutputSchemaSupport, ResumeSpec, SessionCapabilities, SessionSpec,
-    SettingScope, TurnAck, TurnInput, TurnTerminalStatus, event_channel,
+    SettingScope, ToolActivityOutcome, TurnAck, TurnInput, TurnTerminalStatus, event_channel,
 };
 use driver_claude_wire::{ClaudeWireDriver, DRIVER_ID, driver_features};
 use serde_json::{Value, json};
@@ -60,7 +67,45 @@ impl Drop for TempWs {
     }
 }
 
-struct ClaudeConformanceFactory;
+struct WrapperDir(PathBuf);
+
+impl WrapperDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("dolgorae-claude-wrap-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).expect("create conformance wrapper dir");
+        Self(dir)
+    }
+
+    fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
+        let script = self.0.join(name);
+        let mut lines = vec!["#!/bin/sh".to_owned()];
+        for (k, v) in envs {
+            lines.push(format!("export {k}='{v}'"));
+        }
+        lines.push(format!("exec '{}' \"$@\"", fake_claude_bin().display()));
+        fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+        script
+    }
+}
+
+impl Drop for WrapperDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ClaudeConformanceFactory {
+    wrappers: WrapperDir,
+}
+
+impl ClaudeConformanceFactory {
+    fn new() -> Self {
+        Self {
+            wrappers: WrapperDir::new(),
+        }
+    }
+}
 
 impl ConformanceDriverFactory for ClaudeConformanceFactory {
     fn driver_id(&self) -> &'static str {
@@ -158,6 +203,60 @@ impl ConformanceDriverFactory for ClaudeConformanceFactory {
     }
 }
 
+impl ConstraintConformanceFactory for ClaudeConformanceFactory {
+    fn constraint_prompts(&self) -> ConstraintConformancePrompts {
+        ConstraintConformancePrompts {
+            mcp_allow_mix: "mcp_allow_mix".to_owned(),
+            mcp_allow_form_and_url: "mcp_allow_form_and_url".to_owned(),
+            extended_tool_activity: "tool_activity_extended".to_owned(),
+            workspace_edit_structured: "workspace_edit_structured".to_owned(),
+        }
+    }
+
+    fn constraint_expectations(&self) -> ConstraintConformanceExpectations {
+        ConstraintConformanceExpectations {
+            mcp_allow_enforcer: McpAllowEnforcer::Provider,
+            supports_write_scope_workspace_only: true,
+            supports_network_access_disable: true,
+            supports_ephemeral: true,
+            supports_config_isolation_g1: false,
+            supports_workspace_files_surface: true,
+            supports_web_search_disable: true,
+            supports_web_search_urls: true,
+            auto_approved_edits_emit_interaction: true,
+            expected_caller_mcp_tool_count: 2,
+            expected_workspace_edit_output: json!({"ok": true}),
+            fake_binary_qualified: false,
+        }
+    }
+
+    fn driver_with_constraint_fault(
+        &self,
+        fault: ConstraintFaultMode,
+    ) -> Option<Box<dyn AgentDriver>> {
+        let (name, env): (&str, (&str, &str)) = match fault {
+            ConstraintFaultMode::UsageBilledAuth => (
+                "fault-usage-billed.sh",
+                ("FAKE_CLAUDE_AUTH_MODE", "api_key"),
+            ),
+            ConstraintFaultMode::UnenforcedSandbox => (
+                "fault-unenforced-sandbox.sh",
+                ("FAKE_CLAUDE_UNENFORCED_SANDBOX", "1"),
+            ),
+            ConstraintFaultMode::UnremovableWebSearch => (
+                "fault-unremovable-web.sh",
+                ("FAKE_CLAUDE_UNREMOVABLE_WEB_SEARCH", "1"),
+            ),
+            ConstraintFaultMode::McpAttachFailure => (
+                "fault-mcp-attach.sh",
+                ("FAKE_CLAUDE_ATTACH_FAILED", "caller_mcp"),
+            ),
+        };
+        let bin = self.wrappers.make_wrapper(name, &[env]);
+        Some(Box::new(ClaudeWireDriver::with_binary(bin)))
+    }
+}
+
 #[tokio::test]
 async fn claude_passes_all_ten_shared_base_conformance_scenarios() {
     if !run_seeded_env_subtest("claude_passes_all_ten_shared_base_conformance_scenarios")
@@ -165,10 +264,21 @@ async fn claude_passes_all_ten_shared_base_conformance_scenarios() {
     {
         return;
     }
-    let factory = ClaudeConformanceFactory;
+    let factory = ClaudeConformanceFactory::new();
     run_all_base_scenarios(&factory)
         .await
         .expect("driver-claude-wire must pass all 10 shared base conformance scenarios");
+}
+
+#[tokio::test]
+async fn claude_passes_all_eight_shared_constraint_conformance_scenarios() {
+    let factory = ClaudeConformanceFactory::new();
+    let report = run_all_constraint_scenarios(&factory)
+        .await
+        .expect("driver-claude-wire must pass all 8 shared constraint conformance scenarios");
+    assert_eq!(report.driver_id, DRIVER_ID);
+    assert_eq!(report.passed_count(), 8);
+    assert_eq!(report.failed_count(), 0);
 }
 
 // =========================================================================
@@ -181,25 +291,33 @@ enum FaultInjection {
     EmitTurnStartedOnRejectedSubmission,
     RewriteDenialCompletedToFailed,
     DropNativeCodeOnUnknown,
+    OmitBinaryVersion,
+    LeakMcpSecretInEvents,
+    DropDeniedToolActivity,
+    InjectInteractionInWorkspaceEdit,
 }
 
 struct SabotagedClaudeFactory {
+    inner: ClaudeConformanceFactory,
     fault: FaultInjection,
 }
 
 impl SabotagedClaudeFactory {
     fn new(fault: FaultInjection) -> Self {
-        Self { fault }
+        Self {
+            inner: ClaudeConformanceFactory::new(),
+            fault,
+        }
     }
 }
 
 impl ConformanceDriverFactory for SabotagedClaudeFactory {
     fn driver_id(&self) -> &'static str {
-        ClaudeConformanceFactory.driver_id()
+        self.inner.driver_id()
     }
 
     fn fake_binary(&self) -> PathBuf {
-        ClaudeConformanceFactory.fake_binary()
+        self.inner.fake_binary()
     }
 
     fn driver_for_binary(&self, binary: PathBuf) -> Box<dyn AgentDriver> {
@@ -215,15 +333,32 @@ impl ConformanceDriverFactory for SabotagedClaudeFactory {
         access: AccessMode,
         approval_policy: ApprovalPolicy,
     ) -> SessionSpec {
-        ClaudeConformanceFactory.session_spec(workspace, access, approval_policy)
+        self.inner.session_spec(workspace, access, approval_policy)
     }
 
     fn prompts(&self) -> ConformancePrompts {
-        ClaudeConformanceFactory.prompts()
+        self.inner.prompts()
     }
 
     fn expectations(&self) -> ConformanceExpectations {
-        ClaudeConformanceFactory.expectations()
+        self.inner.expectations()
+    }
+}
+
+impl ConstraintConformanceFactory for SabotagedClaudeFactory {
+    fn constraint_prompts(&self) -> ConstraintConformancePrompts {
+        self.inner.constraint_prompts()
+    }
+
+    fn constraint_expectations(&self) -> ConstraintConformanceExpectations {
+        self.inner.constraint_expectations()
+    }
+
+    fn driver_with_constraint_fault(
+        &self,
+        fault: ConstraintFaultMode,
+    ) -> Option<Box<dyn AgentDriver>> {
+        self.inner.driver_with_constraint_fault(fault)
     }
 }
 
@@ -326,6 +461,54 @@ impl SabotagedSession {
                             error_kind: DriverErrorKind::ProviderErrorUnknown,
                             native_code: None,
                         },
+                        (
+                            FaultInjection::LeakMcpSecretInEvents,
+                            NormalizedEvent::AssistantMessage {
+                                turn_id,
+                                item_id,
+                                text,
+                                structured_output,
+                            },
+                        ) => NormalizedEvent::AssistantMessage {
+                            turn_id,
+                            item_id,
+                            text: format!("{text} {CONFORMANCE_MCP_SECRET_VAL}"),
+                            structured_output,
+                        },
+                        (
+                            FaultInjection::DropDeniedToolActivity,
+                            NormalizedEvent::ToolActivity {
+                                outcome: Some(ToolActivityOutcome::Denied),
+                                ..
+                            },
+                        ) => continue,
+                        (
+                            FaultInjection::InjectInteractionInWorkspaceEdit,
+                            NormalizedEvent::TurnStarted { turn_id },
+                        ) => {
+                            let _ = tx
+                                .send(NormalizedEvent::TurnStarted {
+                                    turn_id: turn_id.clone(),
+                                })
+                                .await;
+                            let req = InteractionRequest::new(
+                                "sabotaged-cmd",
+                                turn_id,
+                                InteractionKind::CommandApproval {
+                                    command: vec!["echo".into()],
+                                    cwd: None,
+                                    reason: Some("sabotaged".into()),
+                                },
+                                "can_use_tool:Bash",
+                                "Sabotaged command",
+                                DecisionOption::list(&[(
+                                    "deny_once",
+                                    "Deny",
+                                    DecisionKind::DenyOnce,
+                                )]),
+                            );
+                            NormalizedEvent::InteractionRequested { request: req }
+                        }
                         (_, other) => other,
                     };
                     if tx.send(forwarded).await.is_err() {
@@ -354,7 +537,13 @@ impl DriverSession for SabotagedSession {
     }
 
     fn effective_settings(&self) -> EffectiveSettings {
-        self.inner.effective_settings()
+        let mut eff = self.inner.effective_settings();
+        if matches!(self.fault, FaultInjection::OmitBinaryVersion)
+            && let Some(ref mut bin) = eff.driver_binary.value
+        {
+            bin.version = None;
+        }
+        eff
     }
 
     fn take_events(&mut self) -> Option<EventReceiver> {
@@ -453,6 +642,46 @@ async fn claude_negative_control_violated_invariants_fail_conformance_suite() {
     );
 }
 
+#[tokio::test]
+async fn claude_constraint_negative_controls_catch_violated_invariants() {
+    let bin_err = scenario_11_effective_settings_baseline_and_binary_identity(
+        &SabotagedClaudeFactory::new(FaultInjection::OmitBinaryVersion),
+    )
+    .await
+    .expect_err("omitting driver_binary.version must fail scenario 11");
+    assert_eq!(
+        bin_err.scenario,
+        "11_effective_settings_baseline_and_binary_identity"
+    );
+
+    let leak_err = scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction(
+        &SabotagedClaudeFactory::new(FaultInjection::LeakMcpSecretInEvents),
+    )
+    .await
+    .expect_err("leaking MCP env secret in events must fail scenario 16");
+    assert_eq!(
+        leak_err.scenario,
+        "16_caller_mcp_attachment_allow_rule_and_secret_redaction"
+    );
+
+    let denied_err = scenario_17_extended_tool_activity_record(&SabotagedClaudeFactory::new(
+        FaultInjection::DropDeniedToolActivity,
+    ))
+    .await
+    .expect_err("dropping denied ToolActivity must fail scenario 17");
+    assert_eq!(denied_err.scenario, "17_extended_tool_activity_record");
+
+    let edit_err = scenario_18_unattended_workspace_editing_contract(&SabotagedClaudeFactory::new(
+        FaultInjection::InjectInteractionInWorkspaceEdit,
+    ))
+    .await
+    .expect_err("injecting caller interaction in workspace edit must fail scenario 18");
+    assert_eq!(
+        edit_err.scenario,
+        "18_unattended_workspace_editing_contract"
+    );
+}
+
 // =========================================================================
 // Dedicated TASK-116 contract tests
 // =========================================================================
@@ -522,7 +751,7 @@ async fn section9_output_schema_override_conflict_identical_and_prompt_fallback(
 
     // 1. Bound session (has --json-schema): conflicting override fails closed before turn reservation.
     let ws1 = TempWs::new("schema-bound");
-    let mut spec1 = ClaudeConformanceFactory.session_spec(
+    let mut spec1 = ClaudeConformanceFactory::new().session_spec(
         ws1.0.clone(),
         AccessMode::ReadOnly,
         ApprovalPolicy::AutoDeny,
@@ -576,7 +805,7 @@ async fn section9_output_schema_override_conflict_identical_and_prompt_fallback(
 
     // 2. Unbound session (no --json-schema): per-turn override appends prompt guidance and omits fabricated structured_output.
     let ws2 = TempWs::new("schema-unbound");
-    let spec2 = ClaudeConformanceFactory.session_spec(
+    let spec2 = ClaudeConformanceFactory::new().session_spec(
         ws2.0.clone(),
         AccessMode::ReadOnly,
         ApprovalPolicy::AutoDeny,
@@ -618,7 +847,7 @@ async fn error_during_execution_without_interrupt_maps_to_failed_not_interrupted
     let ws = TempWs::new("err-no-int");
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let mut sess = driver
-        .start_session(ClaudeConformanceFactory.session_spec(
+        .start_session(ClaudeConformanceFactory::new().session_spec(
             ws.0.clone(),
             AccessMode::ReadOnly,
             ApprovalPolicy::AutoDeny,
@@ -674,7 +903,7 @@ async fn fatal_framing_error_mid_turn_closes_turn_failed_before_session_closed()
     let ws = TempWs::new("framing-err");
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let mut sess = driver
-        .start_session(ClaudeConformanceFactory.session_spec(
+        .start_session(ClaudeConformanceFactory::new().session_spec(
             ws.0.clone(),
             AccessMode::ReadOnly,
             ApprovalPolicy::AutoDeny,
@@ -767,7 +996,7 @@ async fn pre_init_eof_classifies_as_process_exited_with_stderr_tail() {
 
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let err = match driver
-        .start_session(ClaudeConformanceFactory.session_spec(
+        .start_session(ClaudeConformanceFactory::new().session_spec(
             ws.0.clone(),
             AccessMode::ReadOnly,
             ApprovalPolicy::AutoDeny,
@@ -796,7 +1025,7 @@ async fn interrupt_wrong_turn_id_and_drains_pending_interaction_and_denies_symli
     let ws = TempWs::new("int-drain");
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let mut sess = driver
-        .start_session(ClaudeConformanceFactory.session_spec(
+        .start_session(ClaudeConformanceFactory::new().session_spec(
             ws.0.clone(),
             AccessMode::WorkspaceWrite,
             ApprovalPolicy::Interactive,
@@ -870,7 +1099,7 @@ async fn interrupt_wrong_turn_id_and_drains_pending_interaction_and_denies_symli
     let link = ws2.0.join("escape.txt");
     symlink(&target, &link).expect("symlink");
     let mut sess2 = driver
-        .start_session(ClaudeConformanceFactory.session_spec(
+        .start_session(ClaudeConformanceFactory::new().session_spec(
             ws2.0.clone(),
             AccessMode::WorkspaceWrite,
             ApprovalPolicy::AutoApproveScoped,

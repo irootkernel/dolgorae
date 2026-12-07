@@ -1095,19 +1095,18 @@ async fn provider_env_hygiene_probe_start_and_resume() {
         .collect();
     assert_eq!(
         lines.len(),
-        4,
-        "expected probe + start + empty-start + resume: {lines:?}"
+        7,
+        "expected probe + 3 auth-status + start + empty-start + resume: {lines:?}"
     );
-    assert!(lines[0]["AQUARIUM_CONTEXT"].is_null());
-    assert!(lines[0]["DOLGORAE_ACTOR_TOKEN"].is_null());
-    assert_eq!(lines[1]["AQUARIUM_CONTEXT"], expected_start);
-    assert!(lines[1]["DOLGORAE_ACTOR_TOKEN"].is_null());
-    assert!(lines[1]["DOLGORAE_LEAK"].is_null());
-    assert!(lines[2]["AQUARIUM_CONTEXT"].is_null());
-    assert!(lines[2]["DOLGORAE_ACTOR_TOKEN"].is_null());
-    assert_eq!(lines[3]["AQUARIUM_CONTEXT"], expected_resume);
-    assert!(lines[3]["DOLGORAE_ACTOR_TOKEN"].is_null());
-    assert!(lines[3]["DOLGORAE_LEAK"].is_null());
+    for (idx, rec) in lines.iter().enumerate() {
+        assert!(rec["DOLGORAE_ACTOR_TOKEN"].is_null(), "spawn #{idx}");
+        assert!(rec["DOLGORAE_LEAK"].is_null(), "spawn #{idx}");
+    }
+    for idx in [0, 1, 3, 4, 5] {
+        assert!(lines[idx]["AQUARIUM_CONTEXT"].is_null(), "spawn #{idx}");
+    }
+    assert_eq!(lines[2]["AQUARIUM_CONTEXT"], expected_start);
+    assert_eq!(lines[6]["AQUARIUM_CONTEXT"], expected_resume);
 }
 
 #[tokio::test]

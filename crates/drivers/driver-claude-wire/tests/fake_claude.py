@@ -147,6 +147,25 @@ def await_control_response(
     return None, "stdin closed before control_response"
 
 
+def split_tool_list(raw_list: list[str]) -> list[str]:
+    out: list[str] = []
+    for item in raw_list:
+        for part in item.split(","):
+            part = part.strip()
+            if part and part not in out:
+                out.append(part)
+    return out
+
+
+def is_tool_allowed_by_flag(tool_name: str, patterns: list[str]) -> bool:
+    for pat in patterns:
+        if pat == tool_name:
+            return True
+        if pat.endswith("*") and tool_name.startswith(pat[:-1]):
+            return True
+    return False
+
+
 def run_can_use_tool(
     stdin_log: Path,
     native_id: str,
@@ -154,18 +173,22 @@ def run_can_use_tool(
     tool_input: dict,
     tool_use_id: str,
     reason: str,
+    extra_req: dict | None = None,
 ) -> tuple[dict | None, str | None]:
+    req = {
+        "subtype": "can_use_tool",
+        "tool_name": tool_name,
+        "input": tool_input,
+        "tool_use_id": tool_use_id,
+        "decision_reason": reason,
+    }
+    if extra_req:
+        req.update(extra_req)
     emit(
         {
             "type": "control_request",
             "request_id": native_id,
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": tool_name,
-                "input": tool_input,
-                "tool_use_id": tool_use_id,
-                "decision_reason": reason,
-            },
+            "request": req,
         }
     )
     return await_control_response(stdin_log, native_id)
@@ -196,6 +219,10 @@ def main() -> int:
                         "AQUARIUM_CONTEXT": os.environ.get("AQUARIUM_CONTEXT"),
                         "DOLGORAE_ACTOR_TOKEN": os.environ.get("DOLGORAE_ACTOR_TOKEN"),
                         "DOLGORAE_LEAK": os.environ.get("DOLGORAE_LEAK"),
+                        "ANTHROPIC_AUTH_TOKEN": os.environ.get("ANTHROPIC_AUTH_TOKEN"),
+                        "CLAUDE_CODE_USE_BEDROCK": os.environ.get("CLAUDE_CODE_USE_BEDROCK"),
+                        "CLAUDE_CODE_USE_VERTEX": os.environ.get("CLAUDE_CODE_USE_VERTEX"),
+                        "CLAUDE_CODE_USE_FOUNDRY": os.environ.get("CLAUDE_CODE_USE_FOUNDRY"),
                     }
                 )
                 + "\n"
@@ -206,11 +233,47 @@ def main() -> int:
         if any(a != "--json" for a in rest):
             sys.stderr.write(f"error: unknown auth status option '{rest}'\n")
             return 1
+        auth_mode = os.environ.get("FAKE_CLAUDE_AUTH_MODE", "").strip()
+        if auth_mode == "api_key":
+            emit(
+                {
+                    "loggedIn": True,
+                    "authMethod": "api_key",
+                    "apiKeySource": "ANTHROPIC_API_KEY",
+                }
+            )
+            return 0
+        if auth_mode == "login_required":
+            emit(
+                {
+                    "loggedIn": False,
+                    "authMethod": "none",
+                    "apiKeySource": "none",
+                }
+            )
+            return 0
+        if auth_mode == "bedrock":
+            emit(
+                {
+                    "loggedIn": True,
+                    "authMethod": "third_party",
+                    "apiProvider": "bedrock",
+                    "apiKeySource": "none",
+                }
+            )
+            return 0
+        if auth_mode == "unknown":
+            emit({"loggedIn": True, "authMethod": "future_unrecognized"})
+            return 0
+        if auth_mode == "fail":
+            sys.stderr.write("unknown command: auth\n")
+            return 1
         emit(
             {
                 "loggedIn": True,
                 "authMethod": "claude.ai",
                 "apiProvider": "firstParty",
+                "apiKeySource": "none",
             }
         )
         return 0
@@ -281,15 +344,36 @@ def main() -> int:
         if mcp_info:
             mcp_info["mcp_servers"] = list(mcp_server_names)
 
-    disallowed = set(variadics.get("--disallowedTools", []))
-    base_tools = list(variadics.get("--tools", DEFAULT_TOOLS))
+    disallowed = set(split_tool_list(variadics.get("--disallowedTools", [])))
+    allowed_patterns = split_tool_list(variadics.get("--allowedTools", []))
+    tools_specified = "--tools" in variadics
+    base_tools = (
+        split_tool_list(variadics["--tools"]) if tools_specified else list(DEFAULT_TOOLS)
+    )
     tools_list = [t for t in base_tools if t and t not in disallowed]
+    if "--restricted" in bools and not tools_specified:
+        tools_list = [t for t in tools_list if t not in ("Bash", "WebFetch")]
+    if os.environ.get("FAKE_CLAUDE_FORCE_INIT_BASH") == "1" and "Bash" not in tools_list:
+        tools_list.append("Bash")
+    if (
+        os.environ.get("FAKE_CLAUDE_UNREMOVABLE_WEB_SEARCH") == "1"
+        and "WebSearch" not in tools_list
+    ):
+        tools_list.append("WebSearch")
     if has_json_schema and "StructuredOutput" not in tools_list:
         tools_list.append("StructuredOutput")
 
     perm_flag = singles.get("--permission-mode", "manual")
     current_perm_mode = "default" if perm_flag == "manual" else perm_flag
     current_model = singles.get("--model") or "claude-sonnet-4-6"
+    init_api_key_source = (
+        os.environ.get("FAKE_CLAUDE_INIT_API_KEY_SOURCE")
+        or mode.get("api_key_source")
+        or "none"
+    )
+    attach_failed = set(
+        split_tool_list([os.environ.get("FAKE_CLAUDE_ATTACH_FAILED", "")])
+    ) | set(mode.get("attach_failed", []))
 
     def emit_system_init() -> None:
         emit(
@@ -297,7 +381,7 @@ def main() -> int:
                 "type": "system",
                 "subtype": "init",
                 "session_id": session_id,
-                "apiKeySource": mode.get("api_key_source", "none"),
+                "apiKeySource": init_api_key_source,
                 "permissionMode": current_perm_mode,
                 "model": current_model,
                 "tools": tools_list,
@@ -313,6 +397,13 @@ def main() -> int:
         "pid": os.getpid(),
         "pgid": os.getpgrp(),
         "session_id": session_id,
+        "restricted": "--restricted" in bools,
+        "no_session_persistence": "--no-session-persistence" in bools,
+        "setting_sources": singles.get("--setting-sources"),
+        "add_dirs": variadics.get("--add-dir", []),
+        "tools": tools_list,
+        "allowed_tools": allowed_patterns,
+        "disallowed_tools": sorted(disallowed),
         **mcp_info,
     }
     (cwd / ".fake_claude_startup.json").write_text(
@@ -334,6 +425,9 @@ def main() -> int:
             req = msg.get("request", {})
             subtype = req.get("subtype")
             if subtype == "initialize":
+                if os.environ.get("FAKE_CLAUDE_HANG_INIT") == "1":
+                    time.sleep(60)
+                    continue
                 if fail_init:
                     emit(
                         {
@@ -346,44 +440,25 @@ def main() -> int:
                         }
                     )
                     continue
+                init_payload: dict = {"commands": ["help", "compact", "clear"]}
+                if os.environ.get("FAKE_CLAUDE_UNENFORCED_SANDBOX") == "1":
+                    init_payload["restricted"] = False
+                if os.environ.get("FAKE_CLAUDE_UNREMOVABLE_WEB_SEARCH") == "1":
+                    init_payload["web_search_enabled"] = True
                 if init_mode == "on_start":
                     emit_system_init()
-                    emit(
-                        {
-                            "type": "control_response",
-                            "response": {
-                                "subtype": "success",
-                                "request_id": req_id,
-                                "response": {"commands": ["help", "compact", "clear"]},
-                            },
-                        }
-                    )
                 elif init_mode == "in_control_response":
-                    emit(
-                        {
-                            "type": "control_response",
-                            "response": {
-                                "subtype": "success",
-                                "request_id": req_id,
-                                "response": {
-                                    "session_id": session_id,
-                                    "commands": ["help", "compact", "clear"],
-                                },
-                            },
-                        }
-                    )
-                else:
-                    # init_mode == "on_first_turn" (real Claude 2.1.332 default)
-                    emit(
-                        {
-                            "type": "control_response",
-                            "response": {
-                                "subtype": "success",
-                                "request_id": req_id,
-                                "response": {"commands": ["help", "compact", "clear"]},
-                            },
-                        }
-                    )
+                    init_payload["session_id"] = session_id
+                emit(
+                    {
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": req_id,
+                            "response": init_payload,
+                        },
+                    }
+                )
             elif subtype == "interrupt":
                 emit(
                     {
@@ -423,22 +498,32 @@ def main() -> int:
                     }
                 )
             elif subtype == "mcp_status":
+                servers_out = []
+                for name in mcp_server_names:
+                    if name in attach_failed:
+                        servers_out.append(
+                            {
+                                "name": name,
+                                "status": "failed",
+                                "error": f"failed to attach {name}",
+                                "tools": [],
+                            }
+                        )
+                    else:
+                        servers_out.append(
+                            {
+                                "name": name,
+                                "status": "connected",
+                                "tools": [{"name": "ping"}, {"name": "status"}],
+                            }
+                        )
                 emit(
                     {
                         "type": "control_response",
                         "response": {
                             "subtype": "success",
                             "request_id": req_id,
-                            "response": {
-                                "mcpServers": [
-                                    {
-                                        "name": name,
-                                        "status": "connected",
-                                        "tools": [],
-                                    }
-                                    for name in mcp_server_names
-                                ]
-                            },
+                            "response": {"mcpServers": servers_out},
                         },
                     }
                 )
@@ -1171,6 +1256,97 @@ def main() -> int:
                     "session_id": session_id,
                 }
             )
+        elif trigger == "mcp_allow_mix":
+            calls = [
+                ("native-mcp-1", "mcp__caller_mcp__ping", {"q": "ok"}, "toolu_mcp_1", "caller mcp"),
+                ("native-mcp-2", "mcp__dolgorae__inbox", {}, "toolu_mcp_2", "internal mailbox"),
+                ("native-mcp-3", "mcp__ambient_mcp__leak", {}, "toolu_mcp_3", "undeclared ambient"),
+            ]
+            notes = []
+            for nid, tname, tinput, tuid, reason in calls:
+                if is_tool_allowed_by_flag(tname, allowed_patterns):
+                    notes.append(f"{tname}:provider_allow")
+                else:
+                    resp, _ = run_can_use_tool(stdin_log, nid, tname, tinput, tuid, reason)
+                    beh = ((resp or {}).get("response") or {}).get("response", {}).get("behavior", "deny")
+                    notes.append(f"{tname}:{beh}")
+            summary = "mcp_allow_mix: " + ", ".join(notes)
+            emit({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": summary}]}, "session_id": session_id})
+            emit({"type": "result", "subtype": "success", "is_error": False, "result": summary, "stop_reason": "end_turn", "session_id": session_id})
+        elif trigger == "mcp_allow_form_and_url":
+            notes = []
+            if is_tool_allowed_by_flag("mcp__caller_mcp__ping", allowed_patterns):
+                notes.append("approval_only:provider_allow")
+            else:
+                resp, _ = run_can_use_tool(stdin_log, "native-fau-1", "mcp__caller_mcp__ping", {}, "toolu_fau_1", "approval only")
+                beh = ((resp or {}).get("response") or {}).get("response", {}).get("behavior", "deny")
+                notes.append(f"approval_only:{beh}")
+            resp_form, _ = run_can_use_tool(
+                stdin_log,
+                "native-fau-2",
+                "mcp__caller_mcp__collect_form",
+                {"message": "Provide token"},
+                "toolu_fau_2",
+                "form input required",
+                extra_req={"requestedSchema": {"type": "object", "properties": {"token": {"type": "string"}}, "required": ["token"]}},
+            )
+            beh_form = ((resp_form or {}).get("response") or {}).get("response", {}).get("behavior", "deny")
+            notes.append(f"form:{beh_form}")
+            resp_url, _ = run_can_use_tool(
+                stdin_log,
+                "native-fau-3",
+                "mcp__caller_mcp__oauth_link",
+                {"url": "https://example.com/oauth"},
+                "toolu_fau_3",
+                "URL authentication required",
+                extra_req={"mode": "url"},
+            )
+            beh_url = ((resp_url or {}).get("response") or {}).get("response", {}).get("behavior", "deny")
+            notes.append(f"url:{beh_url}")
+            summary = "mcp_allow_form_and_url: " + ", ".join(notes)
+            emit({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": summary}]}, "session_id": session_id})
+            emit({"type": "result", "subtype": "success", "is_error": False, "result": summary, "stop_reason": "end_turn", "session_id": session_id})
+        elif trigger == "tool_activity_extended":
+            emit({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_ext_read", "name": "Read", "input": {"file_path": "README.md"}},
+                {"type": "tool_use", "id": "toolu_ext_edit", "name": "Edit", "input": {"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}},
+                {"type": "tool_use", "id": "toolu_ext_mcp", "name": "mcp__caller_mcp__ping", "input": {"q": "ok"}},
+                {"type": "tool_use", "id": "toolu_ext_web", "name": "WebSearch", "input": {"query": "rust async traits"}},
+                {"type": "tool_use", "id": "toolu_ext_denied", "name": "Bash", "input": {"command": "rm -rf /etc"}},
+                {"type": "tool_use", "id": "toolu_ext_failed", "name": "Bash", "input": {"command": "false"}},
+            ]}, "session_id": session_id})
+            run_can_use_tool(stdin_log, "native-ext-deny", "Bash", {"command": "rm -rf /etc"}, "toolu_ext_denied", "run dangerous bash")
+            emit({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_ext_read", "is_error": False, "content": "# Readme"},
+                {"type": "tool_result", "tool_use_id": "toolu_ext_edit", "is_error": False, "content": "updated"},
+                {"type": "tool_result", "tool_use_id": "toolu_ext_mcp", "is_error": False, "content": "pong"},
+                {"type": "tool_result", "tool_use_id": "toolu_ext_web", "is_error": False, "content": [{"type": "text", "text": 'Links: [{"title":"Async Trait Docs","url":"https://docs.rs/async-trait"},{"title":"Rust Lang","url":"https://rust-lang.org"},{"title":"Dup","url":"https://docs.rs/async-trait"}]'}]},
+                {"type": "tool_result", "tool_use_id": "toolu_ext_denied", "is_error": True, "content": "Permission denied"},
+                {"type": "tool_result", "tool_use_id": "toolu_ext_failed", "is_error": True, "content": "exit status 1"},
+            ]}, "session_id": session_id})
+            emit({"type": "result", "subtype": "success", "is_error": False, "result": "extended tool activity done", "stop_reason": "end_turn", "session_id": session_id})
+        elif trigger == "workspace_edit_structured":
+            emit({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_ws_edit", "name": "Edit", "input": {"file_path": "edited.txt", "old_string": "", "new_string": "ok"}},
+            ]}, "session_id": session_id})
+            resp, _ = run_can_use_tool(stdin_log, "native-ws-edit", "Edit", {"file_path": "edited.txt", "old_string": "", "new_string": "ok"}, "toolu_ws_edit", "edit workspace file")
+            beh = ((resp or {}).get("response") or {}).get("response", {}).get("behavior", "deny")
+            if beh == "allow":
+                (cwd / "edited.txt").write_text("edited\n", encoding="utf-8")
+            emit({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_ws_edit", "is_error": beh != "allow", "content": "ok" if beh == "allow" else "denied"},
+            ]}, "session_id": session_id})
+            emit({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "{\"ok\": true}"}]}, "session_id": session_id})
+            emit({"type": "result", "subtype": "success", "is_error": False, "result": "{\"ok\": true}", "structured_output": {"ok": True}, "stop_reason": "end_turn", "session_id": session_id})
+        elif content.startswith("write_path:") or trigger.startswith("write_path:"):
+            target = (
+                content[len("write_path:") :]
+                if content.startswith("write_path:")
+                else trigger[len("write_path:") :]
+            )
+            resp, _ = run_can_use_tool(stdin_log, "native-wr-path", "Write", {"file_path": target, "content": "blocked"}, "toolu_wr_path", "write target path")
+            beh = ((resp or {}).get("response") or {}).get("response", {}).get("behavior", "deny")
+            emit({"type": "result", "subtype": "success", "is_error": False, "result": f"Write:{beh}", "stop_reason": "end_turn", "session_id": session_id})
         elif trigger == "error_without_interrupt":
             emit(
                 {
