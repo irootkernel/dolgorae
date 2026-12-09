@@ -28,9 +28,11 @@ workspace expanded to 9 crates in `TASK-108` by adding the shared
 and human-readable or `--json` CLI subcommands (`version`, `driver list|doctor`
 with top-level `drivers` alias for `driver list`, `role list|show`, `session
 ...` including `turns` / `turn-get`, `purge`, persisted `exit_proof` on
-`get`/`close`, `--context-ref` creation refs, and `--workspace` /
-`--context-ref` list filters, `workspace lease|transfer|release`, `artifact
-read`) are implemented. Only `dolgorae session start` reads ambient
+`get`/`close`, paired `--instructions-name`/`--instructions-text` inline
+instructions with `instruction_name`/`instruction_sha256` on snapshots,
+`--context-ref` creation refs, and `--workspace` / `--context-ref` list
+filters, `workspace lease|transfer|release`, `artifact read`) are
+implemented. Only `dolgorae session start` reads ambient
 `AQUARIUM_CONTEXT` (merging explicit `--context-ref` values first);
 `dolgorae serve` and `dolgorae mcp` never read it, and model-facing MCP tool
 results omit `context_refs` under `ADR-003` (`D11`).

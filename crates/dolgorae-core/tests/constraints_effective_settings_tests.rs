@@ -341,6 +341,7 @@ fn base_req(ws: &Path, driver: &str, access: AccessMode) -> CreateSessionRequest
         workspace: ws.to_path_buf(),
         driver: Some(driver.to_owned()),
         role: None,
+        inline_instructions: None,
         parent_session_id: None,
         model: Some("model-1".to_owned()),
         effort: Some("high".to_owned()),
@@ -926,7 +927,7 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     let legacy = engine
         .get_session(&CallerContext::ExternalHost, "sess-v2-legacy")
@@ -987,7 +988,7 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 5);
+    assert_eq!(partial_ver, 6);
     let partial_legacy = partial_engine
         .get_session(&CallerContext::ExternalHost, "sess-v2-legacy")
         .await

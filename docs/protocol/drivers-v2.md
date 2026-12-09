@@ -1294,7 +1294,8 @@ drivers (`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` after
   records in SQLite (`SCHEMA_VERSION = 3` originally added constraints and
   effective settings; `SCHEMA_VERSION = 4` adds turn-record metadata columns;
   `SCHEMA_VERSION = 5` adds `sessions.exit_proof_json` and `session_artifacts`
-  ownership tracking),
+  ownership tracking; `SCHEMA_VERSION = 6` adds `sessions.instruction_name`
+  with backfill from `sessions.role` for inline instruction and role metadata),
   and overlays the live session-wide
   `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
   driver advertises `DriverCapabilities.qualified_versions: Vec<String>`

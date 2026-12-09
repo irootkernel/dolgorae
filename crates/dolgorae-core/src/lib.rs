@@ -38,7 +38,8 @@ pub use context::{
 pub use engine::CoreEngine;
 pub use error::{CoreError, ErrorBody, ErrorCode, ErrorEnvelope};
 pub use roles::{
-    MAX_ROLE_FILE_BYTES, list_roles, load_role, parse_role_markdown, validate_role_name,
+    MAX_ROLE_FILE_BYTES, list_roles, load_role, parse_inline_instructions, parse_role_markdown,
+    validate_role_name,
 };
 pub use schema::validate_json_schema;
 pub use store::Store;
@@ -46,12 +47,12 @@ pub use types::{
     ActorScope, AnswerInteractionRequest, AnswerInteractionResponse, ArtifactRef, CallerContext,
     CapabilitiesSnapshot, ContextRefsCapabilities, CoreConfig, CreateSessionRequest, Cursor,
     DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_RETAINED_EVENTS, HARD_MAX_DELEGATION_DEPTH,
-    InteractionList, InteractionRecord, InteractionStatus, MailboxMessage, MailboxPage,
-    PostMailboxRequest, PurgeSessionResponse, ReplayResult, ResumeSessionRequest, RoleDetail,
-    RoleSource, RoleSummary, SchemaValidationResult, SessionEvent, SessionFilter, SessionPolicy,
-    SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelineItem, TimelinePage,
-    TurnAccepted, TurnListResponse, TurnRecord, TurnRecordStatus, WaitMode, WaitSessionsRequest,
-    WaitSessionsResponse, WriterLease, now_rfc3339,
+    InlineInstructions, InteractionList, InteractionRecord, InteractionStatus, MailboxMessage,
+    MailboxPage, PostMailboxRequest, PurgeSessionResponse, ReplayResult, ResumeSessionRequest,
+    RoleDetail, RoleSource, RoleSummary, SchemaValidationResult, SessionEvent, SessionFilter,
+    SessionPolicy, SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelineItem,
+    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, TurnRecordStatus, WaitMode,
+    WaitSessionsRequest, WaitSessionsResponse, WriterLease, now_rfc3339,
 };
 
 /// Canonical inline payload ceiling (256 KiB).

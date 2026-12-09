@@ -352,6 +352,7 @@ async fn active_session_resume_failure_rolls_back_to_idle_and_allows_retry() {
             CreateSessionRequest {
                 driver: Some("mock-resume".to_owned()),
                 role: None,
+                inline_instructions: None,
                 workspace: ws.path().to_path_buf(),
                 parent_session_id: None,
                 policy: None,
@@ -524,6 +525,7 @@ async fn idle_and_failed_session_resume_failure_preserves_status_without_spuriou
             CreateSessionRequest {
                 driver: Some("mock-idle-fail".to_owned()),
                 role: None,
+                inline_instructions: None,
                 workspace: ws.path().to_path_buf(),
                 parent_session_id: None,
                 policy: None,
@@ -578,6 +580,7 @@ async fn idle_and_failed_session_resume_failure_preserves_status_without_spuriou
             CreateSessionRequest {
                 driver: Some("mock-idle-fail".to_owned()),
                 role: None,
+                inline_instructions: None,
                 workspace: ws.path().to_path_buf(),
                 parent_session_id: None,
                 policy: None,
@@ -647,6 +650,7 @@ async fn concurrent_close_during_resume_closes_new_driver_and_preserves_closed_s
             CreateSessionRequest {
                 driver: Some("mock-close-race".to_owned()),
                 role: None,
+                inline_instructions: None,
                 workspace: ws.path().to_path_buf(),
                 parent_session_id: None,
                 policy: None,
@@ -720,6 +724,7 @@ async fn turn_placeholder_clearing_is_exact_across_fast_complete_and_duplicate_e
             CreateSessionRequest {
                 driver: Some("mock-placeholder".to_owned()),
                 role: None,
+                inline_instructions: None,
                 workspace: ws.path().to_path_buf(),
                 parent_session_id: None,
                 policy: None,
@@ -963,6 +968,7 @@ async fn finalize_turn_start_error_releases_placeholder_and_unblocks_next_turn()
             CreateSessionRequest {
                 driver: Some("mock-finalize-err".to_owned()),
                 role: None,
+                inline_instructions: None,
                 workspace: ws.path().to_path_buf(),
                 parent_session_id: None,
                 policy: None,

@@ -8,11 +8,11 @@ use std::sync::Arc;
 use dolgorae_api::{API_VERSION, BoundUdsServer, DaemonLock, ServerConfig, UdsClient, url_encode};
 use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, CORE_VERSION, CapabilitiesSnapshot,
-    CoreConfig, CoreEngine, CreateSessionRequest, ExitProof, InteractionList, LeaderExitStatus,
-    MAX_PAGE_BYTES, MailboxMessage, MailboxPage, PgidEmptyStatus, PostMailboxRequest,
-    PurgeSessionResponse, ResumeSessionRequest, RoleDetail, SessionPolicy, SessionSnapshot,
-    SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode,
-    WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    CoreConfig, CoreEngine, CreateSessionRequest, ExitProof, InlineInstructions, InteractionList,
+    LeaderExitStatus, MAX_PAGE_BYTES, MailboxMessage, MailboxPage, PgidEmptyStatus,
+    PostMailboxRequest, PurgeSessionResponse, ResumeSessionRequest, RoleDetail, SessionPolicy,
+    SessionSnapshot, SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord,
+    WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
 };
 use dolgorae_mcp::{McpMode, McpServer, McpServerConfig};
 use dolgorae_spi::AgentDriver;
@@ -265,6 +265,8 @@ pub async fn run_session_start(
     workspace: PathBuf,
     driver: Option<String>,
     role: Option<String>,
+    instructions_name: Option<String>,
+    instructions_text: Option<String>,
     parent_session_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
@@ -276,6 +278,15 @@ pub async fn run_session_start(
     allow_collaboration: Option<bool>,
     explicit_context_refs: Vec<String>,
 ) -> Result<(), String> {
+    let inline_instructions = match (instructions_name, instructions_text) {
+        (Some(name), Some(text)) => Some(InlineInstructions { name, text }),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "--instructions-name and --instructions-text must be provided together".to_owned(),
+            );
+        }
+    };
     let ambient = std::env::var_os(dolgorae_core::AQUARIUM_CONTEXT_ENV);
     let (context_refs, ambient_diag) =
         dolgorae_core::merge_cli_context_refs(&explicit_context_refs, ambient.as_deref())
@@ -307,6 +318,7 @@ pub async fn run_session_start(
         workspace,
         driver,
         role,
+        inline_instructions,
         parent_session_id,
         model,
         effort,
@@ -1023,6 +1035,12 @@ fn format_session_human(snap: &SessionSnapshot) -> String {
         snap.active_turn_id.as_deref().unwrap_or("-"),
         snap.context_refs.join(",")
     );
+    if let Some(ref name) = snap.instruction_name {
+        line.push_str(&format!(" instruction_name={name}"));
+    }
+    if let Some(ref sha) = snap.instruction_sha256 {
+        line.push_str(&format!(" instruction_sha256={sha}"));
+    }
     if let Some(ref proof) = snap.exit_proof {
         line.push_str(&format!(" exit_proof=({})", format_exit_proof_human(proof)));
     }

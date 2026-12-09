@@ -66,7 +66,7 @@ Depth and cycle enforcement rules:
    - Every delegated child computes `depth = parent.depth + 1` strictly along the `parent_session_id` ancestor chain.
    - Any delegation attempt whose resulting `depth > SessionPolicy.max_delegation_depth` is rejected with HTTP `409 Conflict` and error code `DELEGATION_DEPTH_EXCEEDED`.
 2. **Cycle Detection**:
-   - **Ancestor re-entry**: A session MUST NOT delegate to itself or re-enter an active ancestor `(role, workspace)` delegation along its `parent_session_id` chain.
+   - **Ancestor re-entry**: A session MUST NOT delegate to itself or re-enter an active ancestor `(role_or_instruction_name, workspace)` delegation along its `parent_session_id` chain (role names and inline instruction names share one namespace).
    - **Cyclic wait graph**: Any wait/join operation that would introduce a cycle in the active delegation wait graph (`A` waiting on `B` while `B` transitively waits on `A`) MUST be rejected.
    - Both cycle violations fail closed with HTTP `409 Conflict` and error code `DELEGATION_CYCLE`.
 
@@ -275,13 +275,13 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints`, `mcp_servers`, or `inline_instructions` fields, supplying both `role` and `inline_instructions` (or invalid `inline_instructions` name, empty/whitespace text, `> 64 KiB` text, or missing `driver`), empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, or scoped actor attempting to purge sessions or attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
 | `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency mismatch on `turn_id`, `session_generation`, or revision stamps, or purging a non-closed session or a session with unpurged children |
 | `DELEGATION_DEPTH_EXCEEDED` | `409` | Delegated child `depth = parent.depth + 1` exceeds `SessionPolicy.max_delegation_depth` |
-| `DELEGATION_CYCLE` | `409` | Ancestor `(role, workspace)` delegation re-entry or cyclic delegation wait graph |
+| `DELEGATION_CYCLE` | `409` | Ancestor `(role_or_instruction_name, workspace)` delegation re-entry or cyclic delegation wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB` or artifact `> 64 MiB` |
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
 | `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume, resuming a non-persistent session, enforcing a `required: true` constraint, MCP server injection, or attaching a caller-declared MCP server before the first turn) |
@@ -970,11 +970,9 @@ prerequisite before `EPIC-028` starts).*
 
 *Implementing Task: `TASK-130` (core, API, MCP, CLI).*
 
-- Session creation may supply inline instruction text together with a `name` in
-  place of looking up a `.dolgorae/roles/<name>.md` file.
-- The session snapshot returns the instruction name and its SHA-256 digest.
-- Supplying both a role name and inline instructions in the same request is
-  rejected (`400 BAD_REQUEST`). Role files continue working unchanged.
+- Session creation may supply `inline_instructions: { name, text }` (`name` matching `[a-zA-Z0-9_-]+`, non-empty trimmed `text <= 64 KiB` UTF-8 bytes) in place of looking up a `.dolgorae/roles/<name>.md` file. Because no role frontmatter is consulted, an explicit `driver` is required.
+- The session snapshot exposes `instruction_name` and `instruction_sha256` (raw UTF-8 SHA-256 of `inline_instructions.text` for inline sessions; `instruction_name = role` and the role file's snapshot digest for role-file sessions). `instruction_name` participates in the same ancestor `(role_or_instruction_name, workspace)` delegation cycle namespace as `role`.
+- Supplying both `role` and `inline_instructions` in the same request is rejected (`400 BAD_REQUEST`). Role files continue working unchanged.
 
 ### 14.4 Reinforced Mailbox for Notes
 

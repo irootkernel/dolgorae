@@ -177,6 +177,13 @@ paths:
         `network_access`. Authentication mode is checked before session creation
         returns, rejecting `usage_billed` authentication with a classified `auth`
         driver error (`details.driver_error_kind = "auth"`).
+        Optional `inline_instructions` (`{ name, text }`, `additionalProperties: false`,
+        `name` matching `^[a-zA-Z0-9_-]+$`, non-empty `text` <= 64 KiB) may be supplied
+        in place of a role file lookup (`role`); supplying both `role` and
+        `inline_instructions`, or omitting `driver` with `inline_instructions`, fails
+        with `400 BAD_REQUEST`. The resulting `SessionSnapshot` returns
+        `instruction_name` and `instruction_sha256` (raw UTF-8 SHA-256 digest for
+        inline instructions or role-file snapshot digest for role-file sessions).
       parameters:
         - name: Aquarium-Context
           in: header
@@ -1411,6 +1418,21 @@ components:
         driver_binary: { $ref: "#/components/schemas/EffectiveSettingDriverBinary" }
         output_schema: { $ref: "#/components/schemas/EffectiveSettingOutputSchema" }
 
+    InlineInstructions:
+      type: object
+      additionalProperties: false
+      required: [name, text]
+      description: Inline instruction bundle supplied at session creation in place of a role file lookup.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          pattern: "^[a-zA-Z0-9_-]+$"
+        text:
+          type: string
+          minLength: 1
+          description: Non-empty UTF-8 instruction text capped at 65536 UTF-8 bytes.
+
     CreateSessionRequest:
       type: object
       required: [workspace]
@@ -1418,6 +1440,10 @@ components:
         workspace: { type: string }
         driver: { type: [string, "null"] }
         role: { type: [string, "null"] }
+        inline_instructions:
+          oneOf:
+            - $ref: "#/components/schemas/InlineInstructions"
+            - type: "null"
         parent_session_id: { type: [string, "null"] }
         model: { type: [string, "null"] }
         effort: { type: [string, "null"] }
@@ -1471,6 +1497,10 @@ components:
         depth: { type: integer, minimum: 0, maximum: 8 }
         policy: { $ref: "#/components/schemas/SessionPolicy" }
         role: { type: [string, "null"] }
+        instruction_name: { type: [string, "null"] }
+        instruction_sha256:
+          type: [string, "null"]
+          pattern: "^[0-9a-f]{64}$"
         driver: { type: string }
         model: { type: [string, "null"] }
         effort: { type: [string, "null"] }

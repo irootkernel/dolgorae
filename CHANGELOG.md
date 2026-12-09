@@ -9,6 +9,17 @@ development commits.
 
 ### Added
 
+- Add inline instructions (`InlineInstructions { name, text }`) to session
+  creation across `dolgorae-core`, HTTP `POST /v2/sessions`, External Host MCP
+  `dolgorae_session_start`, and CLI `session start` (`--instructions-name` and
+  `--instructions-text`, required as a pair), reporting `instruction_name` and
+  `instruction_sha256` on `SessionSnapshot` (and preserving role-file and plain
+  sessions unchanged). Validate instruction names (`[a-zA-Z0-9_-]+`), non-empty
+  trimmed text, `<= 64 KiB` size, explicit `driver`, unknown fields, and mutual
+  exclusion with `role` (`400 BAD_REQUEST`), enforce ancestor delegation cycle
+  detection across role and inline instruction names, deliver inline text on
+  both start and resume, and persist `sessions.instruction_name` via an atomic,
+  idempotent SQLite `v5 -> v6` migration (`SCHEMA_VERSION = 6`).
 - Add session purge (`POST /v2/sessions/{id}/purge`, External Host MCP
   `dolgorae_session_purge`, CLI `session purge`) returning an explicit
   `PurgeSessionResponse` (`403 FORBIDDEN_SCOPE` for scoped actors,

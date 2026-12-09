@@ -36,7 +36,7 @@ use self::helpers::db_err;
 
 pub(crate) use self::tokens::generate_actor_token;
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 const DB_CHANNEL_CAPACITY: usize = 1024;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -63,6 +63,7 @@ pub(crate) struct NewSessionRow {
     pub policy: SessionPolicy,
     pub allow_delegation: bool,
     pub role: Option<String>,
+    pub instruction_name: Option<String>,
     pub role_snapshot_sha256: Option<String>,
     pub role_instructions: Option<String>,
     pub driver: String,
@@ -315,17 +316,24 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
                 migrate_v2_to_v3(&tx)?;
                 migrate_v3_to_v4(&tx)?;
                 migrate_v4_to_v5(&tx)?;
+                migrate_v5_to_v6(&tx)?;
             }
             2 => {
                 migrate_v2_to_v3(&tx)?;
                 migrate_v3_to_v4(&tx)?;
                 migrate_v4_to_v5(&tx)?;
+                migrate_v5_to_v6(&tx)?;
             }
             3 => {
                 migrate_v3_to_v4(&tx)?;
                 migrate_v4_to_v5(&tx)?;
+                migrate_v5_to_v6(&tx)?;
             }
-            4 => migrate_v4_to_v5(&tx)?,
+            4 => {
+                migrate_v4_to_v5(&tx)?;
+                migrate_v5_to_v6(&tx)?;
+            }
+            5 => migrate_v5_to_v6(&tx)?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
@@ -615,6 +623,21 @@ fn migrate_v4_to_v5(tx: &Transaction<'_>) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn migrate_v5_to_v6(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    if !has_column(tx, "sessions", "instruction_name")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN instruction_name TEXT;")
+            .map_err(db_err)?;
+    }
+    tx.execute(
+        "UPDATE sessions
+         SET instruction_name = role
+         WHERE instruction_name IS NULL AND role IS NOT NULL",
+        [],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
 fn chmod_0600_if_exists(path: &Path) -> Result<(), CoreError> {
     if path.exists() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -646,6 +669,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     allow_actor_collaboration INTEGER NOT NULL,
     allow_delegation INTEGER NOT NULL DEFAULT 0,
     role TEXT,
+    instruction_name TEXT,
     role_snapshot_sha256 TEXT,
     role_instructions TEXT,
     driver TEXT NOT NULL,

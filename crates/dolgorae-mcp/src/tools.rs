@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use dolgorae_api::{UdsClient, url_encode};
 use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, AttachmentRef, CapabilitiesSnapshot,
-    CoreError, CreateSessionRequest, InteractionList, MAX_INLINE_BYTES, MailboxMessage,
-    MailboxPage, PostMailboxRequest, PurgeSessionResponse, SessionPolicy, SessionSnapshot,
-    SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode,
-    WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    CoreError, CreateSessionRequest, InlineInstructions, InteractionList, MAX_INLINE_BYTES,
+    MailboxMessage, MailboxPage, PostMailboxRequest, PurgeSessionResponse, SessionPolicy,
+    SessionSnapshot, SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord,
+    WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
 };
 use serde_json::{Value, json};
 
@@ -97,7 +97,7 @@ fn external_host_tools() -> Vec<Value> {
         ),
         tool(
             "dolgorae_session_start",
-            "Start a root session with optional Role and SessionPolicy.",
+            "Start a root session with optional Role or inline_instructions and SessionPolicy.",
             json!({
                 "type": "object",
                 "required": ["workspace"],
@@ -105,6 +105,15 @@ fn external_host_tools() -> Vec<Value> {
                     "workspace": { "type": "string" },
                     "driver": { "type": "string" },
                     "role": { "type": "string" },
+                    "inline_instructions": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["name", "text"],
+                        "properties": {
+                            "name": { "type": "string", "minLength": 1, "pattern": "^[a-zA-Z0-9_-]+$" },
+                            "text": { "type": "string", "minLength": 1 }
+                        }
+                    },
                     "parent_session_id": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
@@ -472,6 +481,7 @@ async fn dispatch_external_tool(
                 workspace: PathBuf::from(req_str(&args, "workspace")?),
                 driver: opt_str(&args, "driver").map(str::to_owned),
                 role: opt_str(&args, "role").map(str::to_owned),
+                inline_instructions: opt_deser::<InlineInstructions>(&args, "inline_instructions")?,
                 parent_session_id: opt_str(&args, "parent_session_id").map(str::to_owned),
                 model: opt_str(&args, "model").map(str::to_owned),
                 effort: opt_str(&args, "effort").map(str::to_owned),
@@ -709,6 +719,7 @@ async fn dispatch_scoped_tool(
                 workspace,
                 driver,
                 role,
+                inline_instructions: None,
                 parent_session_id: Some(self_snap.session_id.clone()),
                 model: opt_str(&args, "model").map(str::to_owned),
                 effort: opt_str(&args, "effort").map(str::to_owned),

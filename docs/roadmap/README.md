@@ -1187,7 +1187,7 @@ API, MCP, and CLI tests cover HTTP `POST /v2/sessions/{id}/purge`, External Host
 
 ### TASK-130: Accept Inline Instructions
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-034`.
 
 Accept an instruction text with a name at session creation, in place of a role
@@ -1195,8 +1195,29 @@ file lookup. Return its SHA-256 in the session snapshot. Role files keep
 working as they do today. Synchronize `docs/protocol/openapi-v2.yaml` and
 `docs/protocol/mcp-v2.md`.
 
-Verification: core, API, and MCP tests cover an inline session, the returned
-hash, and a request that names both a role and inline instructions.
+Delivered: Added `InlineInstructions { name, text }` (`#[serde(deny_unknown_fields)]`)
+to `CreateSessionRequest`, additive `instruction_name` and `instruction_sha256`
+on `SessionSnapshot`, `parse_inline_instructions` validation (`[a-zA-Z0-9_-]+`,
+non-empty trimmed text, `<= 64 KiB`, raw UTF-8 SHA-256), atomic idempotent
+SQLite `v5 -> v6` migration (`sessions.instruction_name` with backfill from
+`sessions.role`), `CoreEngine::create_session` mutual-exclusion (`400
+BAD_REQUEST` on `role` + `inline_instructions` or missing `driver`),
+`SessionSpec`/`ResumeSpec` delivery and ancestor delegation cycle enforcement
+across role and inline instruction names, HTTP `POST /v2/sessions` and External
+Host MCP `dolgorae_session_start` exposure, CLI `session start
+--instructions-name` / `--instructions-text` (paired-flag validation) plus
+human-readable snapshot formatting, synchronized OpenAPI/MCP/driver/spec/skill
+docs, and core/API/MCP/CLI tests.
+
+Verification: core tests cover inline instruction start, resume, and restart
+persistence (`SessionSpec`/`ResumeSpec` delivery + `instruction_name` + exact
+raw SHA-256 without role-file lookup), role-file and plain session
+regressions, `400 BAD_REQUEST` rejections (`role` + `inline_instructions`,
+unknown fields, invalid names, empty/whitespace and `> 64 KiB` text, missing
+`driver`), `409 DELEGATION_CYCLE` across inline/role ancestor combinations, and
+idempotent SQLite `v5 -> v6` migration; API, MCP, and CLI tests cover HTTP
+`POST /v2/sessions`, External Host `dolgorae_session_start`, and paired vs.
+unpaired `--instructions-name`/`--instructions-text` flags and human output.
 
 ### TASK-131: Reinforce the Mailbox for Notes
 

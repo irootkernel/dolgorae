@@ -658,6 +658,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
                 workspace: ws.path().to_path_buf(),
                 driver: Some("mock-drv".to_owned()),
                 role: Some("lead".to_owned()),
+                inline_instructions: None,
                 parent_session_id: None,
                 model: None,
                 effort: None,
@@ -1673,6 +1674,122 @@ async fn mcp_session_purge_and_exit_proof_external_only() {
         .call_tool("dolgorae_session_purge", json!({ "session_id": sid }))
         .await;
     assert!(repeat_err && repeat_val["error"]["code"] == "NOT_FOUND");
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn mcp_session_start_inline_instructions_and_rejections() {
+    let home = TempDir::new("mcp-t130-home");
+    let ws = TempDir::new("mcp-t130-ws");
+    fs::create_dir_all(ws.path().join(".dolgorae/roles")).unwrap();
+    fs::write(
+        ws.path().join(".dolgorae/roles/auditor.md"),
+        "---\ndriver: mock-drv\naccess: read_only\n---\nAudit everything.",
+    )
+    .unwrap();
+
+    let drv = MockDriver::new();
+    let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
+
+    let ext_mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ExternalHost,
+        socket_path: sock.clone(),
+        actor_token: None,
+        self_session_id: None,
+    })
+    .unwrap();
+    let mut ext = McpTestHarness::spawn(ext_mcp);
+
+    // 1. Verify schema advertises inline_instructions with additionalProperties: false.
+    let list = ext.rpc("tools/list", json!({})).await;
+    let start_tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "dolgorae_session_start")
+        .expect("dolgorae_session_start tool");
+    let inline_schema = &start_tool["inputSchema"]["properties"]["inline_instructions"];
+    assert_eq!(inline_schema["type"], "object");
+    assert_eq!(inline_schema["additionalProperties"], json!(false));
+    assert_eq!(inline_schema["required"], json!(["name", "text"]));
+
+    // 2. Start inline session via MCP -> returns instruction_name and exact SHA-256 (omits context_refs).
+    let text = "Maintain workspace wiki without prompting.";
+    let expected_sha = dolgorae_core::parse_inline_instructions("wiki-agent", text).unwrap();
+    let (is_err, started) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "inline_instructions": {
+                    "name": "wiki-agent",
+                    "text": text
+                },
+                "context_refs": ["aq:podway:task:t130-mcp"]
+            }),
+        )
+        .await;
+    assert!(!is_err, "inline start failed: {started}");
+    assert!(started["role"].is_null());
+    assert_eq!(started["instruction_name"], "wiki-agent");
+    assert_eq!(started["instruction_sha256"], expected_sha);
+    assert!(started.get("context_refs").is_none());
+
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    let (get_err, fetched) = ext
+        .call_tool("dolgorae_session_get", json!({ "session_id": sid }))
+        .await;
+    assert!(!get_err, "session_get failed: {fetched}");
+    assert_eq!(fetched["instruction_name"], "wiki-agent");
+    assert_eq!(fetched["instruction_sha256"], expected_sha);
+    assert!(fetched.get("context_refs").is_none());
+
+    // 3. Role-file session continues working unchanged.
+    let (role_err, role_started) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "role": "auditor"
+            }),
+        )
+        .await;
+    assert!(!role_err, "role start failed: {role_started}");
+    assert_eq!(role_started["role"], "auditor");
+    assert_eq!(role_started["instruction_name"], "auditor");
+    assert_eq!(
+        role_started["instruction_sha256"].as_str().unwrap().len(),
+        64
+    );
+
+    // 4. Rejections -> BAD_REQUEST.
+    let (both_err, both_val) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "role": "auditor",
+                "inline_instructions": { "name": "wiki-agent", "text": text }
+            }),
+        )
+        .await;
+    assert!(both_err && both_val["error"]["code"] == "BAD_REQUEST");
+
+    let (unknown_err, unknown_val) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "inline_instructions": { "name": "wiki-agent", "text": text, "unexpected": true }
+            }),
+        )
+        .await;
+    assert!(unknown_err && unknown_val["error"]["code"] == "BAD_REQUEST");
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

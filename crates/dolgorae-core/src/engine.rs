@@ -526,6 +526,18 @@ impl CoreEngine {
         caller: &CallerContext,
         mut req: CreateSessionRequest,
     ) -> Result<SessionSnapshot, CoreError> {
+        if req.role.is_some() && req.inline_instructions.is_some() {
+            return Err(CoreError::bad_request(
+                "cannot specify both 'role' and 'inline_instructions' in the same request",
+            ));
+        }
+        let inline_sha256 = match req.inline_instructions.as_ref() {
+            Some(inline) => Some(roles::parse_inline_instructions(
+                &inline.name,
+                &inline.text,
+            )?),
+            None => None,
+        };
         let explicit_refs = crate::context::validate_explicit_context_refs(&req.context_refs)?;
         let canon_ws = canonicalize_workspace(&req.workspace)?;
         let canon_ws_str = path_to_string(&canon_ws)?;
@@ -668,17 +680,22 @@ impl CoreEngine {
             }
         }
 
-        // Ancestor (role, canonical_workspace) re-entry cycle detection.
-        if let (Some(pid), Some(role_name)) = (parent_id.as_deref(), req.role.as_deref()) {
+        // Ancestor (role/instruction_name, canonical_workspace) re-entry cycle detection.
+        let candidate_instruction_name = req
+            .role
+            .as_deref()
+            .or(req.inline_instructions.as_ref().map(|i| i.name.as_str()));
+        if let (Some(pid), Some(inst_name)) = (parent_id.as_deref(), candidate_instruction_name) {
             let ancestors = self.inner.store.get_ancestors(pid).await?;
             for anc in ancestors {
+                let anc_name = anc.role.as_deref().or(anc.instruction_name.as_deref());
                 if matches!(anc.status, SessionStatus::Active | SessionStatus::Idle)
-                    && anc.role.as_deref() == Some(role_name)
+                    && anc_name == Some(inst_name)
                     && anc.workspace == canon_ws_str
                 {
                     return Err(CoreError::delegation_cycle(format!(
-                        "delegation cycle: ancestor '{}' already owns role '{}' on workspace '{}'",
-                        anc.session_id, role_name, canon_ws_str
+                        "delegation cycle: ancestor '{}' already owns role/instruction '{}' on workspace '{}'",
+                        anc.session_id, inst_name, canon_ws_str
                     )));
                 }
             }
@@ -726,10 +743,18 @@ impl CoreEngine {
             .output_schema
             .clone()
             .or_else(|| loaded_role.as_ref().and_then(|r| r.output_schema.clone()));
-        let role_instructions = loaded_role.as_ref().map(|r| r.instructions.clone());
-        let role_snapshot_sha256 = loaded_role
-            .as_ref()
-            .map(|r| r.summary.snapshot_sha256.clone());
+        let (instruction_name, role_snapshot_sha256, role_instructions) =
+            if let Some(inline) = req.inline_instructions {
+                (Some(inline.name), inline_sha256, Some(inline.text))
+            } else if let Some(loaded) = loaded_role.as_ref() {
+                (
+                    req.role.clone(),
+                    Some(loaded.summary.snapshot_sha256.clone()),
+                    Some(loaded.instructions.clone()),
+                )
+            } else {
+                (None, None, None)
+            };
 
         let stored_context_refs = match parent_record.as_ref() {
             Some(parent) => crate::context::merge_inherited_context_refs(
@@ -836,6 +861,7 @@ impl CoreEngine {
                 policy,
                 allow_delegation: req.allow_delegation,
                 role: req.role,
+                instruction_name,
                 role_snapshot_sha256,
                 role_instructions,
                 driver: driver_id,

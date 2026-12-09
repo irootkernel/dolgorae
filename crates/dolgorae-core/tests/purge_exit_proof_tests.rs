@@ -308,6 +308,7 @@ fn create_req(ws: &Path, parent: Option<String>) -> CreateSessionRequest {
         workspace: ws.to_path_buf(),
         driver: Some("proof-drv".to_owned()),
         role: None,
+        inline_instructions: None,
         parent_session_id: parent,
         model: None,
         effort: None,
@@ -1238,7 +1239,7 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     // Closed & failed sessions receive ExitProof::unknown(); idle session keeps None.
     assert_eq!(
@@ -1306,7 +1307,7 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 5);
+    assert_eq!(partial_ver, 6);
     assert_eq!(
         partial_engine
             .get_session(&CallerContext::ExternalHost, "sess-v4-closed")

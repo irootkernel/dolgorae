@@ -394,6 +394,7 @@ async fn turn_records_denial_and_core_output_schema_precedence() {
                 workspace: ws.path().to_path_buf(),
                 driver: Some("drv-prompt".to_owned()),
                 role: None,
+                inline_instructions: None,
                 parent_session_id: None,
                 model: None,
                 effort: None,
@@ -1026,7 +1027,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     let list = engine
         .list_turns(&CallerContext::ExternalHost, "sess-v3")
@@ -1066,7 +1067,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 5);
+    assert_eq!(partial_ver, 6);
     let rec = partial_engine
         .get_turn(&CallerContext::ExternalHost, "sess-v3", "turn-legacy-1")
         .await
@@ -1106,6 +1107,7 @@ async fn turn_records_scope_auth_and_native_session_only_override() {
                 workspace: ws.path().to_path_buf(),
                 driver: Some("drv-sess-only".to_owned()),
                 role: None,
+                inline_instructions: None,
                 parent_session_id: None,
                 model: None,
                 effort: None,
@@ -1186,6 +1188,7 @@ async fn turn_records_scope_auth_and_native_session_only_override() {
                 workspace: ws.path().to_path_buf(),
                 driver: Some("drv-prompt-resume".to_owned()),
                 role: None,
+                inline_instructions: None,
                 parent_session_id: Some(parent.session_id.clone()),
                 model: None,
                 effort: None,
@@ -1311,6 +1314,7 @@ async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_c
                 workspace: ws.path().to_path_buf(),
                 driver: Some("drv-prompt-rework".to_owned()),
                 role: None,
+                inline_instructions: None,
                 parent_session_id: None,
                 model: None,
                 effort: None,
@@ -1648,6 +1652,7 @@ async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_c
                 workspace: ws.path().to_path_buf(),
                 driver: Some("drv-prompt-rework".to_owned()),
                 role: None,
+                inline_instructions: None,
                 parent_session_id: None,
                 model: None,
                 effort: None,
@@ -1841,7 +1846,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v1_upgraded, 5);
+    assert_eq!(v1_upgraded, 6);
     assert!(
         eng1.list_turns(&CallerContext::ExternalHost, "sess-v1")
             .await
@@ -2005,7 +2010,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v2_upgraded, 5);
+    assert_eq!(v2_upgraded, 6);
     assert!(
         eng2.list_turns(&CallerContext::ExternalHost, "sess-v2")
             .await
@@ -2070,6 +2075,7 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
                     workspace: ws.path().to_path_buf(),
                     driver: Some(driver_id.to_owned()),
                     role: None,
+                    inline_instructions: None,
                     parent_session_id: None,
                     model: None,
                     effort: None,
@@ -2156,6 +2162,7 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
                 workspace: ws.path().to_path_buf(),
                 driver: Some("drv-unknown".to_owned()),
                 role: None,
+                inline_instructions: None,
                 parent_session_id: None,
                 model: None,
                 effort: None,

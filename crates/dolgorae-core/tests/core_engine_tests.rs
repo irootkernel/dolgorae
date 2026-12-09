@@ -512,6 +512,7 @@ fn base_create_req(workspace: &Path, driver: &str) -> CreateSessionRequest {
         workspace: workspace.to_path_buf(),
         driver: Some(driver.to_owned()),
         role: None,
+        inline_instructions: None,
         parent_session_id: None,
         model: None,
         effort: None,
@@ -3301,7 +3302,7 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 }
 
 #[tokio::test]

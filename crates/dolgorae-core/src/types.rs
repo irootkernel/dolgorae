@@ -244,6 +244,14 @@ impl SessionStatus {
     }
 }
 
+/// Inline instruction bundle supplied at session creation in place of a role file (`specs` §14.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineInstructions {
+    pub name: String,
+    pub text: String,
+}
+
 /// Request to start a root session or delegated child actor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
@@ -251,6 +259,8 @@ pub struct CreateSessionRequest {
     pub driver: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
+    pub inline_instructions: Option<InlineInstructions>,
     #[serde(default)]
     pub parent_session_id: Option<String>,
     #[serde(default)]
@@ -299,6 +309,10 @@ pub struct SessionSnapshot {
     pub policy: SessionPolicy,
     #[serde(default)]
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_sha256: Option<String>,
     pub driver: String,
     #[serde(default)]
     pub model: Option<String>,

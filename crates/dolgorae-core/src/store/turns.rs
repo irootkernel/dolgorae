@@ -1056,6 +1056,7 @@ mod tests {
                 policy: SessionPolicy::default(),
                 allow_delegation: false,
                 role: None,
+                instruction_name: None,
                 role_snapshot_sha256: None,
                 role_instructions: None,
                 driver: "mock".to_owned(),

@@ -1735,3 +1735,210 @@ fn cli_session_purge_and_exit_proof_json_and_human() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 }
+
+#[test]
+fn cli_session_start_inline_instructions_json_human_and_unpaired_flags() {
+    let home = TempDir::new("t130-home");
+    let ws = TempDir::new("t130-ws");
+    let bins = TempDir::new("t130-bins");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let fake_claude = make_python_wrapper(
+        bins.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let fake_agy = make_python_wrapper(
+        bins.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+
+    let mut serve_cmd = Command::new(dolgorae_bin());
+    serve_cmd
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env("DOLGORAE_CODEX_BIN", &fake_codex)
+        .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
+        .env("DOLGORAE_AGY_BIN", &fake_agy)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let daemon = ChildGuard::new(serve_cmd.spawn().expect("spawn dolgorae serve"));
+
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "daemon socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let text = "Keep docs synchronized with code.";
+    let expected_sha = dolgorae_core::parse_inline_instructions("doc-sync", text).unwrap();
+
+    // 1. JSON start with paired --instructions-name and --instructions-text.
+    let started = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--instructions-name",
+            "doc-sync",
+            "--instructions-text",
+            text,
+        ],
+    );
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    assert!(started["role"].is_null());
+    assert_eq!(started["instruction_name"], "doc-sync");
+    assert_eq!(started["instruction_sha256"], expected_sha);
+
+    // 2. Human-readable `session get` prints instruction_name and instruction_sha256.
+    let get_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "get", &sid])
+        .output()
+        .expect("run human session get");
+    assert!(get_human.status.success());
+    let get_human_str = String::from_utf8_lossy(&get_human.stdout);
+    assert!(
+        get_human_str.contains("instruction_name=doc-sync")
+            && get_human_str.contains(&format!("instruction_sha256={expected_sha}")),
+        "expected instruction metadata in human output: {get_human_str}"
+    );
+
+    // 3. Human-readable `session start` also prints instruction_name and instruction_sha256.
+    let start_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args([
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--instructions-name",
+            "doc-sync",
+            "--instructions-text",
+            text,
+        ])
+        .output()
+        .expect("run human session start");
+    assert!(start_human.status.success());
+    let start_human_str = String::from_utf8_lossy(&start_human.stdout);
+    assert!(
+        start_human_str.contains("instruction_name=doc-sync")
+            && start_human_str.contains(&format!("instruction_sha256={expected_sha}")),
+        "expected instruction metadata in human start output: {start_human_str}"
+    );
+
+    // 4. Unpaired --instructions-name or --instructions-text fails cleanly non-zero.
+    for unpaired in [
+        vec![
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--instructions-name",
+            "only-name",
+        ],
+        vec![
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--instructions-text",
+            "only text",
+        ],
+    ] {
+        let out = Command::new(dolgorae_bin())
+            .env("HOME", home.path())
+            .env("DOLGORAE_HOME", home.path())
+            .env("DOLGORAE_SOCKET", &sock)
+            .arg("--home")
+            .arg(home.path())
+            .arg("--socket")
+            .arg(&sock)
+            .args(&unpaired)
+            .output()
+            .expect("run unpaired instructions flag");
+        assert!(!out.status.success(), "expected failure for {unpaired:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--instructions-name") && stderr.contains("--instructions-text"),
+            "expected clear pairing error, got: {stderr}"
+        );
+    }
+
+    // 5. Supplying both --role and inline instructions fails non-zero.
+    let both_out = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args([
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--role",
+            "qa",
+            "--instructions-name",
+            "doc-sync",
+            "--instructions-text",
+            text,
+        ])
+        .output()
+        .expect("run role + inline");
+    assert!(!both_out.status.success());
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

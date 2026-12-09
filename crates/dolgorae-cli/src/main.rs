@@ -154,6 +154,10 @@ enum SessionCmd {
         driver: Option<String>,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long = "instructions-name")]
+        instructions_name: Option<String>,
+        #[arg(long = "instructions-text")]
+        instructions_text: Option<String>,
         #[arg(long)]
         parent: Option<String>,
         #[arg(long)]
@@ -383,6 +387,8 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 workspace,
                 driver,
                 role,
+                instructions_name,
+                instructions_text,
                 parent,
                 model,
                 effort,
@@ -400,6 +406,8 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                     workspace,
                     driver,
                     role,
+                    instructions_name,
+                    instructions_text,
                     parent,
                     model,
                     effort,

@@ -50,6 +50,25 @@ pub fn validate_role_name(name: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates inline instructions (`name` + `text`) and returns the lowercase
+/// 64-hex SHA-256 digest of the raw UTF-8 `text` bytes (`specs` §14.3).
+pub fn parse_inline_instructions(name: &str, text: &str) -> Result<String, CoreError> {
+    validate_role_name(name)?;
+    if text.trim().is_empty() {
+        return Err(CoreError::bad_request(
+            "inline instructions text must not be empty",
+        ));
+    }
+    if text.len() > MAX_ROLE_FILE_BYTES {
+        return Err(CoreError::bad_request(format!(
+            "inline instructions '{name}' exceeds maximum size of {MAX_ROLE_FILE_BYTES} bytes"
+        )));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    Ok(hex_lower(&hasher.finalize()))
+}
+
 /// Parses raw Markdown bytes into a `RoleDetail` with immutable SHA-256 snapshot digest.
 pub fn parse_role_markdown(
     fallback_name: &str,

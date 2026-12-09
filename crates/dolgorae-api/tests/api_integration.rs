@@ -336,6 +336,7 @@ fn create_req(ws: &Path) -> CreateSessionRequest {
         workspace: ws.to_path_buf(),
         driver: Some("mock-drv".to_owned()),
         role: None,
+        inline_instructions: None,
         parent_session_id: None,
         model: None,
         effort: None,
@@ -2766,6 +2767,142 @@ async fn http_session_purge_and_persisted_exit_proof() {
     .await;
     assert_eq!(st_repeat_404, 404);
     assert_eq!(body_repeat_404["error"]["code"], "NOT_FOUND");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn http_inline_instructions_create_get_and_rejections() {
+    let home = TempDir::new("api-t130-home");
+    let ws = TempDir::new("api-t130-ws");
+    fs::create_dir_all(ws.path().join(".dolgorae/roles")).unwrap();
+    fs::write(
+        ws.path().join(".dolgorae/roles/qa.md"),
+        "---\ndriver: mock-drv\naccess: read_only\n---\nRole file body.",
+    )
+    .unwrap();
+
+    let drv = MockDriver::new();
+    let srv = RunningServer::start(home.path(), drv, 64, 500, Duration::from_secs(15)).await;
+    let client = UdsClient::new(srv.socket_path.clone());
+
+    let inline_text = "Act as an unattended wiki manager.\nKeep summaries brief.\n";
+    let expected_sha =
+        dolgorae_core::parse_inline_instructions("wiki_mgr", inline_text).expect("hash");
+
+    // 1. Create session with inline_instructions -> 201 Created with instruction_name & sha256.
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "inline_instructions": {
+                    "name": "wiki_mgr",
+                    "text": inline_text
+                }
+            }),
+        )
+        .await
+        .expect("create inline session");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    assert!(created["role"].is_null());
+    assert_eq!(created["instruction_name"], "wiki_mgr");
+    assert_eq!(created["instruction_sha256"], expected_sha);
+
+    let fetched: Value = client
+        .get_json(&format!("/v2/sessions/{sid}"))
+        .await
+        .expect("get inline session");
+    assert_eq!(fetched["instruction_name"], "wiki_mgr");
+    assert_eq!(fetched["instruction_sha256"], expected_sha);
+
+    // 2. Role-file session continues working unchanged and returns instruction metadata.
+    let role_created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "role": "qa"
+            }),
+        )
+        .await
+        .expect("create role session");
+    assert_eq!(role_created["role"], "qa");
+    assert_eq!(role_created["instruction_name"], "qa");
+    assert_eq!(
+        role_created["instruction_sha256"].as_str().unwrap().len(),
+        64
+    );
+
+    // 3. Plain session omits instruction_name and instruction_sha256.
+    let plain_created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv"
+            }),
+        )
+        .await
+        .expect("create plain session");
+    assert!(plain_created.get("instruction_name").is_none());
+    assert!(plain_created.get("instruction_sha256").is_none());
+
+    // 4. Rejections -> 400 BAD_REQUEST.
+    let invalid_bodies = [
+        // Both role and inline_instructions
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "role": "qa",
+            "inline_instructions": { "name": "wiki_mgr", "text": "body" }
+        }),
+        // Unknown field inside inline_instructions
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "inline_instructions": { "name": "wiki_mgr", "text": "body", "extra": 1 }
+        }),
+        // Invalid name
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "inline_instructions": { "name": "../bad", "text": "body" }
+        }),
+        // Empty text
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "inline_instructions": { "name": "wiki_mgr", "text": "   " }
+        }),
+        // Over 64 KiB text
+        json!({
+            "workspace": ws.path(),
+            "driver": "mock-drv",
+            "inline_instructions": {
+                "name": "wiki_mgr",
+                "text": "x".repeat(dolgorae_core::MAX_ROLE_FILE_BYTES + 1)
+            }
+        }),
+        // Missing driver
+        json!({
+            "workspace": ws.path(),
+            "inline_instructions": { "name": "wiki_mgr", "text": "body" }
+        }),
+    ];
+
+    for payload in invalid_bodies {
+        let body_str = serde_json::to_string(&payload).unwrap();
+        let req = format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_str.len(),
+            body_str
+        );
+        let (st, resp) = raw_http(&srv.socket_path, &req).await;
+        assert_eq!(st, 400, "expected 400 for payload {body_str}: {resp}");
+        assert_eq!(resp["error"]["code"], "BAD_REQUEST");
+    }
 
     srv.stop().await;
 }
