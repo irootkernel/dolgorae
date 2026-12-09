@@ -68,6 +68,15 @@ exact legacy argv and caller `cwd` in `session/new`).
 Everything else in `EPIC-036` and `EPIC-037` is additive, so Gul needs no
 change.
 
+`EPIC-035` (`TASK-131`) also adds three defensive mailbox/session checks across
+all sessions: a per-message body limit (`1 MiB` default) and per-session message
+count limit (`256` default) returning `413 PAYLOAD_TOO_LARGE`
+(`details.limit_kind`), rejecting External Host `POST /v2/sessions/{id}/mailbox`
+requests where `from_session_id` equals `session_id` (`400 BAD_REQUEST`), and
+rejecting unknown fields on `POST /v2/sessions/{id}/resume` (`400 BAD_REQUEST`).
+Other `EPIC-035` capabilities (`mailbox_tools`, inline instructions, turn records,
+purge) remain opt-in or additive.
+
 ## EPIC-025: Dolgorae v2 Actor Core (Stage 1)
 
 Status: `COMPLETED`
@@ -1221,7 +1230,7 @@ unpaired `--instructions-name`/`--instructions-text` flags and human output.
 
 ### TASK-131: Reinforce the Mailbox for Notes
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-128`.
 
 Add a `kind` to each mailbox message and a sender attribution that separates
@@ -1237,10 +1246,47 @@ count and size limits with a tool error. The `allow` rule from `TASK-126` lets
 the mailbox tools run under any approval policy. Synchronize
 `docs/protocol/openapi-v2.yaml` and `docs/protocol/mcp-v2.md`.
 
-Verification: core, API, and MCP tests cover first-turn delivery, the framing
-by kind, the sender attribution, the delivery record, each tool profile, the
-unchanged tools of a delegated child and of a root session that allows
-delegation, the rejected combination, and both limits.
+Delivered: `MailboxMessageKind` (`message`, `note`, `instruction`, `result`,
+`alert`), `MailboxSenderKind` (`host`, `self`, `actor`), `MailboxToolProfile`
+(`none`, `self_only`, `full`), and `SessionEffectiveSettings` (adding
+`mailbox_output_available` to `SessionSnapshot.effective_settings` without
+changing SPI or drivers) in `dolgorae-core`; SQLite `SCHEMA_VERSION = 7` with
+idempotent `v6 -> v7` migration (`sessions.mailbox_tool_profile`,
+`mailbox_messages.kind`, `sender_kind`, `delivered_in_turn_id`); atomic
+first-turn pending-mailbox claim, kind-framed preamble delivery (including
+spilled bodies), `TurnRecord.delivered_mailbox_message_ids` persistence, and
+synchronous `send_turn` failure rollback; opt-in `mailbox_tools` profile
+enforcement on start and resume with `SelfOnly` defense-in-depth (`403
+FORBIDDEN_SCOPE` across non-mailbox operations and cross-session mailbox
+access), `400 BAD_REQUEST` on disallowed combinations, and `501
+DRIVER_UNSUPPORTED` when MCP injection is unavailable; per-message byte ceiling
+and atomic per-session message count ceiling returning `413 PAYLOAD_TOO_LARGE`
+with `details.limit_kind`; MCP `--mailbox-profile self-only` (exposing only
+`actor_mailbox_send` and `actor_mailbox_read`), `mailbox_tools` on
+`dolgorae_session_start`, and `kind` on mailbox send tools; CLI
+`--mailbox-tools`, `--kind`, `--mailbox-profile`, and human-readable
+`mailbox_output_available` output; and synchronized `docs/specs/README.md`,
+`docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`,
+`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`.
+
+Verification: core tests in `crates/dolgorae-core/tests/mailbox_notes_tests.rs`
+cover first-turn kind-framed delivery (including spilled bodies and injection-proof
+framing escapes), synchronous `send_turn` rollback, turn-2 isolation,
+`delivered_mailbox_message_ids`, sender attribution, both byte and count `413`
+limits, every `mailbox_tools` profile combination across start and resume
+(including resume `501 DRIVER_UNSUPPORTED`), `SelfOnly` defense-in-depth,
+idempotent SQLite `v6 -> v7` migration, `TASK-126` `allow` compatibility under
+`auto_deny`, and the whole-epic `EPIC-035` unattended `auto_deny` E2E
+acceptance scenario (inline instructions without a role file, pre-posted notes
+framed in turn 1, status-only turn records with `delivered_mailbox_message_ids`
+and `denied_interactions_count`, self-mailbox output, persisted `exit_proof` on
+close and subsequent `get_session`, and purge removing unshared artifacts
+(`deleted_artifacts >= 1`, `NotFound`) while preserving shared artifacts); API,
+MCP, and CLI tests cover HTTP routes (including `SelfOnly` `403` on
+capabilities and roles routes and `400` on unknown resume fields), `self-only`
+MCP tool exposure, inline `tok:<cursor>` pagination and oversized single-entry
+metadata preservation without artifact spills, structured `PAYLOAD_TOO_LARGE`
+tool errors, and CLI `--mailbox-tools` / `--kind` / `--mailbox-profile` flags.
 
 Epic acceptance: under `auto_deny`, a caller can start a session from inline
 instructions with notes delivered in its first turn, read every turn's record,

@@ -1942,3 +1942,161 @@ fn cli_session_start_inline_instructions_json_human_and_unpaired_flags() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 }
+
+#[test]
+fn cli_mailbox_tools_kind_human_output_and_scoped_self_only_mcp() {
+    let home = TempDir::new("t131-home");
+    let ws = TempDir::new("t131-ws");
+    let bins = TempDir::new("t131-bins");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let fake_claude = make_python_wrapper(
+        bins.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let fake_agy = make_python_wrapper(
+        bins.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+
+    let mut serve_cmd = Command::new(dolgorae_bin());
+    serve_cmd
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env("DOLGORAE_CODEX_BIN", &fake_codex)
+        .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
+        .env("DOLGORAE_AGY_BIN", &fake_agy)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let daemon = ChildGuard::new(serve_cmd.spawn().expect("spawn dolgorae serve"));
+
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "daemon socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. Start session with --mailbox-tools self_only and verify mailbox_output_available=true.
+    let started = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--mailbox-tools",
+            "self_only",
+        ],
+    );
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["mailbox_tools"], "self_only");
+    assert_eq!(
+        started["effective_settings"]["mailbox_output_available"]["value"],
+        json!(true)
+    );
+
+    let get_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "get", &sid])
+        .output()
+        .expect("human session get");
+    assert!(get_human.status.success());
+    assert!(
+        String::from_utf8_lossy(&get_human.stdout).contains("mailbox_output_available=true"),
+        "expected mailbox_output_available=true in human output"
+    );
+
+    // 2. Send a typed note via CLI `session mailbox-send --kind note`.
+    let sent = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "mailbox-send",
+            &sid,
+            "cli note body",
+            "--kind",
+            "note",
+            "--subject",
+            "cli-subj",
+        ],
+    );
+    assert_eq!(sent["kind"], "note");
+    assert_eq!(sent["sender_kind"], "host");
+
+    // 3. `dolgorae mcp --scoped --mailbox-profile self-only` lists only the 2 mailbox tools.
+    let mut mcp_child = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env("DOLGORAE_ACTOR_TOKEN", "dummy-token-for-list")
+        .env("DOLGORAE_SESSION_ID", &sid)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["mcp", "--scoped", "--mailbox-profile", "self-only"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn scoped self-only mcp");
+    {
+        use std::io::Write;
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().expect("mcp output");
+    assert!(mcp_out.status.success());
+    let resp: Value = serde_json::from_slice(&mcp_out.stdout).expect("parse mcp json");
+    let tool_names: Vec<&str> = resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names, vec!["actor_mailbox_send", "actor_mailbox_read"]);
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

@@ -316,6 +316,7 @@ fn create_req(ws: &Path, parent: Option<String>) -> CreateSessionRequest {
         approval_policy: Some(ApprovalPolicy::Interactive),
         output_schema: None,
         allow_delegation: true,
+        mailbox_tools: None,
         policy: None,
         context_refs: vec!["aq:podway:task:t129".to_owned()],
         constraints: SessionConstraints::default(),
@@ -605,6 +606,7 @@ async fn purge_session_removes_all_records_and_unshared_blobs_while_preserving_s
         root_session_id: s1.session_id.clone(),
         workspace: fs::canonicalize(ws.path()).unwrap(),
         access: AccessMode::WorkspaceWrite,
+        mailbox_tool_profile: dolgorae_core::MailboxToolProfile::Full,
     });
     let err_403 = engine
         .purge_session(&scoped_c1, &s1.session_id)
@@ -762,6 +764,7 @@ async fn purge_session_removes_all_records_and_unshared_blobs_while_preserving_s
             &s1.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: Some("big note".to_owned()),
                 body: "M".repeat(MAX_INLINE_BYTES + 512),
                 artifact_ids: vec![art_shared_mb.artifact_id.clone()],
@@ -776,6 +779,7 @@ async fn purge_session_removes_all_records_and_unshared_blobs_while_preserving_s
             &s2.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: Some("shared ref".to_owned()),
                 body: "small".to_owned(),
                 artifact_ids: vec![art_shared_mb.artifact_id.clone()],
@@ -1239,7 +1243,7 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     // Closed & failed sessions receive ExitProof::unknown(); idle session keeps None.
     assert_eq!(
@@ -1307,7 +1311,7 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 6);
+    assert_eq!(partial_ver, 7);
     assert_eq!(
         partial_engine
             .get_session(&CallerContext::ExternalHost, "sess-v4-closed")
@@ -1535,6 +1539,7 @@ async fn concurrent_purge_and_identical_artifact_write_preserves_surviving_blob(
             root_session_id: s2.session_id.clone(),
             workspace: fs::canonicalize(ws.path()).unwrap(),
             access: AccessMode::WorkspaceWrite,
+            mailbox_tool_profile: dolgorae_core::MailboxToolProfile::Full,
         });
 
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -1727,6 +1732,7 @@ async fn child_artifact_shared_with_parent_is_preserved_until_parent_purges() {
         root_session_id: s1.session_id.clone(),
         workspace: fs::canonicalize(ws.path()).unwrap(),
         access: AccessMode::WorkspaceWrite,
+        mailbox_tool_profile: dolgorae_core::MailboxToolProfile::Full,
     });
 
     let art_priv = engine
@@ -1743,6 +1749,7 @@ async fn child_artifact_shared_with_parent_is_preserved_until_parent_purges() {
             &s1.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: Some("handoff".to_owned()),
                 body: "see attached".to_owned(),
                 artifact_ids: vec![art_shared.artifact_id.clone()],

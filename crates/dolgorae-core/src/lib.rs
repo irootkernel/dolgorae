@@ -46,13 +46,16 @@ pub use store::Store;
 pub use types::{
     ActorScope, AnswerInteractionRequest, AnswerInteractionResponse, ArtifactRef, CallerContext,
     CapabilitiesSnapshot, ContextRefsCapabilities, CoreConfig, CreateSessionRequest, Cursor,
-    DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_RETAINED_EVENTS, HARD_MAX_DELEGATION_DEPTH,
-    InlineInstructions, InteractionList, InteractionRecord, InteractionStatus, MailboxMessage,
-    MailboxPage, PostMailboxRequest, PurgeSessionResponse, ReplayResult, ResumeSessionRequest,
-    RoleDetail, RoleSource, RoleSummary, SchemaValidationResult, SessionEvent, SessionFilter,
-    SessionPolicy, SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelineItem,
-    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, TurnRecordStatus, WaitMode,
-    WaitSessionsRequest, WaitSessionsResponse, WriterLease, now_rfc3339,
+    DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_MAILBOX_MESSAGE_BYTES,
+    DEFAULT_MAX_MAILBOX_MESSAGES_PER_SESSION, DEFAULT_MAX_RETAINED_EVENTS,
+    HARD_MAX_DELEGATION_DEPTH, InlineInstructions, InteractionList, InteractionRecord,
+    InteractionStatus, MailboxMessage, MailboxMessageKind, MailboxPage, MailboxSenderKind,
+    MailboxToolProfile, PostMailboxRequest, PurgeSessionResponse, ReplayResult,
+    ResumeSessionRequest, RoleDetail, RoleSource, RoleSummary, SchemaValidationResult,
+    SessionEffectiveSettings, SessionEvent, SessionFilter, SessionPolicy, SessionSnapshot,
+    SessionStatus, SizeBounds, SubmitTurnRequest, TimelineItem, TimelinePage, TurnAccepted,
+    TurnListResponse, TurnRecord, TurnRecordStatus, WaitMode, WaitSessionsRequest,
+    WaitSessionsResponse, WriterLease, now_rfc3339,
 };
 
 /// Canonical inline payload ceiling (256 KiB).

@@ -19,9 +19,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
 use dolgorae_core::{
-    AnswerInteractionRequest, CORE_VERSION, CoreEngine, CoreError, CreateSessionRequest, Cursor,
-    InteractionStatus, MAX_PAGE_BYTES, MAX_RECEIVE_BYTES, PostMailboxRequest, ResumeSessionRequest,
-    SessionFilter, SessionStatus, SubmitTurnRequest, WaitSessionsRequest,
+    AnswerInteractionRequest, CORE_VERSION, CallerContext, CoreEngine, CoreError,
+    CreateSessionRequest, Cursor, InteractionStatus, MAX_PAGE_BYTES, MAX_RECEIVE_BYTES,
+    MailboxToolProfile, PostMailboxRequest, ResumeSessionRequest, SessionFilter, SessionStatus,
+    SubmitTurnRequest, WaitSessionsRequest,
 };
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -384,8 +385,24 @@ async fn get_health() -> Response {
     .into_response()
 }
 
+fn reject_self_only_http_actor(caller: &CallerContext, route: &str) -> Result<(), CoreError> {
+    if let CallerContext::ScopedActor(scope) = caller
+        && scope.mailbox_tool_profile == MailboxToolProfile::SelfOnly
+    {
+        return Err(CoreError::forbidden_scope(format!(
+            "self_only mailbox actor '{}' is not permitted to call {route}",
+            scope.session_id
+        )));
+    }
+    Ok(())
+}
+
 async fn get_capabilities(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(err) = resolve_caller(&state.engine, &headers).await {
+    let caller = match resolve_caller(&state.engine, &headers).await {
+        Ok(c) => c,
+        Err(err) => return error_response(err),
+    };
+    if let Err(err) = reject_self_only_http_actor(&caller, "GET /v2/capabilities") {
         return error_response(err);
     }
     match state.engine.capabilities().await {
@@ -404,7 +421,11 @@ async fn list_roles(
     headers: HeaderMap,
     Query(q): Query<WorkspaceQuery>,
 ) -> Response {
-    if let Err(err) = resolve_caller(&state.engine, &headers).await {
+    let caller = match resolve_caller(&state.engine, &headers).await {
+        Ok(c) => c,
+        Err(err) => return error_response(err),
+    };
+    if let Err(err) = reject_self_only_http_actor(&caller, "GET /v2/roles") {
         return error_response(err);
     }
     match state.engine.list_roles(q.workspace.as_deref()) {
@@ -419,7 +440,11 @@ async fn get_role(
     AxumPath(name): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
 ) -> Response {
-    if let Err(err) = resolve_caller(&state.engine, &headers).await {
+    let caller = match resolve_caller(&state.engine, &headers).await {
+        Ok(c) => c,
+        Err(err) => return error_response(err),
+    };
+    if let Err(err) = reject_self_only_http_actor(&caller, "GET /v2/roles/{name}") {
         return error_response(err);
     }
     match state.engine.get_role(&name, q.workspace.as_deref()) {

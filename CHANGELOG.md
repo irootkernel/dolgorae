@@ -9,6 +9,24 @@ development commits.
 
 ### Added
 
+- Reinforce session mailboxes for unattended notes (`TASK-131`) across
+  `dolgorae-core`, HTTP API, `dolgorae-mcp`, and `dolgorae-cli`: add
+  `MailboxMessageKind` (`message`, `note`, `instruction`, `result`, `alert`),
+  `MailboxSenderKind` (`host`, `self`, `actor`), and `MailboxToolProfile`
+  (`none`, `self_only`, `full`); frame pending mailbox messages by kind into a
+  session's first turn input with synchronous `send_turn` failure rollback and
+  record `delivered_mailbox_message_ids` on `TurnRecord` (plus
+  `delivered_in_turn_id` on `MailboxMessage`); support opt-in `mailbox_tools`
+  profiles (`none` or `self_only` on non-delegating roots, preserving `full`
+  scoped tools on delegating roots and delegated children across start and
+  resume, rejecting disallowed combinations with `400 BAD_REQUEST` and
+  missing MCP injection with `501 DRIVER_UNSUPPORTED`, and enforcing
+  `SelfOnly` `403 FORBIDDEN_SCOPE` defense-in-depth in core and `--scoped
+  --mailbox-profile self-only` in MCP); report
+  `effective_settings.mailbox_output_available` on `SessionSnapshot`; enforce
+  per-message byte and atomic per-session message count limits (`413
+  PAYLOAD_TOO_LARGE` with `details.limit_kind`); and persist the new columns
+  via an atomic, idempotent SQLite `v6 -> v7` migration (`SCHEMA_VERSION = 7`).
 - Add inline instructions (`InlineInstructions { name, text }`) to session
   creation across `dolgorae-core`, HTTP `POST /v2/sessions`, External Host MCP
   `dolgorae_session_start`, and CLI `session start` (`--instructions-name` and
@@ -330,6 +348,7 @@ development commits.
 
 ### Changed
 
+- Enforce defensive mailbox and resume bounds across sessions (`TASK-131`): reject per-message bodies above `1 MiB` (`1,048,576` bytes) and per-session mailboxes at `256` messages with `413 PAYLOAD_TOO_LARGE` (`details.limit_kind`), reject External Host `POST /v2/sessions/{id}/mailbox` requests whose `from_session_id` equals `session_id` (`400 BAD_REQUEST`), and reject unknown fields on `POST /v2/sessions/{id}/resume` (`400 BAD_REQUEST`).
 - Raise physical production line budgets in `ADR-002` Amendment 4
   (`dolgorae-driver-runtime <= 2,000`, each `driver-* <= 2,200`, keeping the
   core group at `<= 22,000` and `dolgorae-spi` strictly pure) in

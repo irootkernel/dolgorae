@@ -242,6 +242,7 @@ fn base_req(ws: &Path, driver: Option<&str>) -> CreateSessionRequest {
         approval_policy: Some(ApprovalPolicy::AutoDeny),
         output_schema: None,
         allow_delegation: false,
+        mailbox_tools: None,
         policy: None,
         context_refs: Vec::new(),
         constraints: SessionConstraints::default(),
@@ -758,7 +759,7 @@ async fn sqlite_v5_to_v6_migration_backfills_instruction_name_and_is_idempotent(
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     let role_snap = engine
         .get_session(&CallerContext::ExternalHost, "sess-v5-role")
@@ -798,7 +799,7 @@ async fn sqlite_v5_to_v6_migration_backfills_instruction_name_and_is_idempotent(
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 6);
+    assert_eq!(partial_ver, 7);
     let partial_role = partial_engine
         .get_session(&CallerContext::ExternalHost, "sess-v5-role")
         .await

@@ -344,6 +344,7 @@ fn create_req(ws: &Path) -> CreateSessionRequest {
         approval_policy: Some(ApprovalPolicy::Interactive),
         output_schema: None,
         allow_delegation: false,
+        mailbox_tools: None,
         policy: None,
         context_refs: Vec::new(),
         constraints: Default::default(),
@@ -549,6 +550,7 @@ async fn all_twenty_one_routes_auth_size_caps_and_sse_framing() {
     // > 8 MiB JSON body -> 413 PAYLOAD_TOO_LARGE
     let huge_req = PostMailboxRequest {
         from_session_id: None,
+        kind: Default::default(),
         subject: None,
         body: "x".repeat(MAX_RECEIVE_BYTES + 1024),
         artifact_ids: Vec::new(),
@@ -801,6 +803,7 @@ async fn all_twenty_one_routes_auth_size_caps_and_sse_framing() {
                 &format!("/v2/sessions/{}/mailbox", s1.session_id),
                 &PostMailboxRequest {
                     from_session_id: None,
+                    kind: Default::default(),
                     subject: Some(format!("s{i}")),
                     body: format!("b{i}"),
                     artifact_ids: Vec::new(),
@@ -939,6 +942,7 @@ async fn sse_broadcast_lag_recovers_without_silent_gap() {
                 &format!("/v2/sessions/{}/mailbox", snap.session_id),
                 &PostMailboxRequest {
                     from_session_id: None,
+                    kind: Default::default(),
                     subject: Some(format!("burst-{i}-{big_subject}")),
                     body: "b".to_owned(),
                     artifact_ids: Vec::new(),
@@ -993,6 +997,7 @@ async fn sse_broadcast_lag_recovers_without_silent_gap() {
                 &format!("/v2/sessions/{}/mailbox", snap2.session_id),
                 &PostMailboxRequest {
                     from_session_id: None,
+                    kind: Default::default(),
                     subject: Some(format!("p-{i}-{big_subject}")),
                     body: "b".to_owned(),
                     artifact_ids: Vec::new(),
@@ -2905,4 +2910,200 @@ async fn http_inline_instructions_create_get_and_rejections() {
     }
 
     srv.stop().await;
+}
+
+#[tokio::test]
+async fn task131_http_mailbox_notes_profiles_limits_and_self_only_scope() {
+    let home = TempDir::new("t131-api-home");
+    let ws = TempDir::new("t131-api-ws");
+    let drv = MockDriver::new();
+
+    let lock = DaemonLock::acquire(home.path()).expect("acquire lock");
+    let socket_path = home.path().join("run").join("dolgorae.sock");
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.socket_path = Some(socket_path.clone());
+    cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    cfg.max_mailbox_messages_per_session = 2;
+    cfg.max_mailbox_message_bytes = 128;
+    let engine = Arc::new(CoreEngine::new(cfg, vec![drv]).await.expect("engine"));
+    let server = BoundUdsServer::bind(
+        lock,
+        Arc::clone(&engine),
+        ServerConfig {
+            socket_path: socket_path.clone(),
+            heartbeat_interval: Duration::from_secs(30),
+        },
+    )
+    .await
+    .expect("bind");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        server
+            .serve_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let client = UdsClient::new(socket_path.clone());
+
+    // 1. Start session with mailbox_tools: "self_only" -> 201, mailbox_output_available: true.
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "mailbox_tools": "self_only",
+                "approval_policy": "auto_deny"
+            }),
+        )
+        .await
+        .expect("create self_only session");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["mailbox_tools"], "self_only");
+    assert_eq!(
+        created["effective_settings"]["mailbox_output_available"],
+        json!({ "value": true, "evidence": "dolgorae_enforced" })
+    );
+
+    // 2. Rejected profile combination: allow_delegation: true + mailbox_tools: "none" -> 400.
+    let bad_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "mock-drv",
+        "allow_delegation": true,
+        "mailbox_tools": "none"
+    }))
+    .unwrap();
+    let bad_req = format!(
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        bad_body.len(),
+        bad_body
+    );
+    let (bad_st, bad_resp) = raw_http(&socket_path, &bad_req).await;
+    assert_eq!(bad_st, 400);
+    assert_eq!(bad_resp["error"]["code"], "BAD_REQUEST");
+
+    // 3. Post host note with kind: "note" -> 201, kind == "note", sender_kind == "host".
+    let m1: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/mailbox"),
+            &json!({
+                "kind": "note",
+                "subject": "init",
+                "body": "pre-turn note"
+            }),
+        )
+        .await
+        .expect("post note");
+    assert_eq!(m1["kind"], "note");
+    assert_eq!(m1["sender_kind"], "host");
+
+    // 4. Oversized body (> 128 bytes) -> 413 PAYLOAD_TOO_LARGE with details.limit_kind.
+    let big_body = serde_json::to_string(&json!({
+        "kind": "note",
+        "body": "x".repeat(200)
+    }))
+    .unwrap();
+    let big_req = format!(
+        "POST /v2/sessions/{sid}/mailbox HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        big_body.len(),
+        big_body
+    );
+    let (big_st, big_resp) = raw_http(&socket_path, &big_req).await;
+    assert_eq!(big_st, 413);
+    assert_eq!(big_resp["error"]["code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(
+        big_resp["error"]["details"]["limit_kind"],
+        "mailbox_message_bytes"
+    );
+
+    // 5. SelfOnly bearer token can send/read own mailbox (sender_kind: "self"),
+    //    but gets 403 FORBIDDEN_SCOPE on GET /v2/sessions/{id} and other sessions' mailbox.
+    let self_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &sid)
+        .await
+        .expect("mint token");
+    let self_client = UdsClient::new(socket_path.clone()).with_bearer_token(self_tok.clone());
+
+    let self_msg: Value = self_client
+        .post_json(
+            &format!("/v2/sessions/{sid}/mailbox"),
+            &json!({ "kind": "result", "body": "self finding" }),
+        )
+        .await
+        .expect("self send");
+    assert_eq!(self_msg["sender_kind"], "self");
+    assert_eq!(self_msg["kind"], "result");
+
+    // Count limit (2) reached -> 3rd message returns 413 with limit_kind == mailbox_message_count.
+    let third_body = serde_json::to_string(&json!({ "body": "third" })).unwrap();
+    let third_req = format!(
+        "POST /v2/sessions/{sid}/mailbox HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        third_body.len(),
+        third_body
+    );
+    let (cnt_st, cnt_resp) = raw_http(&socket_path, &third_req).await;
+    assert_eq!(cnt_st, 413);
+    assert_eq!(cnt_resp["error"]["code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(
+        cnt_resp["error"]["details"]["limit_kind"],
+        "mailbox_message_count"
+    );
+
+    // SelfOnly actor calling GET /v2/sessions/{sid}, GET /v2/capabilities, GET /v2/roles,
+    // and GET /v2/roles/{name} -> 403 FORBIDDEN_SCOPE.
+    for path in [
+        format!("/v2/sessions/{sid}"),
+        "/v2/capabilities".to_owned(),
+        format!(
+            "/v2/roles?workspace={}",
+            dolgorae_api::url_encode(&ws.path().display().to_string())
+        ),
+        format!(
+            "/v2/roles/any?workspace={}",
+            dolgorae_api::url_encode(&ws.path().display().to_string())
+        ),
+    ] {
+        let get_req = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            self_tok.as_str()
+        );
+        let (get_st, get_resp) = raw_http(&socket_path, &get_req).await;
+        assert_eq!(get_st, 403, "expected 403 on {path}: {get_resp}");
+        assert_eq!(get_resp["error"]["code"], "FORBIDDEN_SCOPE");
+    }
+
+    // 6. Submit Turn 1 and verify delivered_mailbox_message_ids on GET /v2/sessions/{sid}/turns.
+    let _t1: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "go" }),
+        )
+        .await
+        .expect("submit turn");
+    let turns: Value = client
+        .get_json(&format!("/v2/sessions/{sid}/turns"))
+        .await
+        .expect("list turns");
+    let delivered = turns["turns"][0]["delivered_mailbox_message_ids"]
+        .as_array()
+        .unwrap();
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered[0], m1["message_id"]);
+    assert_eq!(delivered[1], self_msg["message_id"]);
+
+    // Reject unknown fields (such as mailbox_tools) on resume with 400 BAD_REQUEST.
+    let bad_res_body = serde_json::to_string(&json!({ "mailbox_tools": "full" })).unwrap();
+    let bad_res_req = format!(
+        "POST /v2/sessions/{sid}/resume HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        bad_res_body.len(),
+        bad_res_body
+    );
+    let (bad_res_st, bad_res_resp) = raw_http(&socket_path, &bad_res_req).await;
+    assert_eq!(bad_res_st, 400);
+    assert_eq!(bad_res_resp["error"]["code"], "BAD_REQUEST");
+
+    let _ = shutdown_tx.send(());
+    handle.await.expect("join").expect("stop");
 }

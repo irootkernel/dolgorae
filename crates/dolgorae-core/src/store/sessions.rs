@@ -9,8 +9,8 @@ use serde_json::json;
 
 use crate::error::CoreError;
 use crate::types::{
-    Cursor, PurgeSessionResponse, SessionEvent, SessionFilter, SessionPolicy, SessionSnapshot,
-    SessionStatus, now_rfc3339,
+    Cursor, MailboxToolProfile, PurgeSessionResponse, SessionEffectiveSettings, SessionEvent,
+    SessionFilter, SessionPolicy, SessionSnapshot, SessionStatus, now_rfc3339,
 };
 
 use super::events::append_event_tx;
@@ -97,6 +97,7 @@ impl Store {
                 "INSERT INTO sessions (
                     session_id, root_session_id, parent_session_id, depth,
                     max_delegation_depth, allow_actor_collaboration, allow_delegation,
+                    mailbox_tool_profile,
                     role, instruction_name, role_snapshot_sha256, role_instructions,
                     driver, provider_session_id, model, effort, workspace,
                     status, access, approval_policy, output_schema_json,
@@ -106,12 +107,13 @@ impl Store {
                  ) VALUES (
                     ?1, ?2, ?3, ?4,
                     ?5, ?6, ?7,
-                    ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16,
-                    'active', ?17, ?18, ?19,
-                    ?20, ?21,
+                    ?8,
+                    ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17,
+                    'active', ?18, ?19, ?20,
+                    ?21, ?22,
                     1, 0, 0,
-                    0, NULL, ?22, ?22
+                    0, NULL, ?23, ?23
                  )",
                 params![
                     row.session_id,
@@ -125,6 +127,7 @@ impl Store {
                         0i64
                     },
                     if row.allow_delegation { 1i64 } else { 0i64 },
+                    row.mailbox_tool_profile.as_str(),
                     row.role,
                     row.instruction_name,
                     row.role_snapshot_sha256,
@@ -289,6 +292,16 @@ impl Store {
             }
 
             tx.execute(
+                "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
+                 WHERE session_id = ?1
+                   AND delivered_in_turn_id IN (
+                       SELECT turn_id FROM turns WHERE session_id = ?1 AND status = 'reserved'
+                   )",
+                params![upd.session_id],
+            )
+            .map_err(db_err)?;
+
+            tx.execute(
                 "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
                 params![upd.session_id],
             )
@@ -403,27 +416,27 @@ impl Store {
             let Some(existing_json) = existing else {
                 return Ok(());
             };
-            let mut merged: EffectiveSettings =
+            let mut merged: SessionEffectiveSettings =
                 serde_json::from_str(&existing_json).map_err(ser_err)?;
             if latest.auth_mode.value == AuthMode::UsageBilled
                 || latest.auth_mode.evidence != SettingEvidence::Unverified
             {
-                merged.auth_mode = latest.auth_mode;
+                merged.driver.auth_mode = latest.auth_mode;
             }
             if latest.model.evidence == SettingEvidence::ProviderReported
                 && latest.model.value.is_some()
             {
-                merged.model = latest.model.clone();
+                merged.driver.model = latest.model.clone();
             }
             if let (Some(dst), Some(src)) = (
-                merged.approval_behavior.value.as_mut(),
+                merged.driver.approval_behavior.value.as_mut(),
                 latest.approval_behavior.value.as_ref(),
             ) && src.provider_policy.is_some()
             {
                 dst.provider_policy = src.provider_policy.clone();
             }
             if let (Some(dst), Some(src)) = (
-                merged.mcp_servers.value.as_mut(),
+                merged.driver.mcp_servers.value.as_mut(),
                 latest.mcp_servers.value.as_ref(),
             ) {
                 for d in dst.iter_mut() {
@@ -434,45 +447,45 @@ impl Store {
             }
             if latest.web_search.evidence == SettingEvidence::Unverified
                 && latest.web_search.value == Some(true)
-                && merged.web_search.value == Some(false)
+                && merged.driver.web_search.value == Some(false)
             {
-                merged.web_search = latest.web_search.clone();
+                merged.driver.web_search = latest.web_search.clone();
             }
             if latest.tool_surface.evidence == SettingEvidence::Unverified
-                && merged.tool_surface.evidence != SettingEvidence::Unverified
+                && merged.driver.tool_surface.evidence != SettingEvidence::Unverified
                 && latest.tool_surface.value.is_some()
             {
-                merged.tool_surface.evidence = SettingEvidence::Unverified;
+                merged.driver.tool_surface.evidence = SettingEvidence::Unverified;
             }
             if latest.write_scope.evidence == SettingEvidence::Unverified
-                && merged.write_scope.evidence != SettingEvidence::Unverified
+                && merged.driver.write_scope.evidence != SettingEvidence::Unverified
                 && latest.write_scope.value.is_some()
             {
-                merged.write_scope.evidence = SettingEvidence::Unverified;
+                merged.driver.write_scope.evidence = SettingEvidence::Unverified;
             }
             if latest.read_scope.evidence == SettingEvidence::Unverified
-                && merged.read_scope.evidence != SettingEvidence::Unverified
+                && merged.driver.read_scope.evidence != SettingEvidence::Unverified
                 && latest.read_scope.value.is_some()
             {
-                merged.read_scope.evidence = SettingEvidence::Unverified;
+                merged.driver.read_scope.evidence = SettingEvidence::Unverified;
             }
             if latest.network_access.evidence == SettingEvidence::Unverified
-                && merged.network_access.evidence != SettingEvidence::Unverified
+                && merged.driver.network_access.evidence != SettingEvidence::Unverified
                 && latest.network_access.value.is_some()
             {
-                merged.network_access.evidence = SettingEvidence::Unverified;
+                merged.driver.network_access.evidence = SettingEvidence::Unverified;
             }
             if latest.read_roots.evidence == SettingEvidence::Unverified
-                && merged.read_roots.evidence != SettingEvidence::Unverified
+                && merged.driver.read_roots.evidence != SettingEvidence::Unverified
                 && latest.read_roots.value.is_some()
             {
-                merged.read_roots.evidence = SettingEvidence::Unverified;
+                merged.driver.read_roots.evidence = SettingEvidence::Unverified;
             }
             if latest.config_isolation.group_1.evidence == SettingEvidence::Unverified
-                && merged.config_isolation.group_1.evidence != SettingEvidence::Unverified
+                && merged.driver.config_isolation.group_1.evidence != SettingEvidence::Unverified
                 && latest.config_isolation.group_1.value.is_some()
             {
-                merged.config_isolation.group_1 = latest.config_isolation.group_1.clone();
+                merged.driver.config_isolation.group_1 = latest.config_isolation.group_1.clone();
             }
             let effective_settings_json = serde_json::to_string(&merged).map_err(ser_err)?;
             let now = now_rfc3339();
@@ -912,6 +925,16 @@ pub(super) fn detach_active_session_tx(
     recovery_reason: Option<&str>,
 ) -> Result<Vec<SessionEvent>, CoreError> {
     tx.execute(
+        "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
+         WHERE session_id = ?1
+           AND delivered_in_turn_id IN (
+               SELECT turn_id FROM turns WHERE session_id = ?1 AND status = 'reserved'
+           )",
+        params![session_id],
+    )
+    .map_err(db_err)?;
+
+    tx.execute(
         "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
         params![session_id],
     )
@@ -995,6 +1018,16 @@ pub(super) fn finalize_closed_or_failed_tx(
     exit_proof: Option<ExitProof>,
 ) -> Result<Vec<SessionEvent>, CoreError> {
     tx.execute(
+        "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
+         WHERE session_id = ?1
+           AND delivered_in_turn_id IN (
+               SELECT turn_id FROM turns WHERE session_id = ?1 AND status = 'reserved'
+           )",
+        params![session_id],
+    )
+    .map_err(db_err)?;
+
+    tx.execute(
         "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
         params![session_id],
     )
@@ -1072,6 +1105,7 @@ pub(super) fn load_session_record_tx(
         max_delegation_depth: i64,
         allow_actor_collaboration: i64,
         allow_delegation: i64,
+        mailbox_tool_profile_str: String,
         role: Option<String>,
         instruction_name: Option<String>,
         role_snapshot_sha256: Option<String>,
@@ -1099,6 +1133,7 @@ pub(super) fn load_session_record_tx(
         .query_row(
             "SELECT session_id, root_session_id, parent_session_id, depth,
                     max_delegation_depth, allow_actor_collaboration, allow_delegation,
+                    mailbox_tool_profile,
                     role, instruction_name, role_snapshot_sha256, role_instructions,
                     driver, provider_session_id,
                     model, effort, workspace, status, access, approval_policy,
@@ -1116,27 +1151,28 @@ pub(super) fn load_session_record_tx(
                     max_delegation_depth: r.get(4)?,
                     allow_actor_collaboration: r.get(5)?,
                     allow_delegation: r.get(6)?,
-                    role: r.get(7)?,
-                    instruction_name: r.get(8)?,
-                    role_snapshot_sha256: r.get(9)?,
-                    role_instructions: r.get(10)?,
-                    driver: r.get(11)?,
-                    provider_session_id: r.get(12)?,
-                    model: r.get(13)?,
-                    effort: r.get(14)?,
-                    workspace: r.get(15)?,
-                    status_str: r.get(16)?,
-                    access_str: r.get(17)?,
-                    approval_str: r.get(18)?,
-                    output_schema_json: r.get(19)?,
-                    constraints_json: r.get(20)?,
-                    effective_settings_json: r.get(21)?,
-                    exit_proof_json: r.get(22)?,
-                    session_generation: r.get(23)?,
-                    revision: r.get(24)?,
-                    interaction_revision: r.get(25)?,
-                    earliest_retained_cursor: r.get(26)?,
-                    active_turn_id: r.get(27)?,
+                    mailbox_tool_profile_str: r.get(7)?,
+                    role: r.get(8)?,
+                    instruction_name: r.get(9)?,
+                    role_snapshot_sha256: r.get(10)?,
+                    role_instructions: r.get(11)?,
+                    driver: r.get(12)?,
+                    provider_session_id: r.get(13)?,
+                    model: r.get(14)?,
+                    effort: r.get(15)?,
+                    workspace: r.get(16)?,
+                    status_str: r.get(17)?,
+                    access_str: r.get(18)?,
+                    approval_str: r.get(19)?,
+                    output_schema_json: r.get(20)?,
+                    constraints_json: r.get(21)?,
+                    effective_settings_json: r.get(22)?,
+                    exit_proof_json: r.get(23)?,
+                    session_generation: r.get(24)?,
+                    revision: r.get(25)?,
+                    interaction_revision: r.get(26)?,
+                    earliest_retained_cursor: r.get(27)?,
+                    active_turn_id: r.get(28)?,
                 })
             },
         )
@@ -1189,9 +1225,10 @@ pub(super) fn load_session_record_tx(
         .transpose()?
         .unwrap_or_default();
     let approval_policy = parse_approval(&r.approval_str)?;
-    let mut effective_settings: EffectiveSettings = match r.effective_settings_json {
+    let mailbox_tool_profile = MailboxToolProfile::parse_db_str(&r.mailbox_tool_profile_str)?;
+    let mut effective_settings: SessionEffectiveSettings = match r.effective_settings_json {
         Some(s) => serde_json::from_str(&s).map_err(de_err)?,
-        None => EffectiveSettings {
+        None => SessionEffectiveSettings::from(EffectiveSettings {
             working_directory: EffectiveSetting::unverified(Some(r.workspace.clone())),
             model: EffectiveSetting::unverified(r.model.clone()),
             effort: EffectiveSetting::unverified(r.effort.clone()),
@@ -1204,15 +1241,20 @@ pub(super) fn load_session_record_tx(
                 OutputSchemaReport::effective(false, false)
             },
             ..EffectiveSettings::default()
-        },
+        }),
     };
+    if effective_settings.mailbox_output_available.value.is_none()
+        && mailbox_tool_profile == MailboxToolProfile::None
+    {
+        effective_settings.mailbox_output_available = EffectiveSetting::dolgorae_enforced(false);
+    }
     let denied_u64 = denied_count.max(0) as u64;
-    match effective_settings.approval_behavior.value {
+    match effective_settings.driver.approval_behavior.value {
         Some(ref mut ab) => ab.denied_interactions_count = denied_u64,
         None => {
             let mut ab = ApprovalBehaviorValue::new(approval_policy, None);
             ab.denied_interactions_count = denied_u64;
-            effective_settings.approval_behavior = EffectiveSetting::unverified(Some(ab));
+            effective_settings.driver.approval_behavior = EffectiveSetting::unverified(Some(ab));
         }
     }
     let rev_u64 = r.revision as u64;
@@ -1252,10 +1294,12 @@ pub(super) fn load_session_record_tx(
             active_turn_id: r.active_turn_id,
             pending_interaction_count: pending_count as u64,
             context_refs,
+            mailbox_tools: mailbox_tool_profile,
             effective_settings,
             exit_proof,
         },
         allow_delegation: r.allow_delegation != 0,
+        mailbox_tool_profile,
         provider_session_id: r.provider_session_id,
         role_instructions: r.role_instructions,
         output_schema,
@@ -1299,6 +1343,7 @@ mod tests {
             depth: 0,
             policy: SessionPolicy::default(),
             allow_delegation: false,
+            mailbox_tool_profile: MailboxToolProfile::None,
             role: None,
             instruction_name: None,
             role_snapshot_sha256: None,
@@ -1314,7 +1359,7 @@ mod tests {
             actor_token_hash: None,
             context_refs: Vec::new(),
             constraints: SessionConstraints::default(),
-            effective_settings: EffectiveSettings::default(),
+            effective_settings: SessionEffectiveSettings::default(),
         }
     }
 

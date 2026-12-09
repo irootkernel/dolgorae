@@ -349,6 +349,7 @@ fn base_req(ws: &Path, driver: &str, access: AccessMode) -> CreateSessionRequest
         approval_policy: Some(ApprovalPolicy::Interactive),
         output_schema: None,
         allow_delegation: false,
+        mailbox_tools: None,
         policy: None,
         context_refs: Vec::new(),
         constraints: SessionConstraints::default(),
@@ -927,7 +928,7 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     let legacy = engine
         .get_session(&CallerContext::ExternalHost, "sess-v2-legacy")
@@ -988,7 +989,7 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 6);
+    assert_eq!(partial_ver, 7);
     let partial_legacy = partial_engine
         .get_session(&CallerContext::ExternalHost, "sess-v2-legacy")
         .await
@@ -1276,6 +1277,7 @@ async fn task125_tool_surface_config_isolation_web_search_and_pre_task125_v3_com
             .effective_settings
             .tool_surface
             .value
+            .as_ref()
             .expect("none ts")
             .native_tools,
         Some(NativeToolGroup::None)
@@ -1296,6 +1298,7 @@ async fn task125_tool_surface_config_isolation_web_search_and_pre_task125_v3_com
             .effective_settings
             .tool_surface
             .value
+            .as_ref()
             .expect("full ts")
             .form,
         ToolSurfaceForm::Unrestricted

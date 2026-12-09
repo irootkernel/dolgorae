@@ -9,13 +9,21 @@ pub mod tools;
 
 pub use dolgorae_core::CORE_VERSION;
 pub use server::{McpError, McpServer, McpServerConfig};
-pub use tools::{clamp_wait_timeout, list_tool_schemas};
+pub use tools::{clamp_wait_timeout, list_tool_schemas, list_tool_schemas_for_profile};
 
 /// Operating mode for the stdio MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpMode {
     ExternalHost,
     ScopedActor,
+}
+
+/// Mailbox tool exposure profile in Scoped Actor Mode (`--scoped --mailbox-profile`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpMailboxProfile {
+    #[default]
+    Full,
+    SelfOnly,
 }
 
 #[cfg(test)]
@@ -45,12 +53,23 @@ mod tests {
                 "actor_artifact_read",
             ]
         );
+        let scoped_self_only =
+            list_tool_schemas_for_profile(McpMode::ScopedActor, McpMailboxProfile::SelfOnly);
+        let self_only_names: Vec<&str> = scoped_self_only
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            self_only_names,
+            vec!["actor_mailbox_send", "actor_mailbox_read"]
+        );
     }
 
     #[test]
     fn scoped_mode_fails_closed_without_token() {
         let missing = McpServer::new(McpServerConfig {
             mode: McpMode::ScopedActor,
+            mailbox_profile: McpMailboxProfile::Full,
             socket_path: PathBuf::from("/tmp/none.sock"),
             actor_token: None,
             self_session_id: None,
@@ -59,6 +78,7 @@ mod tests {
 
         let empty = McpServer::new(McpServerConfig {
             mode: McpMode::ScopedActor,
+            mailbox_profile: McpMailboxProfile::Full,
             socket_path: PathBuf::from("/tmp/none.sock"),
             actor_token: Some(Zeroizing::new("   ".to_owned())),
             self_session_id: None,

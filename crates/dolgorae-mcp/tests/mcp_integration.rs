@@ -331,6 +331,7 @@ async fn external_host_mode_epic_squad_workflow() {
 
     let mcp = McpServer::new(McpServerConfig {
         mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
         socket_path: sock,
         actor_token: None,
         self_session_id: None,
@@ -513,6 +514,7 @@ async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly()
     let mut h = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock.clone(),
             actor_token: None,
             self_session_id: None,
@@ -643,6 +645,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
     assert!(matches!(
         McpServer::new(McpServerConfig {
             mode: McpMode::ScopedActor,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock.clone(),
             actor_token: None,
             self_session_id: None,
@@ -666,6 +669,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
                 approval_policy: Some(ApprovalPolicy::Interactive),
                 output_schema: None,
                 allow_delegation: true,
+                mailbox_tools: None,
                 policy: Some(SessionPolicy {
                     max_delegation_depth: 1,
                     allow_actor_collaboration: false,
@@ -685,6 +689,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
     let mut scoped = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ScopedActor,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock.clone(),
             actor_token: Some(root_tok),
             self_session_id: Some(root.session_id.clone()),
@@ -774,6 +779,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
     let mut ext = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock.clone(),
             actor_token: None,
             self_session_id: None,
@@ -805,6 +811,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
     let mut child_mcp = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ScopedActor,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock.clone(),
             actor_token: Some(child_tok),
             self_session_id: Some(child_id.clone()),
@@ -847,6 +854,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
     let mut forged = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ScopedActor,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock,
             actor_token: Some(Zeroizing::new("not-a-valid-token".to_owned())),
             self_session_id: Some(root.session_id.clone()),
@@ -889,6 +897,7 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
     let mut ext = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock.clone(),
             actor_token: None,
             self_session_id: None,
@@ -946,6 +955,7 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
     let mut scoped = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ScopedActor,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock.clone(),
             actor_token: Some(root_tok),
             self_session_id: Some(root_id.clone()),
@@ -1046,6 +1056,7 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
     let mut ext = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
             socket_path: sock,
             actor_token: None,
             self_session_id: None,
@@ -1401,6 +1412,7 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
 
     let mcp = McpServer::new(McpServerConfig {
         mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
         socket_path: sock,
         actor_token: None,
         self_session_id: None,
@@ -1581,6 +1593,7 @@ async fn mcp_session_purge_and_exit_proof_external_only() {
 
     let ext_mcp = McpServer::new(McpServerConfig {
         mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
         socket_path: sock.clone(),
         actor_token: None,
         self_session_id: None,
@@ -1621,6 +1634,7 @@ async fn mcp_session_purge_and_exit_proof_external_only() {
         .unwrap();
     let scoped_mcp = McpServer::new(McpServerConfig {
         mode: McpMode::ScopedActor,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
         socket_path: sock.clone(),
         actor_token: Some(token),
         self_session_id: Some(sid.clone()),
@@ -1695,6 +1709,7 @@ async fn mcp_session_start_inline_instructions_and_rejections() {
 
     let ext_mcp = McpServer::new(McpServerConfig {
         mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
         socket_path: sock.clone(),
         actor_token: None,
         self_session_id: None,
@@ -1793,4 +1808,326 @@ async fn mcp_session_start_inline_instructions_and_rejections() {
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
+    let home = TempDir::new("t131-mcp-home");
+    let ws = TempDir::new("t131-mcp-ws");
+    let drv = MockDriver::new();
+
+    let lock = DaemonLock::acquire(home.path()).unwrap();
+    let sock = home.path().join("run/dolgorae.sock");
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.socket_path = Some(sock.clone());
+    cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    cfg.max_mailbox_messages_per_session = 2;
+    cfg.max_mailbox_message_bytes = 128;
+    let engine = Arc::new(CoreEngine::new(cfg, vec![drv]).await.unwrap());
+    let server = BoundUdsServer::bind(lock, Arc::clone(&engine), ServerConfig::new(sock.clone()))
+        .await
+        .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server
+            .serve_until(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let ext_mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+        socket_path: sock.clone(),
+        actor_token: None,
+        self_session_id: None,
+    })
+    .unwrap();
+    let mut ext = McpTestHarness::spawn(ext_mcp);
+
+    // 1. Start session with mailbox_tools: "self_only" via External Host MCP.
+    let (is_err, started) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "mailbox_tools": "self_only"
+            }),
+        )
+        .await;
+    assert!(!is_err, "self_only start failed: {started}");
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["mailbox_tools"], "self_only");
+    assert_eq!(
+        started["effective_settings"]["mailbox_output_available"],
+        json!({ "value": true, "evidence": "dolgorae_enforced" })
+    );
+
+    // 2. Host sends note with kind: "instruction" via dolgorae_mailbox_send.
+    let (send_err, m1) = ext
+        .call_tool(
+            "dolgorae_mailbox_send",
+            json!({
+                "session_id": sid,
+                "kind": "instruction",
+                "subject": "setup",
+                "body": "host instruction"
+            }),
+        )
+        .await;
+    assert!(!send_err, "host send failed: {m1}");
+    assert_eq!(m1["kind"], "instruction");
+    assert_eq!(m1["sender_kind"], "host");
+
+    // 3. Spawn Scoped Actor MCP in SelfOnly profile.
+    let self_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &sid)
+        .await
+        .unwrap();
+    let self_mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ScopedActor,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::SelfOnly,
+        socket_path: sock.clone(),
+        actor_token: Some(self_tok),
+        self_session_id: Some(sid.clone()),
+    })
+    .unwrap();
+    let mut scoped = McpTestHarness::spawn(self_mcp);
+
+    // tools/list exposes ONLY actor_mailbox_send and actor_mailbox_read.
+    let list = scoped.rpc("tools/list", json!({})).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["actor_mailbox_send", "actor_mailbox_read"]);
+
+    // Non-mailbox scoped tool -> FORBIDDEN_SCOPE.
+    let (del_err, del_val) = scoped
+        .call_tool("actor_delegate", json!({ "prompt": "blocked" }))
+        .await;
+    assert!(del_err && del_val["error"]["code"] == "FORBIDDEN_SCOPE");
+
+    // Sending to another target_session_id -> FORBIDDEN_SCOPE.
+    let (other_err, other_val) = scoped
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "target_session_id": "sess-other", "body": "no" }),
+        )
+        .await;
+    assert!(other_err && other_val["error"]["code"] == "FORBIDDEN_SCOPE");
+
+    // Sending to self (omitting target_session_id) with kind: "note" -> succeeds as sender_kind: "self".
+    let (self_send_err, m2) = scoped
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "kind": "note", "body": "self finding" }),
+        )
+        .await;
+    assert!(!self_send_err, "self send failed: {m2}");
+    assert_eq!(m2["kind"], "note");
+    assert_eq!(m2["sender_kind"], "self");
+
+    // Reading own mailbox returns both messages with kind and sender_kind.
+    let (read_err, page) = scoped.call_tool("actor_mailbox_read", json!({})).await;
+    assert!(!read_err, "self read failed: {page}");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+
+    // 4. Structured MCP tool errors on both limits (PAYLOAD_TOO_LARGE + details.limit_kind).
+    let (byte_err, byte_val) = scoped
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "kind": "note", "body": "b".repeat(200) }),
+        )
+        .await;
+    assert!(byte_err);
+    assert_eq!(byte_val["error"]["code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(
+        byte_val["error"]["details"]["limit_kind"],
+        "mailbox_message_bytes"
+    );
+
+    let (cnt_err, cnt_val) = scoped
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "kind": "note", "body": "third message" }),
+        )
+        .await;
+    assert!(cnt_err);
+    assert_eq!(cnt_val["error"]["code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(
+        cnt_val["error"]["details"]["limit_kind"],
+        "mailbox_message_count"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+
+    // 5. Large actor_mailbox_read page (> 256 KiB) in self_only profile paginates inline
+    // without calling POST /v2/artifacts (which would return 403 FORBIDDEN_SCOPE).
+    let home_big = TempDir::new("mcp-t131-big-page");
+    let mut cfg_big = CoreConfig::new(home_big.path().to_path_buf());
+    let sock_big = home_big.path().join("dolgorae.sock");
+    cfg_big.socket_path = Some(sock_big.clone());
+    cfg_big.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    cfg_big.max_mailbox_messages_per_session = 64;
+    cfg_big.max_mailbox_message_bytes = 256 * 1024;
+    let engine_big = Arc::new(
+        CoreEngine::new(cfg_big, vec![MockDriver::new()])
+            .await
+            .unwrap(),
+    );
+    let lock_big = dolgorae_api::DaemonLock::acquire(home_big.path()).unwrap();
+    let bound_big = BoundUdsServer::bind(
+        lock_big,
+        Arc::clone(&engine_big),
+        ServerConfig::new(sock_big.clone()),
+    )
+    .await
+    .unwrap();
+    let (stop_big_tx, stop_big_rx) = oneshot::channel();
+    let h_big = tokio::spawn(async move {
+        let _ = bound_big
+            .serve_until(async move {
+                let _ = stop_big_rx.await;
+            })
+            .await;
+    });
+    let snap_big = engine_big
+        .create_session(
+            &CallerContext::ExternalHost,
+            dolgorae_core::CreateSessionRequest {
+                workspace: ws.path().to_path_buf(),
+                driver: Some("mock-drv".to_owned()),
+                role: None,
+                inline_instructions: None,
+                parent_session_id: None,
+                model: None,
+                effort: None,
+                access: None,
+                approval_policy: None,
+                output_schema: None,
+                allow_delegation: false,
+                mailbox_tools: Some(dolgorae_core::MailboxToolProfile::SelfOnly),
+                policy: None,
+                context_refs: Vec::new(),
+                constraints: Default::default(),
+                mcp_servers: Vec::new(),
+            },
+        )
+        .await
+        .expect("start big page self_only");
+    for i in 0..8 {
+        engine_big
+            .post_mailbox_message(
+                &CallerContext::ExternalHost,
+                &snap_big.session_id,
+                dolgorae_core::PostMailboxRequest {
+                    from_session_id: None,
+                    kind: dolgorae_core::MailboxMessageKind::Note,
+                    subject: Some(format!("p-{i}")),
+                    body: "k".repeat(48 * 1024),
+                    artifact_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("post 48k note");
+    }
+    let tok_big = engine_big
+        .mint_actor_token(&CallerContext::ExternalHost, &snap_big.session_id)
+        .await
+        .expect("mint tok big");
+    let mcp_big = McpServer::new(McpServerConfig {
+        mode: McpMode::ScopedActor,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::SelfOnly,
+        socket_path: sock_big,
+        actor_token: Some(tok_big),
+        self_session_id: Some(snap_big.session_id.clone()),
+    })
+    .expect("mcp big");
+    let mut scoped_big = McpTestHarness::spawn(mcp_big);
+    let mut collected_ids = Vec::new();
+    let mut next_after: Option<String> = None;
+    loop {
+        let args = match next_after.as_deref() {
+            Some(tok) => json!({ "after": tok, "limit": 20 }),
+            None => json!({ "limit": 20 }),
+        };
+        let (big_err, big_page) = scoped_big.call_tool("actor_mailbox_read", args).await;
+        assert!(
+            !big_err,
+            "self_only big read must paginate inline: {big_page}"
+        );
+        assert!(serde_json::to_string(&big_page).unwrap().len() <= dolgorae_core::MAX_INLINE_BYTES);
+        let msgs = big_page["messages"].as_array().unwrap();
+        assert!(!msgs.is_empty());
+        for m in msgs {
+            collected_ids.push(m["message_id"].as_str().unwrap().to_owned());
+        }
+        match big_page.get("next_page_token").and_then(Value::as_str) {
+            Some(tok) => {
+                assert!(tok.starts_with("tok:"), "expected tok:<cursor>, got {tok}");
+                next_after = Some(tok.to_owned());
+            }
+            None => break,
+        }
+    }
+    assert_eq!(collected_ids.len(), 8);
+    let unique_ids: std::collections::BTreeSet<_> = collected_ids.iter().collect();
+    assert_eq!(unique_ids.len(), 8);
+
+    // Single message whose JSON-escaped body inflates past 256 KiB also preserves
+    // message_id/cursor on actor_mailbox_send and advances cleanly on actor_mailbox_read.
+    let escaped_body = "\n".repeat(200 * 1024);
+    let (esc_send_err, esc_send_val) = scoped_big
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "kind": "note", "body": escaped_body }),
+        )
+        .await;
+    assert!(
+        !esc_send_err,
+        "self_only escaped send failed: {esc_send_val}"
+    );
+    assert!(esc_send_val["message_id"].as_str().is_some());
+    assert_eq!(esc_send_val["inline_body"], Value::Null);
+    assert_eq!(esc_send_val["inline_body_omitted"], true);
+
+    let mut seen_esc = false;
+    let mut cursor_after: Option<String> = None;
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        assert!(guard <= 20, "pagination loop exceeded expected bounds");
+        let a = match cursor_after.as_deref() {
+            Some(tok) => json!({ "after": tok, "limit": 20 }),
+            None => json!({ "limit": 20 }),
+        };
+        let (re, rp) = scoped_big.call_tool("actor_mailbox_read", a).await;
+        assert!(
+            !re,
+            "paginated read with oversized single entry failed: {rp}"
+        );
+        for m in rp["messages"].as_array().unwrap() {
+            if m["message_id"] == esc_send_val["message_id"] {
+                seen_esc = true;
+                assert_eq!(m["inline_body_omitted"], true);
+            }
+        }
+        match rp.get("next_page_token").and_then(Value::as_str) {
+            Some(tok) => cursor_after = Some(tok.to_owned()),
+            None => break,
+        }
+    }
+    assert!(
+        seen_esc,
+        "single >256KiB escaped entry must still appear cleanly"
+    );
+
+    let _ = stop_big_tx.send(());
+    let _ = h_big.await;
 }

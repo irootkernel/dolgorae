@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dolgorae_spi::{
     AccessMode, ApprovalPolicy, AttachmentRef, DecisionOption, DriverCapabilities,
-    EffectiveSettings, ExitProof, InteractionKind, SessionConstraints,
+    EffectiveSetting, EffectiveSettings, ExitProof, InteractionKind, SessionConstraints,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -23,6 +24,160 @@ pub const HARD_MAX_DELEGATION_DEPTH: u8 = 8;
 
 /// Default maximum durable events retained per session before pruning.
 pub const DEFAULT_MAX_RETAINED_EVENTS: u64 = 10_000;
+
+/// Default maximum mailbox messages stored per session (`specs` §14.4).
+pub const DEFAULT_MAX_MAILBOX_MESSAGES_PER_SESSION: u64 = 256;
+
+/// Default maximum mailbox message body size in UTF-8 bytes (1 MiB; `specs` §14.4).
+pub const DEFAULT_MAX_MAILBOX_MESSAGE_BYTES: usize = 1_048_576;
+
+/// Classification of a durable mailbox message (`specs` §14.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxMessageKind {
+    #[default]
+    Message,
+    Note,
+    Instruction,
+    Result,
+    Alert,
+}
+
+impl MailboxMessageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Note => "note",
+            Self::Instruction => "instruction",
+            Self::Result => "result",
+            Self::Alert => "alert",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "message" => Ok(Self::Message),
+            "note" => Ok(Self::Note),
+            "instruction" => Ok(Self::Instruction),
+            "result" => Ok(Self::Result),
+            "alert" => Ok(Self::Alert),
+            other => Err(CoreError::bad_request(format!(
+                "invalid mailbox message kind '{other}'"
+            ))),
+        }
+    }
+
+    pub(crate) fn parse_db_str(s: &str) -> Result<Self, CoreError> {
+        Self::parse_str(s)
+            .map_err(|_| CoreError::internal(format!("invalid mailbox message kind '{s}'")))
+    }
+}
+
+/// Sender attribution separating host-posted messages from self and peer actors (`specs` §14.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxSenderKind {
+    #[default]
+    Host,
+    #[serde(rename = "self")]
+    Self_,
+    Actor,
+}
+
+impl MailboxSenderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Self_ => "self",
+            Self::Actor => "actor",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "host" => Ok(Self::Host),
+            "self" => Ok(Self::Self_),
+            "actor" => Ok(Self::Actor),
+            other => Err(CoreError::bad_request(format!(
+                "invalid mailbox sender_kind '{other}'"
+            ))),
+        }
+    }
+
+    pub(crate) fn parse_db_str(s: &str) -> Result<Self, CoreError> {
+        Self::parse_str(s)
+            .map_err(|_| CoreError::internal(format!("invalid mailbox sender_kind '{s}'")))
+    }
+}
+
+/// Opt-in mailbox tool surface profile for a session (`specs` §14.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxToolProfile {
+    #[default]
+    None,
+    SelfOnly,
+    Full,
+}
+
+impl MailboxToolProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SelfOnly => "self_only",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "none" => Ok(Self::None),
+            "self_only" => Ok(Self::SelfOnly),
+            "full" => Ok(Self::Full),
+            other => Err(CoreError::bad_request(format!(
+                "invalid mailbox_tools profile '{other}'"
+            ))),
+        }
+    }
+
+    pub(crate) fn parse_db_str(s: &str) -> Result<Self, CoreError> {
+        Self::parse_str(s)
+            .map_err(|_| CoreError::internal(format!("invalid mailbox_tool_profile '{s}'")))
+    }
+}
+
+/// Session-level effective settings combining driver-reported settings with
+/// core-owned `mailbox_output_available` (`specs` §13.1 #12, §14.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEffectiveSettings {
+    #[serde(flatten)]
+    pub driver: EffectiveSettings,
+    #[serde(default)]
+    pub mailbox_output_available: EffectiveSetting<bool>,
+}
+
+impl Deref for SessionEffectiveSettings {
+    type Target = EffectiveSettings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.driver
+    }
+}
+
+impl DerefMut for SessionEffectiveSettings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.driver
+    }
+}
+
+impl From<EffectiveSettings> for SessionEffectiveSettings {
+    fn from(driver: EffectiveSettings) -> Self {
+        Self {
+            driver,
+            mailbox_output_available: EffectiveSetting::default(),
+        }
+    }
+}
 
 /// Canonical unsigned 64-bit decimal cursor (`^(0|[1-9][0-9]*)$`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -276,6 +431,8 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub allow_delegation: bool,
     #[serde(default)]
+    pub mailbox_tools: Option<MailboxToolProfile>,
+    #[serde(default)]
     pub policy: Option<SessionPolicy>,
     #[serde(default)]
     pub context_refs: Vec<String>,
@@ -287,6 +444,7 @@ pub struct CreateSessionRequest {
 
 /// Request to resume an idle/detached session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResumeSessionRequest {
     #[serde(default)]
     pub model: Option<String>,
@@ -332,7 +490,9 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub context_refs: Vec<String>,
     #[serde(default)]
-    pub effective_settings: EffectiveSettings,
+    pub mailbox_tools: MailboxToolProfile,
+    #[serde(default)]
+    pub effective_settings: SessionEffectiveSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_proof: Option<ExitProof>,
 }
@@ -576,11 +736,17 @@ pub struct MailboxMessage {
     #[serde(default)]
     pub from_session_id: Option<String>,
     #[serde(default)]
+    pub kind: MailboxMessageKind,
+    #[serde(default)]
+    pub sender_kind: MailboxSenderKind,
+    #[serde(default)]
     pub subject: Option<String>,
     #[serde(default)]
     pub inline_body: Option<String>,
     #[serde(default)]
     pub artifact: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_in_turn_id: Option<String>,
     pub created_at: String,
 }
 
@@ -589,6 +755,8 @@ pub struct MailboxMessage {
 pub struct PostMailboxRequest {
     #[serde(default)]
     pub from_session_id: Option<String>,
+    #[serde(default)]
+    pub kind: MailboxMessageKind,
     #[serde(default)]
     pub subject: Option<String>,
     pub body: String,
@@ -665,6 +833,7 @@ pub struct ActorScope {
     pub root_session_id: String,
     pub access: AccessMode,
     pub workspace: PathBuf,
+    pub mailbox_tool_profile: MailboxToolProfile,
 }
 
 /// Caller authorization context passed into every `CoreEngine` method.
@@ -701,6 +870,8 @@ pub enum ReplayResult {
 pub struct CoreConfig {
     pub home_dir: PathBuf,
     pub max_retained_events_per_session: u64,
+    pub max_mailbox_messages_per_session: u64,
+    pub max_mailbox_message_bytes: usize,
     pub event_broadcast_capacity: usize,
     pub mcp_bin_path: Option<PathBuf>,
     pub socket_path: Option<PathBuf>,
@@ -711,6 +882,8 @@ impl CoreConfig {
         Self {
             home_dir,
             max_retained_events_per_session: DEFAULT_MAX_RETAINED_EVENTS,
+            max_mailbox_messages_per_session: DEFAULT_MAX_MAILBOX_MESSAGES_PER_SESSION,
+            max_mailbox_message_bytes: DEFAULT_MAX_MAILBOX_MESSAGE_BYTES,
             event_broadcast_capacity: 256,
             mcp_bin_path: None,
             socket_path: None,

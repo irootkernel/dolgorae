@@ -5,7 +5,10 @@ use serde_json::json;
 
 use crate::MAX_PAGE_BYTES;
 use crate::error::CoreError;
-use crate::types::{ArtifactRef, Cursor, MailboxMessage, MailboxPage, SessionEvent, now_rfc3339};
+use crate::types::{
+    ArtifactRef, Cursor, MailboxMessage, MailboxMessageKind, MailboxPage, MailboxSenderKind,
+    SessionEvent, now_rfc3339,
+};
 
 use super::events::append_event_tx;
 use super::helpers::{db_err, de_err, format_page_token, parse_page_token, ser_err};
@@ -13,13 +16,49 @@ use super::sessions::load_session_record_tx;
 use super::{NewDurableEvent, NewMailboxRow, Store, WaitTargetState};
 
 impl Store {
+    pub(crate) async fn mailbox_message_count(&self, session_id: &str) -> Result<u64, CoreError> {
+        let sid = session_id.to_owned();
+        self.with_read_tx(move |tx| {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM mailbox_messages WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
     pub(crate) async fn post_mailbox_message(
         &self,
         row: NewMailboxRow,
+        max_messages_per_session: u64,
     ) -> Result<(MailboxMessage, SessionEvent), CoreError> {
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let _target = load_session_record_tx(tx, &row.session_id)?;
+            let existing_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM mailbox_messages WHERE session_id = ?1",
+                    params![row.session_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let actual = existing_count.max(0) as u64;
+            if actual >= max_messages_per_session {
+                return Err(CoreError::payload_too_large(format!(
+                    "session '{}' mailbox reached maximum message limit ({max_messages_per_session})",
+                    row.session_id
+                ))
+                .with_details(json!({
+                    "limit_kind": "mailbox_message_count",
+                    "limit": max_messages_per_session,
+                    "actual": actual,
+                })));
+            }
+
             let now = now_rfc3339();
             let artifact_json = row
                 .artifact
@@ -40,6 +79,8 @@ impl Store {
                     payload: json!({
                         "message_id": row.message_id,
                         "from_session_id": row.from_session_id,
+                        "kind": row.kind,
+                        "sender_kind": row.sender_kind,
                         "subject": row.subject,
                         "artifact_ids": row.artifact_ids,
                     }),
@@ -50,14 +91,16 @@ impl Store {
 
             tx.execute(
                 "INSERT INTO mailbox_messages (
-                    message_id, session_id, cursor, from_session_id, subject,
-                    inline_body, artifact_json, artifact_ids_json, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    message_id, session_id, cursor, from_session_id, kind, sender_kind, subject,
+                    inline_body, artifact_json, artifact_ids_json, delivered_in_turn_id, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
                 params![
                     row.message_id,
                     row.session_id,
                     new_rev as i64,
                     row.from_session_id,
+                    row.kind.as_str(),
+                    row.sender_kind.as_str(),
                     row.subject,
                     row.inline_body,
                     artifact_json,
@@ -89,9 +132,12 @@ impl Store {
                 cursor: Cursor(new_rev),
                 session_id: row.session_id,
                 from_session_id: row.from_session_id,
+                kind: row.kind,
+                sender_kind: row.sender_kind,
                 subject: row.subject,
                 inline_body: row.inline_body,
                 artifact: row.artifact,
+                delivered_in_turn_id: None,
                 created_at: now,
             };
             Ok((msg, ev))
@@ -123,8 +169,8 @@ impl Store {
             let fetch_limit = (capped_limit + 1) as i64;
             let mut stmt = tx
                 .prepare(
-                    "SELECT message_id, cursor, from_session_id, subject,
-                            inline_body, artifact_json, created_at
+                    "SELECT message_id, cursor, from_session_id, kind, sender_kind, subject,
+                            inline_body, artifact_json, delivered_in_turn_id, created_at
                      FROM mailbox_messages
                      WHERE session_id = ?1 AND cursor > ?2
                      ORDER BY cursor ASC
@@ -138,10 +184,13 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
                         r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, String>(9)?,
                     ))
                 })
                 .map_err(db_err)?;
@@ -155,9 +204,12 @@ impl Store {
                     message_id,
                     cursor,
                     from_session_id,
+                    kind_str,
+                    sender_kind_str,
                     subject,
                     inline_body,
                     artifact_json,
+                    delivered_in_turn_id,
                     created_at,
                 ) = row.map_err(db_err)?;
 
@@ -173,9 +225,12 @@ impl Store {
                     cursor: Cursor(cursor as u64),
                     session_id: sid.clone(),
                     from_session_id,
+                    kind: MailboxMessageKind::parse_db_str(&kind_str)?,
+                    sender_kind: MailboxSenderKind::parse_db_str(&sender_kind_str)?,
                     subject,
                     inline_body,
                     artifact,
+                    delivered_in_turn_id,
                     created_at,
                 };
                 let msg_bytes = serde_json::to_vec(&msg).map_err(ser_err)?.len();

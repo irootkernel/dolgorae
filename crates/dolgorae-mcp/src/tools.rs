@@ -8,24 +8,31 @@ use dolgorae_api::{UdsClient, url_encode};
 use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, AttachmentRef, CapabilitiesSnapshot,
     CoreError, CreateSessionRequest, InlineInstructions, InteractionList, MAX_INLINE_BYTES,
-    MailboxMessage, MailboxPage, PostMailboxRequest, PurgeSessionResponse, SessionPolicy,
-    SessionSnapshot, SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord,
-    WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    MailboxMessage, MailboxMessageKind, MailboxPage, MailboxToolProfile, PostMailboxRequest,
+    PurgeSessionResponse, SessionPolicy, SessionSnapshot, SubmitTurnRequest, TimelinePage,
+    TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
+    WaitSessionsResponse, WriterLease,
 };
 use serde_json::{Value, json};
 
-use crate::McpMode;
+use crate::{McpMailboxProfile, McpMode};
 
 const DEFAULT_MCP_WAIT_TIMEOUT_MS: u64 = 25_000;
 const MAX_MCP_WAIT_TIMEOUT_MS: u64 = 55_000;
 const DEFAULT_MCP_ARTIFACT_SLICE: usize = 65_536;
 const MAX_MCP_ARTIFACT_SLICE: usize = 65_536;
 
-/// Returns the JSON-RPC `tools/list` array for `mode`.
+/// Returns the JSON-RPC `tools/list` array for `mode` using the default `Full` profile.
 pub fn list_tool_schemas(mode: McpMode) -> Vec<Value> {
-    match mode {
-        McpMode::ExternalHost => external_host_tools(),
-        McpMode::ScopedActor => scoped_actor_tools(),
+    list_tool_schemas_for_profile(mode, McpMailboxProfile::Full)
+}
+
+/// Returns the JSON-RPC `tools/list` array for `(mode, profile)`.
+pub fn list_tool_schemas_for_profile(mode: McpMode, profile: McpMailboxProfile) -> Vec<Value> {
+    match (mode, profile) {
+        (McpMode::ExternalHost, _) => external_host_tools(),
+        (McpMode::ScopedActor, McpMailboxProfile::Full) => scoped_actor_tools(),
+        (McpMode::ScopedActor, McpMailboxProfile::SelfOnly) => scoped_self_only_mailbox_tools(),
     }
 }
 
@@ -121,6 +128,7 @@ fn external_host_tools() -> Vec<Value> {
                     "approval_policy": { "type": "string", "enum": ["interactive", "auto_deny", "auto_approve_scoped"] },
                     "output_schema": { "type": "object" },
                     "allow_delegation": { "type": "boolean" },
+                    "mailbox_tools": { "type": "string", "enum": ["none", "self_only", "full"] },
                     "policy": { "type": "object" },
                     "context_refs": {
                         "type": "array",
@@ -317,6 +325,7 @@ fn external_host_tools() -> Vec<Value> {
                 "properties": {
                     "session_id": { "type": "string" },
                     "from_session_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["message", "note", "instruction", "result", "alert"] },
                     "body": { "type": "string" },
                     "subject": { "type": "string" },
                     "artifact_ids": { "type": "array", "items": { "type": "string" } }
@@ -412,6 +421,7 @@ fn scoped_actor_tools() -> Vec<Value> {
                 "required": ["target_session_id", "body"],
                 "properties": {
                     "target_session_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["message", "note", "instruction", "result", "alert"] },
                     "body": { "type": "string" },
                     "subject": { "type": "string" },
                     "artifact_ids": { "type": "array", "items": { "type": "string" } }
@@ -445,6 +455,37 @@ fn scoped_actor_tools() -> Vec<Value> {
     ]
 }
 
+fn scoped_self_only_mailbox_tools() -> Vec<Value> {
+    vec![
+        tool(
+            "actor_mailbox_send",
+            "Deliver a durable mailbox message to self's own mailbox.",
+            json!({
+                "type": "object",
+                "required": ["body"],
+                "properties": {
+                    "target_session_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["message", "note", "instruction", "result", "alert"] },
+                    "body": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "artifact_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
+        tool(
+            "actor_mailbox_read",
+            "Read durable mailbox messages addressed to self.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "after": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }
+            }),
+        ),
+    ]
+}
+
 /// Dispatches an MCP `tools/call` invocation to `UdsClient` enforcing mode boundaries.
 pub async fn dispatch_tool(
     mode: McpMode,
@@ -453,9 +494,31 @@ pub async fn dispatch_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, CoreError> {
+    dispatch_tool_with_profile(
+        mode,
+        McpMailboxProfile::Full,
+        client,
+        self_session_id,
+        name,
+        args,
+    )
+    .await
+}
+
+/// Dispatches an MCP `tools/call` invocation enforcing both mode and mailbox profile boundaries.
+pub async fn dispatch_tool_with_profile(
+    mode: McpMode,
+    profile: McpMailboxProfile,
+    client: &UdsClient,
+    self_session_id: Option<&str>,
+    name: &str,
+    args: Value,
+) -> Result<Value, CoreError> {
     match mode {
         McpMode::ExternalHost => dispatch_external_tool(client, name, args).await,
-        McpMode::ScopedActor => dispatch_scoped_tool(client, self_session_id, name, args).await,
+        McpMode::ScopedActor => {
+            dispatch_scoped_tool(profile, client, self_session_id, name, args).await
+        }
     }
 }
 
@@ -492,6 +555,7 @@ async fn dispatch_external_tool(
                     .get("allow_delegation")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                mailbox_tools: opt_deser::<MailboxToolProfile>(&args, "mailbox_tools")?,
                 policy: opt_deser::<SessionPolicy>(&args, "policy")?,
                 context_refs: opt_deser::<Vec<String>>(&args, "context_refs")?.unwrap_or_default(),
                 constraints: opt_deser::<dolgorae_core::SessionConstraints>(&args, "constraints")?
@@ -671,6 +735,7 @@ async fn dispatch_external_tool(
             let sid = req_str(&args, "session_id")?;
             let req = PostMailboxRequest {
                 from_session_id: opt_str(&args, "from_session_id").map(str::to_owned),
+                kind: opt_deser::<MailboxMessageKind>(&args, "kind")?.unwrap_or_default(),
                 subject: opt_str(&args, "subject").map(str::to_owned),
                 body: req_str(&args, "body")?.to_owned(),
                 artifact_ids: opt_deser::<Vec<String>>(&args, "artifact_ids")?.unwrap_or_default(),
@@ -694,11 +759,19 @@ async fn dispatch_external_tool(
 }
 
 async fn dispatch_scoped_tool(
+    profile: McpMailboxProfile,
     client: &UdsClient,
     self_session_id: Option<&str>,
     name: &str,
     args: Value,
 ) -> Result<Value, CoreError> {
+    if profile == McpMailboxProfile::SelfOnly
+        && !matches!(name, "actor_mailbox_send" | "actor_mailbox_read")
+    {
+        return Err(CoreError::forbidden_scope(format!(
+            "tool '{name}' is not permitted in self-only mailbox profile"
+        )));
+    }
     match name {
         "actor_delegate" => {
             let self_snap = resolve_self_session(client, self_session_id).await?;
@@ -727,6 +800,7 @@ async fn dispatch_scoped_tool(
                 approval_policy: opt_deser::<ApprovalPolicy>(&args, "approval_policy")?,
                 output_schema: args.get("output_schema").cloned().filter(|v| !v.is_null()),
                 allow_delegation: false,
+                mailbox_tools: None,
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
@@ -793,16 +867,30 @@ async fn dispatch_scoped_tool(
             snapshot_to_mcp_val(snap)
         }
         "actor_mailbox_send" => {
-            let target_id = req_str(&args, "target_session_id")?;
+            let target_id = if profile == McpMailboxProfile::SelfOnly {
+                let self_id = resolve_self_id(client, self_session_id).await?;
+                if let Some(requested) = opt_str(&args, "target_session_id")
+                    && !requested.is_empty()
+                    && requested != self_id
+                {
+                    return Err(CoreError::forbidden_scope(
+                        "self-only mailbox profile may only send messages to its own session",
+                    ));
+                }
+                self_id
+            } else {
+                req_str(&args, "target_session_id")?.to_owned()
+            };
             let req = PostMailboxRequest {
                 from_session_id: None,
+                kind: opt_deser::<MailboxMessageKind>(&args, "kind")?.unwrap_or_default(),
                 subject: opt_str(&args, "subject").map(str::to_owned),
                 body: req_str(&args, "body")?.to_owned(),
                 artifact_ids: opt_deser::<Vec<String>>(&args, "artifact_ids")?.unwrap_or_default(),
             };
             let msg: MailboxMessage = client
                 .post_json(
-                    &format!("/v2/sessions/{}/mailbox", url_encode(target_id)),
+                    &format!("/v2/sessions/{}/mailbox", url_encode(&target_id)),
                     &req,
                 )
                 .await?;
@@ -916,7 +1004,8 @@ fn build_mailbox_read_path(session_id: &str, args: &Value) -> String {
     let mut path = format!("/v2/sessions/{}/mailbox", url_encode(session_id));
     let mut params = Vec::new();
     if let Some(after) = opt_str(args, "after") {
-        params.push(format!("after={}", url_encode(after)));
+        let normalized = after.strip_prefix("tok:").unwrap_or(after);
+        params.push(format!("after={}", url_encode(normalized)));
     }
     if let Some(lim) = args.get("limit").and_then(Value::as_u64) {
         params.push(format!("limit={lim}"));

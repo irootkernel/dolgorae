@@ -9,12 +9,13 @@ use dolgorae_api::{API_VERSION, BoundUdsServer, DaemonLock, ServerConfig, UdsCli
 use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, CORE_VERSION, CapabilitiesSnapshot,
     CoreConfig, CoreEngine, CreateSessionRequest, ExitProof, InlineInstructions, InteractionList,
-    LeaderExitStatus, MAX_PAGE_BYTES, MailboxMessage, MailboxPage, PgidEmptyStatus,
-    PostMailboxRequest, PurgeSessionResponse, ResumeSessionRequest, RoleDetail, SessionPolicy,
-    SessionSnapshot, SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord,
-    WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    LeaderExitStatus, MAX_PAGE_BYTES, MailboxMessage, MailboxMessageKind, MailboxPage,
+    MailboxToolProfile, PgidEmptyStatus, PostMailboxRequest, PurgeSessionResponse,
+    ResumeSessionRequest, RoleDetail, SessionPolicy, SessionSnapshot, SubmitTurnRequest,
+    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
+    WaitSessionsResponse, WriterLease,
 };
-use dolgorae_mcp::{McpMode, McpServer, McpServerConfig};
+use dolgorae_mcp::{McpMailboxProfile, McpMode, McpServer, McpServerConfig};
 use dolgorae_spi::AgentDriver;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -130,7 +131,11 @@ async fn shutdown_signal() {
     }
 }
 
-pub async fn run_mcp(scoped: bool, socket_path: PathBuf) -> Result<(), String> {
+pub async fn run_mcp(
+    scoped: bool,
+    mailbox_profile: McpMailboxProfile,
+    socket_path: PathBuf,
+) -> Result<(), String> {
     let mode = if scoped {
         McpMode::ScopedActor
     } else {
@@ -147,6 +152,7 @@ pub async fn run_mcp(scoped: bool, socket_path: PathBuf) -> Result<(), String> {
 
     let server = McpServer::new(McpServerConfig {
         mode,
+        mailbox_profile,
         socket_path,
         actor_token,
         self_session_id,
@@ -274,6 +280,7 @@ pub async fn run_session_start(
     approval_policy: Option<ApprovalPolicy>,
     output_schema: Option<String>,
     allow_delegation: bool,
+    mailbox_tools: Option<MailboxToolProfile>,
     max_depth: Option<u8>,
     allow_collaboration: Option<bool>,
     explicit_context_refs: Vec<String>,
@@ -326,6 +333,7 @@ pub async fn run_session_start(
         approval_policy,
         output_schema: parsed_schema,
         allow_delegation,
+        mailbox_tools,
         policy,
         context_refs,
         constraints: Default::default(),
@@ -747,12 +755,14 @@ pub async fn run_mailbox_send(
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
+    kind: MailboxMessageKind,
     body: String,
     subject: Option<String>,
     from_session_id: Option<String>,
 ) -> Result<(), String> {
     let req = PostMailboxRequest {
         from_session_id,
+        kind,
         subject,
         body,
         artifact_ids: Vec::new(),
@@ -765,7 +775,13 @@ pub async fn run_mailbox_send(
         .await
         .map_err(|e| e.to_string())?;
     print_value(json_mode, &msg, || {
-        format!("sent {} at cursor {}", msg.message_id, msg.cursor)
+        format!(
+            "sent {} (kind={} sender={}) at cursor {}",
+            msg.message_id,
+            msg.kind.as_str(),
+            msg.sender_kind.as_str(),
+            msg.cursor
+        )
     });
     Ok(())
 }
@@ -790,8 +806,10 @@ pub async fn run_mailbox_read(
             .iter()
             .map(|m| {
                 format!(
-                    "[{}] {} {}",
+                    "[{}] ({}/{}) {} {}",
                     m.cursor,
+                    m.kind.as_str(),
+                    m.sender_kind.as_str(),
                     m.subject.as_deref().unwrap_or("-"),
                     m.inline_body.as_deref().unwrap_or("<artifact>")
                 )
@@ -1040,6 +1058,9 @@ fn format_session_human(snap: &SessionSnapshot) -> String {
     }
     if let Some(ref sha) = snap.instruction_sha256 {
         line.push_str(&format!(" instruction_sha256={sha}"));
+    }
+    if let Some(avail) = snap.effective_settings.mailbox_output_available.value {
+        line.push_str(&format!(" mailbox_output_available={avail}"));
     }
     if let Some(ref proof) = snap.exit_proof {
         line.push_str(&format!(" exit_proof=({})", format_exit_proof_human(proof)));

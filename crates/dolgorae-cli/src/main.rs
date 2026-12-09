@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use dolgorae_api::UdsClient;
-use dolgorae_core::{AccessMode, ApprovalPolicy, WaitMode};
+use dolgorae_core::{AccessMode, ApprovalPolicy, MailboxMessageKind, MailboxToolProfile, WaitMode};
+use dolgorae_mcp::McpMailboxProfile;
 use dolgorae_spi::AgentDriver;
 use driver_agy_acp::AgyAcpDriver;
 use driver_claude_wire::ClaudeWireDriver;
@@ -85,6 +86,64 @@ impl From<CliWaitMode> for WaitMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMailboxProfile {
+    #[value(name = "full")]
+    Full,
+    #[value(name = "self-only", alias = "self_only")]
+    SelfOnly,
+}
+
+impl From<CliMailboxProfile> for McpMailboxProfile {
+    fn from(v: CliMailboxProfile) -> Self {
+        match v {
+            CliMailboxProfile::Full => Self::Full,
+            CliMailboxProfile::SelfOnly => Self::SelfOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMailboxTools {
+    #[value(name = "none")]
+    None,
+    #[value(name = "self_only", alias = "self-only")]
+    SelfOnly,
+    #[value(name = "full")]
+    Full,
+}
+
+impl From<CliMailboxTools> for MailboxToolProfile {
+    fn from(v: CliMailboxTools) -> Self {
+        match v {
+            CliMailboxTools::None => Self::None,
+            CliMailboxTools::SelfOnly => Self::SelfOnly,
+            CliMailboxTools::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMailboxKind {
+    Message,
+    Note,
+    Instruction,
+    Result,
+    Alert,
+}
+
+impl From<CliMailboxKind> for MailboxMessageKind {
+    fn from(v: CliMailboxKind) -> Self {
+        match v {
+            CliMailboxKind::Message => Self::Message,
+            CliMailboxKind::Note => Self::Note,
+            CliMailboxKind::Instruction => Self::Instruction,
+            CliMailboxKind::Result => Self::Result,
+            CliMailboxKind::Alert => Self::Alert,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print Dolgorae version information.
@@ -96,6 +155,9 @@ enum Command {
         /// Run in Scoped Actor Mode using DOLGORAE_ACTOR_TOKEN.
         #[arg(long)]
         scoped: bool,
+        /// Mailbox tool exposure profile in --scoped Actor Mode (full or self-only).
+        #[arg(long = "mailbox-profile", value_enum, default_value = "full")]
+        mailbox_profile: CliMailboxProfile,
     },
     /// Probe registered runtime drivers (alias for `driver list`).
     Drivers,
@@ -172,6 +234,8 @@ enum SessionCmd {
         output_schema: Option<String>,
         #[arg(long)]
         allow_delegation: bool,
+        #[arg(long = "mailbox-tools", value_enum)]
+        mailbox_tools: Option<CliMailboxTools>,
         #[arg(long)]
         max_delegation_depth: Option<u8>,
         #[arg(long)]
@@ -278,6 +342,8 @@ enum SessionCmd {
     MailboxSend {
         session_id: String,
         body: String,
+        #[arg(long, value_enum, default_value = "message")]
+        kind: CliMailboxKind,
         #[arg(long)]
         subject: Option<String>,
         #[arg(long)]
@@ -369,7 +435,15 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Version => unreachable!(),
         Command::Serve => commands::run_serve(home_dir, socket_path, registered_drivers()).await,
-        Command::Mcp { scoped } => commands::run_mcp(scoped, socket_path).await,
+        Command::Mcp {
+            scoped,
+            mailbox_profile,
+        } => {
+            if !scoped && matches!(mailbox_profile, CliMailboxProfile::SelfOnly) {
+                return Err("--mailbox-profile self-only requires --scoped".to_owned());
+            }
+            commands::run_mcp(scoped, mailbox_profile.into(), socket_path).await
+        }
         Command::Drivers
         | Command::Driver {
             action: DriverCmd::List | DriverCmd::Doctor,
@@ -396,6 +470,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 approval_policy,
                 output_schema,
                 allow_delegation,
+                mailbox_tools,
                 max_delegation_depth,
                 allow_actor_collaboration,
                 context_refs,
@@ -415,6 +490,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                     approval_policy.map(Into::into),
                     output_schema,
                     allow_delegation,
+                    mailbox_tools.map(Into::into),
                     max_delegation_depth,
                     allow_actor_collaboration,
                     context_refs,
@@ -555,11 +631,20 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             SessionCmd::MailboxSend {
                 session_id,
                 body,
+                kind,
                 subject,
                 from,
             } => {
-                commands::run_mailbox_send(cli.json, &client, &session_id, body, subject, from)
-                    .await
+                commands::run_mailbox_send(
+                    cli.json,
+                    &client,
+                    &session_id,
+                    kind.into(),
+                    body,
+                    subject,
+                    from,
+                )
+                .await
             }
             SessionCmd::MailboxRead {
                 session_id,

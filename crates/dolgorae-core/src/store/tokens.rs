@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::error::CoreError;
 use crate::roles::hex_lower;
-use crate::types::{ActorScope, SessionStatus, now_rfc3339};
+use crate::types::{ActorScope, MailboxToolProfile, SessionStatus, now_rfc3339};
 
 use super::Store;
 use super::helpers::{db_err, parse_access};
@@ -60,12 +60,14 @@ impl Store {
                 access_str: String,
                 workspace: String,
                 status_str: String,
+                mailbox_profile_str: String,
             }
 
             let row: Option<TokenRow> = conn
                 .query_row(
                     "SELECT t.token_hash, t.session_id, t.root_session_id, t.revoked_at,
-                            s.root_session_id, s.access, s.workspace, s.status
+                            s.root_session_id, s.access, s.workspace, s.status,
+                            s.mailbox_tool_profile
                      FROM actor_tokens t
                      JOIN sessions s ON s.session_id = t.session_id
                      WHERE t.token_hash = ?1",
@@ -80,6 +82,7 @@ impl Store {
                             access_str: r.get(5)?,
                             workspace: r.get(6)?,
                             status_str: r.get(7)?,
+                            mailbox_profile_str: r.get(8)?,
                         })
                     },
                 )
@@ -95,6 +98,7 @@ impl Store {
                 access_str,
                 workspace,
                 status_str,
+                mailbox_profile_str,
             }) = row
             else {
                 return Err(CoreError::unauthorized("invalid actor token"));
@@ -116,11 +120,13 @@ impl Store {
                 return Err(CoreError::unauthorized("actor token session is not active"));
             }
             let access = parse_access(&access_str)?;
+            let mailbox_tool_profile = MailboxToolProfile::parse_db_str(&mailbox_profile_str)?;
             Ok(ActorScope {
                 session_id,
                 root_session_id: token_root,
                 access,
                 workspace: PathBuf::from(workspace),
+                mailbox_tool_profile,
             })
         })
         .await

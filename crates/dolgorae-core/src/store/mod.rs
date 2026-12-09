@@ -23,20 +23,23 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use dolgorae_spi::{AccessMode, ApprovalPolicy, EffectiveSettings, ExitProof, SessionConstraints};
+use dolgorae_spi::{AccessMode, ApprovalPolicy, ExitProof, SessionConstraints};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::artifacts::ensure_dir_0700;
 use crate::error::CoreError;
-use crate::types::{ArtifactRef, SessionPolicy, SessionSnapshot};
+use crate::types::{
+    ArtifactRef, MailboxMessageKind, MailboxSenderKind, MailboxToolProfile,
+    SessionEffectiveSettings, SessionPolicy, SessionSnapshot,
+};
 
 use self::helpers::db_err;
 
 pub(crate) use self::tokens::generate_actor_token;
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 const DB_CHANNEL_CAPACITY: usize = 1024;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -46,6 +49,7 @@ type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 pub(crate) struct SessionRecord {
     pub snapshot: SessionSnapshot,
     pub allow_delegation: bool,
+    pub mailbox_tool_profile: MailboxToolProfile,
     pub provider_session_id: String,
     pub role_instructions: Option<String>,
     pub output_schema: Option<Value>,
@@ -62,6 +66,7 @@ pub(crate) struct NewSessionRow {
     pub depth: u8,
     pub policy: SessionPolicy,
     pub allow_delegation: bool,
+    pub mailbox_tool_profile: MailboxToolProfile,
     pub role: Option<String>,
     pub instruction_name: Option<String>,
     pub role_snapshot_sha256: Option<String>,
@@ -77,7 +82,7 @@ pub(crate) struct NewSessionRow {
     pub actor_token_hash: Option<String>,
     pub context_refs: Vec<String>,
     pub constraints: SessionConstraints,
-    pub effective_settings: EffectiveSettings,
+    pub effective_settings: SessionEffectiveSettings,
 }
 
 /// Input bundle for updating a resumed session row.
@@ -90,7 +95,7 @@ pub(crate) struct ResumeSessionUpdate {
     pub access: AccessMode,
     pub approval_policy: ApprovalPolicy,
     pub new_actor_token_hash: Option<String>,
-    pub effective_settings: EffectiveSettings,
+    pub effective_settings: SessionEffectiveSettings,
 }
 
 /// Input bundle for inserting a durable mailbox message.
@@ -99,6 +104,8 @@ pub(crate) struct NewMailboxRow {
     pub message_id: String,
     pub session_id: String,
     pub from_session_id: Option<String>,
+    pub kind: MailboxMessageKind,
+    pub sender_kind: MailboxSenderKind,
     pub subject: Option<String>,
     pub inline_body: Option<String>,
     pub artifact: Option<ArtifactRef>,
@@ -317,23 +324,31 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
                 migrate_v3_to_v4(&tx)?;
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
+                migrate_v6_to_v7(&tx)?;
             }
             2 => {
                 migrate_v2_to_v3(&tx)?;
                 migrate_v3_to_v4(&tx)?;
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
+                migrate_v6_to_v7(&tx)?;
             }
             3 => {
                 migrate_v3_to_v4(&tx)?;
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
+                migrate_v6_to_v7(&tx)?;
             }
             4 => {
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
+                migrate_v6_to_v7(&tx)?;
             }
-            5 => migrate_v5_to_v6(&tx)?,
+            5 => {
+                migrate_v5_to_v6(&tx)?;
+                migrate_v6_to_v7(&tx)?;
+            }
+            6 => migrate_v6_to_v7(&tx)?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
@@ -638,6 +653,53 @@ fn migrate_v5_to_v6(tx: &Transaction<'_>) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn migrate_v6_to_v7(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    if !has_column(tx, "sessions", "mailbox_tool_profile")? {
+        tx.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN mailbox_tool_profile TEXT NOT NULL DEFAULT 'none';",
+        )
+        .map_err(db_err)?;
+    }
+    tx.execute(
+        "UPDATE sessions
+         SET mailbox_tool_profile = 'full'
+         WHERE mailbox_tool_profile = 'none'
+           AND (allow_delegation = 1 OR parent_session_id IS NOT NULL)",
+        [],
+    )
+    .map_err(db_err)?;
+
+    if has_table(tx, "mailbox_messages")? {
+        if !has_column(tx, "mailbox_messages", "kind")? {
+            tx.execute_batch(
+                "ALTER TABLE mailbox_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'message';",
+            )
+            .map_err(db_err)?;
+        }
+        if !has_column(tx, "mailbox_messages", "sender_kind")? {
+            tx.execute_batch(
+                "ALTER TABLE mailbox_messages ADD COLUMN sender_kind TEXT NOT NULL DEFAULT 'host';",
+            )
+            .map_err(db_err)?;
+        }
+        tx.execute(
+            "UPDATE mailbox_messages
+             SET sender_kind = CASE
+                 WHEN from_session_id = session_id THEN 'self'
+                 ELSE 'actor'
+             END
+             WHERE sender_kind = 'host' AND from_session_id IS NOT NULL",
+            [],
+        )
+        .map_err(db_err)?;
+        if !has_column(tx, "mailbox_messages", "delivered_in_turn_id")? {
+            tx.execute_batch("ALTER TABLE mailbox_messages ADD COLUMN delivered_in_turn_id TEXT;")
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
 fn chmod_0600_if_exists(path: &Path) -> Result<(), CoreError> {
     if path.exists() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -668,6 +730,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     max_delegation_depth INTEGER NOT NULL,
     allow_actor_collaboration INTEGER NOT NULL,
     allow_delegation INTEGER NOT NULL DEFAULT 0,
+    mailbox_tool_profile TEXT NOT NULL DEFAULT 'none',
     role TEXT,
     instruction_name TEXT,
     role_snapshot_sha256 TEXT,
@@ -770,10 +833,13 @@ CREATE TABLE IF NOT EXISTS mailbox_messages (
     session_id TEXT NOT NULL,
     cursor INTEGER NOT NULL,
     from_session_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'message',
+    sender_kind TEXT NOT NULL DEFAULT 'host',
     subject TEXT,
     inline_body TEXT,
     artifact_json TEXT,
     artifact_ids_json TEXT NOT NULL,
+    delivered_in_turn_id TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );

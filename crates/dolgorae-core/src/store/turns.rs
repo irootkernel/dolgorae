@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use crate::error::CoreError;
 use crate::schema::validate_json_schema;
 use crate::types::{
-    ArtifactRef, Cursor, SchemaValidationResult, SessionEvent, SessionStatus, TurnListResponse,
-    TurnRecord, TurnRecordStatus, now_rfc3339,
+    ArtifactRef, Cursor, MailboxMessage, MailboxMessageKind, MailboxSenderKind,
+    SchemaValidationResult, SessionEvent, SessionStatus, TurnListResponse, TurnRecord,
+    TurnRecordStatus, now_rfc3339,
 };
 
 use super::events::append_event_tx;
@@ -21,6 +22,7 @@ struct ReservedTurnMeta {
     input_text: Option<String>,
     input_artifact_json: Option<String>,
     output_schema_json: Option<String>,
+    delivered_mailbox_message_ids_json: String,
 }
 
 fn load_reserved_turn_by_id_tx(
@@ -29,7 +31,8 @@ fn load_reserved_turn_by_id_tx(
     placeholder_turn_id: &str,
 ) -> Result<Option<ReservedTurnMeta>, CoreError> {
     tx.query_row(
-        "SELECT turn_id, input_text, input_artifact_json, output_schema_json
+        "SELECT turn_id, input_text, input_artifact_json, output_schema_json,
+                delivered_mailbox_message_ids_json
          FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
         params![session_id, placeholder_turn_id],
         |r| {
@@ -38,6 +41,7 @@ fn load_reserved_turn_by_id_tx(
                 input_text: r.get(1)?,
                 input_artifact_json: r.get(2)?,
                 output_schema_json: r.get(3)?,
+                delivered_mailbox_message_ids_json: r.get(4)?,
             })
         },
     )
@@ -50,7 +54,8 @@ fn load_latest_reserved_turn_tx(
     session_id: &str,
 ) -> Result<Option<ReservedTurnMeta>, CoreError> {
     tx.query_row(
-        "SELECT turn_id, input_text, input_artifact_json, output_schema_json
+        "SELECT turn_id, input_text, input_artifact_json, output_schema_json,
+                delivered_mailbox_message_ids_json
          FROM turns WHERE session_id = ?1 AND status = 'reserved'
          ORDER BY created_at DESC LIMIT 1",
         params![session_id],
@@ -60,6 +65,7 @@ fn load_latest_reserved_turn_tx(
                 input_text: r.get(1)?,
                 input_artifact_json: r.get(2)?,
                 output_schema_json: r.get(3)?,
+                delivered_mailbox_message_ids_json: r.get(4)?,
             })
         },
     )
@@ -79,7 +85,7 @@ impl Store {
         input_artifact: Option<ArtifactRef>,
         attachment_artifact_ids: Vec<String>,
         output_schema_override: Option<Value>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<MailboxMessage>, CoreError> {
         let sid = session_id.to_owned();
         let placeholder = placeholder_turn_id.to_owned();
         self.with_tx(move |tx| {
@@ -107,12 +113,93 @@ impl Store {
                 .transpose()
                 .map_err(ser_err)?;
 
+            let prior_turns: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+
+            let mut claimed_messages = Vec::new();
+            let mut delivered_ids = Vec::new();
+            if prior_turns == 0 {
+                let rows = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT message_id, cursor, from_session_id, kind, sender_kind,
+                                    subject, inline_body, artifact_json, created_at
+                             FROM mailbox_messages
+                             WHERE session_id = ?1 AND delivered_in_turn_id IS NULL
+                             ORDER BY cursor ASC",
+                        )
+                        .map_err(db_err)?;
+                    let mapped = stmt
+                        .query_map(params![sid], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, Option<String>>(5)?,
+                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                                r.get::<_, String>(8)?,
+                            ))
+                        })
+                        .map_err(db_err)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+                };
+                for (
+                    message_id,
+                    cursor,
+                    from_session_id,
+                    kind_str,
+                    sender_kind_str,
+                    subject,
+                    inline_body,
+                    artifact_json,
+                    created_at,
+                ) in rows
+                {
+                    let artifact: Option<ArtifactRef> = artifact_json
+                        .map(|s| serde_json::from_str(&s).map_err(de_err))
+                        .transpose()?;
+                    delivered_ids.push(message_id.clone());
+                    claimed_messages.push(MailboxMessage {
+                        message_id,
+                        cursor: Cursor(cursor as u64),
+                        session_id: sid.clone(),
+                        from_session_id,
+                        kind: MailboxMessageKind::parse_db_str(&kind_str)?,
+                        sender_kind: MailboxSenderKind::parse_db_str(&sender_kind_str)?,
+                        subject,
+                        inline_body,
+                        artifact,
+                        delivered_in_turn_id: Some(placeholder.clone()),
+                        created_at,
+                    });
+                }
+                if !claimed_messages.is_empty() {
+                    tx.execute(
+                        "UPDATE mailbox_messages
+                         SET delivered_in_turn_id = ?1
+                         WHERE session_id = ?2 AND delivered_in_turn_id IS NULL",
+                        params![placeholder, sid],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+            let delivered_ids_json = serde_json::to_string(&delivered_ids).map_err(ser_err)?;
+
             tx.execute(
                 "INSERT INTO turns (
                     turn_id, session_id, session_generation, status,
                     input_text, input_artifact_json, output_schema_json,
+                    delivered_mailbox_message_ids_json,
                     error_message, created_at, completed_at
-                 ) VALUES (?1, ?2, ?3, 'reserved', ?4, ?5, ?6, NULL, ?7, NULL)",
+                 ) VALUES (?1, ?2, ?3, 'reserved', ?4, ?5, ?6, ?7, NULL, ?8, NULL)",
                 params![
                     placeholder,
                     sid,
@@ -120,6 +207,7 @@ impl Store {
                     inline_text,
                     input_art_json,
                     schema_json,
+                    delivered_ids_json,
                     now,
                 ],
             )
@@ -147,7 +235,7 @@ impl Store {
                 params![placeholder, now, sid],
             )
             .map_err(db_err)?;
-            Ok(())
+            Ok(claimed_messages)
         })
         .await
     }
@@ -160,6 +248,12 @@ impl Store {
         let sid = session_id.to_owned();
         let placeholder = placeholder_turn_id.to_owned();
         self.with_tx(move |tx| {
+            tx.execute(
+                "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
+                 WHERE session_id = ?1 AND delivered_in_turn_id = ?2",
+                params![sid, placeholder],
+            )
+            .map_err(db_err)?;
             tx.execute(
                 "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
                 params![sid, placeholder],
@@ -204,6 +298,12 @@ impl Store {
             ) {
                 if let Some(ref ph) = placeholder {
                     tx.execute(
+                        "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
+                         WHERE session_id = ?1 AND delivered_in_turn_id = ?2",
+                        params![sid, ph],
+                    )
+                    .map_err(db_err)?;
+                    tx.execute(
                         "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
                         params![sid, ph],
                     )
@@ -247,17 +347,30 @@ impl Store {
                 None => None,
             };
 
-            let (reserved_ph_id, res_text, res_art_json, res_schema_json) = match reserved_row {
+            let (
+                reserved_ph_id,
+                res_text,
+                res_art_json,
+                res_schema_json,
+                res_delivered_ids_json,
+            ) = match reserved_row {
                 Some(m) => (
                     Some(m.turn_id),
                     m.input_text,
                     m.input_artifact_json,
                     m.output_schema_json,
+                    m.delivered_mailbox_message_ids_json,
                 ),
-                None => (None, None, None, None),
+                None => (None, None, None, None, "[]".to_owned()),
             };
 
             if let Some(ref ph_id) = reserved_ph_id {
+                tx.execute(
+                    "UPDATE mailbox_messages SET delivered_in_turn_id = ?1
+                     WHERE session_id = ?2 AND delivered_in_turn_id = ?3",
+                    params![tid, sid, ph_id],
+                )
+                .map_err(db_err)?;
                 tx.execute(
                     "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
                     params![sid, ph_id],
@@ -293,12 +406,17 @@ impl Store {
                     "UPDATE turns
                      SET input_text = COALESCE(?1, input_text),
                          input_artifact_json = COALESCE(?2, input_artifact_json),
-                         output_schema_json = COALESCE(?3, output_schema_json)
-                     WHERE session_id = ?4 AND turn_id = ?5",
+                         output_schema_json = COALESCE(?3, output_schema_json),
+                         delivered_mailbox_message_ids_json = CASE
+                             WHEN delivered_mailbox_message_ids_json = '[]' THEN ?4
+                             ELSE delivered_mailbox_message_ids_json
+                         END
+                     WHERE session_id = ?5 AND turn_id = ?6",
                     params![
                         effective_text,
                         effective_art_json,
                         effective_schema_json,
+                        res_delivered_ids_json,
                         sid,
                         tid
                     ],
@@ -371,8 +489,9 @@ impl Store {
                 "INSERT INTO turns (
                     turn_id, session_id, session_generation, status,
                     input_text, input_artifact_json, output_schema_json,
+                    delivered_mailbox_message_ids_json,
                     error_message, created_at, completed_at
-                 ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, NULL, ?7, NULL)",
+                 ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, NULL, ?8, NULL)",
                 params![
                     tid,
                     sid,
@@ -380,6 +499,7 @@ impl Store {
                     effective_text,
                     effective_art_json,
                     effective_schema_json,
+                    res_delivered_ids_json,
                     now,
                 ],
             )
@@ -648,26 +768,39 @@ impl Store {
                 )
                 .map_err(db_err)?;
             } else {
-                let (res_text, res_art_json, res_schema_json) = match reserved {
-                    Some(m) => {
-                        tx.execute(
-                            "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
-                            params![sid, m.turn_id],
-                        )
-                        .map_err(db_err)?;
-                        matched_placeholder = Some(m.turn_id);
-                        (m.input_text, m.input_artifact_json, m.output_schema_json)
-                    }
-                    None => (None, None, None),
-                };
+                let (res_text, res_art_json, res_schema_json, res_delivered_ids_json) =
+                    match reserved {
+                        Some(m) => {
+                            tx.execute(
+                                "UPDATE mailbox_messages SET delivered_in_turn_id = ?1
+                                 WHERE session_id = ?2 AND delivered_in_turn_id = ?3",
+                                params![tid, sid, m.turn_id],
+                            )
+                            .map_err(db_err)?;
+                            tx.execute(
+                                "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+                                params![sid, m.turn_id],
+                            )
+                            .map_err(db_err)?;
+                            matched_placeholder = Some(m.turn_id);
+                            (
+                                m.input_text,
+                                m.input_artifact_json,
+                                m.output_schema_json,
+                                m.delivered_mailbox_message_ids_json,
+                            )
+                        }
+                        None => (None, None, None, "[]".to_owned()),
+                    };
 
                 tx.execute(
                     "INSERT INTO turns (
                         turn_id, session_id, session_generation, status,
                         input_text, input_artifact_json, output_schema_json,
+                        delivered_mailbox_message_ids_json,
                         error_code, error_message, error_details_json,
                         created_at, completed_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
                     params![
                         tid,
                         sid,
@@ -676,6 +809,7 @@ impl Store {
                         res_text,
                         res_art_json,
                         res_schema_json,
+                        res_delivered_ids_json,
                         derived.error_code,
                         derived.error_message,
                         error_details_json,
@@ -1055,6 +1189,7 @@ mod tests {
                 depth: 0,
                 policy: SessionPolicy::default(),
                 allow_delegation: false,
+                mailbox_tool_profile: crate::types::MailboxToolProfile::None,
                 role: None,
                 instruction_name: None,
                 role_snapshot_sha256: None,
@@ -1070,7 +1205,7 @@ mod tests {
                 actor_token_hash: None,
                 context_refs: Vec::new(),
                 constraints: dolgorae_spi::SessionConstraints::default(),
-                effective_settings: dolgorae_spi::EffectiveSettings::default(),
+                effective_settings: crate::types::SessionEffectiveSettings::default(),
             })
             .await
             .expect("insert session");

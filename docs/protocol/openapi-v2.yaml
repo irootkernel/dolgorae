@@ -49,6 +49,8 @@ paths:
                   drivers:
                     type: array
                     items: { $ref: "#/components/schemas/DriverCapabilities" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
 
   /v2/roles:
     get:
@@ -71,6 +73,8 @@ paths:
                   roles:
                     type: array
                     items: { $ref: "#/components/schemas/RoleSummary" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
 
   /v2/roles/{name}:
     get:
@@ -91,6 +95,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RoleDetail" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -157,8 +163,10 @@ paths:
         `allowed_mcp_servers` entries fail with `400 BAD_REQUEST`, unenforceable
         `required: true` constraints fail with `501 DRIVER_UNSUPPORTED`, and
         unenforceable optional constraints proceed with `evidence: "unverified"`.
-        Dolgorae's auto-injected internal `"dolgorae"` mailbox MCP server is governed
-        by delegation policy rather than `allowed_mcp_servers`.
+        Dolgorae's auto-injected internal `"dolgorae"` mailbox MCP server is
+        governed by delegation policy and `mailbox_tools` profile
+        (`allow_delegation`, `parent_session_id`, `mailbox_tools`) rather
+        than `allowed_mcp_servers`.
         External-host callers may also declare launch-time stdio `mcp_servers`
         (unknown fields, empty/padded/duplicate names, reserved `"dolgorae"`,
         empty commands, or invalid `env` keys fail with `400 BAD_REQUEST`; scoped
@@ -292,6 +300,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               properties:
                 model: { type: [string, "null"] }
                 effort: { type: [string, "null"] }
@@ -559,6 +568,11 @@ paths:
                   messages:
                     type: array
                     items: { $ref: "#/components/schemas/MailboxMessage" }
+        "403":
+          description: Cross-tree, disallowed caller scope, or `self_only` targeting another session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
     post:
       operationId: postMailboxMessage
       summary: Deliver a durable message to a session's mailbox
@@ -566,8 +580,13 @@ paths:
         For scoped actor callers: parent <-> direct child delivery within the same
         `root_session_id` delegation tree is always allowed; same-tree sibling/peer
         delivery is allowed iff `SessionPolicy.allow_actor_collaboration == true`;
-        cross-tree or disallowed peer delivery is rejected with `403 Forbidden`
-        (`FORBIDDEN_SCOPE`). Bodies exceeding 256 KiB are stored as immutable artifacts.
+        `self_only` mailbox actors may only post to their own session; cross-tree,
+        disallowed peer, or cross-session `self_only` delivery is rejected with
+        `403 Forbidden` (`FORBIDDEN_SCOPE`). External Host callers cannot pass
+        `from_session_id == session_id` (`400 BAD_REQUEST`). Bodies exceeding 256 KiB
+        spill to immutable artifacts; bodies exceeding the per-message byte ceiling
+        (default 1 MiB) or per-session message count ceiling (default 256) fail with
+        `413 Payload Too Large` (`PAYLOAD_TOO_LARGE`) with `details.limit_kind`.
       parameters:
         - $ref: "#/components/parameters/SessionId"
       requestBody:
@@ -575,28 +594,25 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required: [body]
-              properties:
-                from_session_id: { type: [string, "null"] }
-                subject: { type: [string, "null"] }
-                body: { type: string }
-                artifact_ids:
-                  type: array
-                  items: { type: string }
+              $ref: "#/components/schemas/PostMailboxRequest"
       responses:
         "201":
           description: Mailbox message persisted
           content:
             application/json:
               schema: { $ref: "#/components/schemas/MailboxMessage" }
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
         "403":
           description: Cross-session or disallowed peer delivery (`FORBIDDEN_SCOPE`)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
         "413":
-          $ref: "#/components/responses/ErrorResponse"
+          description: Mailbox byte size or message count limit exceeded (`PAYLOAD_TOO_LARGE` with `details.limit_kind`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
 
   /v2/sessions/wait:
     post:
@@ -1396,6 +1412,7 @@ components:
         - web_search
         - config_isolation
         - mcp_servers
+        - mailbox_output_available
         - approval_behavior
         - non_persistent_history
         - driver_binary
@@ -1413,6 +1430,7 @@ components:
         web_search: { $ref: "#/components/schemas/EffectiveSettingBool" }
         config_isolation: { $ref: "#/components/schemas/ConfigIsolationReport" }
         mcp_servers: { $ref: "#/components/schemas/EffectiveSettingMcpServers" }
+        mailbox_output_available: { $ref: "#/components/schemas/EffectiveSettingBool" }
         approval_behavior: { $ref: "#/components/schemas/EffectiveSettingApprovalBehavior" }
         non_persistent_history: { $ref: "#/components/schemas/EffectiveSettingBool" }
         driver_binary: { $ref: "#/components/schemas/EffectiveSettingDriverBinary" }
@@ -1451,6 +1469,11 @@ components:
         approval_policy: { $ref: "#/components/schemas/ApprovalPolicy" }
         output_schema: { type: [object, "null"] }
         allow_delegation: { type: boolean, default: false }
+        mailbox_tools:
+          oneOf:
+            - $ref: "#/components/schemas/MailboxToolProfile"
+            - type: "null"
+          description: Opt-in mailbox tool profile (`none` or `self_only` for non-delegating roots; `full` required for delegating roots and delegated children).
         policy:
           oneOf:
             - $ref: "#/components/schemas/SessionPolicy"
@@ -1521,6 +1544,7 @@ components:
             type: string
             maxLength: 256
             pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
+        mailbox_tools: { $ref: "#/components/schemas/MailboxToolProfile" }
         effective_settings: { $ref: "#/components/schemas/EffectiveSettings" }
         exit_proof:
           $ref: "#/components/schemas/ExitProof"
@@ -1604,7 +1628,7 @@ components:
         delivered_mailbox_message_ids:
           type: array
           default: []
-          description: Always empty (`[]`) until first-turn framed mailbox delivery lands in TASK-131.
+          description: Ordered IDs of pending mailbox messages framed into this turn's first-turn input (empty on subsequent turns).
           items: { type: string }
 
     TurnListResponse:
@@ -1882,20 +1906,55 @@ components:
             items: { type: string }
         payload: { type: [object, "null"] }
 
+    MailboxMessageKind:
+      type: string
+      enum: [message, note, instruction, result, alert]
+      default: message
+
+    MailboxSenderKind:
+      type: string
+      enum: [host, self, actor]
+      default: host
+
+    MailboxToolProfile:
+      type: string
+      enum: [none, self_only, full]
+      description: >
+        Effective mailbox tool profile (`none` default for non-delegating
+        roots; `full` required and defaulted for delegating roots and delegated
+        children).
+
+    PostMailboxRequest:
+      type: object
+      required: [body]
+      properties:
+        from_session_id: { type: [string, "null"] }
+        kind: { $ref: "#/components/schemas/MailboxMessageKind" }
+        subject: { type: [string, "null"] }
+        body: { type: string }
+        artifact_ids:
+          type: array
+          items: { type: string }
+
     MailboxMessage:
       type: object
-      required: [message_id, cursor, session_id, created_at]
+      required: [message_id, cursor, session_id, kind, sender_kind, created_at]
       properties:
         message_id: { type: string }
         cursor: { $ref: "#/components/schemas/Cursor" }
         session_id: { type: string }
         from_session_id: { type: [string, "null"] }
+        kind: { $ref: "#/components/schemas/MailboxMessageKind" }
+        sender_kind: { $ref: "#/components/schemas/MailboxSenderKind" }
         subject: { type: [string, "null"] }
         inline_body: { type: [string, "null"] }
         artifact:
           oneOf:
             - $ref: "#/components/schemas/ArtifactRef"
             - type: "null"
+        delivered_in_turn_id:
+          type: [string, "null"]
+          description: Turn ID when delivered in the session's framed first-turn input (omitted while pending or undelivered).
         created_at: { type: string, format: date-time }
 
     WriterLease:

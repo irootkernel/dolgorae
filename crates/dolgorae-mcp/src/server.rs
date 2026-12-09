@@ -9,8 +9,8 @@ use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
-use crate::McpMode;
-use crate::tools::{dispatch_tool, list_tool_schemas};
+use crate::tools::{dispatch_tool_with_profile, list_tool_schemas_for_profile};
+use crate::{McpMailboxProfile, McpMode};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -28,6 +28,7 @@ pub enum McpError {
 #[derive(Debug, Clone)]
 pub struct McpServerConfig {
     pub mode: McpMode,
+    pub mailbox_profile: McpMailboxProfile,
     pub socket_path: PathBuf,
     pub actor_token: Option<Zeroizing<String>>,
     pub self_session_id: Option<String>,
@@ -36,6 +37,7 @@ pub struct McpServerConfig {
 /// Dual-mode stdio JSON-RPC 2.0 MCP server backed by `dolgorae serve`.
 pub struct McpServer {
     mode: McpMode,
+    mailbox_profile: McpMailboxProfile,
     client: UdsClient,
     self_session_id: Option<String>,
 }
@@ -54,6 +56,7 @@ impl McpServer {
         }
         Ok(Self {
             mode: config.mode,
+            mailbox_profile: config.mailbox_profile,
             client,
             self_session_id: config.self_session_id.filter(|s| !s.trim().is_empty()),
         })
@@ -61,6 +64,10 @@ impl McpServer {
 
     pub fn mode(&self) -> McpMode {
         self.mode
+    }
+
+    pub fn mailbox_profile(&self) -> McpMailboxProfile {
+        self.mailbox_profile
     }
 
     /// Runs the NDJSON JSON-RPC 2.0 loop over `reader` and `writer` until EOF.
@@ -144,7 +151,7 @@ impl McpServer {
             "ping" => Some(jsonrpc_ok(req_id, json!({}))),
             "tools/list" => Some(jsonrpc_ok(
                 req_id,
-                json!({ "tools": list_tool_schemas(self.mode) }),
+                json!({ "tools": list_tool_schemas_for_profile(self.mode, self.mailbox_profile) }),
             )),
             "tools/call" => {
                 let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
@@ -159,8 +166,9 @@ impl McpServer {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
-                let result = match dispatch_tool(
+                let result = match dispatch_tool_with_profile(
                     self.mode,
+                    self.mailbox_profile,
                     &self.client,
                     self.self_session_id.as_deref(),
                     tool_name,
@@ -168,7 +176,9 @@ impl McpServer {
                 )
                 .await
                 {
-                    Ok(value) => format_tool_success(&self.client, value).await,
+                    Ok(value) => {
+                        format_tool_success(&self.client, self.mailbox_profile, value).await
+                    }
                     Err(err) => format_tool_error(err),
                 };
                 Some(jsonrpc_ok(req_id, result))
@@ -182,9 +192,20 @@ impl McpServer {
     }
 }
 
-async fn format_tool_success(client: &UdsClient, value: Value) -> Value {
+async fn format_tool_success(
+    client: &UdsClient,
+    mailbox_profile: McpMailboxProfile,
+    value: Value,
+) -> Value {
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
     if text.len() > MAX_INLINE_BYTES {
+        if mailbox_profile == McpMailboxProfile::SelfOnly {
+            let trimmed = trim_self_only_mailbox_output(value, MAX_INLINE_BYTES);
+            return json!({
+                "content": [{ "type": "text", "text": trimmed }],
+                "isError": false,
+            });
+        }
         return match client
             .post_artifact_bytes("application/json", text.into_bytes())
             .await
@@ -207,6 +228,93 @@ async fn format_tool_success(client: &UdsClient, value: Value) -> Value {
         "content": [{ "type": "text", "text": text }],
         "isError": false,
     })
+}
+
+fn trim_oversized_message_entry(msg: &mut Value) {
+    if let Some(mobj) = msg.as_object_mut() {
+        if mobj.get("inline_body").is_some_and(|v| !v.is_null()) {
+            mobj.insert("inline_body".to_owned(), Value::Null);
+            mobj.insert("inline_body_omitted".to_owned(), Value::Bool(true));
+        }
+        if let Some(sub) = mobj
+            .get("subject")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            && sub.len() > 256
+        {
+            let mut end = 256;
+            while end > 0 && !sub.is_char_boundary(end) {
+                end -= 1;
+            }
+            mobj.insert("subject".to_owned(), Value::String(sub[..end].to_owned()));
+        }
+    }
+}
+
+fn trim_self_only_mailbox_output(mut value: Value, max_bytes: usize) -> String {
+    if let Some(obj) = value.as_object_mut()
+        && let Some(mut msgs) = obj.get("messages").and_then(Value::as_array).cloned()
+        && !msgs.is_empty()
+    {
+        // Always ensure at least the first message fits by stripping oversized inline body if needed.
+        let mut lo = 1usize;
+        let mut hi = msgs.len();
+        let mut best_k = 0usize;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let mut probe = obj.clone();
+            let sub = msgs[..mid].to_vec();
+            if mid < msgs.len()
+                && let Some(cursor_val) = sub.last().and_then(|m| m.get("cursor"))
+            {
+                let cur_str = cursor_val.to_string().trim_matches('"').to_owned();
+                probe.insert(
+                    "next_page_token".to_owned(),
+                    Value::String(format!("tok:{cur_str}")),
+                );
+            }
+            probe.insert("messages".to_owned(), Value::Array(sub));
+            let s = serde_json::to_string(&probe).unwrap_or_default();
+            if s.len() <= max_bytes {
+                best_k = mid;
+                lo = mid + 1;
+            } else if mid == 1 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if best_k == 0 {
+            trim_oversized_message_entry(&mut msgs[0]);
+            best_k = 1;
+        }
+        let truncated_page = best_k < msgs.len();
+        msgs.truncate(best_k);
+        if truncated_page && let Some(cursor_val) = msgs.last().and_then(|m| m.get("cursor")) {
+            let cur_str = cursor_val.to_string().trim_matches('"').to_owned();
+            obj.insert(
+                "next_page_token".to_owned(),
+                Value::String(format!("tok:{cur_str}")),
+            );
+        }
+        obj.insert("messages".to_owned(), Value::Array(msgs));
+        let rendered = serde_json::to_string(obj).unwrap_or_default();
+        if rendered.len() <= max_bytes {
+            return rendered;
+        }
+    }
+
+    // Single MailboxMessage (e.g. actor_mailbox_send with heavily escaped body): omit body, keep metadata.
+    trim_oversized_message_entry(&mut value);
+    let rendered = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
+    if rendered.len() <= max_bytes {
+        return rendered;
+    }
+    json!({
+        "truncated": true,
+        "note": "mailbox response exceeded 256 KiB inline cap in self_only profile"
+    })
+    .to_string()
 }
 
 fn format_tool_error(err: CoreError) -> Value {

@@ -520,6 +520,7 @@ fn base_create_req(workspace: &Path, driver: &str) -> CreateSessionRequest {
         approval_policy: Some(ApprovalPolicy::Interactive),
         output_schema: None,
         allow_delegation: false,
+        mailbox_tools: None,
         policy: None,
         context_refs: Vec::new(),
         constraints: Default::default(),
@@ -754,6 +755,7 @@ async fn retention_pruning_gap_and_exclusive_replay() {
                 &snap.session_id,
                 PostMailboxRequest {
                     from_session_id: None,
+                    kind: Default::default(),
                     subject: Some(format!("msg-{i}")),
                     body: format!("body-{i}"),
                     artifact_ids: Vec::new(),
@@ -1386,6 +1388,7 @@ async fn unified_mailbox_isolation_policy_and_artifact_spill() {
             &root1.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: Some("report".to_owned()),
                 body: "all clear".to_owned(),
                 artifact_ids: Vec::new(),
@@ -1402,6 +1405,7 @@ async fn unified_mailbox_isolation_policy_and_artifact_spill() {
             &child1b.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: None,
                 body: "hi sibling".to_owned(),
                 artifact_ids: Vec::new(),
@@ -1444,6 +1448,7 @@ async fn unified_mailbox_isolation_policy_and_artifact_spill() {
                 &root2.session_id,
                 PostMailboxRequest {
                     from_session_id: None,
+                    kind: Default::default(),
                     subject: None,
                     body: "cross tree".to_owned(),
                     artifact_ids: Vec::new(),
@@ -1463,6 +1468,7 @@ async fn unified_mailbox_isolation_policy_and_artifact_spill() {
             &child2b.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: Some("big".to_owned()),
                 body: big_body.clone(),
                 artifact_ids: Vec::new(),
@@ -2778,6 +2784,7 @@ async fn wait_sessions_wakes_and_settles_on_mailbox_delivery() {
             &parent.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: Some("checkpoint".to_owned()),
                 body: "ready for review".to_owned(),
                 artifact_ids: Vec::new(),
@@ -2931,6 +2938,7 @@ async fn writer_lease_containment_readonly_target_and_hardening_guards() {
             &root.session_id,
             PostMailboxRequest {
                 from_session_id: None,
+                kind: Default::default(),
                 subject: Some("spec".to_owned()),
                 body: "see attachment".to_owned(),
                 artifact_ids: vec![host_art.artifact_id.clone()],
@@ -3302,7 +3310,7 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 }
 
 #[tokio::test]

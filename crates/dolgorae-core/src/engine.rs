@@ -38,11 +38,12 @@ use crate::store::{
 use crate::types::{
     ActorScope, AnswerInteractionRequest, AnswerInteractionResponse, ArtifactRef, CallerContext,
     CapabilitiesSnapshot, CoreConfig, CreateSessionRequest, Cursor, InteractionList,
-    InteractionStatus, MailboxMessage, MailboxPage, PostMailboxRequest, PurgeSessionResponse,
-    ReplayResult, ResumeSessionRequest, RoleDetail, RoleSummary, SchemaValidationResult,
-    SessionEvent, SessionFilter, SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest,
-    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
-    WaitSessionsResponse, WriterLease, is_valid_rfc3339, now_rfc3339,
+    InteractionStatus, MailboxMessage, MailboxPage, MailboxSenderKind, MailboxToolProfile,
+    PostMailboxRequest, PurgeSessionResponse, ReplayResult, ResumeSessionRequest, RoleDetail,
+    RoleSummary, SchemaValidationResult, SessionEffectiveSettings, SessionEvent, SessionFilter,
+    SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelinePage, TurnAccepted,
+    TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    is_valid_rfc3339, now_rfc3339,
 };
 
 const MIN_BROADCAST_CAPACITY: usize = 4;
@@ -526,6 +527,7 @@ impl CoreEngine {
         caller: &CallerContext,
         mut req: CreateSessionRequest,
     ) -> Result<SessionSnapshot, CoreError> {
+        reject_self_only_actor(caller, "create_session")?;
         if req.role.is_some() && req.inline_instructions.is_some() {
             return Err(CoreError::bad_request(
                 "cannot specify both 'role' and 'inline_instructions' in the same request",
@@ -640,12 +642,39 @@ impl CoreEngine {
             CoreError::driver_unavailable(format!("unknown driver '{driver_id}'"))
         })?;
 
+        let mailbox_tool_profile = if req.allow_delegation || parent_id.is_some() {
+            if matches!(
+                req.mailbox_tools,
+                Some(MailboxToolProfile::None | MailboxToolProfile::SelfOnly)
+            ) {
+                return Err(CoreError::bad_request(
+                    "delegated children and delegating root sessions cannot disable or downgrade mailbox_tools",
+                ));
+            }
+            MailboxToolProfile::Full
+        } else {
+            match req.mailbox_tools {
+                None | Some(MailboxToolProfile::None) => MailboxToolProfile::None,
+                Some(MailboxToolProfile::SelfOnly) => MailboxToolProfile::SelfOnly,
+                Some(MailboxToolProfile::Full) => {
+                    return Err(CoreError::bad_request(
+                        "mailbox_tools 'full' requires allow_delegation or a delegated child session",
+                    ));
+                }
+            }
+        };
+
         let caps = driver.probe().await?;
         if !caps.available {
             return Err(CoreError::driver_unavailable(
                 caps.unavailable_reason
                     .unwrap_or_else(|| format!("driver '{driver_id}' is unavailable")),
             ));
+        }
+        if mailbox_tool_profile == MailboxToolProfile::SelfOnly && !caps.mcp_injection_supported() {
+            return Err(CoreError::driver_unsupported(format!(
+                "driver '{driver_id}' does not support MCP injection required for mailbox_tools 'self_only'"
+            )));
         }
 
         let access = req
@@ -778,7 +807,8 @@ impl CoreEngine {
 
         let mut actor_token_hash = None;
         let mut mcp_servers = Vec::new();
-        if req.allow_delegation || parent_id.is_some() {
+        let mut mailbox_mcp_injected = false;
+        if mailbox_tool_profile != MailboxToolProfile::None {
             let (raw_token, hash) = generate_actor_token()?;
             actor_token_hash = Some(hash);
             if caps.mcp_injection_supported()
@@ -790,7 +820,9 @@ impl CoreEngine {
                     &session_id,
                     &root_session_id,
                     &raw_token,
+                    mailbox_tool_profile,
                 ));
+                mailbox_mcp_injected = true;
             }
         }
         mcp_servers.extend(req.mcp_servers.iter().cloned());
@@ -841,6 +873,7 @@ impl CoreEngine {
             approval_policy,
             output_schema.is_some(),
             output_schema_support,
+            mailbox_mcp_injected,
         ) {
             Ok(eff) => eff,
             Err(err) => {
@@ -860,6 +893,7 @@ impl CoreEngine {
                 depth,
                 policy,
                 allow_delegation: req.allow_delegation,
+                mailbox_tool_profile,
                 role: req.role,
                 instruction_name,
                 role_snapshot_sha256,
@@ -917,6 +951,7 @@ impl CoreEngine {
         caller: &CallerContext,
         mut filter: SessionFilter,
     ) -> Result<Vec<SessionSnapshot>, CoreError> {
+        reject_self_only_actor(caller, "list_sessions")?;
         if let CallerContext::ScopedActor(scope) = caller {
             if let Some(ref requested_root) = filter.root_session_id
                 && requested_root != &scope.root_session_id
@@ -1028,9 +1063,23 @@ impl CoreEngine {
             );
         }
 
+        let mailbox_tool_profile =
+            if rec.allow_delegation || rec.snapshot.parent_session_id.is_some() {
+                MailboxToolProfile::Full
+            } else {
+                rec.mailbox_tool_profile
+            };
+        if mailbox_tool_profile == MailboxToolProfile::SelfOnly && !caps.mcp_injection_supported() {
+            return Err(CoreError::driver_unsupported(format!(
+                "driver '{}' does not support MCP injection required for mailbox_tools 'self_only'",
+                rec.snapshot.driver
+            )));
+        }
+
         let mut new_actor_token_hash = None;
         let mut mcp_servers = Vec::new();
-        if rec.allow_delegation || rec.snapshot.parent_session_id.is_some() {
+        let mut mailbox_mcp_injected = false;
+        if mailbox_tool_profile != MailboxToolProfile::None {
             let (raw_token, hash) = generate_actor_token()?;
             new_actor_token_hash = Some(hash);
             if caps.mcp_injection_supported()
@@ -1042,7 +1091,9 @@ impl CoreEngine {
                     session_id,
                     &rec.snapshot.root_session_id,
                     &raw_token,
+                    mailbox_tool_profile,
                 ));
+                mailbox_mcp_injected = true;
             }
         }
         for entry in &mut mcp_servers {
@@ -1131,6 +1182,7 @@ impl CoreEngine {
             approval_policy,
             rec.output_schema.is_some(),
             output_schema_support,
+            mailbox_mcp_injected,
         ) {
             Ok(eff) => eff,
             Err(err) => {
@@ -1433,7 +1485,7 @@ impl CoreEngine {
             .collect();
 
         let placeholder = format!("pending-{}", Uuid::now_v7());
-        let (inline_text, input_artifact) = {
+        let (inline_text, input_artifact, driver_text) = {
             let _gc_guard = self.inner.artifact_gc_lock.read().await;
             let (inline_text, input_artifact) = self
                 .inner
@@ -1443,7 +1495,8 @@ impl CoreEngine {
                     session_id,
                 )
                 .await?;
-            self.inner
+            let claimed_mailbox = self
+                .inner
                 .store
                 .reserve_active_turn(
                     session_id,
@@ -1454,7 +1507,29 @@ impl CoreEngine {
                     req.output_schema_override.clone(),
                 )
                 .await?;
-            (inline_text, input_artifact)
+            let driver_text = if claimed_mailbox.is_empty() {
+                req.text
+            } else {
+                let resolved = match resolve_mailbox_bodies_locked(
+                    &self.inner.artifacts,
+                    claimed_mailbox,
+                    self.inner.config.max_mailbox_message_bytes,
+                )
+                .await
+                {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        let _ = self
+                            .inner
+                            .store
+                            .release_turn_reservation(session_id, &placeholder)
+                            .await;
+                        return Err(err);
+                    }
+                };
+                format_first_turn_mailbox_preamble(&resolved, &req.text)
+            };
+            (inline_text, input_artifact, driver_text)
         };
         *pending_placeholder
             .lock()
@@ -1482,7 +1557,7 @@ impl CoreEngine {
 
         let ack = match driver_session
             .send_turn(TurnInput {
-                text: req.text,
+                text: driver_text,
                 effort: req.effort,
                 attachments: req.attachments,
                 output_schema_override: req.output_schema_override.clone(),
@@ -1793,9 +1868,23 @@ impl CoreEngine {
             .get_session_record(target_session_id)
             .await?;
 
-        let from_session_id = match caller {
-            CallerContext::ExternalHost => req.from_session_id.clone(),
+        let (from_session_id, sender_kind) = match caller {
+            CallerContext::ExternalHost => {
+                if req.from_session_id.as_deref() == Some(target_session_id) {
+                    return Err(CoreError::bad_request(
+                        "external host cannot spoof target session as from_session_id",
+                    ));
+                }
+                (req.from_session_id.clone(), MailboxSenderKind::Host)
+            }
             CallerContext::ScopedActor(scope) => {
+                if scope.mailbox_tool_profile == MailboxToolProfile::SelfOnly
+                    && target_session_id != scope.session_id
+                {
+                    return Err(CoreError::forbidden_scope(
+                        "self_only mailbox actor may only send messages to its own mailbox",
+                    ));
+                }
                 if let Some(ref f) = req.from_session_id
                     && f != &scope.session_id
                 {
@@ -1803,9 +1892,27 @@ impl CoreEngine {
                         "scoped actor cannot spoof from_session_id",
                     ));
                 }
-                Some(scope.session_id.clone())
+                let sk = if scope.session_id == target_session_id {
+                    MailboxSenderKind::Self_
+                } else {
+                    MailboxSenderKind::Actor
+                };
+                (Some(scope.session_id.clone()), sk)
             }
         };
+
+        let max_bytes = self.inner.config.max_mailbox_message_bytes;
+        if req.body.len() > max_bytes {
+            return Err(CoreError::payload_too_large(format!(
+                "mailbox message body ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+                req.body.len()
+            ))
+            .with_details(json!({
+                "limit_kind": "mailbox_message_bytes",
+                "limit": max_bytes,
+                "actual": req.body.len(),
+            })));
+        }
 
         if let Some(ref sender_id) = from_session_id {
             let sender = self.inner.store.get_session_record(sender_id).await?;
@@ -1829,6 +1936,7 @@ impl CoreEngine {
             }
         }
 
+        let max_messages = self.inner.config.max_mailbox_messages_per_session;
         // Validate any referenced artifact IDs against caller scope.
         // When ExternalHost attaches artifacts to a session mailbox, grant the
         // target session tree read scope so scoped actors can read them.
@@ -1852,6 +1960,24 @@ impl CoreEngine {
                 }
             }
 
+            if req.body.len() > crate::MAX_INLINE_BYTES {
+                let current_count = self
+                    .inner
+                    .store
+                    .mailbox_message_count(target_session_id)
+                    .await?;
+                if current_count >= max_messages {
+                    return Err(CoreError::payload_too_large(format!(
+                        "session '{target_session_id}' mailbox reached maximum message limit ({max_messages})"
+                    ))
+                    .with_details(json!({
+                        "limit_kind": "mailbox_message_count",
+                        "limit": max_messages,
+                        "actual": current_count,
+                    })));
+                }
+            }
+
             let (inline_body, artifact) = self
                 .inner
                 .spill_and_record_artifact_locked(
@@ -1863,15 +1989,20 @@ impl CoreEngine {
 
             self.inner
                 .store
-                .post_mailbox_message(NewMailboxRow {
-                    message_id: format!("msg-{}", Uuid::now_v7()),
-                    session_id: target_session_id.to_owned(),
-                    from_session_id,
-                    subject: req.subject,
-                    inline_body,
-                    artifact,
-                    artifact_ids: req.artifact_ids,
-                })
+                .post_mailbox_message(
+                    NewMailboxRow {
+                        message_id: format!("msg-{}", Uuid::now_v7()),
+                        session_id: target_session_id.to_owned(),
+                        from_session_id,
+                        kind: req.kind,
+                        sender_kind,
+                        subject: req.subject,
+                        inline_body,
+                        artifact,
+                        artifact_ids: req.artifact_ids,
+                    },
+                    max_messages,
+                )
                 .await?
         };
 
@@ -1889,7 +2020,18 @@ impl CoreEngine {
         limit: usize,
     ) -> Result<MailboxPage, CoreError> {
         let rec = self.inner.store.get_session_record(session_id).await?;
-        authorize_self_or_direct_child(caller, &rec.snapshot)?;
+        match caller {
+            CallerContext::ScopedActor(scope)
+                if scope.mailbox_tool_profile == MailboxToolProfile::SelfOnly =>
+            {
+                if session_id != scope.session_id {
+                    return Err(CoreError::forbidden_scope(
+                        "self_only mailbox actor may only read its own mailbox",
+                    ));
+                }
+            }
+            _ => authorize_self_or_direct_child(caller, &rec.snapshot)?,
+        }
         self.inner
             .store
             .list_mailbox_messages(session_id, page_token, limit)
@@ -1903,6 +2045,7 @@ impl CoreEngine {
         media_type: String,
         reader: R,
     ) -> Result<ArtifactRef, CoreError> {
+        reject_self_only_actor(caller, "create_artifact")?;
         let artifacts = self.inner.artifacts.clone();
         // Stage to `.tmp` and compute SHA-256 without holding `artifact_gc_lock` so
         // slow/stalled uploads never block `purge_session` or other sessions' spills.
@@ -1947,6 +2090,7 @@ impl CoreEngine {
         offset: u64,
         max_bytes: usize,
     ) -> Result<(ArtifactRef, Vec<u8>), CoreError> {
+        reject_self_only_actor(caller, "read_artifact")?;
         let required_root = match caller {
             CallerContext::ExternalHost => None,
             CallerContext::ScopedActor(scope) => Some(scope.root_session_id.as_str()),
@@ -1973,6 +2117,7 @@ impl CoreEngine {
         caller: &CallerContext,
         req: WaitSessionsRequest,
     ) -> Result<WaitSessionsResponse, CoreError> {
+        reject_self_only_actor(caller, "wait_sessions")?;
         if req.session_ids.is_empty() {
             return Err(CoreError::bad_request("session_ids must not be empty"));
         }
@@ -2798,11 +2943,24 @@ async fn drain_driver_events(
     }
 }
 
+fn reject_self_only_actor(caller: &CallerContext, operation: &str) -> Result<(), CoreError> {
+    if let CallerContext::ScopedActor(scope) = caller
+        && scope.mailbox_tool_profile == MailboxToolProfile::SelfOnly
+    {
+        return Err(CoreError::forbidden_scope(format!(
+            "self_only mailbox actor '{}' is not permitted to invoke {operation}",
+            scope.session_id
+        )));
+    }
+    Ok(())
+}
+
 fn authorize_direct_child(
     caller: &CallerContext,
     target: &SessionSnapshot,
     operation: &str,
 ) -> Result<(), CoreError> {
+    reject_self_only_actor(caller, operation)?;
     match caller {
         CallerContext::ExternalHost => Ok(()),
         CallerContext::ScopedActor(scope) => {
@@ -2822,6 +2980,7 @@ fn authorize_self_or_direct_child(
     caller: &CallerContext,
     target: &SessionSnapshot,
 ) -> Result<(), CoreError> {
+    reject_self_only_actor(caller, "session_inspect")?;
     match caller {
         CallerContext::ExternalHost => Ok(()),
         CallerContext::ScopedActor(scope) => {
@@ -2840,6 +2999,7 @@ fn authorize_self_or_direct_child(
 }
 
 fn authorize_same_tree(caller: &CallerContext, target: &SessionSnapshot) -> Result<(), CoreError> {
+    reject_self_only_actor(caller, "same_tree_access")?;
     match caller {
         CallerContext::ExternalHost => Ok(()),
         CallerContext::ScopedActor(scope) => {
@@ -2980,12 +3140,90 @@ fn path_to_string(path: &Path) -> Result<String, CoreError> {
         .ok_or_else(|| CoreError::bad_request("workspace path must be valid UTF-8"))
 }
 
+async fn resolve_mailbox_bodies_locked(
+    artifacts: &ArtifactStore,
+    messages: Vec<MailboxMessage>,
+    max_bytes: usize,
+) -> Result<Vec<(MailboxMessage, String)>, CoreError> {
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let body = if let Some(ref text) = msg.inline_body {
+            text.clone()
+        } else if let Some(ref art) = msg.artifact {
+            let store = artifacts.clone();
+            let sha = art.sha256.clone();
+            let limit = max_bytes.max(1);
+            let bytes = tokio::task::spawn_blocking(move || store.read_slice(&sha, 0, limit))
+                .await
+                .map_err(|e| CoreError::internal(format!("mailbox artifact read failed: {e}")))??;
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            String::new()
+        };
+        out.push((msg, body));
+    }
+    Ok(out)
+}
+
+fn sanitize_header_field(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else if matches!(c, '[' | ']' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn format_first_turn_mailbox_preamble(
+    entries: &[(MailboxMessage, String)],
+    user_prompt: &str,
+) -> String {
+    let mut out = String::from("=== DOLGORAE MAILBOX MESSAGES (DELIVERED WITH FIRST TURN) ===\n");
+    for (msg, body) in entries {
+        let subject = msg
+            .subject
+            .as_deref()
+            .map(sanitize_header_field)
+            .unwrap_or_else(|| "none".to_owned());
+        out.push_str(&format!(
+            "[kind: {} | sender: {} | id: {} | subject: {}] (body_bytes: {})\n",
+            msg.kind.as_str(),
+            msg.sender_kind.as_str(),
+            msg.message_id,
+            subject,
+            body.len(),
+        ));
+        let normalized = body.replace("\r\n", "\n").replace(
+            [
+                '\r', '\u{000B}', '\u{000C}', '\u{001C}', '\u{001D}', '\u{001E}', '\u{0085}',
+                '\u{2028}', '\u{2029}',
+            ],
+            "\n",
+        );
+        for line in normalized.split('\n') {
+            out.push_str("  | ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("---\n");
+    }
+    out.push_str("=== END MAILBOX MESSAGES ===\n\n");
+    out.push_str(user_prompt);
+    out
+}
+
 fn build_scoped_mcp_injection(
     bin_path: &Path,
     socket_path: Option<&Path>,
     session_id: &str,
     root_session_id: &str,
     raw_token: &Zeroizing<String>,
+    mailbox_profile: MailboxToolProfile,
 ) -> McpServerInjection {
     let mut env = BTreeMap::new();
     env.insert("DOLGORAE_ACTOR_TOKEN".to_owned(), raw_token.to_string());
@@ -2995,6 +3233,10 @@ fn build_scoped_mcp_injection(
         root_session_id.to_owned(),
     );
     let mut args = vec!["mcp".to_owned(), "--scoped".to_owned()];
+    if mailbox_profile == MailboxToolProfile::SelfOnly {
+        args.push("--mailbox-profile".to_owned());
+        args.push("self-only".to_owned());
+    }
     if let Some(sock) = socket_path
         && let Some(s) = sock.to_str()
     {
@@ -3098,7 +3340,8 @@ fn assemble_and_verify_effective_settings(
     approval_policy: ApprovalPolicy,
     has_output_schema: bool,
     output_schema_support: OutputSchemaSupport,
-) -> Result<EffectiveSettings, CoreError> {
+    mailbox_mcp_injected: bool,
+) -> Result<SessionEffectiveSettings, CoreError> {
     if effective.auth_mode.value == AuthMode::UsageBilled {
         return Err(CoreError::from(DriverError::classified(
             DriverErrorKind::Auth,
@@ -3106,6 +3349,11 @@ fn assemble_and_verify_effective_settings(
             Some("usage_billed".to_owned()),
         )));
     }
+
+    let internal_mailbox_failed = effective.mcp_servers.value.as_deref().is_some_and(|list| {
+        list.iter()
+            .any(|entry| entry.name == INTERNAL_MAILBOX_MCP_SERVER && !entry.attached)
+    });
 
     if caller_mcp_servers.is_empty() {
         effective.mcp_servers = EffectiveSetting::dolgorae_enforced(Vec::new());
@@ -3157,5 +3405,10 @@ fn assemble_and_verify_effective_settings(
     effective.output_schema =
         OutputSchemaReport::effective(has_output_schema, native_output_schema);
     dolgorae_spi::validate_session_constraints(constraints, &mut effective)?;
-    Ok(effective)
+    Ok(SessionEffectiveSettings {
+        driver: effective,
+        mailbox_output_available: EffectiveSetting::dolgorae_enforced(
+            mailbox_mcp_injected && !internal_mailbox_failed,
+        ),
+    })
 }

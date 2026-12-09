@@ -405,6 +405,7 @@ async fn turn_records_denial_and_core_output_schema_precedence() {
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mailbox_tools: None,
                 mcp_servers: Vec::new(),
             },
         )
@@ -1027,7 +1028,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     let list = engine
         .list_turns(&CallerContext::ExternalHost, "sess-v3")
@@ -1067,7 +1068,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 6);
+    assert_eq!(partial_ver, 7);
     let rec = partial_engine
         .get_turn(&CallerContext::ExternalHost, "sess-v3", "turn-legacy-1")
         .await
@@ -1118,6 +1119,7 @@ async fn turn_records_scope_auth_and_native_session_only_override() {
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mailbox_tools: None,
                 mcp_servers: Vec::new(),
             },
         )
@@ -1199,6 +1201,7 @@ async fn turn_records_scope_auth_and_native_session_only_override() {
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mailbox_tools: None,
                 mcp_servers: Vec::new(),
             },
         )
@@ -1325,6 +1328,7 @@ async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_c
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mailbox_tools: None,
                 mcp_servers: Vec::new(),
             },
         )
@@ -1663,6 +1667,7 @@ async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_c
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mailbox_tools: None,
                 mcp_servers: Vec::new(),
             },
         )
@@ -1846,7 +1851,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v1_upgraded, 6);
+    assert_eq!(v1_upgraded, 7);
     assert!(
         eng1.list_turns(&CallerContext::ExternalHost, "sess-v1")
             .await
@@ -2010,7 +2015,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v2_upgraded, 6);
+    assert_eq!(v2_upgraded, 7);
     assert!(
         eng2.list_turns(&CallerContext::ExternalHost, "sess-v2")
             .await
@@ -2086,6 +2091,7 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
                     policy: None,
                     context_refs: Vec::new(),
                     constraints: Default::default(),
+                    mailbox_tools: None,
                     mcp_servers: Vec::new(),
                 },
             )
@@ -2173,6 +2179,7 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
                 policy: None,
                 context_refs: Vec::new(),
                 constraints: Default::default(),
+                mailbox_tools: None,
                 mcp_servers: Vec::new(),
             },
         )

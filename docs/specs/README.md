@@ -84,6 +84,8 @@ Authorization rules for scoped actor delivery (`actor_mailbox_send`):
 2. **Same-Tree Sibling / Peer Delivery**: Allowed to any other session sharing the same `root_session_id` delegation tree when `SessionPolicy.allow_actor_collaboration == true`, subject to the `256 KiB` inline bound (oversized bodies spill to immutable artifacts).
 3. **Collaboration Disabled**: When `SessionPolicy.allow_actor_collaboration == false`, only parent <-> direct child delivery is allowed; sibling/peer delivery is rejected with HTTP `403 Forbidden` (`FORBIDDEN_SCOPE`).
 4. **Cross-Tree Rejection**: Delivery to any session outside `self.root_session_id` is always rejected with HTTP `403 Forbidden` (`FORBIDDEN_SCOPE`).
+5. **`self_only` Mailbox Profile**: When a non-delegating root session opts into `mailbox_tools: "self_only"`, its scoped actor token may only read and post to its own mailbox (`self.session_id`); cross-session mailbox access and all non-mailbox operations fail closed with HTTP `403 Forbidden` (`FORBIDDEN_SCOPE`).
+6. **Sender Attribution and Bounds**: Every mailbox message carries a `kind` (`message`, `note`, `instruction`, `result`, `alert`; default `message`) and `sender_kind` (`host`, `self`, `actor`). External Host callers cannot pass `from_session_id == session_id` (`400 BAD_REQUEST`). Messages exceeding the per-message byte ceiling (default `1 MiB`) or per-session count ceiling (default `256`) fail closed with HTTP `413 Payload Too Large` (`PAYLOAD_TOO_LARGE` with `details.limit_kind`).
 
 ### 3.3 Session Wait / Join (`wait_sessions`)
 
@@ -218,6 +220,8 @@ Size ceilings are normative contract bounds enforced in `dolgorae-core` and `dol
 | Single Artifact | `64 MiB` (`67,108,864` bytes) | Reject with HTTP `413 Payload Too Large` (`PAYLOAD_TOO_LARGE`) |
 | Timeline Page | `4 MiB` (`4,194,304` bytes) | Truncate page cleanly and return `next_page_token` |
 | HTTP Request Body | `8 MiB` (`8,388,608` bytes) | Reject with HTTP `413 Payload Too Large` (`PAYLOAD_TOO_LARGE`) |
+| Mailbox Message Body | `1 MiB` (`1,048,576` bytes, default) | Reject with HTTP `413 Payload Too Large` (`details.limit_kind = "mailbox_message_bytes"`) |
+| Mailbox Messages per Session | `256` messages (default) | Reject with HTTP `413 Payload Too Large` (`details.limit_kind = "mailbox_message_count"`) |
 
 Artifacts are immutable, SHA-256 content-addressed, and readable in bounded byte slices via `GET /v2/artifacts/{artifact_id}`.
 
@@ -275,14 +279,14 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints`, `mcp_servers`, or `inline_instructions` fields, supplying both `role` and `inline_instructions` (or invalid `inline_instructions` name, empty/whitespace text, `> 64 KiB` text, or missing `driver`), empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints`, `mcp_servers`, or `inline_instructions` fields, supplying both `role` and `inline_instructions` (or invalid `inline_instructions` name, empty/whitespace text, `> 64 KiB` text, or missing `driver`), disallowed `mailbox_tools` profile combinations (`none`/`self_only` on a delegating root or child, or `full` on a non-delegating root), External Host mailbox `from_session_id == session_id` spoofing, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
-| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, or scoped actor attempting to purge sessions or attach caller-supplied `mcp_servers` |
+| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, `self_only` actor calling any non-mailbox route/tool or another session's mailbox, or scoped actor attempting to purge sessions or attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
 | `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency mismatch on `turn_id`, `session_generation`, or revision stamps, or purging a non-closed session or a session with unpurged children |
 | `DELEGATION_DEPTH_EXCEEDED` | `409` | Delegated child `depth = parent.depth + 1` exceeds `SessionPolicy.max_delegation_depth` |
 | `DELEGATION_CYCLE` | `409` | Ancestor `(role_or_instruction_name, workspace)` delegation re-entry or cyclic delegation wait graph |
-| `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB` or artifact `> 64 MiB` |
+| `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB`, artifact `> 64 MiB`, or mailbox message exceeding per-message byte or per-session count limits (`details.limit_kind`: `"mailbox_message_bytes"` or `"mailbox_message_count"`) |
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
 | `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume, resuming a non-persistent session, enforcing a `required: true` constraint, MCP server injection, or attaching a caller-declared MCP server before the first turn) |
 | `INTERNAL_ERROR` | `500` | Unexpected local daemon/storage error or classified driver failure (such as `usage_billed` rejection with `details.driver_error_kind = "auth"`) |
@@ -580,7 +584,7 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
   11. `mcp_servers` (attached servers, tool counts, and separate factual
       metadata noting that external caller-declared MCP servers execute outside
       the provider sandbox; `TASK-126`, `TASK-133`, `TASK-134`)
-  12. `mailbox_output_available` (`TASK-131`)
+  12. `mailbox_output_available` (`bool`, `{ "value": true | false, "evidence": "dolgorae_enforced" }` on v7 create/resume, or `unverified` on unresumed pre-v7 delegating/child snapshots, reporting whether Dolgorae's internal `"dolgorae"` mailbox MCP server is injected and attached for the session; `TASK-131`)
   13. `approval_behavior` (policy, MCP `allow` enforcer, and a session-wide
       `denied_interactions_count`; `TASK-124`, `TASK-126`, `TASK-133`,
       `TASK-134`)
@@ -656,10 +660,11 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   permitted there (or when `tool_surface` is omitted), attaching a
   caller-declared MCP server does not downgrade `tool_surface`, `write_scope`,
   or `network_access` (Section 13.6). Dolgorae's auto-injected internal
-  `"dolgorae"` mailbox MCP server is governed by delegation policy
-  (`allow_delegation` / `parent_session_id`) rather than
-  `tool_surface.allowed_mcp_servers`, so a delegated session requesting
-  `allowed_mcp_servers: []` still succeeds.
+  `"dolgorae"` mailbox MCP server is governed by delegation policy and
+  `mailbox_tools` profile (`allow_delegation`, `parent_session_id`,
+  `mailbox_tools`) rather than `tool_surface.allowed_mcp_servers`, so a
+  delegated session or `self_only` session requesting `allowed_mcp_servers: []`
+  still succeeds.
   - On Claude, `--restricted` removes shell/code-running tools and `WebFetch`
     by default unless `--tools` re-adds them (and leaves `WebSearch` and
     sub-agents unless `--tools` omits them); satisfaction is evaluated against
@@ -911,8 +916,8 @@ Additive extension to `NormalizedEvent::ToolActivity` and durable
   artifacts when needed).
 - Each turn record carries stored terminal status, timestamps, error details,
   `denied_interactions_count`, and `delivered_mailbox_message_ids` (Section
-  14.4; always `[]` until framed first-turn mailbox delivery lands in
-  `TASK-131`). Durable `turn_completed` SSE/timeline events preserve legacy
+  14.4; ordered IDs of pending mailbox messages framed into that session's
+  first-turn input, and `[]` on subsequent turns). Durable `turn_completed` SSE/timeline events preserve legacy
   `status` (raw `TurnTerminalStatus`) and `error` fields while adding
   `record_status`, `denied_interactions_count`, optional `error_code`,
   `record_error_message` (when derived error text differs from `error`), and
@@ -982,20 +987,50 @@ from `TASK-126`.*
 Extends Section 3.2 additively for unattended sessions:
 
 - **Message `kind` and sender attribution**: Every mailbox message carries a
-  `kind` and sender attribution that separates host-posted messages from the
-  session's own messages.
-- **First-turn delivery guarantee**: Messages pending when the first turn is
-  submitted are delivered together with that turn's input, framed by `kind`,
-  and the delivered message IDs are recorded on that turn's record.
-- **Opt-in mailbox tool profile**: A root session that disallows delegation may
-  opt into no mailbox tools or self-mailbox-only tools (`mailbox_output_available`
-  reported in effective settings). Delegated child sessions and root sessions
-  that allow delegation retain their existing scoped tools on start and resume;
-  requesting delegation together with no mailbox tools is rejected
-  (`400 BAD_REQUEST`).
-- **Limits and approval bypass**: Message count and size limits are enforced
-  with a structured tool error; mailbox tools run under any approval policy via
-  the `allow` rule (`TASK-126`).
+  `kind` (`message`, `note`, `instruction`, `result`, `alert`; default
+  `message`) and `sender_kind` (`host`, `self`, `actor`) separating host-posted
+  messages from the session's own and peer-actor messages. External Host callers
+  cannot spoof `from_session_id == session_id` (`400 BAD_REQUEST`).
+- **First-turn delivery guarantee**: Messages pending (`delivered_in_turn_id IS
+  NULL`) when the session's first turn is submitted are claimed atomically,
+  prepended to that turn's driver input in cursor order framed by `kind` and
+  `sender_kind` (reading spilled `> 256 KiB` blobs transparently), and recorded
+  in `TurnRecord.delivered_mailbox_message_ids` and
+  `MailboxMessage.delivered_in_turn_id`. Synchronous `send_turn` failures roll
+  back the claim so the next first-turn attempt still delivers the pending
+  messages; subsequent turns (`prior_turns > 0`) leave later mailbox messages
+  unfolded (`delivered_mailbox_message_ids == []`).
+- **Opt-in mailbox tool profile**: A non-delegating root session defaults to
+  `mailbox_tools: "none"` (no internal MCP injected,
+  `effective_settings.mailbox_output_available = { value: false, evidence:
+  "dolgorae_enforced" }` and `SessionSnapshot.mailbox_tools = "none"`) or may
+  opt into `mailbox_tools: "self_only"`
+  (requiring driver MCP injection support or failing with `501
+  DRIVER_UNSUPPORTED`, injecting `"dolgorae"` with `--scoped --mailbox-profile
+  self-only`, exposing only `actor_mailbox_send` and `actor_mailbox_read` with
+  automatic inline pagination within `256 KiB` returning `"tok:<cursor>"`
+  `next_page_token`s (accepted directly by `after`; single entries whose
+  serialized JSON exceeds `256 KiB` omit `inline_body` while preserving
+  `message_id`, `cursor`, and `next_page_token`),
+  enforcing `403 FORBIDDEN_SCOPE` defense-in-depth across non-mailbox routes and
+  cross-session mailbox targets, reporting `SessionSnapshot.mailbox_tools =
+  "self_only"` and `mailbox_output_available = { value: true, evidence:
+  "dolgorae_enforced" }`). Requesting `mailbox_tools: "full"` on a
+  non-delegating root is rejected (`400 BAD_REQUEST`). Delegated child sessions
+  and root sessions with `allow_delegation: true` retain `full` scoped tools
+  across creation and resume (reporting `SessionSnapshot.mailbox_tools =
+  "full"`); attempting to disable or downgrade their `mailbox_tools` on creation
+  or passing unknown fields (including `mailbox_tools`) on `resume` is rejected
+  (`400 BAD_REQUEST`). When pre-v7 sessions lack a recorded
+  `mailbox_output_available` snapshot entry, `none` defaults to `dolgorae_enforced
+  (false)` and delegating sessions report `unverified` until resumed.
+- **Limits and approval bypass**: Per-message body size (default `1 MiB`) and
+  atomic per-session message count (default `256`) limits fail closed with
+  HTTP `413 PAYLOAD_TOO_LARGE` and structured `details` (`limit_kind`:
+  `"mailbox_message_bytes"` or `"mailbox_message_count"`, `limit`, `actual`),
+  propagated verbatim as MCP tool errors (`isError: true`). Because the internal
+  server uses the reserved `"dolgorae"` name, the `allow` rule (`TASK-126`) lets
+  mailbox tools run under any approval policy, including `auto_deny`.
 
 ## 15. Aquarium Correlation Context (I5)
 

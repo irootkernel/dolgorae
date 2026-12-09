@@ -78,7 +78,7 @@ dolgorae serve (standalone same-user daemon; default `~/.dolgorae` or explicit `
          ├── driver-claude-wire ──stdio──▶ claude -p --verbose ... stream-json
          └── driver-agy-acp     ──stdio──▶ agy acp --stdio --process-per-session
                 │
-                └── (optional Scoped MCP) ──stdio──▶ dolgorae mcp --scoped
+                └── (optional Scoped MCP) ──stdio──▶ dolgorae mcp --scoped [--mailbox-profile full|self-only]
                                                         │ (DOLGORAE_ACTOR_TOKEN over UDS)
                                                         ▼
                                                   dolgorae serve
