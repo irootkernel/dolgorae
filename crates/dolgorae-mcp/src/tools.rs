@@ -1,4 +1,4 @@
-//! Tool schemas and UDS dispatch for External Host Mode (15 tools) and
+//! Tool schemas and UDS dispatch for External Host Mode (17 tools) and
 //! Scoped Actor Mode (7 tools).
 
 use std::collections::BTreeMap;
@@ -9,7 +9,8 @@ use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, AttachmentRef, CapabilitiesSnapshot,
     CoreError, CreateSessionRequest, InteractionList, MAX_INLINE_BYTES, MailboxMessage,
     MailboxPage, PostMailboxRequest, SessionPolicy, SessionSnapshot, SubmitTurnRequest,
-    TimelinePage, TurnAccepted, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
+    WaitSessionsResponse, WriterLease,
 };
 use serde_json::{Value, json};
 
@@ -211,6 +212,29 @@ fn external_host_tools() -> Vec<Value> {
                     "effort": { "type": "string" },
                     "attachments": { "type": "array" },
                     "output_schema_override": { "type": "object" }
+                }
+            }),
+        ),
+        tool(
+            "dolgorae_turn_list",
+            "List status-only turn records for a session (omitting prompt and assistant bodies).",
+            json!({
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "dolgorae_turn_get",
+            "Get a single status-only turn record for a session (omitting prompt and assistant bodies).",
+            json!({
+                "type": "object",
+                "required": ["session_id", "turn_id"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "turn_id": { "type": "string" }
                 }
             }),
         ),
@@ -545,6 +569,25 @@ async fn dispatch_external_tool(
                 .post_json(&format!("/v2/sessions/{}/turns", url_encode(sid)), &req)
                 .await?;
             to_val(accepted)
+        }
+        "dolgorae_turn_list" => {
+            let sid = req_str(&args, "session_id")?;
+            let resp: TurnListResponse = client
+                .get_json(&format!("/v2/sessions/{}/turns", url_encode(sid)))
+                .await?;
+            to_val(resp)
+        }
+        "dolgorae_turn_get" => {
+            let sid = req_str(&args, "session_id")?;
+            let tid = req_str(&args, "turn_id")?;
+            let record: TurnRecord = client
+                .get_json(&format!(
+                    "/v2/sessions/{}/turns/{}",
+                    url_encode(sid),
+                    url_encode(tid)
+                ))
+                .await?;
+            to_val(record)
         }
         "dolgorae_turn_interrupt" => {
             let sid = req_str(&args, "session_id")?;

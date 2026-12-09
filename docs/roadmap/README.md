@@ -1109,7 +1109,7 @@ Task here changes a driver crate, so this Epic may run alongside `EPIC-029` and
 
 ### TASK-128: Expose Turn Records
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-034`.
 
 Expose status-only turn records through the API, MCP, and CLI in single and
@@ -1126,12 +1126,26 @@ failure (while reporting `output_schema` `"evidence": "dolgorae_enforced"` and
 `native_enforcement: false` on the session snapshot's effective settings).
 Synchronize `docs/protocol/openapi-v2.yaml` and `docs/protocol/mcp-v2.md`.
 
-Verification: core, API, MCP, and CLI tests cover both forms (omitting
-assistant bodies), the denied count, a no-output denial-ended turn under core
-`output_schema` validation, a post-denial turn that returns a non-matching
-final answer failing with `OUTPUT_SCHEMA_MISMATCH`, and the snapshot effective
-settings `output_schema` evidence fields; existing responses keep every current
-field.
+Delivered: Added `TurnRecordStatus`, status-only `TurnRecord`, and
+`TurnListResponse` with SQLite `v3 -> v4` migration (`error_code`,
+`error_details_json`, `delivered_mailbox_message_ids_json`), atomic completion
+derivation (`completed_after_denial` / `DENIED_INTERACTION` vs
+`OUTPUT_SCHEMA_MISMATCH` while preserving explicit `interrupted`/`failed`
+statuses), resolved `output_schema_support` reporting on `effective_settings`,
+HTTP `GET /v2/sessions/{session_id}/turns` and
+`GET /v2/sessions/{session_id}/turns/{turn_id}`, External Host MCP
+`dolgorae_turn_list` and `dolgorae_turn_get`, CLI `session turns` and
+`session turn-get`, synchronized OpenAPI/MCP/skill docs, and core/API/MCP/CLI
+tests.
+
+Verification: core tests cover single/list status-only turn records (omitting
+assistant bodies), per-turn denied counts, denial-ended derivation under core
+`output_schema` validation, `PromptValidated`/`Unknown` session schema
+forwarding, post-denial valid/invalid final answers (`OUTPUT_SCHEMA_MISMATCH`),
+and snapshot effective settings `output_schema` evidence; API tests cover the
+HTTP turn-record endpoints and denial/`OUTPUT_SCHEMA_MISMATCH` roundtrips; MCP
+and CLI tests cover turn-record projection omitting bodies; all existing
+responses keep every current field.
 
 ### TASK-129: Add Session Purge and Report Exit Proof
 

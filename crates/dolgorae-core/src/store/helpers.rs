@@ -1,6 +1,6 @@
 //! Shared enum conversions, pagination token codecs, and error mappers for `Store`.
 
-use dolgorae_spi::{AccessMode, ApprovalPolicy, TurnTerminalStatus};
+use dolgorae_spi::{AccessMode, ApprovalPolicy};
 
 use crate::error::CoreError;
 use crate::types::Cursor;
@@ -54,15 +54,6 @@ pub(super) fn parse_approval(s: &str) -> Result<ApprovalPolicy, CoreError> {
         other => Err(CoreError::internal(format!(
             "invalid approval policy '{other}'"
         ))),
-    }
-}
-
-pub(super) fn turn_status_to_str(status: TurnTerminalStatus) -> &'static str {
-    match status {
-        TurnTerminalStatus::Completed => "completed",
-        TurnTerminalStatus::Interrupted => "interrupted",
-        TurnTerminalStatus::Failed => "failed",
-        TurnTerminalStatus::Unknown => "unknown",
     }
 }
 

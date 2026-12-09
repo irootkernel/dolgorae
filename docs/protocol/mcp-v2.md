@@ -21,6 +21,8 @@ local account. Authenticated to `dolgorae serve` via same-user `LOCAL_PEERCRED`.
 | `dolgorae_writer_lease` | `workspace`, `session_id`, `release?` | Acquire (or release when `release: true`) the optional single-writer lease on canonical `workspace` (`SNAPSHOT_CONFLICT` if already held). |
 | `dolgorae_writer_transfer` | `workspace`, `from_session_id`, `to_session_id` | Atomically transfer an active workspace writer lease (`SNAPSHOT_CONFLICT` on holder mismatch). |
 | `dolgorae_turn_submit` | `session_id`, `text`, `effort?`, `attachments?`, `output_schema_override?` | Submit a turn to an active session. |
+| `dolgorae_turn_list` | `session_id` | List status-only turn records for a session in creation order (omitting prompt and assistant output bodies), including per-turn `denied_interactions_count`, derived `completed_after_denial` / `DENIED_INTERACTION`, and core `OUTPUT_SCHEMA_MISMATCH` errors. |
+| `dolgorae_turn_get` | `session_id`, `turn_id` | Fetch a single status-only turn record (omitting prompt and assistant output bodies; `NOT_FOUND` if missing). |
 | `dolgorae_turn_interrupt` | `session_id`, `turn_id` | Request interruption of an in-flight turn. |
 | `dolgorae_timeline_read` | `session_id`, `page_token?`, `limit?` | Read bounded timeline items (`highest_cursor` distinct from `next_page_token`). |
 | `dolgorae_interaction_answer` | `session_id`, `interaction_id`, `turn_id`, `session_generation`, `expected_interaction_revision`, `expected_session_revision`, `decision_id`, `answers?`, `payload?` | Resolve a pending interaction with optimistic concurrency checks (`SNAPSHOT_CONFLICT` / HTTP `409` on mismatch). |

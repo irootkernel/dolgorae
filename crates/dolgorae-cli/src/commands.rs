@@ -10,8 +10,8 @@ use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, CORE_VERSION, CapabilitiesSnapshot,
     CoreConfig, CoreEngine, CreateSessionRequest, InteractionList, MAX_PAGE_BYTES, MailboxMessage,
     MailboxPage, PostMailboxRequest, ResumeSessionRequest, RoleDetail, SessionPolicy,
-    SessionSnapshot, SubmitTurnRequest, TimelinePage, TurnAccepted, WaitMode, WaitSessionsRequest,
-    WaitSessionsResponse, WriterLease,
+    SessionSnapshot, SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord,
+    WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
 };
 use dolgorae_mcp::{McpMode, McpServer, McpServerConfig};
 use dolgorae_spi::AgentDriver;
@@ -515,6 +515,43 @@ pub async fn run_session_turn(
     Ok(())
 }
 
+pub async fn run_session_turns(
+    json_mode: bool,
+    client: &UdsClient,
+    session_id: &str,
+) -> Result<(), String> {
+    let resp: TurnListResponse = client
+        .get_json(&format!("/v2/sessions/{}/turns", url_encode(session_id)))
+        .await
+        .map_err(|e| e.to_string())?;
+    print_value(json_mode, &resp, || {
+        resp.turns
+            .iter()
+            .map(format_turn_human)
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    Ok(())
+}
+
+pub async fn run_session_turn_get(
+    json_mode: bool,
+    client: &UdsClient,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<(), String> {
+    let record: TurnRecord = client
+        .get_json(&format!(
+            "/v2/sessions/{}/turns/{}",
+            url_encode(session_id),
+            url_encode(turn_id)
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    print_value(json_mode, &record, || format_turn_human(&record));
+    Ok(())
+}
+
 pub async fn run_session_interrupt(
     json_mode: bool,
     client: &UdsClient,
@@ -900,6 +937,32 @@ fn encode_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn format_turn_human(turn: &TurnRecord) -> String {
+    let mut line = format!(
+        "turn={} session={} gen={} status={} denied={} created_at={} completed_at={}",
+        turn.turn_id,
+        turn.session_id,
+        turn.session_generation,
+        turn.status.as_str(),
+        turn.denied_interactions_count,
+        turn.created_at,
+        turn.completed_at.as_deref().unwrap_or("-"),
+    );
+    if let Some(ref code) = turn.error_code {
+        line.push_str(&format!(" error_code={code}"));
+    }
+    if let Some(ref msg) = turn.error_message {
+        line.push_str(&format!(" error={msg}"));
+    }
+    if !turn.delivered_mailbox_message_ids.is_empty() {
+        line.push_str(&format!(
+            " delivered_mailbox=[{}]",
+            turn.delivered_mailbox_message_ids.join(",")
+        ));
+    }
+    line
 }
 
 fn format_session_human(snap: &SessionSnapshot) -> String {

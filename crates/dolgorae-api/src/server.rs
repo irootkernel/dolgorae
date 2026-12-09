@@ -1,4 +1,4 @@
-//! Exclusive daemon locking, safe Unix domain socket binding, and the 19-route
+//! Exclusive daemon locking, safe Unix domain socket binding, and the 21-route
 //! Axum HTTP/1.1 JSON + SSE router.
 
 use std::collections::HashMap;
@@ -261,7 +261,11 @@ fn build_router(state: AppState) -> Router {
             get(get_session).delete(close_session),
         )
         .route("/v2/sessions/{session_id}/resume", post(resume_session))
-        .route("/v2/sessions/{session_id}/turns", post(submit_turn))
+        .route(
+            "/v2/sessions/{session_id}/turns",
+            get(list_turns).post(submit_turn),
+        )
+        .route("/v2/sessions/{session_id}/turns/{turn_id}", get(get_turn))
         .route(
             "/v2/sessions/{session_id}/turns/{turn_id}/interrupt",
             post(interrupt_turn),
@@ -366,7 +370,7 @@ fn parse_opt_bool(params: &HashMap<String, String>, key: &str) -> Result<Option<
 }
 
 // ---------------------------------------------------------------------------
-// Route handlers (all 19 OpenAPI v2 routes)
+// Route handlers (all 21 OpenAPI v2 routes)
 // ---------------------------------------------------------------------------
 
 async fn get_health() -> Response {
@@ -549,6 +553,36 @@ async fn resume_session(
     };
     match state.engine.resume_session(&caller, &session_id, req).await {
         Ok(snap) => Json(snap).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn list_turns(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    let caller = match resolve_caller(&state.engine, &headers).await {
+        Ok(c) => c,
+        Err(err) => return error_response(err),
+    };
+    match state.engine.list_turns(&caller, &session_id).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn get_turn(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((session_id, turn_id)): AxumPath<(String, String)>,
+) -> Response {
+    let caller = match resolve_caller(&state.engine, &headers).await {
+        Ok(c) => c,
+        Err(err) => return error_response(err),
+    };
+    match state.engine.get_turn(&caller, &session_id, &turn_id).await {
+        Ok(record) => Json(record).into_response(),
         Err(err) => error_response(err),
     }
 }

@@ -252,7 +252,15 @@ Artifacts are immutable, SHA-256 content-addressed, and readable in bounded byte
       (regardless of whether an earlier interaction on that turn was denied),
       core validates that final answer against the effective schema and marks
       the turn failed with `OUTPUT_SCHEMA_MISMATCH` if it is invalid JSON or
-      does not satisfy the schema.
+      does not satisfy the schema. The pure-Rust validator in `dolgorae-core`
+      checks `type` (treating finite whole-number floats such as `5.0` as
+      `"integer"`), `required`, `properties`, `additionalProperties`,
+      `minProperties`, `maxProperties`, `items`, `minItems`, `maxItems`,
+      `uniqueItems`, `enum`, `const`, `minLength`, `maxLength`, `minimum`,
+      `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `allOf`,
+      `anyOf`, `oneOf`, and `not`. Keywords outside that subset, such as
+      `$ref` and `pattern`, are enforced only by drivers with native schema
+      validation.
   - Because `claude-wire` binds `--json-schema` at process launch, supplying a
     different per-turn `output_schema_override` on a `claude-wire` session that
     already has a session-level `output_schema` cannot replace the active
@@ -278,6 +286,8 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
 | `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume, resuming a non-persistent session, enforcing a `required: true` constraint, MCP server injection, or attaching a caller-declared MCP server before the first turn) |
 | `INTERNAL_ERROR` | `500` | Unexpected local daemon/storage error or classified driver failure (such as `usage_billed` rejection with `details.driver_error_kind = "auth"`) |
+
+Turn records (`GET /v2/sessions/{id}/turns` and `{turn_id}`, Sections 9 and 14.1) also use turn-level `error_code` values `DENIED_INTERACTION` and `OUTPUT_SCHEMA_MISMATCH` without introducing separate HTTP status codes.
 
 ## 11. Unified Driver Contract, Capabilities, Invariants, and Errors
 
@@ -900,8 +910,13 @@ Additive extension to `NormalizedEvent::ToolActivity` and durable
   (consumers read assistant text or structured payloads from timeline events or
   artifacts when needed).
 - Each turn record carries stored terminal status, timestamps, error details,
-  `denied_interactions_count`, and delivered mailbox message IDs (Section
-  14.4).
+  `denied_interactions_count`, and `delivered_mailbox_message_ids` (Section
+  14.4; always `[]` until framed first-turn mailbox delivery lands in
+  `TASK-131`). Durable `turn_completed` SSE/timeline events preserve legacy
+  `status` (raw `TurnTerminalStatus`) and `error` fields while adding
+  `record_status`, `denied_interactions_count`, optional `error_code`,
+  `record_error_message` (when derived error text differs from `error`), and
+  `error_details`.
 - **Denial-ended turn derivation and precedence**: Core marks a turn with a
   distinct denial-ended status or error code (`completed_after_denial` /
   `DENIED_INTERACTION`) **only when the provider reported `TurnCompleted`

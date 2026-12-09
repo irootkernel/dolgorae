@@ -407,7 +407,7 @@ impl Store {
         session_id: &str,
         interaction_id: &str,
         req: AnswerInteractionRequest,
-    ) -> Result<String, CoreError> {
+    ) -> Result<(String, bool), CoreError> {
         let sid = session_id.to_owned();
         let iid = interaction_id.to_owned();
         self.with_read_tx(move |tx| validate_interaction_answer_tx(tx, &sid, &iid, &req))
@@ -750,7 +750,7 @@ fn validate_interaction_answer_tx(
     sid: &str,
     iid: &str,
     req: &AnswerInteractionRequest,
-) -> Result<String, CoreError> {
+) -> Result<(String, bool), CoreError> {
     if req.turn_id.trim().is_empty() || req.session_generation == 0 {
         return Err(CoreError::bad_request(
             "turn_id must be non-empty and session_generation must be >= 1",
@@ -767,17 +767,17 @@ fn validate_interaction_answer_tx(
         ));
     }
 
-    let row: Option<(String, i64, String, Option<i64>)> = tx
+    let row: Option<(String, i64, String, String, Option<i64>)> = tx
         .query_row(
-            "SELECT turn_id, session_generation, status, max_response_bytes
+            "SELECT turn_id, session_generation, status, decisions_json, max_response_bytes
              FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
             params![sid, iid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(db_err)?;
 
-    let Some((stored_turn_id, stored_gen, status_str, max_resp)) = row else {
+    let Some((stored_turn_id, stored_gen, status_str, decisions_json, max_resp)) = row else {
         return Err(CoreError::not_found(format!(
             "interaction '{iid}' not found on session '{sid}'"
         )));
@@ -833,5 +833,8 @@ fn validate_interaction_answer_tx(
             answer_blob.len()
         )));
     }
-    String::from_utf8(answer_blob).map_err(|_| CoreError::internal("non-utf8 serialized json"))
+    let is_denied = decision_is_denied(&decisions_json, Some(req.decision_id.as_str()));
+    let json_text = String::from_utf8(answer_blob)
+        .map_err(|_| CoreError::internal("non-utf8 serialized json"))?;
+    Ok((json_text, is_denied))
 }

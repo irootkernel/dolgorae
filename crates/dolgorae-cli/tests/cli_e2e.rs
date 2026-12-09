@@ -1384,3 +1384,203 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 }
+
+#[test]
+fn cli_session_turns_and_turn_get_json_and_human() {
+    let home = TempDir::new("t128-home");
+    let ws = TempDir::new("t128-ws");
+    let bins = TempDir::new("t128-bins");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let fake_claude = make_python_wrapper(
+        bins.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let fake_agy = make_python_wrapper(
+        bins.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+    let driver_envs = [
+        ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
+        ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
+        ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+    ];
+
+    let mut serve_cmd = Command::new(dolgorae_bin());
+    serve_cmd
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env("DOLGORAE_CODEX_BIN", &fake_codex)
+        .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
+        .env("DOLGORAE_AGY_BIN", &fake_agy)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let daemon = ChildGuard::new(serve_cmd.spawn().expect("spawn dolgorae serve"));
+
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "daemon socket did not appear in time"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Start an agy-acp session with output_schema (non-native -> dolgorae_enforced).
+    let schema =
+        r#"{"type":"object","required":["verdict"],"properties":{"verdict":{"type":"string"}}}"#;
+    let started = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "agy-acp",
+            "--approval-policy",
+            "auto-deny",
+            "--output-schema",
+            schema,
+        ],
+    );
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        started["effective_settings"]["output_schema"],
+        json!({
+            "value": { "configured": true, "native_enforcement": false },
+            "evidence": "dolgorae_enforced"
+        })
+    );
+
+    // Submit a turn whose fake assistant text does not match the JSON schema -> OUTPUT_SCHEMA_MISMATCH.
+    let turn = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "turn", &sid, "CLI_SECRET_PROMPT_T128"],
+    );
+    let tid = turn["turn_id"].as_str().unwrap().to_owned();
+    let waited = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "wait", &sid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(waited["timed_out"], json!(false));
+
+    // Verify `session turns --json` and `session turn-get --json`.
+    let turns_json = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "turns", &sid],
+    );
+    assert_eq!(turns_json["session_id"], sid);
+    let turns_arr = turns_json["turns"].as_array().unwrap();
+    assert_eq!(turns_arr.len(), 1);
+    assert_eq!(turns_arr[0]["turn_id"], tid);
+    assert_eq!(turns_arr[0]["status"], "failed");
+    assert_eq!(turns_arr[0]["error_code"], "OUTPUT_SCHEMA_MISMATCH");
+    assert_eq!(turns_arr[0]["denied_interactions_count"], 0);
+    let turns_str = serde_json::to_string(&turns_json).unwrap();
+    assert!(!turns_str.contains("CLI_SECRET_PROMPT_T128"));
+    assert!(turns_arr[0].get("input_text").is_none());
+    assert!(turns_arr[0].get("structured_output").is_none());
+
+    let single_json = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "turn-get", &sid, &tid],
+    );
+    assert_eq!(single_json, turns_arr[0]);
+
+    // Verify human-readable output for both commands.
+    let turns_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "turns", &sid])
+        .output()
+        .expect("run human session turns");
+    assert!(turns_human.status.success());
+    let turns_human_str = String::from_utf8_lossy(&turns_human.stdout);
+    assert!(turns_human_str.contains(&format!("turn={tid}")));
+    assert!(turns_human_str.contains("status=failed"));
+    assert!(turns_human_str.contains("error_code=OUTPUT_SCHEMA_MISMATCH"));
+    assert!(!turns_human_str.contains("CLI_SECRET_PROMPT_T128"));
+
+    let single_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "turn-get", &sid, &tid])
+        .output()
+        .expect("run human session turn-get");
+    assert!(single_human.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&single_human.stdout),
+        turns_human_str
+    );
+
+    // Missing turn or unknown session returns non-zero exit code.
+    let missing = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "turn-get", &sid, "does-not-exist"])
+        .output()
+        .expect("run missing turn-get");
+    assert!(!missing.status.success());
+    let missing_sess = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "turns", "no-such-session"])
+        .output()
+        .expect("run unknown session turns");
+    assert!(!missing_sess.status.success());
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

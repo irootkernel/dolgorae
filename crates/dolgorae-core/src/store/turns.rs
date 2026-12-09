@@ -5,10 +5,14 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 use crate::error::CoreError;
-use crate::types::{ArtifactRef, Cursor, SessionEvent, SessionStatus, now_rfc3339};
+use crate::schema::validate_json_schema;
+use crate::types::{
+    ArtifactRef, Cursor, SchemaValidationResult, SessionEvent, SessionStatus, TurnListResponse,
+    TurnRecord, TurnRecordStatus, now_rfc3339,
+};
 
 use super::events::append_event_tx;
-use super::helpers::{db_err, de_err, ser_err, turn_status_to_str};
+use super::helpers::{db_err, de_err, ser_err};
 use super::sessions::load_session_record_tx;
 use super::{NewDurableEvent, Store};
 
@@ -411,15 +415,29 @@ impl Store {
         let sid = session_id.to_owned();
         let tid = turn_id.to_owned();
         self.call(move |conn| {
-            let turn_schema: Option<String> = conn
+            let turn_row: Option<Option<String>> = conn
                 .query_row(
                     "SELECT output_schema_json FROM turns WHERE session_id = ?1 AND turn_id = ?2",
                     params![sid, tid],
                     |r| r.get::<_, Option<String>>(0),
                 )
                 .optional()
-                .map_err(db_err)?
-                .flatten();
+                .map_err(db_err)?;
+
+            let turn_schema = match turn_row {
+                Some(schema) => schema,
+                None => conn
+                    .query_row(
+                        "SELECT output_schema_json FROM turns
+                         WHERE session_id = ?1 AND status = 'reserved'
+                         ORDER BY created_at DESC LIMIT 1",
+                        params![sid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                    .flatten(),
+            };
 
             if let Some(raw) = turn_schema {
                 let parsed: Value = serde_json::from_str(&raw).map_err(de_err)?;
@@ -443,6 +461,76 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn list_turns(&self, session_id: &str) -> Result<TurnListResponse, CoreError> {
+        let sid = session_id.to_owned();
+        self.with_read_tx(move |tx| {
+            let rec = load_session_record_tx(tx, &sid)?;
+            let mut stmt = tx
+                .prepare(
+                    "SELECT t.turn_id, t.session_id, t.session_generation, t.status,
+                            t.created_at, t.completed_at, t.error_code, t.error_message,
+                            t.error_details_json, t.delivered_mailbox_message_ids_json,
+                            (SELECT COUNT(*) FROM interactions i
+                             WHERE i.session_id = t.session_id
+                               AND i.turn_id = t.turn_id
+                               AND i.is_denied = 1) AS denied_count
+                     FROM turns t
+                     WHERE t.session_id = ?1 AND t.status != 'reserved'
+                     ORDER BY t.rowid ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![sid], row_to_raw_turn)
+                .map_err(db_err)?;
+            let mut turns = Vec::new();
+            for row in rows {
+                turns.push(parse_raw_turn(row.map_err(db_err)?)?);
+            }
+            Ok(TurnListResponse {
+                session_id: sid,
+                revision: rec.snapshot.revision,
+                head_cursor: rec.snapshot.head_cursor,
+                turns,
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn get_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnRecord, CoreError> {
+        let sid = session_id.to_owned();
+        let tid = turn_id.to_owned();
+        self.with_read_tx(move |tx| {
+            let _ = load_session_record_tx(tx, &sid)?;
+            let row = tx
+                .query_row(
+                    "SELECT t.turn_id, t.session_id, t.session_generation, t.status,
+                            t.created_at, t.completed_at, t.error_code, t.error_message,
+                            t.error_details_json, t.delivered_mailbox_message_ids_json,
+                            (SELECT COUNT(*) FROM interactions i
+                             WHERE i.session_id = t.session_id
+                               AND i.turn_id = t.turn_id
+                               AND i.is_denied = 1) AS denied_count
+                     FROM turns t
+                     WHERE t.session_id = ?1 AND t.turn_id = ?2 AND t.status != 'reserved'",
+                    params![sid, tid],
+                    row_to_raw_turn,
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(raw) = row else {
+                return Err(CoreError::not_found(format!(
+                    "turn '{tid}' not found on session '{sid}'"
+                )));
+            };
+            parse_raw_turn(raw)
+        })
+        .await
+    }
+
     /// Marks `turn_id` terminal and clears `sessions.active_turn_id` ONLY when
     /// it matches `turn_id` or (for direct completion without a prior
     /// `TurnStarted`) the exact reserved `placeholder_turn_id` bound to this
@@ -454,6 +542,7 @@ impl Store {
         placeholder_turn_id: Option<&str>,
         status: TurnTerminalStatus,
         error: Option<String>,
+        requires_core_validation: bool,
     ) -> Result<SessionEvent, CoreError> {
         let sid = session_id.to_owned();
         let tid = turn_id.to_owned();
@@ -461,23 +550,86 @@ impl Store {
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let now = now_rfc3339();
-            let status_str = turn_status_to_str(status);
+            let rec = load_session_record_tx(tx, &sid)?;
 
-            let updated = tx
-                .execute(
-                    "UPDATE turns SET status = ?1, error_message = ?2, completed_at = ?3
-                     WHERE session_id = ?4 AND turn_id = ?5",
-                    params![status_str, error, now, sid, tid],
+            let existing_turn: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT output_schema_json FROM turns WHERE session_id = ?1 AND turn_id = ?2",
+                    params![sid, tid],
+                    |r| r.get::<_, Option<String>>(0),
                 )
+                .optional()
                 .map_err(db_err)?;
 
-            let mut matched_placeholder: Option<String> = None;
-            if updated == 0 {
-                let rec = load_session_record_tx(tx, &sid)?;
-                let reserved = match placeholder.as_deref() {
+            let reserved = if existing_turn.is_none() {
+                match placeholder.as_deref() {
                     Some(ph) => load_reserved_turn_by_id_tx(tx, &sid, ph)?,
                     None => None,
-                };
+                }
+            } else {
+                None
+            };
+
+            let turn_schema_json = existing_turn
+                .as_ref()
+                .and_then(|s| s.clone())
+                .or_else(|| reserved.as_ref().and_then(|m| m.output_schema_json.clone()));
+            let effective_schema: Option<Value> = match turn_schema_json {
+                Some(raw) => Some(serde_json::from_str(&raw).map_err(de_err)?),
+                None => rec.output_schema.clone(),
+            };
+
+            let denied_count = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM interactions
+                     WHERE session_id = ?1 AND turn_id = ?2 AND is_denied = 1",
+                    params![sid, tid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(db_err)?
+                .max(0) as u64;
+
+            let provider_error_for_event = error.clone();
+            let derived = derive_turn_completion_tx(
+                tx,
+                &sid,
+                &tid,
+                status,
+                error,
+                requires_core_validation,
+                effective_schema.as_ref(),
+                denied_count,
+            )?;
+            let status_str = derived.status.as_str();
+            let error_details_json = derived
+                .error_details
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(ser_err)?;
+
+            let mut matched_placeholder: Option<String> = None;
+            if existing_turn.is_some() {
+                tx.execute(
+                    "UPDATE turns
+                     SET status = ?1,
+                         error_code = ?2,
+                         error_message = ?3,
+                         error_details_json = ?4,
+                         completed_at = ?5
+                     WHERE session_id = ?6 AND turn_id = ?7",
+                    params![
+                        status_str,
+                        derived.error_code,
+                        derived.error_message,
+                        error_details_json,
+                        now,
+                        sid,
+                        tid,
+                    ],
+                )
+                .map_err(db_err)?;
+            } else {
                 let (res_text, res_art_json, res_schema_json) = match reserved {
                     Some(m) => {
                         tx.execute(
@@ -495,8 +647,9 @@ impl Store {
                     "INSERT INTO turns (
                         turn_id, session_id, session_generation, status,
                         input_text, input_artifact_json, output_schema_json,
-                        error_message, created_at, completed_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                        error_code, error_message, error_details_json,
+                        created_at, completed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
                     params![
                         tid,
                         sid,
@@ -505,7 +658,9 @@ impl Store {
                         res_text,
                         res_art_json,
                         res_schema_json,
-                        error,
+                        derived.error_code,
+                        derived.error_message,
+                        error_details_json,
                         now,
                     ],
                 )
@@ -528,6 +683,25 @@ impl Store {
                 .map_err(db_err)?;
             }
 
+            let mut event_payload = json!({
+                "turn_id": tid,
+                "status": status,
+                "error": provider_error_for_event,
+                "record_status": derived.status,
+                "denied_interactions_count": denied_count,
+            });
+            if let Some(ref code) = derived.error_code {
+                event_payload["error_code"] = json!(code);
+            }
+            if let Some(ref msg) = derived.error_message
+                && event_payload["error"].as_str() != Some(msg.as_str())
+            {
+                event_payload["record_error_message"] = json!(msg);
+            }
+            if let Some(ref details) = derived.error_details {
+                event_payload["error_details"] = details.clone();
+            }
+
             let (ev, _, _) = append_event_tx(
                 tx,
                 max_ret,
@@ -536,11 +710,7 @@ impl Store {
                     event_type: "turn_completed".to_owned(),
                     turn_id: Some(tid.clone()),
                     inline_text: None,
-                    payload: json!({
-                        "turn_id": tid,
-                        "status": status,
-                        "error": error,
-                    }),
+                    payload: event_payload,
                     artifact: None,
                     bump_interaction_revision: false,
                 },
@@ -550,6 +720,279 @@ impl Store {
         })
         .await
     }
+}
+
+struct RawTurnRow {
+    turn_id: String,
+    session_id: String,
+    session_generation: i64,
+    status: String,
+    created_at: String,
+    completed_at: Option<String>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    error_details_json: Option<String>,
+    delivered_mailbox_message_ids_json: String,
+    denied_count: i64,
+}
+
+fn row_to_raw_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTurnRow> {
+    Ok(RawTurnRow {
+        turn_id: r.get(0)?,
+        session_id: r.get(1)?,
+        session_generation: r.get(2)?,
+        status: r.get(3)?,
+        created_at: r.get(4)?,
+        completed_at: r.get(5)?,
+        error_code: r.get(6)?,
+        error_message: r.get(7)?,
+        error_details_json: r.get(8)?,
+        delivered_mailbox_message_ids_json: r.get(9)?,
+        denied_count: r.get(10)?,
+    })
+}
+
+fn parse_raw_turn(raw: RawTurnRow) -> Result<TurnRecord, CoreError> {
+    let error_details = raw
+        .error_details_json
+        .map(|s| serde_json::from_str(&s).map_err(de_err))
+        .transpose()?;
+    let delivered_mailbox_message_ids: Vec<String> =
+        serde_json::from_str(&raw.delivered_mailbox_message_ids_json).map_err(de_err)?;
+    Ok(TurnRecord {
+        turn_id: raw.turn_id,
+        session_id: raw.session_id,
+        session_generation: raw.session_generation.max(0) as u64,
+        status: TurnRecordStatus::parse_str(&raw.status)?,
+        created_at: raw.created_at,
+        completed_at: raw.completed_at,
+        error_code: raw.error_code,
+        error_message: raw.error_message,
+        error_details,
+        denied_interactions_count: raw.denied_count.max(0) as u64,
+        delivered_mailbox_message_ids,
+    })
+}
+
+struct DerivedCompletion {
+    status: TurnRecordStatus,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    error_details: Option<Value>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_turn_completion_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    turn_id: &str,
+    provider_status: TurnTerminalStatus,
+    provider_error: Option<String>,
+    requires_core_validation: bool,
+    effective_schema: Option<&Value>,
+    denied_count: u64,
+) -> Result<DerivedCompletion, CoreError> {
+    let bounded_provider_error = || {
+        provider_error
+            .as_deref()
+            .map(|msg| truncate_chars(msg, MAX_TURN_ERROR_MESSAGE_CHARS))
+    };
+    match provider_status {
+        TurnTerminalStatus::Interrupted => Ok(DerivedCompletion {
+            status: TurnRecordStatus::Interrupted,
+            error_code: None,
+            error_message: bounded_provider_error(),
+            error_details: None,
+        }),
+        TurnTerminalStatus::Failed => Ok(DerivedCompletion {
+            status: TurnRecordStatus::Failed,
+            error_code: None,
+            error_message: bounded_provider_error(),
+            error_details: None,
+        }),
+        TurnTerminalStatus::Unknown => Ok(DerivedCompletion {
+            status: TurnRecordStatus::Unknown,
+            error_code: None,
+            error_message: bounded_provider_error(),
+            error_details: None,
+        }),
+        TurnTerminalStatus::Completed => {
+            let latest_assistant: Option<(i64, Option<String>, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT cursor, inline_text, artifact_json, payload_json
+                     FROM session_events
+                     WHERE session_id = ?1 AND turn_id = ?2 AND event_type = 'assistant_message'
+                     ORDER BY cursor DESC LIMIT 1",
+                    params![session_id, turn_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+
+            let max_denied_cursor: Option<i64> = if denied_count > 0 {
+                // Compare against the interaction_requested / denied tool_activity cursor so
+                // resolution timing never overtakes a post-denial assistant_message.
+                tx.query_row(
+                    "SELECT MAX(c) FROM (
+                        SELECT session_revision AS c
+                        FROM interactions
+                        WHERE session_id = ?1 AND turn_id = ?2 AND is_denied = 1
+                        UNION ALL
+                        SELECT cursor AS c
+                        FROM session_events
+                        WHERE session_id = ?1
+                          AND turn_id = ?2
+                          AND event_type = 'tool_activity'
+                          AND COALESCE(json_extract(payload_json, '$.item_id'), '') NOT LIKE 'interaction:%'
+                          AND (json_extract(payload_json, '$.outcome') = 'denied'
+                               OR json_extract(payload_json, '$.denied') IS NOT NULL)
+                    )",
+                    params![session_id, turn_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .map_err(db_err)?
+            } else {
+                None
+            };
+
+            let (has_answer, parsed_payload, inline_text) = match latest_assistant {
+                Some((assistant_cursor, inline_text, artifact_json, payload_json)) => {
+                    let payload: Value = serde_json::from_str(&payload_json).map_err(de_err)?;
+                    let non_empty = inline_text.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || artifact_json.is_some()
+                        || payload
+                            .get("structured_output")
+                            .is_some_and(|v| !v.is_null());
+                    let pre_denial_message = max_denied_cursor
+                        .is_some_and(|denied_cursor| assistant_cursor < denied_cursor);
+                    let buffered_pre_denial_only = payload
+                        .get("buffered_pre_denial_only")
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let has_post_denial_answer = non_empty
+                        && (denied_count == 0
+                            || (!pre_denial_message && !buffered_pre_denial_only));
+                    (has_post_denial_answer, Some(payload), inline_text)
+                }
+                None => (false, None, None),
+            };
+
+            if has_answer {
+                if requires_core_validation && let Some(schema) = effective_schema {
+                    let validation = parsed_payload
+                        .as_ref()
+                        .and_then(|p| p.get("schema_validation"))
+                        .and_then(|v| {
+                            serde_json::from_value::<SchemaValidationResult>(v.clone()).ok()
+                        })
+                        .or_else(|| {
+                            let structured = parsed_payload
+                                .as_ref()
+                                .and_then(|p| p.get("structured_output"))
+                                .filter(|v| !v.is_null())
+                                .cloned();
+                            let candidate = structured.or_else(|| {
+                                inline_text
+                                    .as_deref()
+                                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                            });
+                            Some(match candidate {
+                                Some(val) => validate_json_schema(schema, &val),
+                                None => SchemaValidationResult {
+                                    validated: false,
+                                    errors: vec![
+                                        "assistant message is not valid JSON for requested output_schema"
+                                            .to_owned(),
+                                    ],
+                                },
+                            })
+                        });
+                    if let Some(res) = validation
+                        && !res.validated
+                    {
+                        let bounded_errors = bound_validation_errors(&res.errors);
+                        let raw_msg = if bounded_errors.is_empty() {
+                            "assistant output failed output_schema validation".to_owned()
+                        } else {
+                            format!(
+                                "assistant output failed output_schema validation: {}",
+                                bounded_errors.join("; ")
+                            )
+                        };
+                        return Ok(DerivedCompletion {
+                            status: TurnRecordStatus::Failed,
+                            error_code: Some("OUTPUT_SCHEMA_MISMATCH".to_owned()),
+                            error_message: Some(truncate_chars(
+                                &raw_msg,
+                                MAX_TURN_ERROR_MESSAGE_CHARS,
+                            )),
+                            error_details: Some(json!({ "validation_errors": bounded_errors })),
+                        });
+                    }
+                }
+                return Ok(DerivedCompletion {
+                    status: TurnRecordStatus::Completed,
+                    error_code: None,
+                    error_message: bounded_provider_error(),
+                    error_details: None,
+                });
+            }
+
+            if denied_count > 0 {
+                return Ok(DerivedCompletion {
+                    status: TurnRecordStatus::CompletedAfterDenial,
+                    error_code: Some("DENIED_INTERACTION".to_owned()),
+                    error_message: bounded_provider_error().or_else(|| {
+                        Some(format!(
+                            "turn completed without a final assistant answer after {denied_count} denied interaction(s)"
+                        ))
+                    }),
+                    error_details: None,
+                });
+            }
+
+            if requires_core_validation && effective_schema.is_some() {
+                let msg =
+                    "turn completed without a final assistant answer for requested output_schema"
+                        .to_owned();
+                return Ok(DerivedCompletion {
+                    status: TurnRecordStatus::Failed,
+                    error_code: Some("OUTPUT_SCHEMA_MISMATCH".to_owned()),
+                    error_message: Some(msg.clone()),
+                    error_details: Some(json!({ "validation_errors": [msg] })),
+                });
+            }
+
+            Ok(DerivedCompletion {
+                status: TurnRecordStatus::Completed,
+                error_code: None,
+                error_message: bounded_provider_error(),
+                error_details: None,
+            })
+        }
+    }
+}
+
+const MAX_VALIDATION_ERRORS_COUNT: usize = 16;
+const MAX_VALIDATION_ERROR_CHARS: usize = 200;
+const MAX_TURN_ERROR_MESSAGE_CHARS: usize = 1024;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn bound_validation_errors(errors: &[String]) -> Vec<String> {
+    errors
+        .iter()
+        .take(MAX_VALIDATION_ERRORS_COUNT)
+        .map(|err| truncate_chars(err, MAX_VALIDATION_ERROR_CHARS))
+        .collect()
 }
 
 #[cfg(test)]
@@ -639,6 +1082,7 @@ mod tests {
                 Some("pending-turn-1"),
                 TurnTerminalStatus::Completed,
                 None,
+                false,
             )
             .await
             .expect("complete turn 1");
@@ -674,6 +1118,7 @@ mod tests {
                 Some("pending-turn-2"),
                 TurnTerminalStatus::Completed,
                 None,
+                false,
             )
             .await
             .expect("duplicate complete turn 1");
@@ -691,6 +1136,7 @@ mod tests {
                 Some("pending-other"),
                 TurnTerminalStatus::Completed,
                 None,
+                false,
             )
             .await
             .expect("stray complete");
@@ -715,7 +1161,14 @@ mod tests {
             .await
             .expect("drain start turn-1");
         let _ = store
-            .complete_turn(&sid, "turn-1", None, TurnTerminalStatus::Completed, None)
+            .complete_turn(
+                &sid,
+                "turn-1",
+                None,
+                TurnTerminalStatus::Completed,
+                None,
+                false,
+            )
             .await
             .expect("complete turn-1");
 

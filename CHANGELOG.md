@@ -9,6 +9,18 @@ development commits.
 
 ### Added
 
+- Expose status-only turn records (`GET /v2/sessions/{id}/turns`,
+  `GET /v2/sessions/{id}/turns/{turn_id}`, MCP
+  `dolgorae_turn_list`/`dolgorae_turn_get`, CLI `session turns`/`session turn-get`)
+  with SQLite `v3 -> v4` migration, per-turn `denied_interactions_count`,
+  denial-ended (`completed_after_denial`/`DENIED_INTERACTION`) and core
+  non-native `output_schema` enforcement (`OUTPUT_SCHEMA_MISMATCH` failure on
+  invalid or missing final answers, preserving session-level schema prompt
+  delivery across `PromptValidated`/`Unknown` drivers),
+  `effective_settings.output_schema` reporting, and additive `turn_completed`
+  event fields (`record_status`, `denied_interactions_count`, optional
+  `error_code`/`record_error_message`/`error_details`) preserving legacy
+  `status`/`error`.
 - Record Aquarium correlation context references (`context_refs`, I5 grammar and
   16-ref / 256-byte / 4,096-byte bounds) on session creation via HTTP JSON body,
   the `Aquarium-Context` HTTP header, External Host MCP `dolgorae_session_start`,

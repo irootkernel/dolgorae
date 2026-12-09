@@ -2,7 +2,7 @@
 //!
 //! Enforces exclusive daemon locking, same-user peer credentials on the Unix
 //! domain socket, per-request scoped actor bearer tokens, and projects
-//! `dolgorae-core` onto all 19 OpenAPI v2 routes.
+//! `dolgorae-core` onto all 21 OpenAPI v2 routes.
 
 pub mod auth;
 pub mod client;

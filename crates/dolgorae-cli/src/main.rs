@@ -222,6 +222,13 @@ enum SessionCmd {
         #[arg(long)]
         output_schema: Option<String>,
     },
+    Turns {
+        session_id: String,
+    },
+    TurnGet {
+        session_id: String,
+        turn_id: String,
+    },
     Interrupt {
         session_id: String,
         turn_id: String,
@@ -477,6 +484,13 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 )
                 .await
             }
+            SessionCmd::Turns { session_id } => {
+                commands::run_session_turns(cli.json, &client, &session_id).await
+            }
+            SessionCmd::TurnGet {
+                session_id,
+                turn_id,
+            } => commands::run_session_turn_get(cli.json, &client, &session_id, &turn_id).await,
             SessionCmd::Interrupt {
                 session_id,
                 turn_id,

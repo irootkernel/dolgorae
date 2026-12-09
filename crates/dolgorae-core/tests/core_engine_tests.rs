@@ -1648,7 +1648,7 @@ async fn role_loader_precedence_guards_and_non_native_output_schema() {
         ErrorCode::BadRequest
     );
 
-    // Non-native output_schema validation: records {validated, errors} without failing turn.
+    // Non-native output_schema validation: marks completed turns OUTPUT_SCHEMA_MISMATCH on mismatch.
     let schema = json!({
         "type": "object",
         "required": ["verdict"],
@@ -1677,7 +1677,7 @@ async fn role_loader_precedence_guards_and_non_native_output_schema() {
         .unwrap();
 
     let ctrl = drv.last_control();
-    // Invalid schema output still completes turn without failing it.
+    // Invalid schema output records validation errors and fails the turn record with OUTPUT_SCHEMA_MISMATCH.
     ctrl.emit(NormalizedEvent::AssistantMessage {
         turn_id: turn.turn_id.clone(),
         item_id: Some("a1".to_owned()),
@@ -3301,7 +3301,7 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
 }
 
 #[tokio::test]

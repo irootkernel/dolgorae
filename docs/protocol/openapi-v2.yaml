@@ -281,6 +281,21 @@ paths:
           $ref: "#/components/responses/ErrorResponse"
 
   /v2/sessions/{session_id}/turns:
+    get:
+      operationId: listTurns
+      summary: List status-only turn records for a session (omitting prompt and assistant output bodies)
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "200":
+          description: Chronological status-only turn records
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TurnListResponse" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
     post:
       operationId: submitTurn
       summary: Submit a new turn to an active session
@@ -312,6 +327,29 @@ paths:
         "409":
           $ref: "#/components/responses/ErrorResponse"
         "413":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /v2/sessions/{session_id}/turns/{turn_id}:
+    get:
+      operationId: getTurn
+      summary: Fetch a single status-only turn record (omitting prompt and assistant output bodies)
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - name: turn_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Status-only turn record
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TurnRecord" }
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
           $ref: "#/components/responses/ErrorResponse"
 
   /v2/sessions/{session_id}/turns/{turn_id}/interrupt:
@@ -1444,6 +1482,59 @@ components:
               media_type: { type: [string, "null"] }
         output_schema_override: { type: [object, "null"] }
 
+    TurnRecordStatus:
+      type: string
+      enum:
+        - running
+        - completed
+        - completed_after_denial
+        - interrupted
+        - interrupted_unknown
+        - failed
+        - unknown
+
+    TurnRecord:
+      type: object
+      description: Status-only turn record omitting prompt text, assistant text, structured_output, and assistant artifacts.
+      required:
+        - turn_id
+        - session_id
+        - session_generation
+        - status
+        - created_at
+        - completed_at
+        - denied_interactions_count
+        - delivered_mailbox_message_ids
+      properties:
+        turn_id: { type: string, minLength: 1 }
+        session_id: { type: string }
+        session_generation: { type: integer, minimum: 1 }
+        status: { $ref: "#/components/schemas/TurnRecordStatus" }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: [string, "null"], format: date-time }
+        error_code:
+          type: [string, "null"]
+          description: Optional turn-level error code such as `DENIED_INTERACTION` or `OUTPUT_SCHEMA_MISMATCH`.
+        error_message: { type: [string, "null"] }
+        error_details: { type: [object, "null"] }
+        denied_interactions_count: { type: integer, minimum: 0 }
+        delivered_mailbox_message_ids:
+          type: array
+          default: []
+          description: Always empty (`[]`) until first-turn framed mailbox delivery lands in TASK-131.
+          items: { type: string }
+
+    TurnListResponse:
+      type: object
+      required: [session_id, revision, head_cursor, turns]
+      properties:
+        session_id: { type: string }
+        revision: { type: integer, minimum: 0 }
+        head_cursor: { $ref: "#/components/schemas/Cursor" }
+        turns:
+          type: array
+          items: { $ref: "#/components/schemas/TurnRecord" }
+
     TimelineItem:
       type: object
       required: [cursor, kind, created_at]
@@ -1454,7 +1545,11 @@ components:
         created_at: { type: string, format: date-time }
         inline_text: { type: [string, "null"] }
         payload:
-          description: Event-specific JSON payload. When `kind` is `tool_activity`, conforms to `ToolActivityPayload`.
+          description: |
+            Event-specific JSON payload. When `kind` is `tool_activity`, conforms to `ToolActivityPayload`.
+            When `kind` is `turn_completed`, preserves legacy `turn_id`, `status` (`TurnTerminalStatus`), and
+            `error`, while adding `record_status` (`TurnRecordStatus`), `denied_interactions_count`, and
+            optional `error_code`, `record_error_message`, and `error_details`.
           anyOf:
             - $ref: "#/components/schemas/ToolActivityPayload"
             - type: object

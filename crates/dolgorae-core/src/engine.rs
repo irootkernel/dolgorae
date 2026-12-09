@@ -22,6 +22,7 @@ use dolgorae_spi::{
     ToolActivityOutcome, ToolActivityStatus, TurnInput, WriteScope,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -40,13 +41,18 @@ use crate::types::{
     InteractionStatus, MailboxMessage, MailboxPage, PostMailboxRequest, ReplayResult,
     ResumeSessionRequest, RoleDetail, RoleSummary, SchemaValidationResult, SessionEvent,
     SessionFilter, SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelinePage,
-    TurnAccepted, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
-    is_valid_rfc3339, now_rfc3339,
+    TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
+    WaitSessionsResponse, WriterLease, is_valid_rfc3339, now_rfc3339,
 };
 
 const MIN_BROADCAST_CAPACITY: usize = 4;
 
-type LiveAnswerHandle = (Arc<Box<dyn DriverSession>>, Arc<tokio::sync::Mutex<()>>);
+type LiveAnswerHandle = (
+    Arc<Box<dyn DriverSession>>,
+    Arc<tokio::sync::Mutex<()>>,
+    Arc<AtomicU64>,
+    Arc<tokio::sync::Mutex<()>>,
+);
 type PendingEffortSlot = Arc<Mutex<Option<(Option<String>, Option<bool>)>>>;
 type PendingPlaceholderSlot = Arc<Mutex<Option<String>>>;
 type LiveTurnHandle = (
@@ -87,6 +93,8 @@ struct LiveSession {
     output_schema_support: OutputSchemaSupport,
     pending_effort: PendingEffortSlot,
     pending_placeholder: PendingPlaceholderSlot,
+    denial_epoch: Arc<AtomicU64>,
+    denial_commit_lock: Arc<tokio::sync::Mutex<()>>,
     drain_handle: JoinHandle<()>,
 }
 
@@ -242,9 +250,14 @@ impl EngineInner {
 
     fn get_live_answer_handle(&self, session_id: &str) -> Option<LiveAnswerHandle> {
         let guard = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(session_id)
-            .map(|l| (Arc::clone(&l.driver_session), Arc::clone(&l.answer_lock)))
+        guard.get(session_id).map(|l| {
+            (
+                Arc::clone(&l.driver_session),
+                Arc::clone(&l.answer_lock),
+                Arc::clone(&l.denial_epoch),
+                Arc::clone(&l.denial_commit_lock),
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -262,6 +275,8 @@ impl EngineInner {
         let driver_arc = Arc::new(driver_session);
         let pending_effort: PendingEffortSlot = Arc::new(Mutex::new(None));
         let pending_placeholder: PendingPlaceholderSlot = Arc::new(Mutex::new(None));
+        let denial_epoch = Arc::new(AtomicU64::new(0));
+        let denial_commit_lock = Arc::new(tokio::sync::Mutex::new(()));
         let _ = self.broadcast_sender(&session_id);
 
         let weak = Arc::downgrade(self);
@@ -269,6 +284,8 @@ impl EngineInner {
         let sid_clone = session_id.clone();
         let pending_for_drain = Arc::clone(&pending_effort);
         let placeholder_for_drain = Arc::clone(&pending_placeholder);
+        let denial_epoch_for_drain = Arc::clone(&denial_epoch);
+        let denial_commit_for_drain = Arc::clone(&denial_commit_lock);
         let drain_handle = tokio::spawn(async move {
             if let Some(rx) = event_rx {
                 drain_driver_events(
@@ -281,6 +298,8 @@ impl EngineInner {
                     has_session_output_schema,
                     pending_for_drain,
                     placeholder_for_drain,
+                    denial_epoch_for_drain,
+                    denial_commit_for_drain,
                     rx,
                 )
                 .await;
@@ -298,6 +317,8 @@ impl EngineInner {
                 output_schema_support,
                 pending_effort,
                 pending_placeholder,
+                denial_epoch,
+                denial_commit_lock,
                 drain_handle,
             },
         ) {
@@ -699,7 +720,6 @@ impl CoreEngine {
             composed_ctx.value,
         );
 
-        let native_output_schema = caps.native_session_output_schema();
         let spec = SessionSpec {
             workspace: canon_ws.clone(),
             role_instructions: role_instructions.clone(),
@@ -707,11 +727,7 @@ impl CoreEngine {
             effort: effort.clone(),
             access,
             approval_policy,
-            output_schema: if native_output_schema {
-                output_schema.clone()
-            } else {
-                None
-            },
+            output_schema: output_schema.clone(),
             mcp_servers,
             env: spec_env,
             constraints: req.constraints.clone(),
@@ -737,7 +753,7 @@ impl CoreEngine {
             effort.as_deref(),
             approval_policy,
             output_schema.is_some(),
-            native_output_schema,
+            output_schema_support,
         ) {
             Ok(eff) => eff,
             Err(err) => {
@@ -954,7 +970,6 @@ impl CoreEngine {
             composed_ctx.value,
         );
 
-        let native_output_schema = caps.native_session_output_schema();
         let spec = ResumeSpec {
             provider_session_id: rec.provider_session_id.clone(),
             workspace: PathBuf::from(&rec.snapshot.workspace),
@@ -963,11 +978,7 @@ impl CoreEngine {
             effort: effort.clone(),
             access,
             approval_policy,
-            output_schema: if native_output_schema {
-                rec.output_schema.clone()
-            } else {
-                None
-            },
+            output_schema: rec.output_schema.clone(),
             mcp_servers,
             env: spec_env,
             constraints: rec.constraints.clone(),
@@ -1030,7 +1041,7 @@ impl CoreEngine {
             effort.as_deref(),
             approval_policy,
             rec.output_schema.is_some(),
-            native_output_schema,
+            output_schema_support,
         ) {
             Ok(eff) => eff,
             Err(err) => {
@@ -1421,6 +1432,32 @@ impl CoreEngine {
         Ok(())
     }
 
+    /// Lists status-only turn records for a session (omitting prompt and assistant bodies).
+    pub async fn list_turns(
+        &self,
+        caller: &CallerContext,
+        session_id: &str,
+    ) -> Result<TurnListResponse, CoreError> {
+        let rec = self.inner.store.get_session_record(session_id).await?;
+        authorize_self_or_direct_child(caller, &rec.snapshot)?;
+        self.inner.store.list_turns(session_id).await
+    }
+
+    /// Returns a single status-only turn record (omitting prompt and assistant bodies).
+    pub async fn get_turn(
+        &self,
+        caller: &CallerContext,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnRecord, CoreError> {
+        if turn_id.trim().is_empty() {
+            return Err(CoreError::bad_request("turn_id must not be empty"));
+        }
+        let rec = self.inner.store.get_session_record(session_id).await?;
+        authorize_self_or_direct_child(caller, &rec.snapshot)?;
+        self.inner.store.get_turn(session_id, turn_id).await
+    }
+
     /// Returns a bounded (`<= 4 MiB`) timeline page with distinct `highest_cursor`
     /// and opaque `next_page_token`.
     pub async fn get_timeline(
@@ -1488,7 +1525,7 @@ impl CoreEngine {
             ));
         }
 
-        let (driver_session, answer_lock) = self
+        let (driver_session, answer_lock, denial_epoch, denial_commit_lock) = self
             .inner
             .get_live_answer_handle(session_id)
             .ok_or_else(|| {
@@ -1497,11 +1534,20 @@ impl CoreEngine {
 
         let _serial = answer_lock.lock().await;
 
-        let answer_json = self
+        let (answer_json, is_denied) = self
             .inner
             .store
             .validate_interaction_answer(session_id, interaction_id, req.clone())
             .await?;
+
+        let _denial_commit_guard = if is_denied {
+            // Serialize TurnCompleted against an in-flight denial answer AND bump denial_epoch
+            // before driver delivery so fast drivers emitting post-denial deltas see the new epoch.
+            denial_epoch.fetch_add(1, Ordering::SeqCst);
+            Some(denial_commit_lock.lock().await)
+        } else {
+            None
+        };
 
         let spi_answer = InteractionAnswer {
             interaction_id: interaction_id.to_owned(),
@@ -1517,6 +1563,7 @@ impl CoreEngine {
             .store
             .commit_interaction_answer(session_id, interaction_id, req, answer_json)
             .await?;
+        drop(_denial_commit_guard);
 
         for ev in events {
             self.inner.emit_live(session_id, ev);
@@ -1908,10 +1955,17 @@ async fn drain_driver_events(
     has_session_output_schema: bool,
     pending_effort: PendingEffortSlot,
     pending_placeholder: PendingPlaceholderSlot,
+    denial_epoch: Arc<AtomicU64>,
+    denial_commit_lock: Arc<tokio::sync::Mutex<()>>,
     mut rx: EventReceiver,
 ) {
     let mut explicitly_closed = false;
     let mut consecutive_store_errors: u32 = 0;
+    let mut delta_turn_id: Option<String> = None;
+    let mut last_text_delta_epoch: Option<u64> = None;
+    let mut delta_buf = String::new();
+    let mut delta_buf_truncated = false;
+    let mut delta_hasher = Sha256::new();
 
     while let Some(event) = rx.recv().await {
         let Some(inner) = weak.upgrade() else {
@@ -1922,6 +1976,11 @@ async fn drain_driver_events(
 
         match event {
             NormalizedEvent::TurnStarted { turn_id } => {
+                delta_turn_id = Some(turn_id.clone());
+                last_text_delta_epoch = None;
+                delta_buf.clear();
+                delta_buf_truncated = false;
+                delta_hasher = Sha256::new();
                 let (req_eff, eff_applied) = pending_effort
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1958,6 +2017,21 @@ async fn drain_driver_events(
                 item_id,
                 delta,
             } => {
+                if delta_turn_id.as_deref() != Some(&turn_id) {
+                    delta_turn_id = Some(turn_id.clone());
+                    delta_buf.clear();
+                    delta_buf_truncated = false;
+                    delta_hasher = Sha256::new();
+                }
+                last_text_delta_epoch = Some(denial_epoch.load(Ordering::SeqCst));
+                delta_hasher.update(delta.as_bytes());
+                if !delta_buf_truncated {
+                    if delta_buf.len().saturating_add(delta.len()) <= crate::MAX_INLINE_BYTES {
+                        delta_buf.push_str(&delta);
+                    } else {
+                        delta_buf_truncated = true;
+                    }
+                }
                 // Ephemeral live-only event: no SQLite write, no revision advance.
                 inner.emit_live(
                     &session_id,
@@ -2033,6 +2107,8 @@ async fn drain_driver_events(
                     let resolved_ts = timestamp
                         .map(|ts| ts.trim().to_owned())
                         .filter(|ts| is_valid_rfc3339(ts));
+                    let is_denied_activity =
+                        denied.is_some() || resolved_outcome == ToolActivityOutcome::Denied;
                     match inner
                         .store
                         .append_durable_event(NewDurableEvent {
@@ -2064,6 +2140,9 @@ async fn drain_driver_events(
                     {
                         Ok(ev) => {
                             consecutive_store_errors = 0;
+                            if is_denied_activity {
+                                denial_epoch.fetch_add(1, Ordering::SeqCst);
+                            }
                             inner.emit_live(&session_id, ev);
                         }
                         Err(err) => {
@@ -2079,12 +2158,12 @@ async fn drain_driver_events(
                 text,
                 mut structured_output,
             } => {
+                let driver_supplied_structured_output = structured_output.is_some();
                 let mut schema_validation: Option<SchemaValidationResult> = None;
-                let requires_core_validation = match output_schema_support {
-                    OutputSchemaSupport::NativePerTurn => false,
-                    OutputSchemaSupport::NativeSessionOnly => !has_session_output_schema,
-                    OutputSchemaSupport::PromptValidated | OutputSchemaSupport::Unknown => true,
-                };
+                let requires_core_validation = requires_core_schema_validation(
+                    output_schema_support,
+                    has_session_output_schema,
+                );
                 if requires_core_validation {
                     match inner
                         .store
@@ -2137,10 +2216,40 @@ async fn drain_driver_events(
                     }
                 };
 
+                let same_delta_turn = delta_turn_id.as_deref() == Some(&turn_id);
+                let delta_sha256 = if same_delta_turn && delta_buf_truncated {
+                    Some(format!("{:x}", delta_hasher.finalize_reset()))
+                } else {
+                    if same_delta_turn {
+                        delta_hasher = Sha256::new();
+                    }
+                    None
+                };
+                let buffered_pre_denial_only = !driver_supplied_structured_output
+                    && same_delta_turn
+                    && last_text_delta_epoch
+                        .is_some_and(|epoch| denial_epoch.load(Ordering::SeqCst) > epoch)
+                    && ((delta_buf_truncated
+                        && artifact
+                            .as_ref()
+                            .is_some_and(|a| delta_sha256.as_deref() == Some(a.sha256.as_str())))
+                        || (!delta_buf_truncated
+                            && artifact.is_none()
+                            && (inline_text.as_deref().unwrap_or("")).trim() == delta_buf.trim()));
+                if same_delta_turn {
+                    // Consumed by this finalized AssistantMessage so a later non-streamed
+                    // post-denial AssistantMessage is never poisoned by stale pre-denial deltas.
+                    last_text_delta_epoch = None;
+                    delta_buf.clear();
+                    delta_buf_truncated = false;
+                }
                 let mut payload = json!({
                     "item_id": item_id,
                     "structured_output": structured_output,
                 });
+                if buffered_pre_denial_only {
+                    payload["buffered_pre_denial_only"] = json!(true);
+                }
                 if let Some(val_res) = schema_validation {
                     payload["schema_validation"] = json!(val_res);
                 }
@@ -2204,6 +2313,13 @@ async fn drain_driver_events(
                 {
                     Ok(events) => {
                         consecutive_store_errors = 0;
+                        let saw_denied = events.iter().any(|ev| {
+                            ev.event_type == "tool_activity"
+                                && ev.payload.get("denied").is_some_and(|d| !d.is_null())
+                        });
+                        if saw_denied {
+                            denial_epoch.fetch_add(1, Ordering::SeqCst);
+                        }
                         for ev in events {
                             inner.emit_live(&session_id, ev);
                         }
@@ -2243,6 +2359,16 @@ async fn drain_driver_events(
                 status,
                 error,
             } => {
+                if delta_turn_id.as_deref() == Some(&turn_id) {
+                    delta_turn_id = None;
+                    last_text_delta_epoch = None;
+                    delta_buf.clear();
+                    delta_buf_truncated = false;
+                    delta_hasher = Sha256::new();
+                }
+                // Wait for any in-flight denial answer commit to finish recording is_denied = 1
+                // before deriving final TurnRecord status.
+                drop(denial_commit_lock.lock().await);
                 if let Some(drv) = driver_session.upgrade() {
                     let latest = drv.effective_settings();
                     if let Err(err) = inner
@@ -2257,9 +2383,20 @@ async fn drain_driver_events(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                let requires_core_validation = requires_core_schema_validation(
+                    output_schema_support,
+                    has_session_output_schema,
+                );
                 match inner
                     .store
-                    .complete_turn(&session_id, &turn_id, pending_ph.as_deref(), status, error)
+                    .complete_turn(
+                        &session_id,
+                        &turn_id,
+                        pending_ph.as_deref(),
+                        status,
+                        error,
+                        requires_core_validation,
+                    )
                     .await
                 {
                     Ok(ev) => {
@@ -2701,6 +2838,17 @@ fn resolve_output_schema_support(
     }
 }
 
+fn requires_core_schema_validation(
+    output_schema_support: OutputSchemaSupport,
+    has_session_output_schema: bool,
+) -> bool {
+    match output_schema_support {
+        OutputSchemaSupport::NativePerTurn => false,
+        OutputSchemaSupport::NativeSessionOnly => !has_session_output_schema,
+        OutputSchemaSupport::PromptValidated | OutputSchemaSupport::Unknown => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_and_verify_effective_settings(
     mut effective: EffectiveSettings,
@@ -2711,7 +2859,7 @@ fn assemble_and_verify_effective_settings(
     effort: Option<&str>,
     approval_policy: ApprovalPolicy,
     has_output_schema: bool,
-    native_output_schema: bool,
+    output_schema_support: OutputSchemaSupport,
 ) -> Result<EffectiveSettings, CoreError> {
     if effective.auth_mode.value == AuthMode::UsageBilled {
         return Err(CoreError::from(DriverError::classified(
@@ -2764,6 +2912,10 @@ fn assemble_and_verify_effective_settings(
     {
         effective.read_roots = EffectiveSetting::dolgorae_enforced(Vec::new());
     }
+    let native_output_schema = matches!(
+        output_schema_support,
+        OutputSchemaSupport::NativePerTurn | OutputSchemaSupport::NativeSessionOnly
+    );
     effective.output_schema =
         OutputSchemaReport::effective(has_output_schema, native_output_schema);
     dolgorae_spi::validate_session_constraints(constraints, &mut effective)?;

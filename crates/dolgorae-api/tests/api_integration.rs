@@ -1,5 +1,5 @@
 //! Integration tests for `dolgorae-api`: exclusive `DaemonLock`, safe UDS
-//! permissions, `LOCAL_PEERCRED` check, all 19 OpenAPI v2 routes, `8 MiB`/`64 MiB`
+//! permissions, `LOCAL_PEERCRED` check, all 21 OpenAPI v2 routes, `8 MiB`/`64 MiB`
 //! `413 PAYLOAD_TOO_LARGE` bounds, SSE `id:`/`Last-Event-ID`/`heartbeat`/`refresh_required`,
 //! and real `RecvError::Lagged` no-silent-gap recovery.
 
@@ -277,6 +277,16 @@ impl RunningServer {
         max_retained: u64,
         heartbeat: Duration,
     ) -> Self {
+        Self::start_with_drivers(home, vec![drv], broadcast_cap, max_retained, heartbeat).await
+    }
+
+    async fn start_with_drivers(
+        home: &Path,
+        drivers: Vec<Arc<dyn AgentDriver>>,
+        broadcast_cap: usize,
+        max_retained: u64,
+        heartbeat: Duration,
+    ) -> Self {
         let lock = DaemonLock::acquire(home).expect("acquire lock");
         let socket_path = home.join("run").join("dolgorae.sock");
         let mut cfg = CoreConfig::new(home.to_path_buf());
@@ -284,7 +294,7 @@ impl RunningServer {
         cfg.max_retained_events_per_session = max_retained;
         cfg.socket_path = Some(socket_path.clone());
 
-        let engine = Arc::new(CoreEngine::new(cfg, vec![drv]).await.expect("init engine"));
+        let engine = Arc::new(CoreEngine::new(cfg, drivers).await.expect("init engine"));
         let server = BoundUdsServer::bind(
             lock,
             Arc::clone(&engine),
@@ -465,7 +475,7 @@ async fn daemon_lock_rejects_second_serve_and_unsafe_paths() {
 }
 
 #[tokio::test]
-async fn all_nineteen_routes_auth_size_caps_and_sse_framing() {
+async fn all_twenty_one_routes_auth_size_caps_and_sse_framing() {
     let home = TempDir::new("routes-home");
     let ws = TempDir::new("routes-ws");
     fs::create_dir_all(ws.path().join(".dolgorae/roles")).unwrap();
@@ -2082,6 +2092,407 @@ async fn constraints_effective_settings_and_qualified_versions_http_contract() {
     .await;
     assert_eq!(st_scoped_rr, 403);
     assert_eq!(body_scoped_rr["error"]["code"], "FORBIDDEN_SCOPE");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn task128_turn_records_http_endpoints_and_precedence() {
+    use dolgorae_core::{
+        DecisionKind, DecisionOption, DriverFeatures, InteractionKind, InteractionRequest,
+        OutputSchemaSupport, SessionCapabilities, TurnListResponse, TurnRecord, TurnRecordStatus,
+    };
+
+    struct PromptMockSession {
+        prov_id: String,
+        rx: Mutex<Option<EventReceiver>>,
+        turn_seq: AtomicU64,
+    }
+
+    impl DriverSession for PromptMockSession {
+        fn provider_session_id(&self) -> &str {
+            &self.prov_id
+        }
+
+        fn session_capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities {
+                output_schema: OutputSchemaSupport::PromptValidated,
+                ..Default::default()
+            }
+        }
+
+        fn take_events(&mut self) -> Option<EventReceiver> {
+            self.rx.lock().unwrap().take()
+        }
+
+        fn send_turn<'life0, 'async_trait>(
+            &'life0 self,
+            _input: TurnInput,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(TurnAck {
+                    turn_id: format!("api-turn-{n}"),
+                    effort_applied: None,
+                })
+            })
+        }
+
+        fn interrupt_turn<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _turn_id: &'life1 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn answer_interaction<'life0, 'async_trait>(
+            &'life0 self,
+            _answer: InteractionAnswer,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(ExitProof::unknown()) })
+        }
+    }
+
+    struct PromptMockDriver {
+        ctrls: Mutex<Vec<Arc<MockCtrl>>>,
+        seq: AtomicU64,
+    }
+
+    impl PromptMockDriver {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                ctrls: Mutex::new(Vec::new()),
+                seq: AtomicU64::new(0),
+            })
+        }
+
+        fn last_ctrl(&self) -> Arc<MockCtrl> {
+            self.ctrls.lock().unwrap().last().cloned().expect("ctrl")
+        }
+    }
+
+    impl AgentDriver for PromptMockDriver {
+        fn driver_id(&self) -> &'static str {
+            "prompt-drv"
+        }
+
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                let features = DriverFeatures {
+                    output_schema: OutputSchemaSupport::PromptValidated,
+                    ..Default::default()
+                };
+                Ok(DriverCapabilities {
+                    driver_id: "prompt-drv".to_owned(),
+                    cli_version: Some("1.0.0".to_owned()),
+                    available: true,
+                    unavailable_reason: None,
+                    models: Vec::new(),
+                    qualified_versions: Vec::new(),
+                    features,
+                    supports_effort: true,
+                    supports_interactive_approval: true,
+                    native_output_schema: false,
+                    supports_mcp_injection: true,
+                    supports_resume: true,
+                })
+            })
+        }
+
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = event_channel(64);
+                self.ctrls.lock().unwrap().push(Arc::new(MockCtrl { tx }));
+                Ok(Box::new(PromptMockSession {
+                    prov_id: format!("prompt-prov-{n}"),
+                    rx: Mutex::new(Some(rx)),
+                    turn_seq: AtomicU64::new(0),
+                }) as Box<dyn DriverSession>)
+            })
+        }
+
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let (tx, rx) = event_channel(64);
+                self.ctrls.lock().unwrap().push(Arc::new(MockCtrl { tx }));
+                Ok(Box::new(PromptMockSession {
+                    prov_id: spec.provider_session_id,
+                    rx: Mutex::new(Some(rx)),
+                    turn_seq: AtomicU64::new(0),
+                }) as Box<dyn DriverSession>)
+            })
+        }
+    }
+
+    let home = TempDir::new("api-t128-home");
+    let ws = TempDir::new("api-t128-ws");
+    let drv = PromptMockDriver::new();
+    let srv = RunningServer::start_with_drivers(
+        home.path(),
+        vec![drv.clone()],
+        64,
+        500,
+        Duration::from_secs(15),
+    )
+    .await;
+    let client = UdsClient::new(srv.socket_path.clone());
+
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "prompt-drv",
+                "approval_policy": "auto_deny",
+                "output_schema": {
+                    "type": "object",
+                    "required": ["ok"],
+                    "properties": { "ok": { "type": "boolean" } }
+                }
+            }),
+        )
+        .await
+        .expect("create session");
+    let sid = created["session_id"].as_str().expect("sid").to_owned();
+    assert_eq!(
+        created["effective_settings"]["output_schema"],
+        json!({
+            "value": { "configured": true, "native_enforcement": false },
+            "evidence": "dolgorae_enforced"
+        })
+    );
+
+    let ctrl = drv.last_ctrl();
+
+    // Turn 1: denied without final answer -> completed_after_denial / DENIED_INTERACTION.
+    let t1: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "API_SECRET_PROMPT_1" }),
+        )
+        .await
+        .expect("submit t1");
+    let t1_id = t1["turn_id"].as_str().unwrap().to_owned();
+    ctrl.emit(NormalizedEvent::InteractionRequested {
+        request: InteractionRequest {
+            interaction_id: "api-int-1".to_owned(),
+            turn_id: t1_id.clone(),
+            kind: InteractionKind::CommandApproval {
+                command: vec!["false".to_owned()],
+                cwd: None,
+                reason: None,
+            },
+            original_kind: "command".to_owned(),
+            title: "Deny".to_owned(),
+            decisions: vec![DecisionOption {
+                decision_id: "deny_once".to_owned(),
+                label: "Deny".to_owned(),
+                kind: DecisionKind::DenyOnce,
+            }],
+            protected: false,
+            response_schema: None,
+            max_response_bytes: None,
+        },
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::InteractionResolved {
+        interaction_id: "api-int-1".to_owned(),
+        turn_id: t1_id.clone(),
+        decision_id: Some("deny_once".to_owned()),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t1_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+
+    // Wait for t1 completion.
+    for _ in 0..100 {
+        let rec: TurnRecord = client
+            .get_json(&format!("/v2/sessions/{sid}/turns/{t1_id}"))
+            .await
+            .expect("get t1");
+        if rec.status == TurnRecordStatus::CompletedAfterDenial {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Turn 2: denied + non-matching answer -> failed / OUTPUT_SCHEMA_MISMATCH.
+    let t2: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "API_SECRET_PROMPT_2" }),
+        )
+        .await
+        .expect("submit t2");
+    let t2_id = t2["turn_id"].as_str().unwrap().to_owned();
+    ctrl.emit(NormalizedEvent::InteractionRequested {
+        request: InteractionRequest {
+            interaction_id: "api-int-2".to_owned(),
+            turn_id: t2_id.clone(),
+            kind: InteractionKind::CommandApproval {
+                command: vec!["false".to_owned()],
+                cwd: None,
+                reason: None,
+            },
+            original_kind: "command".to_owned(),
+            title: "Deny".to_owned(),
+            decisions: vec![DecisionOption {
+                decision_id: "deny_once".to_owned(),
+                label: "Deny".to_owned(),
+                kind: DecisionKind::DenyOnce,
+            }],
+            protected: false,
+            response_schema: None,
+            max_response_bytes: None,
+        },
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::InteractionResolved {
+        interaction_id: "api-int-2".to_owned(),
+        turn_id: t2_id.clone(),
+        decision_id: Some("deny_once".to_owned()),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t2_id.clone(),
+        item_id: Some("api-msg-2".to_owned()),
+        text: r#"{"wrong":true,"secret":"API_SECRET_ASSISTANT_2"}"#.to_owned(),
+        structured_output: None,
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t2_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+
+    for _ in 0..100 {
+        let rec: TurnRecord = client
+            .get_json(&format!("/v2/sessions/{sid}/turns/{t2_id}"))
+            .await
+            .expect("get t2");
+        if rec.status == TurnRecordStatus::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Verify single-turn GET and list GET wire payloads omit prompt and assistant bodies.
+    let single_val: Value = client
+        .get_json(&format!("/v2/sessions/{sid}/turns/{t2_id}"))
+        .await
+        .expect("get t2 raw");
+    assert_eq!(single_val["status"], "failed");
+    assert_eq!(single_val["error_code"], "OUTPUT_SCHEMA_MISMATCH");
+    assert_eq!(single_val["denied_interactions_count"], 1);
+    let single_str = serde_json::to_string(&single_val).unwrap();
+    assert!(!single_str.contains("API_SECRET_PROMPT_2"));
+    assert!(!single_str.contains("API_SECRET_ASSISTANT_2"));
+    assert!(single_val.get("input_text").is_none());
+    assert!(single_val.get("structured_output").is_none());
+
+    let list_val: Value = client
+        .get_json(&format!("/v2/sessions/{sid}/turns"))
+        .await
+        .expect("list turns raw");
+    let list_parsed: TurnListResponse = serde_json::from_value(list_val.clone()).expect("parse");
+    assert_eq!(list_parsed.turns.len(), 2);
+    assert_eq!(
+        list_parsed.turns[0].status,
+        TurnRecordStatus::CompletedAfterDenial
+    );
+    assert_eq!(
+        list_parsed.turns[0].error_code.as_deref(),
+        Some("DENIED_INTERACTION")
+    );
+    assert_eq!(list_parsed.turns[0].denied_interactions_count, 1);
+    assert_eq!(list_parsed.turns[1].status, TurnRecordStatus::Failed);
+    assert_eq!(
+        list_parsed.turns[1].error_code.as_deref(),
+        Some("OUTPUT_SCHEMA_MISMATCH")
+    );
+    let list_str = serde_json::to_string(&list_val).unwrap();
+    assert!(!list_str.contains("API_SECRET_PROMPT_1"));
+    assert!(!list_str.contains("API_SECRET_ASSISTANT_2"));
+
+    // Unknown turn ID or unknown session ID -> HTTP 404 NOT_FOUND.
+    let (st_404, body_404) = raw_http(
+        &srv.socket_path,
+        &format!("GET /v2/sessions/{sid}/turns/no-such-turn HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_404, 404);
+    assert_eq!(body_404["error"]["code"], "NOT_FOUND");
+    let (st_sess_404, body_sess_404) = raw_http(
+        &srv.socket_path,
+        "GET /v2/sessions/no-such-session/turns HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_sess_404, 404);
+    assert_eq!(body_sess_404["error"]["code"], "NOT_FOUND");
 
     srv.stop().await;
 }

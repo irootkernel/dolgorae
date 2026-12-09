@@ -338,7 +338,7 @@ async fn external_host_mode_epic_squad_workflow() {
     .unwrap();
     let mut h = McpTestHarness::spawn(mcp);
 
-    // Initialize + tools/list (exact 15 external tools with inputSchema).
+    // Initialize + tools/list (exact 17 external tools with inputSchema).
     let init = h
         .rpc("initialize", json!({ "protocolVersion": "2025-06-18" }))
         .await;
@@ -347,7 +347,7 @@ async fn external_host_mode_epic_squad_workflow() {
 
     let list = h.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 17);
     assert!(tools.iter().all(|t| t.get("inputSchema").is_some()));
 
     // Start two WorkspaceWrite workers (epic-squad pattern).
@@ -1384,6 +1384,188 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
         opt_rr["effective_settings"]["read_scope"],
         json!({ "value": null, "evidence": "unverified" })
     );
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn task128_external_host_mcp_turn_list_and_turn_get() {
+    use dolgorae_core::{DecisionKind, DecisionOption, InteractionKind, InteractionRequest};
+
+    let home = TempDir::new("mcp-t128-home");
+    let ws = TempDir::new("mcp-t128-ws");
+    let drv = MockDriver::new();
+    let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
+
+    let mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ExternalHost,
+        socket_path: sock,
+        actor_token: None,
+        self_session_id: None,
+    })
+    .unwrap();
+    let mut ext = McpTestHarness::spawn(mcp);
+
+    let tools_list = ext.rpc("tools/list", json!({})).await;
+    let names: Vec<&str> = tools_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"dolgorae_turn_list"));
+    assert!(names.contains(&"dolgorae_turn_get"));
+
+    let (is_err, sess) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "approval_policy": "auto_deny"
+            }),
+        )
+        .await;
+    assert!(!is_err, "start failed: {sess}");
+    let sid = sess["session_id"].as_str().unwrap().to_owned();
+    let ctrl = drv.last_ctrl();
+
+    // Turn 1: denied + no final answer -> completed_after_denial / DENIED_INTERACTION.
+    let (is_err, t1) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": sid, "text": "MCP_SECRET_PROMPT_1" }),
+        )
+        .await;
+    assert!(!is_err, "submit t1 failed: {t1}");
+    let t1_id = t1["turn_id"].as_str().unwrap().to_owned();
+    ctrl.emit(NormalizedEvent::InteractionRequested {
+        request: InteractionRequest {
+            interaction_id: "mcp-int-1".to_owned(),
+            turn_id: t1_id.clone(),
+            kind: InteractionKind::CommandApproval {
+                command: vec!["false".to_owned()],
+                cwd: None,
+                reason: None,
+            },
+            original_kind: "command".to_owned(),
+            title: "Deny".to_owned(),
+            decisions: vec![DecisionOption {
+                decision_id: "deny_once".to_owned(),
+                label: "Deny".to_owned(),
+                kind: DecisionKind::DenyOnce,
+            }],
+            protected: false,
+            response_schema: None,
+            max_response_bytes: None,
+        },
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::InteractionResolved {
+        interaction_id: "mcp-int-1".to_owned(),
+        turn_id: t1_id.clone(),
+        decision_id: Some("deny_once".to_owned()),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t1_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+
+    let mut r1 = Value::Null;
+    for _ in 0..100 {
+        let (is_err, val) = ext
+            .call_tool(
+                "dolgorae_turn_get",
+                json!({ "session_id": sid, "turn_id": t1_id }),
+            )
+            .await;
+        assert!(!is_err, "turn_get failed: {val}");
+        if val["status"] == "completed_after_denial" {
+            r1 = val;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r1["status"], "completed_after_denial");
+    assert_eq!(r1["error_code"], "DENIED_INTERACTION");
+    assert_eq!(r1["denied_interactions_count"], 1);
+    assert!(
+        !serde_json::to_string(&r1)
+            .unwrap()
+            .contains("MCP_SECRET_PROMPT_1")
+    );
+
+    // Turn 2: completed with assistant message; turn_list & turn_get must omit assistant body.
+    let (is_err, t2) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": sid, "text": "MCP_SECRET_PROMPT_2" }),
+        )
+        .await;
+    assert!(!is_err, "submit t2 failed: {t2}");
+    let t2_id = t2["turn_id"].as_str().unwrap().to_owned();
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t2_id.clone(),
+        item_id: Some("mcp-msg-2".to_owned()),
+        text: "MCP_SECRET_ASSISTANT_BODY_2".to_owned(),
+        structured_output: Some(json!({"secret": "MCP_SECRET_STRUCTURED_2"})),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t2_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+
+    for _ in 0..100 {
+        let (is_err, val) = ext
+            .call_tool(
+                "dolgorae_turn_get",
+                json!({ "session_id": sid, "turn_id": t2_id }),
+            )
+            .await;
+        assert!(!is_err);
+        if val["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (is_err, list_val) = ext
+        .call_tool("dolgorae_turn_list", json!({ "session_id": sid }))
+        .await;
+    assert!(!is_err, "turn_list failed: {list_val}");
+    let turns = list_val["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["turn_id"], t1_id);
+    assert_eq!(turns[1]["turn_id"], t2_id);
+    assert_eq!(turns[1]["status"], "completed");
+    assert_eq!(turns[1]["denied_interactions_count"], 0);
+    let list_str = serde_json::to_string(&list_val).unwrap();
+    assert!(!list_str.contains("MCP_SECRET_PROMPT_2"));
+    assert!(!list_str.contains("MCP_SECRET_ASSISTANT_BODY_2"));
+    assert!(!list_str.contains("MCP_SECRET_STRUCTURED_2"));
+
+    // Missing turn or unknown session returns MCP tool error NOT_FOUND.
+    let (is_err, missing) = ext
+        .call_tool(
+            "dolgorae_turn_get",
+            json!({ "session_id": sid, "turn_id": "missing-turn" }),
+        )
+        .await;
+    assert!(is_err && missing["error"]["code"] == "NOT_FOUND");
+    let (is_err_s, missing_s) = ext
+        .call_tool(
+            "dolgorae_turn_list",
+            json!({ "session_id": "no-such-session" }),
+        )
+        .await;
+    assert!(is_err_s && missing_s["error"]["code"] == "NOT_FOUND");
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

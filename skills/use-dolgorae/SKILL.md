@@ -23,12 +23,13 @@ workspace expanded to 9 crates in `TASK-108` by adding the shared
 `dolgorae serve` (independent UDS HTTP/1.1 JSON+SSE daemon with
 `LOCAL_PEERCRED` auth; fixed `~/.dolgorae` default home, with explicit
 `--home`/`--socket` selecting a separate same-user instance), `dolgorae mcp
-[--scoped]` (External Host 15-tool mode and Scoped Actor 7-tool mode), and
+[--scoped]` (External Host 17-tool mode including `dolgorae_turn_list` /
+`dolgorae_turn_get`, and Scoped Actor 7-tool mode), and
 human-readable or `--json` CLI subcommands (`version`, `driver list|doctor`
 with top-level `drivers` alias for `driver list`, `role list|show`,
-`session ...` including `--context-ref` creation refs and `--workspace` /
-`--context-ref` list filters, `workspace lease|transfer|release`, `artifact
-read`) are implemented. Only `dolgorae session start` reads ambient
+`session ...` including `turns` / `turn-get`, `--context-ref` creation refs,
+and `--workspace` / `--context-ref` list filters, `workspace
+lease|transfer|release`, `artifact read`) are implemented. Only `dolgorae session start` reads ambient
 `AQUARIUM_CONTEXT` (merging explicit `--context-ref` values first);
 `dolgorae serve` and `dolgorae mcp` never read it, and model-facing MCP tool
 results omit `context_refs` under `ADR-003` (`D11`).

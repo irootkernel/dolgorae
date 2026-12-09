@@ -36,7 +36,7 @@ use self::helpers::db_err;
 
 pub(crate) use self::tokens::generate_actor_token;
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const DB_CHANNEL_CAPACITY: usize = 1024;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -313,8 +313,13 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
             1 => {
                 tx.execute_batch(MIGRATION_V1_TO_V2_SQL).map_err(db_err)?;
                 migrate_v2_to_v3(&tx)?;
+                migrate_v3_to_v4(&tx)?;
             }
-            2 => migrate_v2_to_v3(&tx)?,
+            2 => {
+                migrate_v2_to_v3(&tx)?;
+                migrate_v3_to_v4(&tx)?;
+            }
+            3 => migrate_v3_to_v4(&tx)?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
@@ -323,6 +328,17 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
     }
 
     Ok(conn)
+}
+
+fn has_table(tx: &Transaction<'_>, table: &str) -> Result<bool, CoreError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            rusqlite::params![table],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(exists != 0)
 }
 
 fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, CoreError> {
@@ -393,6 +409,52 @@ fn migrate_v2_to_v3(tx: &Transaction<'_>) -> Result<(), CoreError> {
         for (sid, iid) in to_backfill {
             upd.execute(rusqlite::params![sid, iid]).map_err(db_err)?;
         }
+    }
+    Ok(())
+}
+
+fn migrate_v3_to_v4(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_interactions_session_turn_denied
+            ON interactions(session_id, turn_id, is_denied);",
+    )
+    .map_err(db_err)?;
+    if !has_table(tx, "turns")? {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS turns (
+                turn_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                session_generation INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                input_text TEXT,
+                input_artifact_json TEXT,
+                output_schema_json TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                error_details_json TEXT,
+                delivered_mailbox_message_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
+                PRIMARY KEY (session_id, turn_id),
+                FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+            );",
+        )
+        .map_err(db_err)?;
+        return Ok(());
+    }
+    if !has_column(tx, "turns", "error_code")? {
+        tx.execute_batch("ALTER TABLE turns ADD COLUMN error_code TEXT;")
+            .map_err(db_err)?;
+    }
+    if !has_column(tx, "turns", "error_details_json")? {
+        tx.execute_batch("ALTER TABLE turns ADD COLUMN error_details_json TEXT;")
+            .map_err(db_err)?;
+    }
+    if !has_column(tx, "turns", "delivered_mailbox_message_ids_json")? {
+        tx.execute_batch(
+            "ALTER TABLE turns ADD COLUMN delivered_mailbox_message_ids_json TEXT NOT NULL DEFAULT '[]';",
+        )
+        .map_err(db_err)?;
     }
     Ok(())
 }
@@ -485,7 +547,10 @@ CREATE TABLE IF NOT EXISTS turns (
     input_text TEXT,
     input_artifact_json TEXT,
     output_schema_json TEXT,
+    error_code TEXT,
     error_message TEXT,
+    error_details_json TEXT,
+    delivered_mailbox_message_ids_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     completed_at TEXT,
     PRIMARY KEY (session_id, turn_id),
@@ -516,6 +581,8 @@ CREATE TABLE IF NOT EXISTS interactions (
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_interactions_status ON interactions(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_interactions_session_turn_denied
+    ON interactions(session_id, turn_id, is_denied);
 
 CREATE TABLE IF NOT EXISTS mailbox_messages (
     message_id TEXT PRIMARY KEY,

@@ -354,6 +354,78 @@ pub struct TurnAccepted {
     pub effort_applied: Option<bool>,
 }
 
+/// Persisted lifecycle status of a turn record (`specs` §14.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnRecordStatus {
+    Running,
+    Completed,
+    CompletedAfterDenial,
+    Interrupted,
+    InterruptedUnknown,
+    Failed,
+    Unknown,
+}
+
+impl TurnRecordStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::CompletedAfterDenial => "completed_after_denial",
+            Self::Interrupted => "interrupted",
+            Self::InterruptedUnknown => "interrupted_unknown",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "completed_after_denial" => Ok(Self::CompletedAfterDenial),
+            "interrupted" => Ok(Self::Interrupted),
+            "interrupted_unknown" => Ok(Self::InterruptedUnknown),
+            "failed" => Ok(Self::Failed),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(CoreError::internal(format!(
+                "invalid turn status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Status-only turn record omitting prompt text and assistant output bodies (`specs` §14.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnRecord {
+    pub turn_id: String,
+    pub session_id: String,
+    pub session_generation: u64,
+    pub status: TurnRecordStatus,
+    pub created_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<Value>,
+    pub denied_interactions_count: u64,
+    #[serde(default)]
+    pub delivered_mailbox_message_ids: Vec<String>,
+}
+
+/// Listing response for status-only turn records of a session (`specs` §14.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnListResponse {
+    pub session_id: String,
+    pub revision: u64,
+    pub head_cursor: Cursor,
+    pub turns: Vec<TurnRecord>,
+}
+
 /// Durable timeline item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineItem {
