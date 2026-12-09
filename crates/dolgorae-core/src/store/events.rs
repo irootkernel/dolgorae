@@ -233,6 +233,15 @@ pub(super) fn append_event_tx(
     )
     .map_err(db_err)?;
 
+    if let Some(ref art) = event.artifact {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+             VALUES (?1, ?2)",
+            params![event.session_id, art.artifact_id],
+        )
+        .map_err(db_err)?;
+    }
+
     let mut new_earliest = earliest as u64;
     if new_earliest == 0 {
         new_earliest = new_rev;

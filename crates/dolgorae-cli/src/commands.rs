@@ -8,10 +8,11 @@ use std::sync::Arc;
 use dolgorae_api::{API_VERSION, BoundUdsServer, DaemonLock, ServerConfig, UdsClient, url_encode};
 use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, CORE_VERSION, CapabilitiesSnapshot,
-    CoreConfig, CoreEngine, CreateSessionRequest, InteractionList, MAX_PAGE_BYTES, MailboxMessage,
-    MailboxPage, PostMailboxRequest, ResumeSessionRequest, RoleDetail, SessionPolicy,
-    SessionSnapshot, SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord,
-    WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
+    CoreConfig, CoreEngine, CreateSessionRequest, ExitProof, InteractionList, LeaderExitStatus,
+    MAX_PAGE_BYTES, MailboxMessage, MailboxPage, PgidEmptyStatus, PostMailboxRequest,
+    PurgeSessionResponse, ResumeSessionRequest, RoleDetail, SessionPolicy, SessionSnapshot,
+    SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode,
+    WaitSessionsRequest, WaitSessionsResponse, WriterLease,
 };
 use dolgorae_mcp::{McpMode, McpServer, McpServerConfig};
 use dolgorae_spi::AgentDriver;
@@ -439,6 +440,19 @@ pub async fn run_session_close(
         .await
         .map_err(|e| e.to_string())?;
     print_value(json_mode, &snap, || format_session_human(&snap));
+    Ok(())
+}
+
+pub async fn run_session_purge(
+    json_mode: bool,
+    client: &UdsClient,
+    session_id: &str,
+) -> Result<(), String> {
+    let resp: PurgeSessionResponse = client
+        .post_empty(&format!("/v2/sessions/{}/purge", url_encode(session_id)))
+        .await
+        .map_err(|e| e.to_string())?;
+    print_value(json_mode, &resp, || format_purge_human(&resp));
     Ok(())
 }
 
@@ -965,8 +979,40 @@ fn format_turn_human(turn: &TurnRecord) -> String {
     line
 }
 
-fn format_session_human(snap: &SessionSnapshot) -> String {
+fn format_exit_proof_human(proof: &ExitProof) -> String {
+    let leader = match proof.leader_exit {
+        LeaderExitStatus::Code { code } => format!("code({code})"),
+        LeaderExitStatus::Signal { signal } => format!("signal({signal})"),
+        LeaderExitStatus::Unknown => "unknown".to_owned(),
+    };
+    let pgid_empty = match proof.pgid_empty {
+        PgidEmptyStatus::Empty => "empty",
+        PgidEmptyStatus::NotEmpty => "not_empty",
+        PgidEmptyStatus::Unknown => "unknown",
+    };
+    match proof.pgid {
+        Some(pgid) => format!("pgid={pgid},leader_exit={leader},pgid_empty={pgid_empty}"),
+        None => format!("leader_exit={leader},pgid_empty={pgid_empty}"),
+    }
+}
+
+fn format_purge_human(resp: &PurgeSessionResponse) -> String {
     format!(
+        "session={} purged={} purged_at={} events={} turns={} interactions={} mailbox={} artifacts={} preserved_shared_artifacts={}",
+        resp.session_id,
+        resp.purged,
+        resp.purged_at,
+        resp.deleted_events,
+        resp.deleted_turns,
+        resp.deleted_interactions,
+        resp.deleted_mailbox_messages,
+        resp.deleted_artifacts,
+        resp.preserved_shared_artifacts
+    )
+}
+
+fn format_session_human(snap: &SessionSnapshot) -> String {
+    let mut line = format!(
         "session={} driver={} status={:?} gen={} rev={} head={} active_turn={} context_refs=[{}]",
         snap.session_id,
         snap.driver,
@@ -976,5 +1022,9 @@ fn format_session_human(snap: &SessionSnapshot) -> String {
         snap.head_cursor,
         snap.active_turn_id.as_deref().unwrap_or("-"),
         snap.context_refs.join(",")
-    )
+    );
+    if let Some(ref proof) = snap.exit_proof {
+        line.push_str(&format!(" exit_proof=({})", format_exit_proof_human(proof)));
+    }
+    line
 }

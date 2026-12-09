@@ -226,16 +226,43 @@ paths:
           $ref: "#/components/responses/ErrorResponse"
     delete:
       operationId: closeSession
-      summary: Close a session and terminate its driver process
+      summary: Close a session, terminate its driver process, and persist exit_proof
       parameters:
         - $ref: "#/components/parameters/SessionId"
       responses:
         "200":
-          description: Closed session snapshot
+          description: Closed session snapshot with persisted exit_proof
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionSnapshot" }
         "404":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /v2/sessions/{session_id}/purge:
+    post:
+      operationId: purgeSession
+      summary: Permanently purge a closed or failed session and its unshared artifacts
+      description: |
+        Permanently deletes a `closed` or `failed` session's database records,
+        durable events, turns, interactions, mailbox messages, and unshared
+        artifacts while preserving artifacts still referenced by any other
+        session. External Host only (`403 FORBIDDEN_SCOPE` for scoped actors).
+        Rejects active or idle sessions and sessions with unpurged child
+        sessions with `409 SNAPSHOT_CONFLICT`, and returns `404 NOT_FOUND` if
+        the session does not exist or was already purged.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "200":
+          description: Explicit purge confirmation payload
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PurgeSessionResponse" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+        "409":
           $ref: "#/components/responses/ErrorResponse"
 
   /v2/sessions/{session_id}/resume:
@@ -1465,6 +1492,32 @@ components:
             maxLength: 256
             pattern: "^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$"
         effective_settings: { $ref: "#/components/schemas/EffectiveSettings" }
+        exit_proof:
+          $ref: "#/components/schemas/ExitProof"
+          description: Persisted driver teardown proof on `closed` and `failed` sessions (omitted while `active` or `idle`).
+
+    PurgeSessionResponse:
+      type: object
+      required:
+        - session_id
+        - purged
+        - purged_at
+        - deleted_events
+        - deleted_turns
+        - deleted_interactions
+        - deleted_mailbox_messages
+        - deleted_artifacts
+        - preserved_shared_artifacts
+      properties:
+        session_id: { type: string }
+        purged: { type: boolean, const: true }
+        purged_at: { type: string, format: date-time }
+        deleted_events: { type: integer, minimum: 0 }
+        deleted_turns: { type: integer, minimum: 0 }
+        deleted_interactions: { type: integer, minimum: 0 }
+        deleted_mailbox_messages: { type: integer, minimum: 0 }
+        deleted_artifacts: { type: integer, minimum: 0 }
+        preserved_shared_artifacts: { type: integer, minimum: 0 }
 
     SubmitTurnRequest:
       type: object
@@ -1550,6 +1603,8 @@ components:
             When `kind` is `turn_completed`, preserves legacy `turn_id`, `status` (`TurnTerminalStatus`), and
             `error`, while adding `record_status` (`TurnRecordStatus`), `denied_interactions_count`, and
             optional `error_code`, `record_error_message`, and `error_details`.
+            When `kind` is `session_closed`, preserves `session_id`, `status`, and `reason`, while
+            adding `exit_proof` (`ExitProof`).
           anyOf:
             - $ref: "#/components/schemas/ToolActivityPayload"
             - type: object

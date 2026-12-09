@@ -77,6 +77,7 @@ impl Store {
         placeholder_turn_id: &str,
         inline_text: Option<String>,
         input_artifact: Option<ArtifactRef>,
+        attachment_artifact_ids: Vec<String>,
         output_schema_override: Option<Value>,
     ) -> Result<(), CoreError> {
         let sid = session_id.to_owned();
@@ -123,6 +124,23 @@ impl Store {
                 ],
             )
             .map_err(db_err)?;
+
+            if let Some(ref art) = input_artifact {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+                     VALUES (?1, ?2)",
+                    params![sid, art.artifact_id],
+                )
+                .map_err(db_err)?;
+            }
+            for aid in &attachment_artifact_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+                     VALUES (?1, ?2)",
+                    params![sid, aid],
+                )
+                .map_err(db_err)?;
+            }
 
             tx.execute(
                 "UPDATE sessions SET active_turn_id = ?1, updated_at = ?2 WHERE session_id = ?3",
@@ -1071,6 +1089,7 @@ mod tests {
                 "pending-turn-1",
                 Some("hello".to_owned()),
                 None,
+                Vec::new(),
                 Some(schema.clone()),
             )
             .await
@@ -1104,6 +1123,7 @@ mod tests {
                 "pending-turn-2",
                 Some("second".to_owned()),
                 None,
+                Vec::new(),
                 None,
             )
             .await
@@ -1153,7 +1173,14 @@ mod tests {
 
         // Turn 1 starts via drain (`placeholder = None`) and completes.
         store
-            .reserve_active_turn(&sid, "pending-a", Some("prompt-1".to_owned()), None, None)
+            .reserve_active_turn(
+                &sid,
+                "pending-a",
+                Some("prompt-1".to_owned()),
+                None,
+                Vec::new(),
+                None,
+            )
             .await
             .expect("reserve a");
         let _ = store
@@ -1174,7 +1201,14 @@ mod tests {
 
         // Turn 2 reserves `pending-b`.
         store
-            .reserve_active_turn(&sid, "pending-b", Some("prompt-2".to_owned()), None, None)
+            .reserve_active_turn(
+                &sid,
+                "pending-b",
+                Some("prompt-2".to_owned()),
+                None,
+                Vec::new(),
+                None,
+            )
             .await
             .expect("reserve b");
 
@@ -1220,7 +1254,7 @@ mod tests {
 
         // Closed-session finalize must commit reserved-row deletion before returning 409.
         let _ = store
-            .close_or_fail_session(&sid, SessionStatus::Closed, None)
+            .close_or_fail_session(&sid, SessionStatus::Closed, None, None, None)
             .await
             .expect("close");
         store

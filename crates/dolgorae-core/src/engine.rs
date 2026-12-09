@@ -16,7 +16,7 @@ use std::time::Duration;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalBehaviorValue, ApprovalPolicy, AuthMode, DriverCapabilities,
     DriverError, DriverErrorKind, DriverFeatures, DriverSession, EffectiveSetting,
-    EffectiveSettings, EventReceiver, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer,
+    EffectiveSettings, EventReceiver, ExitProof, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer,
     McpServerInjection, NormalizedEvent, OutputSchemaReport, OutputSchemaSupport, ResumeSpec,
     SessionCapabilities, SessionConstraints, SessionSpec, SettingEvidence, SettingScope,
     ToolActivityOutcome, ToolActivityStatus, TurnInput, WriteScope,
@@ -38,10 +38,10 @@ use crate::store::{
 use crate::types::{
     ActorScope, AnswerInteractionRequest, AnswerInteractionResponse, ArtifactRef, CallerContext,
     CapabilitiesSnapshot, CoreConfig, CreateSessionRequest, Cursor, InteractionList,
-    InteractionStatus, MailboxMessage, MailboxPage, PostMailboxRequest, ReplayResult,
-    ResumeSessionRequest, RoleDetail, RoleSummary, SchemaValidationResult, SessionEvent,
-    SessionFilter, SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelinePage,
-    TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
+    InteractionStatus, MailboxMessage, MailboxPage, PostMailboxRequest, PurgeSessionResponse,
+    ReplayResult, ResumeSessionRequest, RoleDetail, RoleSummary, SchemaValidationResult,
+    SessionEvent, SessionFilter, SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest,
+    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
     WaitSessionsResponse, WriterLease, is_valid_rfc3339, now_rfc3339,
 };
 
@@ -190,6 +190,8 @@ struct EngineInner {
     drivers: HashMap<String, Arc<dyn AgentDriver>>,
     live_sessions: Mutex<HashMap<String, LiveSession>>,
     channels: Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    teardown_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    artifact_gc_lock: tokio::sync::RwLock<()>,
     wait_graph: Arc<WaitGraph>,
     wait_notify: Arc<Notify>,
 }
@@ -225,6 +227,74 @@ impl EngineInner {
         if let Some(sender) = tx {
             let _ = sender.send(event);
         }
+    }
+
+    fn session_teardown_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .teardown_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(session_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn prune_teardown_lock(&self, session_id: &str, lock: Arc<tokio::sync::Mutex<()>>) {
+        let mut guard = self
+            .teardown_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(session_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &lock) && Arc::strong_count(entry) == 2)
+        {
+            guard.remove(session_id);
+        }
+    }
+
+    fn remove_session_runtime_state(&self, session_id: &str) {
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        self.teardown_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+    }
+
+    /// Caller must hold `self.artifact_gc_lock.read()` across this call and any enclosing
+    /// SQLite row insertion that links `artifact_id` to `session_id`.
+    async fn spill_and_record_artifact_locked(
+        &self,
+        text: String,
+        root_session_id: &str,
+        session_id: &str,
+    ) -> Result<(Option<String>, Option<ArtifactRef>), CoreError> {
+        let (inline, artifact) = self.artifacts.spill_inline_text(text)?;
+        if let Some(ref art) = artifact {
+            self.store
+                .record_artifact(
+                    art.clone(),
+                    Some(root_session_id.to_owned()),
+                    Some(session_id.to_owned()),
+                )
+                .await?;
+        }
+        Ok((inline, artifact))
+    }
+
+    async fn spill_and_record_artifact(
+        &self,
+        text: String,
+        root_session_id: &str,
+        session_id: &str,
+    ) -> Result<(Option<String>, Option<ArtifactRef>), CoreError> {
+        let _gc_guard = self.artifact_gc_lock.read().await;
+        self.spill_and_record_artifact_locked(text, root_session_id, session_id)
+            .await
     }
 
     fn get_live_driver(&self, session_id: &str) -> Option<(Arc<Box<dyn DriverSession>>, u64)> {
@@ -326,16 +396,6 @@ impl EngineInner {
         }
     }
 
-    fn remove_live_if_generation(&self, session_id: &str, generation: u64) {
-        let mut guard = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .get(session_id)
-            .is_some_and(|live| live.generation == generation)
-        {
-            guard.remove(session_id);
-        }
-    }
-
     fn take_live_if_generation(&self, session_id: &str, generation: u64) -> Option<LiveSession> {
         let mut guard = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
         if guard
@@ -383,6 +443,8 @@ impl CoreEngine {
                 drivers: driver_map,
                 live_sessions: Mutex::new(HashMap::new()),
                 channels: Mutex::new(HashMap::new()),
+                teardown_locks: Mutex::new(HashMap::new()),
+                artifact_gc_lock: tokio::sync::RwLock::new(()),
                 wait_graph: Arc::new(WaitGraph::new()),
                 wait_notify: Arc::new(Notify::new()),
             }),
@@ -984,7 +1046,8 @@ impl CoreEngine {
             constraints: rec.constraints.clone(),
         };
 
-        // If the session is currently live, cleanly close the old driver handle before resuming.
+        // If the session is currently live, cleanly close the old driver before resuming.
+        // Do not hold session_teardown_lock here so concurrent resume stays non-blocking across paused close().
         let closed_live_generation =
             if let Some(old_live) = self.inner.take_live_session(session_id) {
                 let old_gen = old_live.generation;
@@ -1131,20 +1194,38 @@ impl CoreEngine {
         let rec = self.inner.store.get_session_record(session_id).await?;
         authorize_direct_child(caller, &rec.snapshot, "close_session")?;
 
-        if let Some(live) = self.inner.take_live_session(session_id) {
+        let teardown_lock = self.inner.session_teardown_lock(session_id);
+        let _teardown_guard = teardown_lock.lock().await;
+
+        let exit_proof = if let Some(live) = self.inner.take_live_session(session_id) {
             live.drain_handle.abort();
-            match live.driver_session.close().await {
-                Ok(proof) => tracing::debug!(
+            if let Err(join_err) = live.drain_handle.await
+                && join_err.is_panic()
+            {
+                tracing::warn!(
                     session_id = %session_id,
-                    ?proof,
-                    "closed driver session"
-                ),
-                Err(err) => tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "driver session close returned error"
-                ),
+                    error = %join_err,
+                    "driver event drain panicked before close_session abort"
+                );
             }
+            let proof = match live.driver_session.close().await {
+                Ok(proof) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        ?proof,
+                        "closed driver session"
+                    );
+                    proof
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "driver session close returned error"
+                    );
+                    ExitProof::unknown()
+                }
+            };
             let latest = live.driver_session.effective_settings();
             if let Err(err) = self
                 .inner
@@ -1154,19 +1235,102 @@ impl CoreEngine {
             {
                 tracing::warn!(session_id = %session_id, %err, "store error updating effective_settings on close_session");
             }
-        }
+            Some(proof)
+        } else {
+            Some(ExitProof::unknown())
+        };
 
-        let (snap, evs) = self
+        let close_res = self
             .inner
             .store
-            .close_or_fail_session(session_id, SessionStatus::Closed, Some("closed".to_owned()))
-            .await?;
+            .close_or_fail_session(
+                session_id,
+                SessionStatus::Closed,
+                Some("closed".to_owned()),
+                exit_proof,
+                None,
+            )
+            .await;
 
+        drop(_teardown_guard);
+        self.inner.prune_teardown_lock(session_id, teardown_lock);
+        let (snap, evs) = close_res?;
         for event in evs {
             self.inner.emit_live(session_id, event);
         }
         self.inner.wait_notify.notify_waiters();
         Ok(snap)
+    }
+
+    /// Permanently deletes a closed or failed session's durable records, events,
+    /// turns, interactions, mailbox messages, and unshared artifacts while
+    /// preserving any artifact still referenced by another session (`specs` §14.2).
+    pub async fn purge_session(
+        &self,
+        caller: &CallerContext,
+        session_id: &str,
+    ) -> Result<PurgeSessionResponse, CoreError> {
+        if matches!(caller, CallerContext::ScopedActor(_)) {
+            return Err(CoreError::forbidden_scope(
+                "scoped actor cannot purge sessions",
+            ));
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let sid = session_id.to_owned();
+        // Run teardown/GC serialization, SQLite purge, and unshared blob unlinking inside a
+        // spawned task so client disconnect / future cancellation cannot release `_gc_guard`
+        // early while `remove_blob` is still running.
+        tokio::spawn(async move {
+            let (purge_res, remove_runtime) = {
+                let teardown_lock = inner.session_teardown_lock(&sid);
+                let _teardown_guard = teardown_lock.lock().await;
+                if inner.get_live_driver(&sid).is_some() {
+                    (
+                        Err(CoreError::snapshot_conflict(format!(
+                            "cannot purge session '{sid}' while live driver handle is attached"
+                        ))),
+                        false,
+                    )
+                } else {
+                    let _gc_guard = inner.artifact_gc_lock.write().await;
+                    match inner.store.purge_session(&sid).await {
+                        Ok((resp, blobs_to_remove)) => {
+                            if !blobs_to_remove.is_empty() {
+                                let artifacts = inner.artifacts.clone();
+                                let blob_sid = sid.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    for sha in blobs_to_remove {
+                                        if let Err(err) = artifacts.remove_blob(&sha) {
+                                            tracing::warn!(
+                                                session_id = %blob_sid,
+                                                sha256 = %sha,
+                                                error = %err,
+                                                "failed to remove unreferenced artifact blob during purge"
+                                            );
+                                        }
+                                    }
+                                })
+                                .await;
+                            }
+                            (Ok(resp), true)
+                        }
+                        Err(err) => {
+                            let missing = err.code == crate::error::ErrorCode::NotFound;
+                            (Err(err), missing)
+                        }
+                    }
+                }
+            };
+            if remove_runtime {
+                inner.remove_session_runtime_state(&sid);
+            }
+            let resp = purge_res?;
+            inner.wait_notify.notify_waiters();
+            Ok(resp)
+        })
+        .await
+        .map_err(|e| CoreError::internal(format!("purge task failed: {e}")))?
     }
 
     /// Gracefully detaches all live driver sessions on daemon shutdown (SIGINT/SIGTERM),
@@ -1236,29 +1400,36 @@ impl CoreEngine {
             ));
         }
 
-        let (inline_text, input_artifact) =
-            match self.inner.artifacts.spill_inline_text(req.text.clone())? {
-                (inline, Some(art)) => {
-                    self.inner
-                        .store
-                        .record_artifact(art.clone(), Some(rec.snapshot.root_session_id.clone()))
-                        .await?;
-                    (inline, Some(art))
-                }
-                other => other,
-            };
+        let attachment_artifact_ids: Vec<String> = req
+            .attachments
+            .iter()
+            .filter_map(|att| self.inner.artifacts.artifact_id_for_path(&att.path))
+            .collect();
 
         let placeholder = format!("pending-{}", Uuid::now_v7());
-        self.inner
-            .store
-            .reserve_active_turn(
-                session_id,
-                &placeholder,
-                inline_text.clone(),
-                input_artifact.clone(),
-                req.output_schema_override.clone(),
-            )
-            .await?;
+        let (inline_text, input_artifact) = {
+            let _gc_guard = self.inner.artifact_gc_lock.read().await;
+            let (inline_text, input_artifact) = self
+                .inner
+                .spill_and_record_artifact_locked(
+                    req.text.clone(),
+                    &rec.snapshot.root_session_id,
+                    session_id,
+                )
+                .await?;
+            self.inner
+                .store
+                .reserve_active_turn(
+                    session_id,
+                    &placeholder,
+                    inline_text.clone(),
+                    input_artifact.clone(),
+                    attachment_artifact_ids,
+                    req.output_schema_override.clone(),
+                )
+                .await?;
+            (inline_text, input_artifact)
+        };
         *pending_placeholder
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(placeholder.clone());
@@ -1298,6 +1469,8 @@ impl CoreEngine {
                 // only the owning live generation reconciles timeout failure, and the
                 // durable store checks `session_generation == generation` inside a single
                 // transaction so a concurrent `resume_session` cannot be clobbered.
+                let teardown_lock = self.inner.session_teardown_lock(session_id);
+                let _teardown_guard = teardown_lock.lock().await;
                 if let Some(live) = self.inner.take_live_if_generation(session_id, generation) {
                     live.drain_handle.abort();
                     if let Err(join_err) = live.drain_handle.await
@@ -1311,18 +1484,24 @@ impl CoreEngine {
                     }
 
                     // Close the provider process before releasing leases or revoking tokens.
-                    match driver_session.close().await {
-                        Ok(proof) => tracing::debug!(
-                            session_id = %session_id,
-                            ?proof,
-                            "closed driver session after submission timeout"
-                        ),
-                        Err(close_err) => tracing::warn!(
-                            session_id = %session_id,
-                            error = %close_err,
-                            "driver session close failed after submission timeout"
-                        ),
-                    }
+                    let exit_proof = match driver_session.close().await {
+                        Ok(proof) => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                ?proof,
+                                "closed driver session after submission timeout"
+                            );
+                            proof
+                        }
+                        Err(close_err) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %close_err,
+                                "driver session close failed after submission timeout"
+                            );
+                            ExitProof::unknown()
+                        }
+                    };
 
                     match self
                         .inner
@@ -1332,6 +1511,7 @@ impl CoreEngine {
                             generation,
                             &err.to_string(),
                             err.native_code(),
+                            Some(exit_proof),
                         )
                         .await
                     {
@@ -1349,6 +1529,8 @@ impl CoreEngine {
                         ),
                     }
                 }
+                drop(_teardown_guard);
+                self.inner.prune_teardown_lock(session_id, teardown_lock);
                 return Err(err.into());
             }
             Err(err) => {
@@ -1624,45 +1806,48 @@ impl CoreEngine {
         // Validate any referenced artifact IDs against caller scope.
         // When ExternalHost attaches artifacts to a session mailbox, grant the
         // target session tree read scope so scoped actors can read them.
-        let required_root = match caller {
-            CallerContext::ExternalHost => None,
-            CallerContext::ScopedActor(scope) => Some(scope.root_session_id.as_str()),
-        };
-        for aid in &req.artifact_ids {
-            let _ = self
-                .inner
-                .store
-                .get_artifact_meta(aid, required_root)
-                .await?;
-            if matches!(caller, CallerContext::ExternalHost) {
-                self.inner
+        let (msg, ev) = {
+            let _gc_guard = self.inner.artifact_gc_lock.read().await;
+            let required_root = match caller {
+                CallerContext::ExternalHost => None,
+                CallerContext::ScopedActor(scope) => Some(scope.root_session_id.as_str()),
+            };
+            for aid in &req.artifact_ids {
+                let _ = self
+                    .inner
                     .store
-                    .grant_artifact_scope(aid, &target.snapshot.root_session_id)
+                    .get_artifact_meta(aid, required_root)
                     .await?;
+                if matches!(caller, CallerContext::ExternalHost) {
+                    self.inner
+                        .store
+                        .grant_artifact_scope(aid, &target.snapshot.root_session_id)
+                        .await?;
+                }
             }
-        }
 
-        let (inline_body, artifact) = self.inner.artifacts.spill_inline_text(req.body)?;
-        if let Some(ref art) = artifact {
+            let (inline_body, artifact) = self
+                .inner
+                .spill_and_record_artifact_locked(
+                    req.body,
+                    &target.snapshot.root_session_id,
+                    target_session_id,
+                )
+                .await?;
+
             self.inner
                 .store
-                .record_artifact(art.clone(), Some(target.snapshot.root_session_id.clone()))
-                .await?;
-        }
-
-        let (msg, ev) = self
-            .inner
-            .store
-            .post_mailbox_message(NewMailboxRow {
-                message_id: format!("msg-{}", Uuid::now_v7()),
-                session_id: target_session_id.to_owned(),
-                from_session_id,
-                subject: req.subject,
-                inline_body,
-                artifact,
-                artifact_ids: req.artifact_ids,
-            })
-            .await?;
+                .post_mailbox_message(NewMailboxRow {
+                    message_id: format!("msg-{}", Uuid::now_v7()),
+                    session_id: target_session_id.to_owned(),
+                    from_session_id,
+                    subject: req.subject,
+                    inline_body,
+                    artifact,
+                    artifact_ids: req.artifact_ids,
+                })
+                .await?
+        };
 
         self.inner.emit_live(target_session_id, ev);
         self.inner.wait_notify.notify_waiters();
@@ -1693,17 +1878,25 @@ impl CoreEngine {
         reader: R,
     ) -> Result<ArtifactRef, CoreError> {
         let artifacts = self.inner.artifacts.clone();
-        let art = tokio::task::spawn_blocking(move || artifacts.put_reader(&media_type, reader))
-            .await
-            .map_err(|e| CoreError::internal(format!("artifact write task failed: {e}")))??;
+        // Stage to `.tmp` and compute SHA-256 without holding `artifact_gc_lock` so
+        // slow/stalled uploads never block `purge_session` or other sessions' spills.
+        let staged =
+            tokio::task::spawn_blocking(move || artifacts.stage_reader(&media_type, reader))
+                .await
+                .map_err(|e| CoreError::internal(format!("artifact write task failed: {e}")))??;
 
-        let root_scope = match caller {
-            CallerContext::ExternalHost => None,
-            CallerContext::ScopedActor(scope) => Some(scope.root_session_id.clone()),
+        let _gc_guard = self.inner.artifact_gc_lock.read().await;
+        let art = self.inner.artifacts.commit_staged(staged)?;
+        let (root_scope, session_scope) = match caller {
+            CallerContext::ExternalHost => (None, None),
+            CallerContext::ScopedActor(scope) => (
+                Some(scope.root_session_id.clone()),
+                Some(scope.session_id.clone()),
+            ),
         };
         self.inner
             .store
-            .record_artifact(art.clone(), root_scope)
+            .record_artifact(art.clone(), root_scope, session_scope)
             .await?;
         Ok(art)
     }
@@ -2083,17 +2276,10 @@ async fn drain_driver_events(
                     );
                 } else {
                     let (inline_summary, artifact) = match summary {
-                        Some(s) => match inner.artifacts.spill_inline_text(s) {
-                            Ok((inline, Some(art))) => {
-                                if let Err(err) = inner
-                                    .store
-                                    .record_artifact(art.clone(), Some(root_session_id.clone()))
-                                    .await
-                                {
-                                    tracing::warn!(session_id = %session_id, %err, "failed to record tool artifact");
-                                }
-                                (inline, Some(art))
-                            }
+                        Some(s) => match inner
+                            .spill_and_record_artifact(s, &root_session_id, &session_id)
+                            .await
+                        {
                             Ok(pair) => pair,
                             Err(err) => {
                                 tracing::warn!(session_id = %session_id, %err, "failed to spill tool summary");
@@ -2198,17 +2384,10 @@ async fn drain_driver_events(
                     }
                 }
 
-                let (inline_text, artifact) = match inner.artifacts.spill_inline_text(text) {
-                    Ok((inline, Some(art))) => {
-                        if let Err(err) = inner
-                            .store
-                            .record_artifact(art.clone(), Some(root_session_id.clone()))
-                            .await
-                        {
-                            tracing::warn!(session_id = %session_id, %err, "failed to record assistant artifact");
-                        }
-                        (inline, Some(art))
-                    }
+                let (inline_text, artifact) = match inner
+                    .spill_and_record_artifact(text, &root_session_id, &session_id)
+                    .await
+                {
                     Ok(pair) => pair,
                     Err(err) => {
                         tracing::warn!(session_id = %session_id, %err, "failed to spill assistant message");
@@ -2459,8 +2638,10 @@ async fn drain_driver_events(
             }
             NormalizedEvent::SessionClosed { reason } => {
                 explicitly_closed = true;
-                if let Some(drv) = driver_session.upgrade() {
-                    let latest = drv.effective_settings();
+                let teardown_lock = inner.session_teardown_lock(&session_id);
+                let teardown_guard = teardown_lock.lock().await;
+                if let Some(live) = inner.take_live_if_generation(&session_id, generation) {
+                    let latest = live.driver_session.effective_settings();
                     if let Err(err) = inner
                         .store
                         .update_session_effective_settings(&session_id, generation, &latest)
@@ -2468,23 +2649,35 @@ async fn drain_driver_events(
                     {
                         tracing::warn!(session_id = %session_id, %err, "store error updating effective_settings on session_closed");
                     }
-                }
-                inner.remove_live_if_generation(&session_id, generation);
-                match inner
-                    .store
-                    .close_or_fail_session(&session_id, SessionStatus::Failed, reason)
-                    .await
-                {
-                    Ok((_, evs)) => {
-                        for ev in evs {
-                            inner.emit_live(&session_id, ev);
+                    let exit_proof = live
+                        .driver_session
+                        .close()
+                        .await
+                        .unwrap_or_else(|_| ExitProof::unknown());
+                    match inner
+                        .store
+                        .close_or_fail_session(
+                            &session_id,
+                            SessionStatus::Failed,
+                            reason,
+                            Some(exit_proof),
+                            Some(generation),
+                        )
+                        .await
+                    {
+                        Ok((_, evs)) => {
+                            for ev in evs {
+                                inner.emit_live(&session_id, ev);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(session_id = %session_id, %err, "store error on session_closed");
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(session_id = %session_id, %err, "store error on session_closed");
-                    }
+                    inner.wait_notify.notify_waiters();
                 }
-                inner.wait_notify.notify_waiters();
+                drop(teardown_guard);
+                inner.prune_teardown_lock(&session_id, teardown_lock);
                 break;
             }
             NormalizedEvent::Unknown {
@@ -2516,33 +2709,50 @@ async fn drain_driver_events(
                     "failing session after repeated durable store errors"
                 );
                 explicitly_closed = true;
-                inner.remove_live_if_generation(&session_id, generation);
-                let _ = inner
-                    .store
-                    .close_or_fail_session(
-                        &session_id,
-                        SessionStatus::Failed,
-                        Some("repeated durable store failure".to_owned()),
-                    )
-                    .await;
-                inner.wait_notify.notify_waiters();
+                let teardown_lock = inner.session_teardown_lock(&session_id);
+                let teardown_guard = teardown_lock.lock().await;
+                if let Some(live) = inner.take_live_if_generation(&session_id, generation) {
+                    let exit_proof = live
+                        .driver_session
+                        .close()
+                        .await
+                        .unwrap_or_else(|_| ExitProof::unknown());
+                    let _ = inner
+                        .store
+                        .close_or_fail_session(
+                            &session_id,
+                            SessionStatus::Failed,
+                            Some("repeated durable store failure".to_owned()),
+                            Some(exit_proof),
+                            Some(generation),
+                        )
+                        .await;
+                    inner.wait_notify.notify_waiters();
+                }
+                drop(teardown_guard);
+                inner.prune_teardown_lock(&session_id, teardown_lock);
                 break;
             }
         }
     }
 
     if !explicitly_closed && let Some(inner) = weak.upgrade() {
-        let still_current = inner
-            .get_live_driver(&session_id)
-            .is_some_and(|(_, g)| g == generation);
-        if still_current {
-            inner.remove_live_if_generation(&session_id, generation);
+        let teardown_lock = inner.session_teardown_lock(&session_id);
+        let teardown_guard = teardown_lock.lock().await;
+        if let Some(live) = inner.take_live_if_generation(&session_id, generation) {
+            let exit_proof = live
+                .driver_session
+                .close()
+                .await
+                .unwrap_or_else(|_| ExitProof::unknown());
             match inner
                 .store
                 .close_or_fail_session(
                     &session_id,
                     SessionStatus::Failed,
                     Some("driver event channel closed".to_owned()),
+                    Some(exit_proof),
+                    Some(generation),
                 )
                 .await
             {
@@ -2557,6 +2767,8 @@ async fn drain_driver_events(
             }
             inner.wait_notify.notify_waiters();
         }
+        drop(teardown_guard);
+        inner.prune_teardown_lock(&session_id, teardown_lock);
     }
 }
 

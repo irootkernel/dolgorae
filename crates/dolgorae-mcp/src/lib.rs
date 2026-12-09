@@ -1,6 +1,6 @@
 //! Stdio MCP adapter for Dolgorae v2.
 //!
-//! Supports both External Host Mode (17 tools) and Scoped Actor Mode (7 tools,
+//! Supports both External Host Mode (18 tools) and Scoped Actor Mode (7 tools,
 //! `--scoped` with mandatory `DOLGORAE_ACTOR_TOKEN` fail-closed authentication
 //! over the local `dolgorae serve` Unix socket daemon).
 
@@ -29,7 +29,7 @@ mod tests {
         assert_ne!(McpMode::ExternalHost, McpMode::ScopedActor);
         let ext = list_tool_schemas(McpMode::ExternalHost);
         let scoped = list_tool_schemas(McpMode::ScopedActor);
-        assert_eq!(ext.len(), 17);
+        assert_eq!(ext.len(), 18);
         assert_eq!(scoped.len(), 7);
 
         let scoped_names: Vec<&str> = scoped.iter().map(|t| t["name"].as_str().unwrap()).collect();

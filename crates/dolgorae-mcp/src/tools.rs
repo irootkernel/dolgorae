@@ -1,4 +1,4 @@
-//! Tool schemas and UDS dispatch for External Host Mode (17 tools) and
+//! Tool schemas and UDS dispatch for External Host Mode (18 tools) and
 //! Scoped Actor Mode (7 tools).
 
 use std::collections::BTreeMap;
@@ -8,9 +8,9 @@ use dolgorae_api::{UdsClient, url_encode};
 use dolgorae_core::{
     AccessMode, AnswerInteractionRequest, ApprovalPolicy, AttachmentRef, CapabilitiesSnapshot,
     CoreError, CreateSessionRequest, InteractionList, MAX_INLINE_BYTES, MailboxMessage,
-    MailboxPage, PostMailboxRequest, SessionPolicy, SessionSnapshot, SubmitTurnRequest,
-    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
-    WaitSessionsResponse, WriterLease,
+    MailboxPage, PostMailboxRequest, PurgeSessionResponse, SessionPolicy, SessionSnapshot,
+    SubmitTurnRequest, TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode,
+    WaitSessionsRequest, WaitSessionsResponse, WriterLease,
 };
 use serde_json::{Value, json};
 
@@ -168,6 +168,15 @@ fn external_host_tools() -> Vec<Value> {
         tool(
             "dolgorae_session_close",
             "Gracefully close a session and terminate its driver.",
+            json!({
+                "type": "object",
+                "required": ["session_id"],
+                "properties": { "session_id": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "dolgorae_session_purge",
+            "Permanently purge a closed or failed session's records, events, turns, interactions, mailbox messages, and unshared artifacts.",
             json!({
                 "type": "object",
                 "required": ["session_id"],
@@ -512,6 +521,13 @@ async fn dispatch_external_tool(
                 .delete_json(&format!("/v2/sessions/{}", url_encode(sid)))
                 .await?;
             snapshot_to_mcp_val(snap)
+        }
+        "dolgorae_session_purge" => {
+            let sid = req_str(&args, "session_id")?;
+            let resp: PurgeSessionResponse = client
+                .post_empty(&format!("/v2/sessions/{}/purge", url_encode(sid)))
+                .await?;
+            to_val(resp)
         }
         "dolgorae_writer_lease" => {
             let workspace = req_str(&args, "workspace")?;

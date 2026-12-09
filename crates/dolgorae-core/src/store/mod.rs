@@ -23,7 +23,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use dolgorae_spi::{AccessMode, ApprovalPolicy, EffectiveSettings, SessionConstraints};
+use dolgorae_spi::{AccessMode, ApprovalPolicy, EffectiveSettings, ExitProof, SessionConstraints};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -36,7 +36,7 @@ use self::helpers::db_err;
 
 pub(crate) use self::tokens::generate_actor_token;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const DB_CHANNEL_CAPACITY: usize = 1024;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -314,12 +314,18 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
                 tx.execute_batch(MIGRATION_V1_TO_V2_SQL).map_err(db_err)?;
                 migrate_v2_to_v3(&tx)?;
                 migrate_v3_to_v4(&tx)?;
+                migrate_v4_to_v5(&tx)?;
             }
             2 => {
                 migrate_v2_to_v3(&tx)?;
                 migrate_v3_to_v4(&tx)?;
+                migrate_v4_to_v5(&tx)?;
             }
-            3 => migrate_v3_to_v4(&tx)?,
+            3 => {
+                migrate_v3_to_v4(&tx)?;
+                migrate_v4_to_v5(&tx)?;
+            }
+            4 => migrate_v4_to_v5(&tx)?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
@@ -459,6 +465,156 @@ fn migrate_v3_to_v4(tx: &Transaction<'_>) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn extract_artifact_id_from_ref_json(raw: &str) -> Option<String> {
+    serde_json::from_str::<Value>(raw).ok().and_then(|v| {
+        v.get("artifact_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+fn migrate_v4_to_v5(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    if !has_column(tx, "sessions", "exit_proof_json")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN exit_proof_json TEXT;")
+            .map_err(db_err)?;
+    }
+    let unknown_proof_json =
+        serde_json::to_string(&ExitProof::unknown()).map_err(helpers::ser_err)?;
+    tx.execute(
+        "UPDATE sessions
+         SET exit_proof_json = ?1
+         WHERE status IN ('closed', 'failed') AND exit_proof_json IS NULL",
+        rusqlite::params![unknown_proof_json],
+    )
+    .map_err(db_err)?;
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_artifacts (
+            session_id TEXT NOT NULL,
+            artifact_id TEXT NOT NULL,
+            PRIMARY KEY (session_id, artifact_id),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_artifacts_artifact
+            ON session_artifacts(artifact_id);",
+    )
+    .map_err(db_err)?;
+
+    let mut links: Vec<(String, String)> = Vec::new();
+
+    if has_table(tx, "session_events")? && has_column(tx, "session_events", "artifact_json")? {
+        let mut stmt = tx
+            .prepare(
+                "SELECT session_id, artifact_json
+                 FROM session_events
+                 WHERE artifact_json IS NOT NULL",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            let (sid, raw) = row.map_err(db_err)?;
+            if let Some(aid) = extract_artifact_id_from_ref_json(&raw) {
+                links.push((sid, aid));
+            }
+        }
+    }
+
+    if has_table(tx, "turns")? && has_column(tx, "turns", "input_artifact_json")? {
+        let mut stmt = tx
+            .prepare(
+                "SELECT session_id, input_artifact_json
+                 FROM turns
+                 WHERE input_artifact_json IS NOT NULL",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            let (sid, raw) = row.map_err(db_err)?;
+            if let Some(aid) = extract_artifact_id_from_ref_json(&raw) {
+                links.push((sid, aid));
+            }
+        }
+    }
+
+    if has_table(tx, "mailbox_messages")? {
+        let has_art = has_column(tx, "mailbox_messages", "artifact_json")?;
+        let has_ids = has_column(tx, "mailbox_messages", "artifact_ids_json")?;
+        if has_art || has_ids {
+            let query = match (has_art, has_ids) {
+                (true, true) => {
+                    "SELECT session_id, artifact_json, artifact_ids_json FROM mailbox_messages"
+                }
+                (true, false) => "SELECT session_id, artifact_json, NULL FROM mailbox_messages",
+                (false, true) => "SELECT session_id, NULL, artifact_ids_json FROM mailbox_messages",
+                (false, false) => unreachable!(),
+            };
+            let mut stmt = tx.prepare(query).map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (sid, art_json, ids_json) = row.map_err(db_err)?;
+                if let Some(raw) = art_json
+                    && let Some(aid) = extract_artifact_id_from_ref_json(&raw)
+                {
+                    links.push((sid.clone(), aid));
+                }
+                if let Some(raw_ids) = ids_json
+                    && let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw_ids)
+                {
+                    for aid in ids {
+                        if !aid.is_empty() {
+                            links.push((sid.clone(), aid));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !links.is_empty() {
+        let mut ins = tx
+            .prepare(
+                "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+                 VALUES (?1, ?2)",
+            )
+            .map_err(db_err)?;
+        for (sid, aid) in links {
+            ins.execute(rusqlite::params![sid, aid]).map_err(db_err)?;
+        }
+    }
+
+    if has_table(tx, "artifact_scopes")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+             SELECT sc.root_session_id, sc.artifact_id
+             FROM artifact_scopes sc
+             INNER JOIN sessions s ON s.session_id = sc.root_session_id
+             WHERE NOT EXISTS (
+                 SELECT 1
+                 FROM session_artifacts sa
+                 INNER JOIN sessions s2 ON s2.session_id = sa.session_id
+                 WHERE sa.artifact_id = sc.artifact_id
+                   AND s2.root_session_id = sc.root_session_id
+             )",
+            [],
+        )
+        .map_err(db_err)?;
+    }
+
+    Ok(())
+}
+
 fn chmod_0600_if_exists(path: &Path) -> Result<(), CoreError> {
     if path.exists() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -503,6 +659,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     output_schema_json TEXT,
     constraints_json TEXT,
     effective_settings_json TEXT,
+    exit_proof_json TEXT,
     session_generation INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     interaction_revision INTEGER NOT NULL,
@@ -614,6 +771,15 @@ CREATE TABLE IF NOT EXISTS artifact_scopes (
     PRIMARY KEY (artifact_id, root_session_id),
     FOREIGN KEY (artifact_id) REFERENCES artifacts(artifact_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS session_artifacts (
+    session_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, artifact_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_artifacts_artifact
+    ON session_artifacts(artifact_id);
 
 CREATE TABLE IF NOT EXISTS actor_tokens (
     token_hash TEXT PRIMARY KEY,

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dolgorae_spi::{
     AccessMode, ApprovalPolicy, AttachmentRef, DecisionOption, DriverCapabilities,
-    EffectiveSettings, InteractionKind, SessionConstraints,
+    EffectiveSettings, ExitProof, InteractionKind, SessionConstraints,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -319,6 +319,22 @@ pub struct SessionSnapshot {
     pub context_refs: Vec<String>,
     #[serde(default)]
     pub effective_settings: EffectiveSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_proof: Option<ExitProof>,
+}
+
+/// Explicit confirmation payload returned after permanently purging a closed session (`specs` §14.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeSessionResponse {
+    pub session_id: String,
+    pub purged: bool,
+    pub purged_at: String,
+    pub deleted_events: u64,
+    pub deleted_turns: u64,
+    pub deleted_interactions: u64,
+    pub deleted_mailbox_messages: u64,
+    pub deleted_artifacts: u64,
+    pub preserved_shared_artifacts: u64,
 }
 
 /// Filter for listing sessions.

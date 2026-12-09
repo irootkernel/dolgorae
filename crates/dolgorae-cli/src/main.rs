@@ -204,6 +204,9 @@ enum SessionCmd {
     Close {
         session_id: String,
     },
+    Purge {
+        session_id: String,
+    },
     Wait {
         #[arg(required = true)]
         session_ids: Vec<String>,
@@ -451,6 +454,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             }
             SessionCmd::Close { session_id } => {
                 commands::run_session_close(cli.json, &client, &session_id).await
+            }
+            SessionCmd::Purge { session_id } => {
+                commands::run_session_purge(cli.json, &client, &session_id).await
             }
             SessionCmd::Wait {
                 session_ids,

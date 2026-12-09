@@ -1,5 +1,5 @@
 //! Integration tests for `dolgorae-api`: exclusive `DaemonLock`, safe UDS
-//! permissions, `LOCAL_PEERCRED` check, all 21 OpenAPI v2 routes, `8 MiB`/`64 MiB`
+//! permissions, `LOCAL_PEERCRED` check, all 22 OpenAPI v2 routes, `8 MiB`/`64 MiB`
 //! `413 PAYLOAD_TOO_LARGE` bounds, SSE `id:`/`Last-Event-ID`/`heartbeat`/`refresh_required`,
 //! and real `RecvError::Lagged` no-silent-gap recovery.
 
@@ -2493,6 +2493,279 @@ async fn task128_turn_records_http_endpoints_and_precedence() {
     .await;
     assert_eq!(st_sess_404, 404);
     assert_eq!(body_sess_404["error"]["code"], "NOT_FOUND");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn http_session_purge_and_persisted_exit_proof() {
+    use dolgorae_core::{ExitProof, LeaderExitStatus, PgidEmptyStatus, PurgeSessionResponse};
+    use dolgorae_spi::{
+        AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession, EventReceiver,
+        EventSender, InteractionAnswer, ResumeSpec, SessionCapabilities, SessionSpec, TurnAck,
+        TurnInput, event_channel,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ExitProofSession {
+        prov_id: String,
+        _tx: EventSender,
+        rx: Mutex<Option<EventReceiver>>,
+        proof: ExitProof,
+    }
+
+    impl DriverSession for ExitProofSession {
+        fn provider_session_id(&self) -> &str {
+            &self.prov_id
+        }
+        fn session_capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::default()
+        }
+        fn take_events(&mut self) -> Option<EventReceiver> {
+            self.rx.lock().unwrap().take()
+        }
+        fn send_turn<'life0, 'async_trait>(
+            &'life0 self,
+            _input: TurnInput,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Ok(TurnAck {
+                    turn_id: "t-1".to_owned(),
+                    effort_applied: None,
+                })
+            })
+        }
+        fn interrupt_turn<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _turn_id: &'life1 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn answer_interaction<'life0, 'async_trait>(
+            &'life0 self,
+            _answer: InteractionAnswer,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let proof = self.proof;
+            Box::pin(async move { Ok(proof) })
+        }
+    }
+
+    struct ExitProofDriver {
+        proof: ExitProof,
+        seq: AtomicU64,
+    }
+
+    impl AgentDriver for ExitProofDriver {
+        fn driver_id(&self) -> &'static str {
+            "exit-proof-drv"
+        }
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            #[allow(deprecated)]
+            Box::pin(async {
+                Ok(DriverCapabilities {
+                    driver_id: "exit-proof-drv".to_owned(),
+                    cli_version: Some("1.0.0".to_owned()),
+                    available: true,
+                    unavailable_reason: None,
+                    models: Vec::new(),
+                    qualified_versions: Vec::new(),
+                    features: DriverFeatures::default(),
+                    supports_effort: true,
+                    supports_interactive_approval: true,
+                    native_output_schema: false,
+                    supports_mcp_injection: true,
+                    supports_resume: true,
+                })
+            })
+        }
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = event_channel(16);
+                Ok(Box::new(ExitProofSession {
+                    prov_id: format!("ep-{n}"),
+                    _tx: tx,
+                    rx: Mutex::new(Some(rx)),
+                    proof: self.proof,
+                }) as Box<dyn DriverSession>)
+            })
+        }
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let (tx, rx) = event_channel(16);
+                Ok(Box::new(ExitProofSession {
+                    prov_id: spec.provider_session_id,
+                    _tx: tx,
+                    rx: Mutex::new(Some(rx)),
+                    proof: self.proof,
+                }) as Box<dyn DriverSession>)
+            })
+        }
+    }
+
+    let expected_proof = ExitProof {
+        pgid: Some(7777),
+        leader_exit: LeaderExitStatus::Code { code: 0 },
+        pgid_empty: PgidEmptyStatus::Empty,
+    };
+    let home = TempDir::new("api-t129-home");
+    let ws = TempDir::new("api-t129-ws");
+    let drv = Arc::new(ExitProofDriver {
+        proof: expected_proof,
+        seq: AtomicU64::new(0),
+    });
+    let srv =
+        RunningServer::start_with_drivers(home.path(), vec![drv], 64, 500, Duration::from_secs(15))
+            .await;
+    let client = UdsClient::new(srv.socket_path.clone());
+
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "exit-proof-drv",
+                "allow_delegation": true
+            }),
+        )
+        .await
+        .expect("create session");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    assert!(created.get("exit_proof").is_none());
+
+    // Mint an actor token to verify scoped caller gets 403 FORBIDDEN_SCOPE on purge.
+    let token = srv
+        .engine
+        .mint_actor_token(&dolgorae_core::CallerContext::ExternalHost, &sid)
+        .await
+        .expect("mint actor token");
+
+    let (st_403, body_403) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions/{sid}/purge HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            token.as_str()
+        ),
+    )
+    .await;
+    assert_eq!(st_403, 403);
+    assert_eq!(body_403["error"]["code"], "FORBIDDEN_SCOPE");
+
+    // Purging an active session returns 409 SNAPSHOT_CONFLICT.
+    let (st_409, body_409) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions/{sid}/purge HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_409, 409);
+    assert_eq!(body_409["error"]["code"], "SNAPSHOT_CONFLICT");
+
+    // Close returns persisted exit_proof, and GET returns the same exit_proof.
+    let closed: Value = client
+        .delete_json(&format!("/v2/sessions/{sid}"))
+        .await
+        .expect("close session");
+    assert_eq!(
+        serde_json::from_value::<ExitProof>(closed["exit_proof"].clone()).unwrap(),
+        expected_proof
+    );
+    let fetched: Value = client
+        .get_json(&format!("/v2/sessions/{sid}"))
+        .await
+        .expect("get closed session");
+    assert_eq!(
+        serde_json::from_value::<ExitProof>(fetched["exit_proof"].clone()).unwrap(),
+        expected_proof
+    );
+
+    // Purge returns explicit confirmation payload.
+    let purged: PurgeSessionResponse = client
+        .post_empty(&format!("/v2/sessions/{sid}/purge"))
+        .await
+        .expect("purge session");
+    assert_eq!(purged.session_id, sid);
+    assert!(purged.purged);
+    assert!(purged.deleted_events >= 2);
+
+    // Subsequent GET and repeat purge return 404 NOT_FOUND.
+    let (st_get_404, body_get_404) = raw_http(
+        &srv.socket_path,
+        &format!("GET /v2/sessions/{sid} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_get_404, 404);
+    assert_eq!(body_get_404["error"]["code"], "NOT_FOUND");
+
+    let (st_repeat_404, body_repeat_404) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "POST /v2/sessions/{sid}/purge HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_repeat_404, 404);
+    assert_eq!(body_repeat_404["error"]["code"], "NOT_FOUND");
 
     srv.stop().await;
 }

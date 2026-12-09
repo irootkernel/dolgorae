@@ -47,10 +47,10 @@ pub use types::{
     CapabilitiesSnapshot, ContextRefsCapabilities, CoreConfig, CreateSessionRequest, Cursor,
     DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_RETAINED_EVENTS, HARD_MAX_DELEGATION_DEPTH,
     InteractionList, InteractionRecord, InteractionStatus, MailboxMessage, MailboxPage,
-    PostMailboxRequest, ReplayResult, ResumeSessionRequest, RoleDetail, RoleSource, RoleSummary,
-    SchemaValidationResult, SessionEvent, SessionFilter, SessionPolicy, SessionSnapshot,
-    SessionStatus, SizeBounds, SubmitTurnRequest, TimelineItem, TimelinePage, TurnAccepted,
-    TurnListResponse, TurnRecord, TurnRecordStatus, WaitMode, WaitSessionsRequest,
+    PostMailboxRequest, PurgeSessionResponse, ReplayResult, ResumeSessionRequest, RoleDetail,
+    RoleSource, RoleSummary, SchemaValidationResult, SessionEvent, SessionFilter, SessionPolicy,
+    SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelineItem, TimelinePage,
+    TurnAccepted, TurnListResponse, TurnRecord, TurnRecordStatus, WaitMode, WaitSessionsRequest,
     WaitSessionsResponse, WriterLease, now_rfc3339,
 };
 

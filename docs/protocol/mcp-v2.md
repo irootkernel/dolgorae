@@ -15,9 +15,10 @@ local account. Authenticated to `dolgorae serve` via same-user `LOCAL_PEERCRED`.
 | `dolgorae_capabilities` | _(none)_ | Probe registered drivers, models, and normative size bounds. |
 | `dolgorae_role_list` | `workspace?` | List resolved Role / Persona definitions. |
 | `dolgorae_session_start` | `workspace`, `driver?`, `role?`, `parent_session_id?`, `model?`, `effort?`, `access?`, `approval_policy?`, `output_schema?`, `allow_delegation?`, `policy?`, `context_refs?`, `constraints?`, `mcp_servers?` | Start a root session (`depth = 0`, or delegated child when `parent_session_id` is set) with optional `SessionPolicy { max_delegation_depth (default 3, max 8), allow_actor_collaboration (default true) }`, up to `16` explicit I5 `context_refs`, optional `constraints` (`write_scope`, `read_scope`, `read_roots`, `network_access`, `non_persistent_history`, `tool_surface`, `config_isolation`, `web_search`, each `{ value, required }` with `additionalProperties: false`), and optional launch-time stdio `mcp_servers` (`name`, `command`, `args?`, `env?`, `additionalProperties: false`; `env` values are never persisted or returned). Returns the `SessionSnapshot` including `effective_settings`; `driver` defaults from `role` when omitted. |
-| `dolgorae_session_get` | `session_id` | Return current session snapshot including `depth`, `policy`, `revision`, `head_cursor`, and `interaction_revision`. |
+| `dolgorae_session_get` | `session_id` | Return current session snapshot including `depth`, `policy`, `revision`, `head_cursor`, `interaction_revision`, and persisted `exit_proof` on `closed`/`failed` sessions. |
 | `dolgorae_session_wait` | `session_ids`, `mode?`, `timeout_ms?`, `waiter_session_id?` | Wait for `any` or `all` target sessions to finish a turn, transition status, or deliver mailbox output (rejects cyclic wait graphs with `DELEGATION_CYCLE`). |
-| `dolgorae_session_close` | `session_id` | Gracefully close a session and terminate its driver. |
+| `dolgorae_session_close` | `session_id` | Gracefully close a session, terminate its driver, and return the snapshot with persisted `exit_proof`. |
+| `dolgorae_session_purge` | `session_id` | Permanently purge a `closed` or `failed` session's records, events, turns, interactions, mailbox messages, and unshared artifacts while preserving shared artifacts (`SNAPSHOT_CONFLICT` if non-closed or children remain; `NOT_FOUND` if missing or already purged). |
 | `dolgorae_writer_lease` | `workspace`, `session_id`, `release?` | Acquire (or release when `release: true`) the optional single-writer lease on canonical `workspace` (`SNAPSHOT_CONFLICT` if already held). |
 | `dolgorae_writer_transfer` | `workspace`, `from_session_id`, `to_session_id` | Atomically transfer an active workspace writer lease (`SNAPSHOT_CONFLICT` on holder mismatch). |
 | `dolgorae_turn_submit` | `session_id`, `text`, `effort?`, `attachments?`, `output_schema_override?` | Submit a turn to an active session. |
@@ -49,7 +50,7 @@ Injected automatically into child/delegating driver sessions via
    - Spawn a child with `workspace_write` if the actor itself is `read_only`.
    - Escape its bound workspace root.
    - Read, cancel, or message sessions outside `self.root_session_id`.
-   - Answer its own pending approvals, attach caller-supplied `mcp_servers`, or modify daemon-level configuration.
+   - Answer its own pending approvals, attach caller-supplied `mcp_servers`, purge sessions, or modify daemon-level configuration.
 5. **Unified Mailbox Delivery Policy**:
    - **Parent <-> Direct Child**: Always allowed within the same `root_session_id` delegation tree.
    - **Same-Tree Sibling / Peer**: Allowed to any other session sharing `self.root_session_id` when `SessionPolicy.allow_actor_collaboration == true`, subject to the `256 KiB` inline cap (larger bodies spill to artifacts).
@@ -96,9 +97,9 @@ MCP tool errors mirror the HTTP status and `error.code` contract from
 | --- | --- | --- |
 | `BAD_REQUEST` | `400` | Invalid arguments, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded/duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or invalid `DOLGORAE_ACTOR_TOKEN` |
-| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, cross-tree access, disallowed sibling/peer delivery, or scoped actor attempting to attach caller-supplied `mcp_servers` |
-| `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
-| `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency revision or generation mismatch |
+| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, cross-tree access, disallowed sibling/peer delivery, or scoped actor attempting to attach caller-supplied `mcp_servers` or purge a session |
+| `NOT_FOUND` | `404` | Unknown role, session (including already-purged sessions), turn, interaction, or artifact |
+| `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency revision or generation mismatch, or attempting to purge a non-closed session or a session with unpurged children |
 | `DELEGATION_DEPTH_EXCEEDED` | `409` | `parent.depth + 1 > SessionPolicy.max_delegation_depth` |
 | `DELEGATION_CYCLE` | `409` | Ancestor delegation re-entry or cyclic wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | Request body `> 8 MiB` or artifact `> 64 MiB` |

@@ -1149,22 +1149,41 @@ responses keep every current field.
 
 ### TASK-129: Add Session Purge and Report Exit Proof
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-034`.
 
-Add a purge operation that removes a closed session's records, events, mailbox
-messages, and unshared artifacts, returning an explicit purge confirmation
-payload (and `404 NOT_FOUND` if already purged). Persist `exit_proof` on the
-closed `SessionSnapshot` (`GET /v2/sessions/{id}`) until purge as well as
-returning it from `close`: the leader's exit and an empty process group as
-separate values, and `unknown` for escaped descendants and for sessions
-recovered after a daemon restart.
+Add a purge operation that removes a `closed` or `failed` session's records,
+events, mailbox messages, and unshared artifacts, returning an explicit purge
+confirmation payload (and `404 NOT_FOUND` if already purged). Persist
+`exit_proof` on the closed/failed `SessionSnapshot` (`GET /v2/sessions/{id}`)
+until purge as well as returning it from `close`: the leader's exit and an
+empty process group as separate values, and `unknown` for escaped descendants
+and for sessions recovered after a daemon restart.
 Synchronize `docs/protocol/openapi-v2.yaml` and `docs/protocol/mcp-v2.md`.
 
-Verification: a test confirms that nothing belonging to a purged session
-remains, that purge returns the confirmation payload (`404` on repeat), and
-that a shared artifact survives; tests cover persisted `exit_proof` on the
-closed snapshot for each exit proof value, including a recovered session.
+Delivered: Added persisted `exit_proof` on `SessionSnapshot` (omitted while
+`active`/`idle`, persisted across graceful close, unexpected driver exit,
+submission timeout, recovered `idle` close, and idempotent re-close; cleared on
+resume; included on `session_closed` events), `PurgeSessionResponse`, SQLite
+`v4 -> v5` migration (`sessions.exit_proof_json` backfill and
+`session_artifacts` ownership table/index with backfill from events, turns,
+mailbox messages, and `artifact_scopes`), `ArtifactStore::remove_blob`,
+`CoreEngine::purge_session` (rejecting scoped actors with `403`, active/idle or
+parent-with-unpurged-children sessions with `409`, and missing/already-purged
+sessions with `404`, deleting unshared artifact rows/blobs while preserving
+shared artifacts), HTTP `POST /v2/sessions/{session_id}/purge`, External Host
+MCP `dolgorae_session_purge`, CLI `session purge` plus human-readable
+`exit_proof` formatting, synchronized OpenAPI/MCP/skill docs, and
+core/API/MCP/CLI tests.
+
+Verification: core tests cover full purge cleanup (events, turns, interactions,
+mailbox, tokens, context refs, unshared blobs), shared-artifact preservation
+and later reclamation, `403`/`404`/`409` rejection cases (including unpurged
+children), persisted `exit_proof` across `Code`/`Signal`/unknown/crash/timeout/
+idempotent-close/recovery/resume, and idempotent SQLite `v4 -> v5` migration;
+API, MCP, and CLI tests cover HTTP `POST /v2/sessions/{id}/purge`, External Host
+`dolgorae_session_purge`, scoped-actor exclusion, and `dolgorae session purge` /
+`exit_proof` output.
 
 ### TASK-130: Accept Inline Instructions
 

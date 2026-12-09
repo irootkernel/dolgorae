@@ -67,6 +67,23 @@ impl Store {
             )
             .map_err(db_err)?;
 
+            if let Some(ref art) = row.artifact {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+                     VALUES (?1, ?2)",
+                    params![row.session_id, art.artifact_id],
+                )
+                .map_err(db_err)?;
+            }
+            for aid in &row.artifact_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+                     VALUES (?1, ?2)",
+                    params![row.session_id, aid],
+                )
+                .map_err(db_err)?;
+            }
+
             let msg = MailboxMessage {
                 message_id: row.message_id,
                 cursor: Cursor(new_rev),

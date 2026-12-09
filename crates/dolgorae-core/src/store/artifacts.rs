@@ -13,6 +13,7 @@ impl Store {
         &self,
         art: ArtifactRef,
         root_session_id: Option<String>,
+        session_id: Option<String>,
     ) -> Result<(), CoreError> {
         self.with_tx(move |tx| {
             let now = now_rfc3339();
@@ -36,6 +37,14 @@ impl Store {
                     "INSERT OR IGNORE INTO artifact_scopes (artifact_id, root_session_id)
                      VALUES (?1, ?2)",
                     params![art.artifact_id, root],
+                )
+                .map_err(db_err)?;
+            }
+            if let Some(sid) = session_id {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
+                     VALUES (?1, ?2)",
+                    params![sid, art.artifact_id],
                 )
                 .map_err(db_err)?;
             }

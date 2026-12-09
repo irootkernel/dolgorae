@@ -1584,3 +1584,154 @@ fn cli_session_turns_and_turn_get_json_and_human() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 }
+
+#[test]
+fn cli_session_purge_and_exit_proof_json_and_human() {
+    let home = TempDir::new("t129-home");
+    let ws = TempDir::new("t129-ws");
+    let bins = TempDir::new("t129-bins");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let fake_claude = make_python_wrapper(
+        bins.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let fake_agy = make_python_wrapper(
+        bins.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+
+    let mut serve_cmd = Command::new(dolgorae_bin());
+    serve_cmd
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env("DOLGORAE_CODEX_BIN", &fake_codex)
+        .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
+        .env("DOLGORAE_AGY_BIN", &fake_agy)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let daemon = ChildGuard::new(serve_cmd.spawn().expect("spawn dolgorae serve"));
+
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "daemon socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let started = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+        ],
+    );
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    assert!(started.get("exit_proof").is_none());
+
+    // Purging active session fails with non-zero exit code.
+    let active_purge = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "purge", &sid])
+        .output()
+        .expect("run active session purge");
+    assert!(!active_purge.status.success());
+
+    // Close session in human-readable mode and verify exit_proof is formatted.
+    let close_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "close", &sid])
+        .output()
+        .expect("run human session close");
+    assert!(close_human.status.success());
+    let close_human_str = String::from_utf8_lossy(&close_human.stdout);
+    assert!(
+        close_human_str.contains("exit_proof=(") && close_human_str.contains("pgid_empty="),
+        "expected formatted exit_proof on human session close: {close_human_str}"
+    );
+
+    // JSON `session get` reports persisted exit_proof with separate leader_exit & pgid_empty.
+    let fetched = run_cli_json(home.path(), &sock, &[], &["session", "get", &sid]);
+    assert_eq!(fetched["status"], "closed");
+    assert!(fetched["exit_proof"]["leader_exit"]["kind"].is_string());
+    assert!(fetched["exit_proof"]["pgid_empty"].is_string());
+
+    // Human-readable `session get` also formats exit_proof.
+    let get_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "get", &sid])
+        .output()
+        .expect("run human session get");
+    assert!(get_human.status.success());
+    assert!(String::from_utf8_lossy(&get_human.stdout).contains("exit_proof=("));
+
+    // Purge session with --json and verify confirmation payload.
+    let purged = run_cli_json(home.path(), &sock, &[], &["session", "purge", &sid]);
+    assert_eq!(purged["session_id"], sid);
+    assert_eq!(purged["purged"], json!(true));
+    assert!(purged["deleted_events"].as_u64().unwrap() >= 2);
+
+    // Repeat purge fails non-zero (404 NOT_FOUND).
+    let repeat_purge = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "purge", &sid])
+        .output()
+        .expect("run repeat session purge");
+    assert!(!repeat_purge.status.success());
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

@@ -9,6 +9,17 @@ development commits.
 
 ### Added
 
+- Add session purge (`POST /v2/sessions/{id}/purge`, External Host MCP
+  `dolgorae_session_purge`, CLI `session purge`) returning an explicit
+  `PurgeSessionResponse` (`403 FORBIDDEN_SCOPE` for scoped actors,
+  `409 SNAPSHOT_CONFLICT` for non-closed sessions or parents with unpurged
+  children, `404 NOT_FOUND` on missing or repeated purge) that permanently
+  deletes session records, events, turns, interactions, mailbox messages, and
+  unshared artifact blobs while preserving artifacts referenced by other
+  sessions; persist `exit_proof` on closed/failed `SessionSnapshot`s (across
+  graceful close, unexpected driver exit, timeout, idempotent re-close, and
+  recovered idle close, and on `session_closed` events) via an atomic SQLite
+  `v4 -> v5` migration (`exit_proof_json` and `session_artifacts`).
 - Expose status-only turn records (`GET /v2/sessions/{id}/turns`,
   `GET /v2/sessions/{id}/turns/{turn_id}`, MCP
   `dolgorae_turn_list`/`dolgorae_turn_get`, CLI `session turns`/`session turn-get`)

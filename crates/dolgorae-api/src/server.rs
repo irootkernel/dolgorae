@@ -1,4 +1,4 @@
-//! Exclusive daemon locking, safe Unix domain socket binding, and the 21-route
+//! Exclusive daemon locking, safe Unix domain socket binding, and the 22-route
 //! Axum HTTP/1.1 JSON + SSE router.
 
 use std::collections::HashMap;
@@ -260,6 +260,7 @@ fn build_router(state: AppState) -> Router {
             "/v2/sessions/{session_id}",
             get(get_session).delete(close_session),
         )
+        .route("/v2/sessions/{session_id}/purge", post(purge_session))
         .route("/v2/sessions/{session_id}/resume", post(resume_session))
         .route(
             "/v2/sessions/{session_id}/turns",
@@ -370,7 +371,7 @@ fn parse_opt_bool(params: &HashMap<String, String>, key: &str) -> Result<Option<
 }
 
 // ---------------------------------------------------------------------------
-// Route handlers (all 21 OpenAPI v2 routes)
+// Route handlers (all 22 OpenAPI v2 routes)
 // ---------------------------------------------------------------------------
 
 async fn get_health() -> Response {
@@ -533,6 +534,21 @@ async fn close_session(
     };
     match state.engine.close_session(&caller, &session_id).await {
         Ok(snap) => Json(snap).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn purge_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    let caller = match resolve_caller(&state.engine, &headers).await {
+        Ok(c) => c,
+        Err(err) => return error_response(err),
+    };
+    match state.engine.purge_session(&caller, &session_id).await {
+        Ok(resp) => Json(resp).into_response(),
         Err(err) => error_response(err),
     }
 }

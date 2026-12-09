@@ -1292,7 +1292,9 @@ drivers (`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` after
   before session creation returns, enforces required constraints (`501
   DRIVER_UNSUPPORTED`), persists `constraints`, `effective_settings`, and turn
   records in SQLite (`SCHEMA_VERSION = 3` originally added constraints and
-  effective settings; `SCHEMA_VERSION = 4` adds turn-record metadata columns),
+  effective settings; `SCHEMA_VERSION = 4` adds turn-record metadata columns;
+  `SCHEMA_VERSION = 5` adds `sessions.exit_proof_json` and `session_artifacts`
+  ownership tracking),
   and overlays the live session-wide
   `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
   driver advertises `DriverCapabilities.qualified_versions: Vec<String>`

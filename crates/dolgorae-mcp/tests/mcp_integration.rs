@@ -338,7 +338,7 @@ async fn external_host_mode_epic_squad_workflow() {
     .unwrap();
     let mut h = McpTestHarness::spawn(mcp);
 
-    // Initialize + tools/list (exact 17 external tools with inputSchema).
+    // Initialize + tools/list (exact 18 external tools with inputSchema).
     let init = h
         .rpc("initialize", json!({ "protocolVersion": "2025-06-18" }))
         .await;
@@ -347,7 +347,7 @@ async fn external_host_mode_epic_squad_workflow() {
 
     let list = h.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     assert!(tools.iter().all(|t| t.get("inputSchema").is_some()));
 
     // Start two WorkspaceWrite workers (epic-squad pattern).
@@ -1566,6 +1566,113 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
         )
         .await;
     assert!(is_err_s && missing_s["error"]["code"] == "NOT_FOUND");
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn mcp_session_purge_and_exit_proof_external_only() {
+    let home = TempDir::new("mcp-t129-home");
+    let ws = TempDir::new("mcp-t129-ws");
+    let drv = MockDriver::new();
+    let (sock, engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
+
+    let ext_mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ExternalHost,
+        socket_path: sock.clone(),
+        actor_token: None,
+        self_session_id: None,
+    })
+    .unwrap();
+    let mut ext = McpTestHarness::spawn(ext_mcp);
+
+    // External Host tools/list exposes dolgorae_session_purge.
+    let list = ext.rpc("tools/list", json!({})).await;
+    let ext_names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(ext_names.contains(&"dolgorae_session_purge"));
+
+    let (is_err, sess) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "allow_delegation": true,
+                "context_refs": ["aq:podway:task:t129-mcp"]
+            }),
+        )
+        .await;
+    assert!(!is_err, "start failed: {sess}");
+    assert!(sess.get("exit_proof").is_none());
+    assert!(sess.get("context_refs").is_none());
+    let sid = sess["session_id"].as_str().unwrap().to_owned();
+
+    // Scoped actor mode must NOT expose or allow dolgorae_session_purge.
+    let token = engine
+        .mint_actor_token(&dolgorae_core::CallerContext::ExternalHost, &sid)
+        .await
+        .unwrap();
+    let scoped_mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ScopedActor,
+        socket_path: sock.clone(),
+        actor_token: Some(token),
+        self_session_id: Some(sid.clone()),
+    })
+    .unwrap();
+    let mut scoped = McpTestHarness::spawn(scoped_mcp);
+    let scoped_list = scoped.rpc("tools/list", json!({})).await;
+    let scoped_names: Vec<&str> = scoped_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!scoped_names.contains(&"dolgorae_session_purge"));
+    let (scoped_err, _) = scoped
+        .call_tool("dolgorae_session_purge", json!({ "session_id": sid }))
+        .await;
+    assert!(scoped_err);
+
+    // Purging active session returns SNAPSHOT_CONFLICT.
+    let (active_err, active_val) = ext
+        .call_tool("dolgorae_session_purge", json!({ "session_id": sid }))
+        .await;
+    assert!(active_err && active_val["error"]["code"] == "SNAPSHOT_CONFLICT");
+
+    // Close returns persisted exit_proof (while omitting context_refs under D11).
+    let (close_err, closed) = ext
+        .call_tool("dolgorae_session_close", json!({ "session_id": sid }))
+        .await;
+    assert!(!close_err, "close failed: {closed}");
+    assert!(closed.get("exit_proof").is_some());
+    assert!(closed.get("context_refs").is_none());
+
+    let (get_err, fetched) = ext
+        .call_tool("dolgorae_session_get", json!({ "session_id": sid }))
+        .await;
+    assert!(!get_err);
+    assert_eq!(fetched["exit_proof"], closed["exit_proof"]);
+    assert!(fetched.get("context_refs").is_none());
+
+    // Purge returns explicit confirmation payload, and repeat returns NOT_FOUND.
+    let (purge_err, purged) = ext
+        .call_tool("dolgorae_session_purge", json!({ "session_id": sid }))
+        .await;
+    assert!(!purge_err, "purge failed: {purged}");
+    assert_eq!(purged["session_id"], sid);
+    assert_eq!(purged["purged"], json!(true));
+    assert!(purged["deleted_events"].as_u64().unwrap() >= 2);
+
+    let (repeat_err, repeat_val) = ext
+        .call_tool("dolgorae_session_purge", json!({ "session_id": sid }))
+        .await;
+    assert!(repeat_err && repeat_val["error"]["code"] == "NOT_FOUND");
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

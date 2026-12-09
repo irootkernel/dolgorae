@@ -277,9 +277,9 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 | --- | --- | --- |
 | `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints` or `mcp_servers` fields, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
-| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, or scoped actor attempting to attach caller-supplied `mcp_servers` |
+| `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, or scoped actor attempting to purge sessions or attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
-| `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency mismatch on `turn_id`, `session_generation`, or revision stamps |
+| `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency mismatch on `turn_id`, `session_generation`, or revision stamps, or purging a non-closed session or a session with unpurged children |
 | `DELEGATION_DEPTH_EXCEEDED` | `409` | Delegated child `depth = parent.depth + 1` exceeds `SessionPolicy.max_delegation_depth` |
 | `DELEGATION_CYCLE` | `409` | Ancestor `(role, workspace)` delegation re-entry or cyclic delegation wait graph |
 | `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB` or artifact `> 64 MiB` |
@@ -950,12 +950,13 @@ prerequisite before `EPIC-028` starts).*
   in the `DELETE /v2/sessions/{id}` response). Escaped descendants (such as
   `setsid` grandchildren, `DF-V2-001`) and sessions recovered after a daemon
   restart report `unknown`.
-- **Session purge**: Permanently deletes a closed session's database records,
-  durable events, mailbox messages, and unshared artifacts while preserving
-  artifacts referenced by any other session, returning an **explicit purge
-  confirmation payload** (session ID and purge confirmation details). Purging a
-  non-closed session is rejected (`409 SNAPSHOT_CONFLICT`); purging a session
-  that was already purged (or does not exist) returns `404 NOT_FOUND`.
+- **Session purge**: Permanently deletes a `closed` or `failed` session's
+  database records, durable events, mailbox messages, and unshared artifacts
+  while preserving artifacts referenced by any other session, returning an
+  **explicit purge confirmation payload** (session ID and purge confirmation
+  details). Purging a non-closed/non-failed session or a parent with unpurged
+  children is rejected (`409 SNAPSHOT_CONFLICT`); purging a session that was
+  already purged (or does not exist) returns `404 NOT_FOUND`.
 - **Orphan-session discovery (`EPIC-036` `TASK-138`, Section 15)**: Callers that need to
   discover orphaned sessions after a crash or lost `POST /v2/sessions` response
   pass a caller-owned typed correlation reference in `context_refs` at session

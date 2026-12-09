@@ -1,7 +1,7 @@
 //! Durable session lifecycle, startup recovery, graceful detach, and resume rollback.
 
 use dolgorae_spi::{
-    ApprovalBehaviorValue, DriverErrorKind, EffectiveSetting, EffectiveSettings,
+    ApprovalBehaviorValue, DriverErrorKind, EffectiveSetting, EffectiveSettings, ExitProof,
     OutputSchemaReport, SessionConstraints, TurnTerminalStatus,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -9,7 +9,8 @@ use serde_json::json;
 
 use crate::error::CoreError;
 use crate::types::{
-    Cursor, SessionEvent, SessionFilter, SessionPolicy, SessionSnapshot, SessionStatus, now_rfc3339,
+    Cursor, PurgeSessionResponse, SessionEvent, SessionFilter, SessionPolicy, SessionSnapshot,
+    SessionStatus, now_rfc3339,
 };
 
 use super::events::append_event_tx;
@@ -317,6 +318,7 @@ impl Store {
                      access = ?4,
                      approval_policy = ?5,
                      effective_settings_json = ?6,
+                     exit_proof_json = NULL,
                      status = 'active',
                      active_turn_id = NULL,
                      session_generation = session_generation + 1,
@@ -491,6 +493,8 @@ impl Store {
         session_id: &str,
         target_status: SessionStatus,
         reason: Option<String>,
+        exit_proof: Option<ExitProof>,
+        expected_generation: Option<u64>,
     ) -> Result<(SessionSnapshot, Vec<SessionEvent>), CoreError> {
         let sid = session_id.to_owned();
         let max_ret = self.max_retained_events();
@@ -500,14 +504,214 @@ impl Store {
             if matches!(
                 current.snapshot.status,
                 SessionStatus::Closed | SessionStatus::Failed
-            ) {
+            ) || expected_generation
+                .is_some_and(|exp| current.snapshot.session_generation != exp)
+            {
                 return Ok((current.snapshot, Vec::new()));
             }
 
-            let events =
-                finalize_closed_or_failed_tx(tx, max_ret, &sid, &now, target_status, reason)?;
+            let events = finalize_closed_or_failed_tx(
+                tx,
+                max_ret,
+                &sid,
+                &now,
+                target_status,
+                reason,
+                exit_proof,
+            )?;
             let snap = load_session_record_tx(tx, &sid)?.snapshot;
             Ok((snap, events))
+        })
+        .await
+    }
+
+    /// Permanently deletes a closed or failed session's durable records, events,
+    /// turns, interactions, mailbox messages, and unshared artifact metadata,
+    /// returning the confirmation payload plus SHA-256 digests of blobs that are
+    /// no longer referenced by any remaining `artifacts` row.
+    pub(crate) async fn purge_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(PurgeSessionResponse, Vec<String>), CoreError> {
+        let sid = session_id.to_owned();
+        self.with_tx(move |tx| {
+            let rec = load_session_record_tx(tx, &sid)?;
+            if !matches!(
+                rec.snapshot.status,
+                SessionStatus::Closed | SessionStatus::Failed
+            ) {
+                return Err(CoreError::snapshot_conflict(format!(
+                    "cannot purge session '{sid}' while status is '{}' (must be closed or failed)",
+                    rec.snapshot.status.as_str()
+                )));
+            }
+
+            let has_child: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE parent_session_id = ?1 LIMIT 1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if has_child.is_some() {
+                return Err(CoreError::snapshot_conflict(format!(
+                    "cannot purge session '{sid}' while child sessions remain unpurged"
+                )));
+            }
+
+            let deleted_events: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let deleted_turns: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let deleted_interactions: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM interactions WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let deleted_mailbox_messages: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM mailbox_messages WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+
+            let root_session_id = rec.snapshot.root_session_id.clone();
+            let root_session_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE root_session_id = ?1",
+                    params![root_session_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let is_last_in_root = root_session_count <= 1;
+
+            let mut candidates = std::collections::BTreeSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT artifact_id FROM session_artifacts WHERE session_id = ?1")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![sid], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?;
+                for row in rows {
+                    candidates.insert(row.map_err(db_err)?);
+                }
+            }
+            if is_last_in_root {
+                let mut stmt = tx
+                    .prepare("SELECT artifact_id FROM artifact_scopes WHERE root_session_id = ?1")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![root_session_id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?;
+                for row in rows {
+                    candidates.insert(row.map_err(db_err)?);
+                }
+            }
+
+            tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![sid])
+                .map_err(db_err)?;
+
+            if is_last_in_root {
+                tx.execute(
+                    "DELETE FROM artifact_scopes WHERE root_session_id = ?1",
+                    params![root_session_id],
+                )
+                .map_err(db_err)?;
+            }
+
+            let mut deleted_artifacts = 0u64;
+            let mut preserved_shared_artifacts = 0u64;
+            let mut unreferenced_sha256s = Vec::new();
+
+            for aid in candidates {
+                let referenced_by_other_session: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM session_artifacts WHERE artifact_id = ?1 LIMIT 1",
+                        params![aid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let referenced_by_other_root: Option<i64> = if referenced_by_other_session.is_some()
+                {
+                    Some(1)
+                } else {
+                    tx.query_row(
+                        "SELECT 1 FROM artifact_scopes
+                         WHERE artifact_id = ?1 AND root_session_id != ?2 LIMIT 1",
+                        params![aid, root_session_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                };
+
+                if referenced_by_other_session.is_some() || referenced_by_other_root.is_some() {
+                    preserved_shared_artifacts += 1;
+                    continue;
+                }
+
+                // No surviving session in this root or another root references `aid`; drop any
+                // same-root scope grant alongside its metadata row so child purges reclaim blobs.
+                tx.execute(
+                    "DELETE FROM artifact_scopes WHERE artifact_id = ?1 AND root_session_id = ?2",
+                    params![aid, root_session_id],
+                )
+                .map_err(db_err)?;
+
+                let sha256: Option<String> = tx
+                    .query_row(
+                        "SELECT sha256 FROM artifacts WHERE artifact_id = ?1",
+                        params![aid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if let Some(sha) = sha256 {
+                    tx.execute("DELETE FROM artifacts WHERE artifact_id = ?1", params![aid])
+                        .map_err(db_err)?;
+                    deleted_artifacts += 1;
+                    let sha_still_used: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM artifacts WHERE sha256 = ?1 LIMIT 1",
+                            params![sha],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    if sha_still_used.is_none() {
+                        unreferenced_sha256s.push(sha);
+                    }
+                }
+            }
+
+            let resp = PurgeSessionResponse {
+                session_id: sid,
+                purged: true,
+                purged_at: now_rfc3339(),
+                deleted_events: deleted_events.max(0) as u64,
+                deleted_turns: deleted_turns.max(0) as u64,
+                deleted_interactions: deleted_interactions.max(0) as u64,
+                deleted_mailbox_messages: deleted_mailbox_messages.max(0) as u64,
+                deleted_artifacts,
+                preserved_shared_artifacts,
+            };
+            Ok((resp, unreferenced_sha256s))
         })
         .await
     }
@@ -522,6 +726,7 @@ impl Store {
         expected_generation: u64,
         error_message: &str,
         native_code: Option<&str>,
+        exit_proof: Option<ExitProof>,
     ) -> Result<Vec<SessionEvent>, CoreError> {
         let sid = session_id.to_owned();
         let err_msg = error_message.to_owned();
@@ -614,6 +819,7 @@ impl Store {
                 &now,
                 SessionStatus::Failed,
                 Some(format!("turn submission timeout: {err_msg}")),
+                exit_proof,
             )?;
             events.append(&mut closed_events);
 
@@ -744,6 +950,7 @@ pub(super) fn detach_active_session_tx(
         "UPDATE sessions
          SET status = 'idle',
              active_turn_id = NULL,
+             exit_proof_json = NULL,
              session_generation = session_generation + 1,
              updated_at = ?1
          WHERE session_id = ?2",
@@ -784,6 +991,7 @@ pub(super) fn finalize_closed_or_failed_tx(
     now: &str,
     target_status: SessionStatus,
     reason: Option<String>,
+    exit_proof: Option<ExitProof>,
 ) -> Result<Vec<SessionEvent>, CoreError> {
     tx.execute(
         "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
@@ -814,14 +1022,18 @@ pub(super) fn finalize_closed_or_failed_tx(
     )
     .map_err(db_err)?;
 
+    let effective_proof = exit_proof.unwrap_or_else(ExitProof::unknown);
+    let exit_proof_json = serde_json::to_string(&effective_proof).map_err(ser_err)?;
+
     tx.execute(
         "UPDATE sessions
          SET status = ?1,
              active_turn_id = NULL,
+             exit_proof_json = ?2,
              session_generation = session_generation + 1,
-             updated_at = ?2
-         WHERE session_id = ?3",
-        params![target_status.as_str(), now, session_id],
+             updated_at = ?3
+         WHERE session_id = ?4",
+        params![target_status.as_str(), exit_proof_json, now, session_id],
     )
     .map_err(db_err)?;
 
@@ -837,6 +1049,7 @@ pub(super) fn finalize_closed_or_failed_tx(
                 "session_id": session_id,
                 "status": target_status,
                 "reason": reason,
+                "exit_proof": effective_proof,
             }),
             artifact: None,
             bump_interaction_revision: false,
@@ -871,6 +1084,7 @@ pub(super) fn load_session_record_tx(
         output_schema_json: Option<String>,
         constraints_json: Option<String>,
         effective_settings_json: Option<String>,
+        exit_proof_json: Option<String>,
         session_generation: i64,
         revision: i64,
         interaction_revision: i64,
@@ -885,7 +1099,7 @@ pub(super) fn load_session_record_tx(
                     role, role_instructions, driver, provider_session_id,
                     model, effort, workspace, status, access, approval_policy,
                     output_schema_json, constraints_json, effective_settings_json,
-                    session_generation, revision,
+                    exit_proof_json, session_generation, revision,
                     interaction_revision, earliest_retained_cursor, active_turn_id
              FROM sessions WHERE session_id = ?1",
             params![session_id],
@@ -911,11 +1125,12 @@ pub(super) fn load_session_record_tx(
                     output_schema_json: r.get(17)?,
                     constraints_json: r.get(18)?,
                     effective_settings_json: r.get(19)?,
-                    session_generation: r.get(20)?,
-                    revision: r.get(21)?,
-                    interaction_revision: r.get(22)?,
-                    earliest_retained_cursor: r.get(23)?,
-                    active_turn_id: r.get(24)?,
+                    exit_proof_json: r.get(20)?,
+                    session_generation: r.get(21)?,
+                    revision: r.get(22)?,
+                    interaction_revision: r.get(23)?,
+                    earliest_retained_cursor: r.get(24)?,
+                    active_turn_id: r.get(25)?,
                 })
             },
         )
@@ -995,6 +1210,14 @@ pub(super) fn load_session_record_tx(
         }
     }
     let rev_u64 = r.revision as u64;
+    let status = SessionStatus::parse_str(&r.status_str)?;
+    let exit_proof: Option<ExitProof> = match r.exit_proof_json {
+        Some(s) => Some(serde_json::from_str(&s).map_err(de_err)?),
+        None if matches!(status, SessionStatus::Closed | SessionStatus::Failed) => {
+            Some(ExitProof::unknown())
+        }
+        None => None,
+    };
 
     Ok(SessionRecord {
         snapshot: SessionSnapshot {
@@ -1011,7 +1234,7 @@ pub(super) fn load_session_record_tx(
             model: r.model,
             effort: r.effort,
             workspace: r.workspace,
-            status: SessionStatus::parse_str(&r.status_str)?,
+            status,
             access: parse_access(&r.access_str)?,
             approval_policy,
             session_generation: r.session_generation as u64,
@@ -1022,6 +1245,7 @@ pub(super) fn load_session_record_tx(
             pending_interaction_count: pending_count as u64,
             context_refs,
             effective_settings,
+            exit_proof,
         },
         allow_delegation: r.allow_delegation != 0,
         provider_session_id: r.provider_session_id,
@@ -1128,7 +1352,13 @@ mod tests {
 
         // Closed session is preserved cleanly.
         let _ = store
-            .close_or_fail_session("sess-1", SessionStatus::Closed, Some("done".to_owned()))
+            .close_or_fail_session(
+                "sess-1",
+                SessionStatus::Closed,
+                Some("done".to_owned()),
+                None,
+                None,
+            )
             .await
             .expect("close");
         let (still_closed, evs3) = store
