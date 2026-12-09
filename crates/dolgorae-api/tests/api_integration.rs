@@ -2507,9 +2507,9 @@ async fn task128_turn_records_http_endpoints_and_precedence() {
 async fn http_session_purge_and_persisted_exit_proof() {
     use dolgorae_core::{ExitProof, LeaderExitStatus, PgidEmptyStatus, PurgeSessionResponse};
     use dolgorae_spi::{
-        AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession, EventReceiver,
-        EventSender, InteractionAnswer, ResumeSpec, SessionCapabilities, SessionSpec, TurnAck,
-        TurnInput, event_channel,
+        AgentDriver, DriverCapabilities, DriverError, DriverSession, EventReceiver, EventSender,
+        InteractionAnswer, ResumeSpec, SessionCapabilities, SessionSpec, TurnAck, TurnInput,
+        event_channel,
     };
     use std::future::Future;
     use std::pin::Pin;
@@ -2608,7 +2608,7 @@ async fn http_session_purge_and_persisted_exit_proof() {
                     unavailable_reason: None,
                     models: Vec::new(),
                     qualified_versions: Vec::new(),
-                    features: DriverFeatures::default(),
+                    features: Default::default(),
                     supports_effort: true,
                     supports_interactive_approval: true,
                     native_output_schema: false,
@@ -3036,18 +3036,51 @@ async fn task131_http_mailbox_notes_profiles_limits_and_self_only_scope() {
     assert_eq!(self_msg["sender_kind"], "self");
     assert_eq!(self_msg["kind"], "result");
 
-    // Count limit (2) reached -> 3rd message returns 413 with limit_kind == mailbox_message_count.
-    let third_body = serde_json::to_string(&json!({ "body": "third" })).unwrap();
-    let third_req = format!(
-        "POST /v2/sessions/{sid}/mailbox HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        third_body.len(),
-        third_body
+    // Self reaches non-host count limit (2), while Host still has its own pending bucket (2).
+    let self_msg_2: Value = self_client
+        .post_json(
+            &format!("/v2/sessions/{sid}/mailbox"),
+            &json!({ "kind": "note", "body": "second self note" }),
+        )
+        .await
+        .expect("2nd self send");
+    assert_eq!(self_msg_2["sender_kind"], "self");
+
+    let third_self_body = serde_json::to_string(&json!({ "body": "third self fails" })).unwrap();
+    let third_self_req = format!(
+        "POST /v2/sessions/{sid}/mailbox HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        self_tok.as_str(),
+        third_self_body.len(),
+        third_self_body
     );
-    let (cnt_st, cnt_resp) = raw_http(&socket_path, &third_req).await;
+    let (cnt_st, cnt_resp) = raw_http(&socket_path, &third_self_req).await;
     assert_eq!(cnt_st, 413);
     assert_eq!(cnt_resp["error"]["code"], "PAYLOAD_TOO_LARGE");
     assert_eq!(
         cnt_resp["error"]["details"]["limit_kind"],
+        "mailbox_message_count"
+    );
+
+    // Host pending bucket stays open despite self/actor saturation until host pending reaches 2.
+    let m2: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/mailbox"),
+            &json!({ "kind": "alert", "body": "second host alert" }),
+        )
+        .await
+        .expect("2nd host alert succeeds while actor bucket is full");
+    assert_eq!(m2["sender_kind"], "host");
+    let third_host_body =
+        serde_json::to_string(&json!({ "kind": "alert", "body": "third host fails" })).unwrap();
+    let third_host_req = format!(
+        "POST /v2/sessions/{sid}/mailbox HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        third_host_body.len(),
+        third_host_body
+    );
+    let (h_st, h_resp) = raw_http(&socket_path, &third_host_req).await;
+    assert_eq!(h_st, 413);
+    assert_eq!(
+        h_resp["error"]["details"]["limit_kind"],
         "mailbox_message_count"
     );
 
@@ -3089,9 +3122,11 @@ async fn task131_http_mailbox_notes_profiles_limits_and_self_only_scope() {
     let delivered = turns["turns"][0]["delivered_mailbox_message_ids"]
         .as_array()
         .unwrap();
-    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered.len(), 4);
     assert_eq!(delivered[0], m1["message_id"]);
     assert_eq!(delivered[1], self_msg["message_id"]);
+    assert_eq!(delivered[2], self_msg_2["message_id"]);
+    assert_eq!(delivered[3], m2["message_id"]);
 
     // Reject unknown fields (such as mailbox_tools) on resume with 400 BAD_REQUEST.
     let bad_res_body = serde_json::to_string(&json!({ "mailbox_tools": "full" })).unwrap();
@@ -3105,5 +3140,425 @@ async fn task131_http_mailbox_notes_profiles_limits_and_self_only_scope() {
     assert_eq!(bad_res_resp["error"]["code"], "BAD_REQUEST");
 
     let _ = shutdown_tx.send(());
+    handle.await.expect("join").expect("stop");
+}
+
+#[tokio::test]
+async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Mutex as TokioMutex;
+
+    struct FramingMockSession {
+        prov_id: String,
+        tx: EventSender,
+        rx: Mutex<Option<EventReceiver>>,
+        prompts: Arc<TokioMutex<Vec<String>>>,
+        turn_seq: AtomicU64,
+    }
+    impl DriverSession for FramingMockSession {
+        fn provider_session_id(&self) -> &str {
+            &self.prov_id
+        }
+        fn session_capabilities(&self) -> dolgorae_spi::SessionCapabilities {
+            dolgorae_spi::SessionCapabilities {
+                resume: Some(true),
+                ..Default::default()
+            }
+        }
+        fn take_events(&mut self) -> Option<EventReceiver> {
+            self.rx.lock().unwrap().take()
+        }
+        fn send_turn<'life0, 'async_trait>(
+            &'life0 self,
+            input: dolgorae_core::TurnInput,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let prompts = Arc::clone(&self.prompts);
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let tid = format!("frm-turn-{n}");
+                prompts.lock().await.push(input.text);
+                let tid_bg = tid.clone();
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(NormalizedEvent::TurnCompleted {
+                            turn_id: tid_bg,
+                            status: dolgorae_core::TurnTerminalStatus::Completed,
+                            error: None,
+                        })
+                        .await;
+                });
+                Ok(TurnAck::new(tid))
+            })
+        }
+        fn interrupt_turn<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _: &'life1 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn answer_interaction<'life0, 'async_trait>(
+            &'life0 self,
+            _: InteractionAnswer,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(ExitProof::unknown()) })
+        }
+    }
+    struct FramingDriver {
+        seq: AtomicU64,
+        prompts: Arc<TokioMutex<Vec<String>>>,
+        started: Arc<std::sync::Mutex<Vec<SessionSpec>>>,
+        resumed: Arc<std::sync::Mutex<Vec<ResumeSpec>>>,
+        _marker: AtomicBool,
+    }
+    impl AgentDriver for FramingDriver {
+        fn driver_id(&self) -> &'static str {
+            "framing-drv"
+        }
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Ok(DriverCapabilities {
+                    driver_id: "framing-drv".to_owned(),
+                    cli_version: Some("1.0.0".to_owned()),
+                    available: true,
+                    unavailable_reason: None,
+                    models: Vec::new(),
+                    qualified_versions: Vec::new(),
+                    features: Default::default(),
+                    supports_effort: true,
+                    supports_interactive_approval: true,
+                    native_output_schema: true,
+                    supports_mcp_injection: true,
+                    supports_resume: true,
+                })
+            })
+        }
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let prompts = Arc::clone(&self.prompts);
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                started.lock().unwrap().push(spec);
+                let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = event_channel(16);
+                Ok(Box::new(FramingMockSession {
+                    prov_id: format!("frm-{n}"),
+                    tx,
+                    rx: Mutex::new(Some(rx)),
+                    prompts,
+                    turn_seq: AtomicU64::new(0),
+                }) as Box<dyn DriverSession>)
+            })
+        }
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let prompts = Arc::clone(&self.prompts);
+            let resumed = Arc::clone(&self.resumed);
+            Box::pin(async move {
+                resumed.lock().unwrap().push(spec.clone());
+                let (tx, rx) = event_channel(16);
+                Ok(Box::new(FramingMockSession {
+                    prov_id: spec.provider_session_id,
+                    tx,
+                    rx: Mutex::new(Some(rx)),
+                    prompts,
+                    turn_seq: AtomicU64::new(0),
+                }) as Box<dyn DriverSession>)
+            })
+        }
+    }
+
+    let home = TempDir::new("api-t131-prof-home");
+    let ws = TempDir::new("api-t131-prof-ws");
+    let prompts = Arc::new(TokioMutex::new(Vec::new()));
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let resumed = Arc::new(Mutex::new(Vec::new()));
+    let drv = Arc::new(FramingDriver {
+        seq: AtomicU64::new(0),
+        prompts: Arc::clone(&prompts),
+        started: Arc::clone(&started),
+        resumed: Arc::clone(&resumed),
+        _marker: AtomicBool::new(false),
+    });
+
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    let sock = home.path().join("run/dolgorae.sock");
+    cfg.socket_path = Some(sock.clone());
+    cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    let engine = Arc::new(CoreEngine::new(cfg, vec![drv]).await.expect("engine"));
+    let lock = DaemonLock::acquire(home.path()).expect("lock");
+    let bound = BoundUdsServer::bind(lock, Arc::clone(&engine), ServerConfig::new(sock.clone()))
+        .await
+        .expect("bind");
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        bound
+            .serve_until(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+    let client = UdsClient::new(sock.clone());
+
+    // A. Default non-delegating root -> mailbox_tools="none", mailbox_output_available=false (start + resume).
+    let none_root: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({ "workspace": ws.path(), "driver": "framing-drv" }),
+        )
+        .await
+        .expect("none root");
+    assert_eq!(none_root["mailbox_tools"], "none");
+    assert_eq!(
+        none_root["effective_settings"]["mailbox_output_available"],
+        json!({ "value": false, "evidence": "dolgorae_enforced" })
+    );
+    let none_sid = none_root["session_id"].as_str().unwrap();
+    let none_res: Value = client
+        .post_json(&format!("/v2/sessions/{none_sid}/resume"), &json!({}))
+        .await
+        .expect("resume none");
+    assert_eq!(none_res["mailbox_tools"], "none");
+
+    // B. Non-delegating root rejecting mailbox_tools="full" -> 400.
+    let full_bad_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "framing-drv",
+        "mailbox_tools": "full"
+    }))
+    .unwrap();
+    let full_bad_req = format!(
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        full_bad_body.len(),
+        full_bad_body
+    );
+    let (st_fb, _) = raw_http(&sock, &full_bad_req).await;
+    assert_eq!(st_fb, 400);
+
+    // C. Delegating root -> mailbox_tools="full" (start + resume), self_only rejected 400.
+    let del_so_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "framing-drv",
+        "allow_delegation": true,
+        "mailbox_tools": "self_only"
+    }))
+    .unwrap();
+    let del_so_req = format!(
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        del_so_body.len(),
+        del_so_body
+    );
+    let (st_ds, _) = raw_http(&sock, &del_so_req).await;
+    assert_eq!(st_ds, 400);
+
+    let root_full: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({ "workspace": ws.path(), "driver": "framing-drv", "allow_delegation": true }),
+        )
+        .await
+        .expect("delegating root");
+    assert_eq!(root_full["mailbox_tools"], "full");
+    let root_sid = root_full["session_id"].as_str().unwrap().to_owned();
+    let root_res: Value = client
+        .post_json(&format!("/v2/sessions/{root_sid}/resume"), &json!({}))
+        .await
+        .expect("resume root");
+    assert_eq!(root_res["mailbox_tools"], "full");
+
+    // D. Delegated child session -> mailbox_tools="full" (start + resume), none rejected 400.
+    let child_bad_body = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "framing-drv",
+        "parent_session_id": root_sid,
+        "mailbox_tools": "none"
+    }))
+    .unwrap();
+    let child_bad_req = format!(
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        child_bad_body.len(),
+        child_bad_body
+    );
+    let (st_cb, _) = raw_http(&sock, &child_bad_req).await;
+    assert_eq!(st_cb, 400);
+
+    let child_full: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({ "workspace": ws.path(), "driver": "framing-drv", "parent_session_id": root_sid }),
+        )
+        .await
+        .expect("child");
+    assert_eq!(child_full["mailbox_tools"], "full");
+    let child_sid = child_full["session_id"].as_str().unwrap().to_owned();
+
+    // E. Post all 5 kinds & sender kinds before child turn 1; inspect framed prompt on turn 1 vs turn 2.
+    let mut expected_ids = Vec::new();
+    for (k, b) in [
+        ("message", "msg-body"),
+        ("note", "note-body"),
+        ("instruction", "inst-body"),
+        ("result", "res-body"),
+        ("alert", "alert-body"),
+    ] {
+        let m: Value = client
+            .post_json(
+                &format!("/v2/sessions/{child_sid}/mailbox"),
+                &json!({ "kind": k, "subject": format!("sub-{k}"), "body": b }),
+            )
+            .await
+            .expect("host post kind");
+        assert_eq!(m["kind"], k);
+        assert_eq!(m["sender_kind"], "host");
+        expected_ids.push(m["message_id"].as_str().unwrap().to_owned());
+    }
+    let child_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &child_sid)
+        .await
+        .unwrap();
+    let child_client = UdsClient::new(sock.clone()).with_bearer_token(child_tok);
+    let m_self: Value = child_client
+        .post_json(
+            &format!("/v2/sessions/{child_sid}/mailbox"),
+            &json!({ "kind": "note", "body": "self-note" }),
+        )
+        .await
+        .expect("self note");
+    assert_eq!(m_self["sender_kind"], "self");
+    expected_ids.push(m_self["message_id"].as_str().unwrap().to_owned());
+
+    let root_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &root_sid)
+        .await
+        .unwrap();
+    let root_client = UdsClient::new(sock.clone()).with_bearer_token(root_tok);
+    let m_actor: Value = root_client
+        .post_json(
+            &format!("/v2/sessions/{child_sid}/mailbox"),
+            &json!({ "kind": "instruction", "body": "parent-actor-inst" }),
+        )
+        .await
+        .expect("parent actor post");
+    assert_eq!(m_actor["sender_kind"], "actor");
+    expected_ids.push(m_actor["message_id"].as_str().unwrap().to_owned());
+
+    let t1: Value = client
+        .post_json(
+            &format!("/v2/sessions/{child_sid}/turns"),
+            &json!({ "text": "FIRST_TURN_PROMPT" }),
+        )
+        .await
+        .expect("child turn 1");
+    let t1_id = t1["turn_id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        let tr: Value = client
+            .get_json(&format!("/v2/sessions/{child_sid}/turns/{t1_id}"))
+            .await
+            .expect("poll turn 1");
+        if tr["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let t2: Value = client
+        .post_json(
+            &format!("/v2/sessions/{child_sid}/turns"),
+            &json!({ "text": "SECOND_TURN_PROMPT" }),
+        )
+        .await
+        .expect("child turn 2");
+    let t2_id = t2["turn_id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        let tr: Value = client
+            .get_json(&format!("/v2/sessions/{child_sid}/turns/{t2_id}"))
+            .await
+            .expect("poll turn 2");
+        if tr["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let cap_prompts = prompts.lock().await;
+    assert_eq!(cap_prompts.len(), 2);
+    let t1_prompt = &cap_prompts[0];
+    assert!(t1_prompt.contains("[kind: message | sender: host |"));
+    assert!(t1_prompt.contains("[kind: note | sender: host |"));
+    assert!(t1_prompt.contains("[kind: instruction | sender: host |"));
+    assert!(t1_prompt.contains("[kind: result | sender: host |"));
+    assert!(t1_prompt.contains("[kind: alert | sender: host |"));
+    assert!(t1_prompt.contains("[kind: note | sender: self |"));
+    assert!(t1_prompt.contains("[kind: instruction | sender: actor |"));
+    assert!(t1_prompt.contains("  | parent-actor-inst"));
+    assert_eq!(cap_prompts[1], "SECOND_TURN_PROMPT");
+
+    let turns: Value = client
+        .get_json(&format!("/v2/sessions/{child_sid}/turns"))
+        .await
+        .expect("turns");
+    assert_eq!(
+        turns["turns"][0]["delivered_mailbox_message_ids"],
+        serde_json::to_value(&expected_ids).unwrap()
+    );
+    assert_eq!(
+        turns["turns"][1]["delivered_mailbox_message_ids"],
+        json!([])
+    );
+
+    let _ = stop_tx.send(());
     handle.await.expect("join").expect("stop");
 }

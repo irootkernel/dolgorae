@@ -1295,7 +1295,9 @@ drivers (`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` after
   effective settings; `SCHEMA_VERSION = 4` adds turn-record metadata columns;
   `SCHEMA_VERSION = 5` adds `sessions.exit_proof_json` and `session_artifacts`
   ownership tracking; `SCHEMA_VERSION = 6` adds `sessions.instruction_name`
-  with backfill from `sessions.role` for inline instruction and role metadata),
+  with backfill from `sessions.role` for inline instruction and role metadata;
+  `SCHEMA_VERSION = 7` adds `sessions.mailbox_tool_profile` and
+  `mailbox_messages.{kind, sender_kind, delivered_in_turn_id}`),
   and overlays the live session-wide
   `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
   driver advertises `DriverCapabilities.qualified_versions: Vec<String>`

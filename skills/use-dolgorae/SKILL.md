@@ -107,7 +107,7 @@ Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 1. Confirm that the user explicitly requested a Dolgorae operation. Presence of
    this skill or a `.dolgorae/` directory never authorizes starting a daemon,
    launching external CLI sessions, using live accounts, mutating credentials,
-   or cancelling active work.
+   permanently purging stored sessions (`purge`), or cancelling active work.
 2. Always resolve and verify the exact executable before acting:
 
    ```sh

@@ -1018,24 +1018,8 @@ pub(super) fn finalize_closed_or_failed_tx(
     exit_proof: Option<ExitProof>,
 ) -> Result<Vec<SessionEvent>, CoreError> {
     tx.execute(
-        "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
-         WHERE session_id = ?1
-           AND delivered_in_turn_id IN (
-               SELECT turn_id FROM turns WHERE session_id = ?1 AND status = 'reserved'
-           )",
-        params![session_id],
-    )
-    .map_err(db_err)?;
-
-    tx.execute(
-        "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
-        params![session_id],
-    )
-    .map_err(db_err)?;
-
-    tx.execute(
         "UPDATE turns SET status = 'interrupted', completed_at = ?1
-         WHERE session_id = ?2 AND status = 'running'",
+         WHERE session_id = ?2 AND status IN ('reserved', 'running')",
         params![now, session_id],
     )
     .map_err(db_err)?;

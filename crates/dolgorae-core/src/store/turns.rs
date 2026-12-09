@@ -240,6 +240,35 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn abandon_post_send_turn_reservation(
+        &self,
+        session_id: &str,
+        placeholder_turn_id: &str,
+        error_code: &str,
+    ) -> Result<(), CoreError> {
+        let sid = session_id.to_owned();
+        let placeholder = placeholder_turn_id.to_owned();
+        let code = error_code.to_owned();
+        self.with_tx(move |tx| {
+            let now = now_rfc3339();
+            tx.execute(
+                "UPDATE turns
+                 SET status = 'failed', completed_at = ?1, error_code = ?2
+                 WHERE session_id = ?3 AND turn_id = ?4 AND status = 'reserved'",
+                params![now, code, sid, placeholder],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
+                 WHERE session_id = ?2 AND active_turn_id = ?3",
+                params![now, sid, placeholder],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn release_turn_reservation(
         &self,
         session_id: &str,
@@ -298,14 +327,15 @@ impl Store {
             ) {
                 if let Some(ref ph) = placeholder {
                     tx.execute(
-                        "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
-                         WHERE session_id = ?1 AND delivered_in_turn_id = ?2",
-                        params![sid, ph],
+                        "UPDATE turns SET status = 'interrupted', completed_at = ?1
+                         WHERE session_id = ?2 AND turn_id = ?3 AND status = 'reserved'",
+                        params![now, sid, ph],
                     )
                     .map_err(db_err)?;
                     tx.execute(
-                        "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
-                        params![sid, ph],
+                        "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
+                         WHERE session_id = ?2 AND active_turn_id = ?3",
+                        params![now, sid, ph],
                     )
                     .map_err(db_err)?;
                     return Ok(Err(CoreError::snapshot_conflict(
@@ -1388,7 +1418,8 @@ mod tests {
         let rec2 = store.get_session_record(&sid).await.expect("get session");
         assert_eq!(rec2.snapshot.active_turn_id.as_deref(), Some("turn-2"));
 
-        // Closed-session finalize must commit reserved-row deletion before returning 409.
+        // Closed-session finalize must commit reserved->interrupted transition before returning 409
+        // (preserving post-send_turn turn history and mailbox claims).
         let _ = store
             .close_or_fail_session(&sid, SessionStatus::Closed, None, None, None)
             .await
@@ -1424,23 +1455,34 @@ mod tests {
             .expect_err("must reject closed session");
         assert_eq!(err.code, ErrorCode::SnapshotConflict);
 
-        let leftover: i64 = store
+        let (reserved_leftover, interrupted_status): (i64, Option<String>) = store
             .call({
                 let sid = sid.clone();
                 move |conn| {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM turns WHERE session_id = ?1 AND turn_id = 'pending-stale'",
-                        params![sid],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_err)
+                    let res_cnt: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM turns WHERE session_id = ?1 AND turn_id = 'pending-stale' AND status = 'reserved'",
+                            params![sid],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_err)?;
+                    let st: Option<String> = conn
+                        .query_row(
+                            "SELECT status FROM turns WHERE session_id = ?1 AND turn_id = 'pending-stale'",
+                            params![sid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    Ok((res_cnt, st))
                 }
             })
             .await
             .expect("count stale");
         assert_eq!(
-            leftover, 0,
-            "reserved row deletion must commit before returning SnapshotConflict"
+            reserved_leftover, 0,
+            "reserved status must transition before returning SnapshotConflict"
         );
+        assert_eq!(interrupted_status.as_deref(), Some("interrupted"));
     }
 }

@@ -20,6 +20,8 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 pub enum McpError {
     #[error("scoped actor MCP mode requires non-empty DOLGORAE_ACTOR_TOKEN")]
     MissingActorToken,
+    #[error("invalid MCP server configuration: {0}")]
+    InvalidConfiguration(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -46,6 +48,13 @@ impl McpServer {
     /// Constructs a new `McpServer`, failing closed if `ScopedActor` mode has a
     /// missing or empty `actor_token`.
     pub fn new(config: McpServerConfig) -> Result<Self, McpError> {
+        if config.mode == McpMode::ExternalHost
+            && config.mailbox_profile == McpMailboxProfile::SelfOnly
+        {
+            return Err(McpError::InvalidConfiguration(
+                "external host MCP mode cannot use self-only mailbox profile".to_owned(),
+            ));
+        }
         let mut client = UdsClient::new(config.socket_path);
         if config.mode == McpMode::ScopedActor {
             let token = config

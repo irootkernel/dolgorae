@@ -237,6 +237,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionSnapshot" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
     delete:
@@ -313,6 +315,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SessionSnapshot" }
         "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "403":
           $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
@@ -440,6 +444,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TimelinePage" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -679,6 +685,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WriterLease" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "409":
           $ref: "#/components/responses/ErrorResponse"
     delete:
@@ -703,6 +711,8 @@ paths:
                 required: [released]
                 properties:
                   released: { type: boolean }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "409":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -727,6 +737,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WriterLease" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "409":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -752,6 +764,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ArtifactRef" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "413":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -780,6 +794,8 @@ paths:
               schema:
                 type: string
                 format: binary
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
 

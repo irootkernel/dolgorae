@@ -84,6 +84,15 @@ mod tests {
             self_session_id: None,
         });
         assert!(matches!(empty, Err(McpError::MissingActorToken)));
+
+        let bad_ext = McpServer::new(McpServerConfig {
+            mode: McpMode::ExternalHost,
+            mailbox_profile: McpMailboxProfile::SelfOnly,
+            socket_path: PathBuf::from("/tmp/none.sock"),
+            actor_token: None,
+            self_session_id: None,
+        });
+        assert!(matches!(bad_ext, Err(McpError::InvalidConfiguration(_))));
     }
 
     #[test]

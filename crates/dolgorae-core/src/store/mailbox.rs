@@ -15,20 +15,36 @@ use super::helpers::{db_err, de_err, format_page_token, parse_page_token, ser_er
 use super::sessions::load_session_record_tx;
 use super::{NewDurableEvent, NewMailboxRow, Store, WaitTargetState};
 
+fn mailbox_count_for_sender_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    sender_kind: MailboxSenderKind,
+) -> Result<u64, CoreError> {
+    let sql = match sender_kind {
+        MailboxSenderKind::Host => {
+            "SELECT COUNT(*) FROM mailbox_messages
+             WHERE session_id = ?1 AND sender_kind = 'host' AND delivered_in_turn_id IS NULL"
+        }
+        MailboxSenderKind::Self_ | MailboxSenderKind::Actor => {
+            "SELECT COUNT(*) FROM mailbox_messages
+             WHERE session_id = ?1 AND sender_kind != 'host'"
+        }
+    };
+    let count: i64 = tx
+        .query_row(sql, params![session_id], |r| r.get(0))
+        .map_err(db_err)?;
+    Ok(count.max(0) as u64)
+}
+
 impl Store {
-    pub(crate) async fn mailbox_message_count(&self, session_id: &str) -> Result<u64, CoreError> {
+    pub(crate) async fn mailbox_message_count(
+        &self,
+        session_id: &str,
+        sender_kind: MailboxSenderKind,
+    ) -> Result<u64, CoreError> {
         let sid = session_id.to_owned();
-        self.with_read_tx(move |tx| {
-            let count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM mailbox_messages WHERE session_id = ?1",
-                    params![sid],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            Ok(count.max(0) as u64)
-        })
-        .await
+        self.with_read_tx(move |tx| mailbox_count_for_sender_tx(tx, &sid, sender_kind))
+            .await
     }
 
     pub(crate) async fn post_mailbox_message(
@@ -38,15 +54,8 @@ impl Store {
     ) -> Result<(MailboxMessage, SessionEvent), CoreError> {
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
-            let _target = load_session_record_tx(tx, &row.session_id)?;
-            let existing_count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM mailbox_messages WHERE session_id = ?1",
-                    params![row.session_id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            let actual = existing_count.max(0) as u64;
+            let target = load_session_record_tx(tx, &row.session_id)?;
+            let actual = mailbox_count_for_sender_tx(tx, &row.session_id, row.sender_kind)?;
             if actual >= max_messages_per_session {
                 return Err(CoreError::payload_too_large(format!(
                     "session '{}' mailbox reached maximum message limit ({max_messages_per_session})",
@@ -119,6 +128,14 @@ impl Store {
                 .map_err(db_err)?;
             }
             for aid in &row.artifact_ids {
+                if row.sender_kind == MailboxSenderKind::Host {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO artifact_scopes (artifact_id, root_session_id)
+                         VALUES (?1, ?2)",
+                        params![aid, target.snapshot.root_session_id],
+                    )
+                    .map_err(db_err)?;
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO session_artifacts (session_id, artifact_id)
                      VALUES (?1, ?2)",

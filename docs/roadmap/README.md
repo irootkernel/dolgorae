@@ -69,11 +69,13 @@ Everything else in `EPIC-036` and `EPIC-037` is additive, so Gul needs no
 change.
 
 `EPIC-035` (`TASK-131`) also adds three defensive mailbox/session checks across
-all sessions: a per-message body limit (`1 MiB` default) and per-session message
-count limit (`256` default) returning `413 PAYLOAD_TOO_LARGE`
-(`details.limit_kind`), rejecting External Host `POST /v2/sessions/{id}/mailbox`
-requests where `from_session_id` equals `session_id` (`400 BAD_REQUEST`), and
-rejecting unknown fields on `POST /v2/sessions/{id}/resume` (`400 BAD_REQUEST`).
+all sessions: a per-message body limit (`1 MiB` default) and separate per-session
+message count limits (`256` default for pending External Host messages and
+`256` default for non-host `self`/`actor` messages) returning `413
+PAYLOAD_TOO_LARGE` (`details.limit_kind`), rejecting External Host `POST
+/v2/sessions/{id}/mailbox` requests where `from_session_id` equals `session_id`
+(`400 BAD_REQUEST`), and rejecting unknown fields on `POST
+/v2/sessions/{id}/resume` (`400 BAD_REQUEST`).
 Other `EPIC-035` capabilities (`mailbox_tools`, inline instructions, turn records,
 purge) remain opt-in or additive.
 
@@ -1147,14 +1149,14 @@ HTTP `GET /v2/sessions/{session_id}/turns` and
 `session turn-get`, synchronized OpenAPI/MCP/skill docs, and core/API/MCP/CLI
 tests.
 
-Verification: core tests cover single/list status-only turn records (omitting
-assistant bodies), per-turn denied counts, denial-ended derivation under core
-`output_schema` validation, `PromptValidated`/`Unknown` session schema
-forwarding, post-denial valid/invalid final answers (`OUTPUT_SCHEMA_MISMATCH`),
-and snapshot effective settings `output_schema` evidence; API tests cover the
-HTTP turn-record endpoints and denial/`OUTPUT_SCHEMA_MISMATCH` roundtrips; MCP
-and CLI tests cover turn-record projection omitting bodies; all existing
-responses keep every current field.
+Verification: core, API, MCP, and CLI tests cover single/list status-only turn
+records (omitting prompt and assistant bodies), per-turn denied counts,
+denial-ended derivation (`completed_after_denial` / `DENIED_INTERACTION`) under
+core `output_schema` validation, `OUTPUT_SCHEMA_MISMATCH` failures (including
+post-denial non-matching answers in core/API and non-matching answers in
+MCP/CLI), `PromptValidated`/`Unknown` session schema forwarding, and snapshot
+`effective_settings.output_schema` evidence; all existing responses keep every
+current field.
 
 ### TASK-129: Add Session Purge and Report Exit Proof
 
@@ -1269,24 +1271,25 @@ with `details.limit_kind`; MCP `--mailbox-profile self-only` (exposing only
 `docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`,
 `skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`.
 
-Verification: core tests in `crates/dolgorae-core/tests/mailbox_notes_tests.rs`
-cover first-turn kind-framed delivery (including spilled bodies and injection-proof
-framing escapes), synchronous `send_turn` rollback, turn-2 isolation,
-`delivered_mailbox_message_ids`, sender attribution, both byte and count `413`
-limits, every `mailbox_tools` profile combination across start and resume
-(including resume `501 DRIVER_UNSUPPORTED`), `SelfOnly` defense-in-depth,
-idempotent SQLite `v6 -> v7` migration, `TASK-126` `allow` compatibility under
-`auto_deny`, and the whole-epic `EPIC-035` unattended `auto_deny` E2E
-acceptance scenario (inline instructions without a role file, pre-posted notes
-framed in turn 1, status-only turn records with `delivered_mailbox_message_ids`
-and `denied_interactions_count`, self-mailbox output, persisted `exit_proof` on
-close and subsequent `get_session`, and purge removing unshared artifacts
-(`deleted_artifacts >= 1`, `NotFound`) while preserving shared artifacts); API,
-MCP, and CLI tests cover HTTP routes (including `SelfOnly` `403` on
-capabilities and roles routes and `400` on unknown resume fields), `self-only`
-MCP tool exposure, inline `tok:<cursor>` pagination and oversized single-entry
-metadata preservation without artifact spills, structured `PAYLOAD_TOO_LARGE`
-tool errors, and CLI `--mailbox-tools` / `--kind` / `--mailbox-profile` flags.
+Verification: core, API, and MCP tests cover first-turn delivery (including
+spilled bodies, injection-proof framing escapes, synchronous `send_turn`
+rollback, post-`send_turn` timeout/concurrent-close redelivery prevention, and
+turn-2 isolation), framing across every message `kind` and `sender_kind`
+attribution, `delivered_mailbox_message_ids`, every `mailbox_tools` profile
+(`none`, `self_only`, `full` on delegating roots and delegated children) across
+start and resume (including `501 DRIVER_UNSUPPORTED` when MCP injection or
+`mcp_bin_path` is missing), rejected combinations (`400 BAD_REQUEST`),
+`SelfOnly` `403` defense-in-depth, idempotent SQLite `v6 -> v7` migration,
+both `413` byte and count limits (including separate host-pending vs non-host
+buckets and pre-spill `413` atomicity, propagated as MCP `isError: true` errors),
+`TASK-126` `allow` compatibility under `auto_deny`, and the whole-epic
+`EPIC-035` unattended `auto_deny` E2E scenario (inline instructions without a
+role file, pre-posted notes framed in turn 1, status-only turn records,
+self-mailbox output, persisted `exit_proof` on close and `get_session`, and
+purge deleting unshared artifacts while preserving shared artifacts); API and
+MCP tests also verify `self-only` inline `tok:<cursor>` pagination, oversized
+single-entry truncation, and CLI `--mailbox-tools` / `--kind` /
+`--mailbox-profile` flags.
 
 Epic acceptance: under `auto_deny`, a caller can start a session from inline
 instructions with notes delivered in its first turn, read every turn's record,

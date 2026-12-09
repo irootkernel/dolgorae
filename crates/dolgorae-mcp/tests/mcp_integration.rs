@@ -57,6 +57,7 @@ impl Drop for TempDir {
 struct MockCtrl {
     tx: EventSender,
     answers: Mutex<Vec<InteractionAnswer>>,
+    prompts: Mutex<Vec<String>>,
 }
 
 impl MockCtrl {
@@ -83,13 +84,14 @@ impl DriverSession for MockSession {
 
     fn send_turn<'life0, 'async_trait>(
         &'life0 self,
-        _input: TurnInput,
+        input: TurnInput,
     ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
     {
         Box::pin(async move {
+            self.ctrl.prompts.lock().unwrap().push(input.text);
             let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
             Ok(TurnAck::new(format!("turn-{n}")))
         })
@@ -197,6 +199,7 @@ impl AgentDriver for MockDriver {
             let ctrl = Arc::new(MockCtrl {
                 tx,
                 answers: Mutex::new(Vec::new()),
+                prompts: Mutex::new(Vec::new()),
             });
             self.ctrls.lock().unwrap().insert(n, Arc::clone(&ctrl));
             Ok(Box::new(MockSession {
@@ -224,6 +227,7 @@ impl AgentDriver for MockDriver {
             let ctrl = Arc::new(MockCtrl {
                 tx,
                 answers: Mutex::new(Vec::new()),
+                prompts: Mutex::new(Vec::new()),
             });
             self.ctrls.lock().unwrap().insert(n, Arc::clone(&ctrl));
             Ok(Box::new(MockSession {
@@ -1582,6 +1586,256 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
+
+    // Also verify `OUTPUT_SCHEMA_MISMATCH` and `effective_settings.output_schema`
+    // via External Host MCP when core enforces output_schema (`native_output_schema = false`).
+    struct NonNativeSchemaSession {
+        prov_id: String,
+        rx: Mutex<Option<EventReceiver>>,
+        tx: EventSender,
+        turn_seq: AtomicU64,
+    }
+    impl DriverSession for NonNativeSchemaSession {
+        fn provider_session_id(&self) -> &str {
+            &self.prov_id
+        }
+        fn take_events(&mut self) -> Option<EventReceiver> {
+            self.rx.lock().unwrap().take()
+        }
+        fn send_turn<'life0, 'async_trait>(
+            &'life0 self,
+            _input: TurnInput,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let tid = format!("nn-turn-{n}");
+                let tx = self.tx.clone();
+                let tid_c = tid.clone();
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(NormalizedEvent::AssistantMessage {
+                            turn_id: tid_c.clone(),
+                            item_id: Some("nn-msg".to_owned()),
+                            text: "MCP_SECRET_NOT_JSON_OUTPUT".to_owned(),
+                            structured_output: None,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedEvent::TurnCompleted {
+                            turn_id: tid_c,
+                            status: TurnTerminalStatus::Completed,
+                            error: None,
+                        })
+                        .await;
+                });
+                Ok(TurnAck::new(tid))
+            })
+        }
+        fn interrupt_turn<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _: &'life1 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn answer_interaction<'life0, 'async_trait>(
+            &'life0 self,
+            _: InteractionAnswer,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(ExitProof::unknown()) })
+        }
+    }
+    struct NonNativeSchemaDriver;
+    impl AgentDriver for NonNativeSchemaDriver {
+        fn driver_id(&self) -> &'static str {
+            "nn-schema-drv"
+        }
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Ok(DriverCapabilities {
+                    driver_id: "nn-schema-drv".to_owned(),
+                    cli_version: Some("1.0.0".to_owned()),
+                    available: true,
+                    unavailable_reason: None,
+                    models: Vec::new(),
+                    qualified_versions: Vec::new(),
+                    features: Default::default(),
+                    supports_effort: true,
+                    supports_interactive_approval: true,
+                    native_output_schema: false,
+                    supports_mcp_injection: true,
+                    supports_resume: true,
+                })
+            })
+        }
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                let (tx, rx) = event_channel(16);
+                Ok(Box::new(NonNativeSchemaSession {
+                    prov_id: "nn-prov-1".to_owned(),
+                    rx: Mutex::new(Some(rx)),
+                    tx,
+                    turn_seq: AtomicU64::new(0),
+                }) as Box<dyn DriverSession>)
+            })
+        }
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let (tx, rx) = event_channel(16);
+                Ok(Box::new(NonNativeSchemaSession {
+                    prov_id: spec.provider_session_id,
+                    rx: Mutex::new(Some(rx)),
+                    tx,
+                    turn_seq: AtomicU64::new(0),
+                }) as Box<dyn DriverSession>)
+            })
+        }
+    }
+
+    let home_nn = TempDir::new("mcp-t128-nn");
+    let sock_nn = home_nn.path().join("dolgorae.sock");
+    let mut cfg_nn = CoreConfig::new(home_nn.path().to_path_buf());
+    cfg_nn.socket_path = Some(sock_nn.clone());
+    let eng_nn = Arc::new(
+        CoreEngine::new(cfg_nn, vec![Arc::new(NonNativeSchemaDriver)])
+            .await
+            .unwrap(),
+    );
+    let lock_nn = DaemonLock::acquire(home_nn.path()).unwrap();
+    let srv_nn = BoundUdsServer::bind(lock_nn, eng_nn, ServerConfig::new(sock_nn.clone()))
+        .await
+        .unwrap();
+    let (stop_nn_tx, stop_nn_rx) = oneshot::channel();
+    let h_nn = tokio::spawn(async move {
+        let _ = srv_nn
+            .serve_until(async move {
+                let _ = stop_nn_rx.await;
+            })
+            .await;
+    });
+    let mcp_nn = McpServer::new(McpServerConfig {
+        mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+        socket_path: sock_nn,
+        actor_token: None,
+        self_session_id: None,
+    })
+    .unwrap();
+    let mut ext_nn = McpTestHarness::spawn(mcp_nn);
+    let (s_err, nn_sess) = ext_nn
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "nn-schema-drv",
+                "output_schema": {
+                    "type": "object",
+                    "required": ["ok"],
+                    "properties": { "ok": { "type": "boolean" } }
+                }
+            }),
+        )
+        .await;
+    assert!(!s_err, "nn start failed: {nn_sess}");
+    assert_eq!(
+        nn_sess["effective_settings"]["output_schema"],
+        json!({
+            "value": { "configured": true, "native_enforcement": false },
+            "evidence": "dolgorae_enforced"
+        })
+    );
+    let nn_sid = nn_sess["session_id"].as_str().unwrap().to_owned();
+    let (t_err, nn_t) = ext_nn
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": nn_sid, "text": "MCP_SECRET_PROMPT_NN" }),
+        )
+        .await;
+    assert!(!t_err, "nn turn submit failed: {nn_t}");
+    let nn_tid = nn_t["turn_id"].as_str().unwrap().to_owned();
+
+    let mut nn_rec = Value::Null;
+    for _ in 0..100 {
+        let (ge, gv) = ext_nn
+            .call_tool(
+                "dolgorae_turn_get",
+                json!({ "session_id": nn_sid, "turn_id": nn_tid }),
+            )
+            .await;
+        assert!(!ge, "nn turn get failed: {gv}");
+        if gv["status"] == "failed" {
+            nn_rec = gv;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(nn_rec["status"], "failed");
+    assert_eq!(nn_rec["error_code"], "OUTPUT_SCHEMA_MISMATCH");
+    let (le, lv) = ext_nn
+        .call_tool("dolgorae_turn_list", json!({ "session_id": nn_sid }))
+        .await;
+    assert!(!le, "nn turn list failed: {lv}");
+    let lv_str = serde_json::to_string(&lv).unwrap();
+    assert!(!lv_str.contains("MCP_SECRET_PROMPT_NN"));
+    assert!(!lv_str.contains("MCP_SECRET_NOT_JSON_OUTPUT"));
+
+    let _ = stop_nn_tx.send(());
+    let _ = h_nn.await;
 }
 
 #[tokio::test]
@@ -1951,10 +2205,18 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
         "mailbox_message_bytes"
     );
 
+    let (self_send_2_err, _) = scoped
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "kind": "note", "body": "second self finding" }),
+        )
+        .await;
+    assert!(!self_send_2_err);
+
     let (cnt_err, cnt_val) = scoped
         .call_tool(
             "actor_mailbox_send",
-            json!({ "kind": "note", "body": "third message" }),
+            json!({ "kind": "note", "body": "third self message fails" }),
         )
         .await;
     assert!(cnt_err);
@@ -1963,6 +2225,20 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
         cnt_val["error"]["details"]["limit_kind"],
         "mailbox_message_count"
     );
+
+    // Host control channel stays open despite actor count saturation.
+    let (host2_err, host2_val) = ext
+        .call_tool(
+            "dolgorae_mailbox_send",
+            json!({
+                "session_id": sid,
+                "kind": "alert",
+                "subject": "still-open",
+                "body": "host control 2/2"
+            }),
+        )
+        .await;
+    assert!(!host2_err, "host control 2/2 should succeed: {host2_val}");
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
@@ -2130,4 +2406,201 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
 
     let _ = stop_big_tx.send(());
     let _ = h_big.await;
+}
+
+#[tokio::test]
+async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
+    let home = TempDir::new("t131-mcp-all-home");
+    let ws = TempDir::new("t131-mcp-all-ws");
+    let drv = MockDriver::new();
+
+    let lock = DaemonLock::acquire(home.path()).unwrap();
+    let sock = home.path().join("run/dolgorae.sock");
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.socket_path = Some(sock.clone());
+    cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    let engine = Arc::new(CoreEngine::new(cfg, vec![drv.clone()]).await.unwrap());
+    let server = BoundUdsServer::bind(lock, Arc::clone(&engine), ServerConfig::new(sock.clone()))
+        .await
+        .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server
+            .serve_until(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let ext_mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+        socket_path: sock.clone(),
+        actor_token: None,
+        self_session_id: None,
+    })
+    .unwrap();
+    let mut ext = McpTestHarness::spawn(ext_mcp);
+
+    // 1. None profile default + rejected full on non-delegating root.
+    let (none_err, none_sess) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({ "workspace": ws.path().to_str().unwrap(), "driver": "mock-drv" }),
+        )
+        .await;
+    assert!(!none_err);
+    assert_eq!(none_sess["mailbox_tools"], "none");
+    assert_eq!(
+        none_sess["effective_settings"]["mailbox_output_available"],
+        json!({ "value": false, "evidence": "dolgorae_enforced" })
+    );
+
+    let (full_bad_err, full_bad_val) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "mailbox_tools": "full"
+            }),
+        )
+        .await;
+    assert!(full_bad_err && full_bad_val["error"]["code"] == "BAD_REQUEST");
+
+    // 2. Delegating root -> mailbox_tools="full" (start + resume) & full 7-tool scoped surface.
+    let (del_bad_err, del_bad_val) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "allow_delegation": true,
+                "mailbox_tools": "self_only"
+            }),
+        )
+        .await;
+    assert!(del_bad_err && del_bad_val["error"]["code"] == "BAD_REQUEST");
+
+    let (root_err, root_sess) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "allow_delegation": true
+            }),
+        )
+        .await;
+    assert!(!root_err);
+    assert_eq!(root_sess["mailbox_tools"], "full");
+    let root_sid = root_sess["session_id"].as_str().unwrap().to_owned();
+
+    let (c_err, child_sess) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "parent_session_id": root_sid
+            }),
+        )
+        .await;
+    assert!(!c_err, "child start failed: {child_sess}");
+    assert_eq!(child_sess["mailbox_tools"], "full");
+    let child_sid = child_sess["session_id"].as_str().unwrap().to_owned();
+    let child_ctrl = drv.last_ctrl();
+
+    // Scoped MCP in Full profile preserves all 7 tools.
+    let child_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &child_sid)
+        .await
+        .unwrap();
+    let full_scoped = McpServer::new(McpServerConfig {
+        mode: McpMode::ScopedActor,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+        socket_path: sock.clone(),
+        actor_token: Some(child_tok),
+        self_session_id: Some(child_sid.clone()),
+    })
+    .unwrap();
+    let mut scoped_full = McpTestHarness::spawn(full_scoped);
+    let full_tools = scoped_full.rpc("tools/list", json!({})).await;
+    assert_eq!(full_tools["result"]["tools"].as_array().unwrap().len(), 7);
+
+    // 3. Send multiple kinds via External Host MCP + self via Scoped MCP, submit Turn 1, verify framing & record.
+    let (h_err, h_note) = ext
+        .call_tool(
+            "dolgorae_mailbox_send",
+            json!({ "session_id": child_sid, "kind": "alert", "subject": "urgency", "body": "host-alert-body" }),
+        )
+        .await;
+    assert!(!h_err, "host mailbox send failed: {h_note}");
+    let (s_err, s_res) = scoped_full
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "target_session_id": child_sid, "kind": "result", "body": "self-result-body" }),
+        )
+        .await;
+    assert!(!s_err, "self mailbox send failed: {s_res}");
+    assert_eq!(s_res["sender_kind"], "self");
+    let (t1_err, t1_val) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": child_sid, "text": "MCP_T1" }),
+        )
+        .await;
+    assert!(!t1_err, "t1 failed: {t1_val}");
+    let t1_id = t1_val["turn_id"].as_str().unwrap().to_owned();
+    child_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: t1_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    for _ in 0..100 {
+        let (ge, gv) = ext
+            .call_tool(
+                "dolgorae_turn_get",
+                json!({ "session_id": child_sid, "turn_id": t1_id }),
+            )
+            .await;
+        if !ge && gv["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (t2_err, t2_val) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": child_sid, "text": "MCP_T2" }),
+        )
+        .await;
+    assert!(!t2_err, "t2 failed: {t2_val}");
+
+    {
+        let prompts = child_ctrl.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("[kind: alert | sender: host |"));
+        assert!(prompts[0].contains("[kind: result | sender: self |"));
+        assert_eq!(prompts[1], "MCP_T2");
+    }
+
+    let (tl_err, tl_val) = ext
+        .call_tool("dolgorae_turn_list", json!({ "session_id": child_sid }))
+        .await;
+    assert!(!tl_err);
+    assert_eq!(
+        tl_val["turns"][0]["delivered_mailbox_message_ids"],
+        json!([h_note["message_id"], s_res["message_id"]])
+    );
+    assert_eq!(
+        tl_val["turns"][1]["delivered_mailbox_message_ids"],
+        json!([])
+    );
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
 }

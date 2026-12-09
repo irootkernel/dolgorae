@@ -1573,6 +1573,8 @@ fn cli_session_turns_and_turn_get_json_and_human() {
         .expect("run unknown session turns");
     assert!(!missing_sess.status.success());
 
+    // Also verify denial-ended no-output turn (`completed_after_denial` / `DENIED_INTERACTION`)
+    // via a local fake `claude` wrapper that omits `"result"` after `can_use_tool` denial.
     let pid = daemon.id().to_string();
     assert!(
         Command::new("kill")
@@ -1583,6 +1585,137 @@ fn cli_session_turns_and_turn_get_json_and_human() {
             .success()
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+
+    let home2 = TempDir::new("t128-deny-home");
+    let sock2 = home2.path().join("run").join("dolgorae.sock");
+    let real_fake_claude = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../drivers/driver-claude-wire/tests/fake_claude.py")
+        .canonicalize()
+        .expect("fake_claude path");
+    let no_out_claude = bins.path().join("fake-claude-no-out");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+p = subprocess.Popen([sys.executable, {path:?}, *sys.argv[1:]], stdout=subprocess.PIPE)
+assert p.stdout is not None
+for raw in p.stdout:
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        if isinstance(obj, dict) and obj.get("type") == "result" and obj.get("subtype") == "success":
+            obj["result"] = None
+            raw = (json.dumps(obj) + "\n").encode("utf-8")
+    except Exception:
+        pass
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
+sys.exit(p.wait())
+"#,
+        path = real_fake_claude.to_str().unwrap()
+    );
+    std::fs::write(&no_out_claude, script).expect("write wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&no_out_claude, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wrapper");
+    }
+    let driver_envs2 = [
+        ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
+        ("DOLGORAE_CLAUDE_BIN", no_out_claude.as_path()),
+        ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+    ];
+    let mut serve_cmd2 = Command::new(dolgorae_bin());
+    serve_cmd2
+        .env("HOME", home2.path())
+        .env("DOLGORAE_HOME", home2.path())
+        .env("DOLGORAE_SOCKET", &sock2)
+        .env("DOLGORAE_CODEX_BIN", &fake_codex)
+        .env("DOLGORAE_CLAUDE_BIN", &no_out_claude)
+        .env("DOLGORAE_AGY_BIN", &fake_agy)
+        .arg("--home")
+        .arg(home2.path())
+        .arg("--socket")
+        .arg(&sock2)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let daemon2 = ChildGuard::new(serve_cmd2.spawn().expect("spawn dolgorae serve2"));
+    let start2 = Instant::now();
+    while !sock2.exists() {
+        assert!(start2.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let denied_sess = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "claude-wire",
+            "--approval-policy",
+            "auto-deny",
+        ],
+    );
+    let dsid = denied_sess["session_id"].as_str().unwrap().to_owned();
+    let dturn = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &[
+            "session",
+            "turn",
+            &dsid,
+            r#"SCENARIO:can_use_tool:Bash:{"command":"false"}"#,
+        ],
+    );
+    let dtid = dturn["turn_id"].as_str().unwrap().to_owned();
+    let dwaited = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "wait", &dsid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(dwaited["timed_out"], json!(false));
+
+    let dturns = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "turns", &dsid],
+    );
+    assert_eq!(dturns["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(dturns["turns"][0]["status"], "completed_after_denial");
+    assert_eq!(dturns["turns"][0]["error_code"], "DENIED_INTERACTION");
+    assert_eq!(dturns["turns"][0]["denied_interactions_count"], 1);
+    assert!(
+        !serde_json::to_string(&dturns)
+            .unwrap()
+            .contains("SCENARIO:can_use_tool")
+    );
+
+    let dsingle = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "turn-get", &dsid, &dtid],
+    );
+    assert_eq!(dsingle, dturns["turns"][0]);
+
+    let pid2 = daemon2.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid2)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon2.wait_exit(Duration::from_secs(5)).success());
 }
 
 #[test]

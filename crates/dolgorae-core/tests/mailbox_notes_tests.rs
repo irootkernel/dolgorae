@@ -50,6 +50,13 @@ struct DriverRecorder {
     resumed_specs: Mutex<Vec<ResumeSpec>>,
     received_turns: Mutex<Vec<(String, TurnInput)>>,
     fail_next_send_turn: AtomicBool,
+    timeout_next_send_turn: AtomicBool,
+    close_sync_gate: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     emit_interaction_on_turn_1: AtomicBool,
     turn_seq: AtomicU64,
     session_seq: AtomicU64,
@@ -75,7 +82,7 @@ impl MockMailboxDriver {
 
 struct MockMailboxSession {
     prov_id: String,
-    tx: EventSender,
+    tx: Mutex<Option<EventSender>>,
     rx: Mutex<Option<EventReceiver>>,
     recorder: Arc<DriverRecorder>,
 }
@@ -105,12 +112,35 @@ impl DriverSession for MockMailboxSession {
         Self: 'async_trait,
     {
         let rec = Arc::clone(&self.recorder);
-        let tx = self.tx.clone();
+        let gate = rec.close_sync_gate.lock().unwrap().take();
+        if gate.is_some() {
+            // Simulate provider event channel EOF while send_turn is in flight so
+            // engine transitions the session to Failed before send_turn resolves.
+            let _ = self.tx.lock().unwrap().take();
+        }
+        let tx_opt = self.tx.lock().unwrap().clone();
         Box::pin(async move {
             if rec.fail_next_send_turn.swap(false, Ordering::SeqCst) {
                 return Err(DriverError::Protocol(
                     "simulated sync send_turn failure".to_owned(),
                 ));
+            }
+            if rec.timeout_next_send_turn.swap(false, Ordering::SeqCst) {
+                let seq = rec.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let turn_id = format!("turn-{seq}");
+                rec.received_turns.lock().unwrap().push((turn_id, input));
+                return Err(DriverError::Timeout(
+                    "simulated submission timeout after dispatch".to_owned(),
+                ));
+            }
+            if let Some((entered_tx, proceed_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.await;
+                let seq = rec.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                return Ok(TurnAck {
+                    turn_id: format!("turn-{seq}"),
+                    effort_applied: None,
+                });
             }
             let seq = rec.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let turn_id = format!("turn-{seq}");
@@ -122,73 +152,75 @@ impl DriverSession for MockMailboxSession {
             let emit_interaction =
                 seq == 1 && rec.emit_interaction_on_turn_1.load(Ordering::SeqCst);
             let tid_bg = turn_id.clone();
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(NormalizedEvent::TurnStarted {
-                        turn_id: tid_bg.clone(),
-                    })
-                    .await;
-                if emit_interaction {
+            if let Some(tx) = tx_opt {
+                tokio::spawn(async move {
                     let _ = tx
-                        .send(NormalizedEvent::InteractionRequested {
-                            request: InteractionRequest {
+                        .send(NormalizedEvent::TurnStarted {
+                            turn_id: tid_bg.clone(),
+                        })
+                        .await;
+                    if emit_interaction {
+                        let _ = tx
+                            .send(NormalizedEvent::InteractionRequested {
+                                request: InteractionRequest {
+                                    interaction_id: format!("int-{tid_bg}"),
+                                    turn_id: tid_bg.clone(),
+                                    kind: InteractionKind::CommandApproval {
+                                        command: vec![
+                                            "rm".to_owned(),
+                                            "-rf".to_owned(),
+                                            "/tmp/demo".to_owned(),
+                                        ],
+                                        cwd: None,
+                                        reason: Some("simulated unattended check".to_owned()),
+                                    },
+                                    original_kind: "command_approval".to_owned(),
+                                    title: "Approve command".to_owned(),
+                                    decisions: vec![
+                                        DecisionOption {
+                                            decision_id: "allow".to_owned(),
+                                            label: "Allow".to_owned(),
+                                            kind: DecisionKind::AllowOnce,
+                                        },
+                                        DecisionOption {
+                                            decision_id: "deny".to_owned(),
+                                            label: "Deny".to_owned(),
+                                            kind: DecisionKind::DenyOnce,
+                                        },
+                                    ],
+                                    protected: false,
+                                    response_schema: None,
+                                    max_response_bytes: None,
+                                },
+                            })
+                            .await;
+                        let _ = tx
+                            .send(NormalizedEvent::InteractionResolved {
                                 interaction_id: format!("int-{tid_bg}"),
                                 turn_id: tid_bg.clone(),
-                                kind: InteractionKind::CommandApproval {
-                                    command: vec![
-                                        "rm".to_owned(),
-                                        "-rf".to_owned(),
-                                        "/tmp/demo".to_owned(),
-                                    ],
-                                    cwd: None,
-                                    reason: Some("simulated unattended check".to_owned()),
-                                },
-                                original_kind: "command_approval".to_owned(),
-                                title: "Approve command".to_owned(),
-                                decisions: vec![
-                                    DecisionOption {
-                                        decision_id: "allow".to_owned(),
-                                        label: "Allow".to_owned(),
-                                        kind: DecisionKind::AllowOnce,
-                                    },
-                                    DecisionOption {
-                                        decision_id: "deny".to_owned(),
-                                        label: "Deny".to_owned(),
-                                        kind: DecisionKind::DenyOnce,
-                                    },
-                                ],
-                                protected: false,
-                                response_schema: None,
-                                max_response_bytes: None,
-                            },
-                        })
-                        .await;
+                                decision_id: Some("deny".to_owned()),
+                            })
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    } else {
+                        let _ = tx
+                            .send(NormalizedEvent::AssistantMessage {
+                                turn_id: tid_bg.clone(),
+                                item_id: None,
+                                text: format!("ack-{tid_bg}"),
+                                structured_output: None,
+                            })
+                            .await;
+                    }
                     let _ = tx
-                        .send(NormalizedEvent::InteractionResolved {
-                            interaction_id: format!("int-{tid_bg}"),
-                            turn_id: tid_bg.clone(),
-                            decision_id: Some("deny".to_owned()),
+                        .send(NormalizedEvent::TurnCompleted {
+                            turn_id: tid_bg,
+                            status: TurnTerminalStatus::Completed,
+                            error: None,
                         })
                         .await;
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                } else {
-                    let _ = tx
-                        .send(NormalizedEvent::AssistantMessage {
-                            turn_id: tid_bg.clone(),
-                            item_id: None,
-                            text: format!("ack-{tid_bg}"),
-                            structured_output: None,
-                        })
-                        .await;
-                }
-                let _ = tx
-                    .send(NormalizedEvent::TurnCompleted {
-                        turn_id: tid_bg,
-                        status: TurnTerminalStatus::Completed,
-                        error: None,
-                    })
-                    .await;
-            });
+                });
+            }
 
             Ok(TurnAck {
                 turn_id,
@@ -292,7 +324,7 @@ impl AgentDriver for MockMailboxDriver {
             let (tx, rx) = event_channel(64);
             Ok(Box::new(MockMailboxSession {
                 prov_id: format!("prov-{seq}"),
-                tx,
+                tx: Mutex::new(Some(tx)),
                 rx: Mutex::new(Some(rx)),
                 recorder: rec,
             }) as Box<dyn DriverSession>)
@@ -316,7 +348,7 @@ impl AgentDriver for MockMailboxDriver {
             let (tx, rx) = event_channel(64);
             Ok(Box::new(MockMailboxSession {
                 prov_id,
-                tx,
+                tx: Mutex::new(Some(tx)),
                 rx: Mutex::new(Some(rx)),
                 recorder: rec,
             }) as Box<dyn DriverSession>)
@@ -676,7 +708,7 @@ async fn task131_sender_attribution_and_mailbox_limits() {
     // 2. Self actor message -> sender_kind = Self_
     let msg_self = engine
         .post_mailbox_message(
-            &CallerContext::ScopedActor(root_scope),
+            &CallerContext::ScopedActor(root_scope.clone()),
             &root.session_id,
             PostMailboxRequest {
                 from_session_id: None,
@@ -690,10 +722,10 @@ async fn task131_sender_attribution_and_mailbox_limits() {
         .expect("self msg");
     assert_eq!(msg_self.sender_kind, MailboxSenderKind::Self_);
 
-    // 3. Child actor message -> sender_kind = Actor
+    // 3. Child actor message -> sender_kind = Actor (now 2/3 non-host messages).
     let msg_actor = engine
         .post_mailbox_message(
-            &CallerContext::ScopedActor(child_scope),
+            &CallerContext::ScopedActor(child_scope.clone()),
             &root.session_id,
             PostMailboxRequest {
                 from_session_id: None,
@@ -707,7 +739,82 @@ async fn task131_sender_attribution_and_mailbox_limits() {
         .expect("actor msg");
     assert_eq!(msg_actor.sender_kind, MailboxSenderKind::Actor);
 
-    // 4. Exceeding count limit (3) -> 413 PAYLOAD_TOO_LARGE with structured details & zero residue.
+    // Fill non-host bucket to 3/3 -> 4th non-host fails 413 with limit_kind=mailbox_message_count.
+    engine
+        .post_mailbox_message(
+            &CallerContext::ScopedActor(root_scope.clone()),
+            &root.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Result,
+                subject: None,
+                body: "self 3/3".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("3rd non-host msg");
+
+    let non_host_413 = engine
+        .post_mailbox_message(
+            &CallerContext::ScopedActor(root_scope),
+            &root.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Result,
+                subject: None,
+                body: "4th non-host fails".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("non-host count limit must fail 413");
+    assert_eq!(non_host_413.code, ErrorCode::PayloadTooLarge);
+    assert_eq!(
+        non_host_413.details,
+        Some(json!({
+            "limit_kind": "mailbox_message_count",
+            "limit": 3,
+            "actual": 3,
+        }))
+    );
+
+    // Actor saturation MUST NOT block ExternalHost control messages (`alert`/`instruction`).
+    for i in 2..=3 {
+        let m = engine
+            .post_mailbox_message(
+                &CallerContext::ExternalHost,
+                &root.session_id,
+                PostMailboxRequest {
+                    from_session_id: None,
+                    kind: MailboxMessageKind::Alert,
+                    subject: Some(format!("host-{i}")),
+                    body: format!("host control {i}"),
+                    artifact_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("host pending bucket stays open while actor bucket is full");
+        assert_eq!(m.sender_kind, MailboxSenderKind::Host);
+    }
+
+    // 4. Exceeding host pending limit (3) -> 413 BEFORE granting artifact scope to target tree.
+    let unrelated_ws = TempDir::new("limits-unrel-ws");
+    let unrelated = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_req(unrelated_ws.path(), "drv-lim"),
+        )
+        .await
+        .expect("unrelated");
+    let host_art = engine
+        .create_artifact(
+            &CallerContext::ExternalHost,
+            "text/plain".to_owned(),
+            std::io::Cursor::new(b"secret-host-attachment".to_vec()),
+        )
+        .await
+        .expect("create artifact");
     let count_err = engine
         .post_mailbox_message(
             &CallerContext::ExternalHost,
@@ -716,12 +823,12 @@ async fn task131_sender_attribution_and_mailbox_limits() {
                 from_session_id: None,
                 kind: MailboxMessageKind::Alert,
                 subject: None,
-                body: "4th fails".to_owned(),
-                artifact_ids: Vec::new(),
+                body: "4th host fails".to_owned(),
+                artifact_ids: vec![host_art.artifact_id.clone()],
             },
         )
         .await
-        .expect_err("count limit must fail 413");
+        .expect_err("host pending count limit must fail 413");
     assert_eq!(count_err.code, ErrorCode::PayloadTooLarge);
     assert_eq!(
         count_err.details,
@@ -731,12 +838,55 @@ async fn task131_sender_attribution_and_mailbox_limits() {
             "actual": 3,
         }))
     );
+    // Child actor in target tree must NOT have been granted scope for `host_art` on 413!
+    let scope_err = engine
+        .read_artifact(
+            &CallerContext::ScopedActor(child_scope),
+            &host_art.artifact_id,
+            0,
+            64,
+        )
+        .await
+        .expect_err("413 must not grant artifact_scopes prematurely");
+    assert_eq!(scope_err.code, ErrorCode::ForbiddenScope);
+    drop(unrelated);
+
+    // Submitting Turn 1 delivers all 3 pending host messages + 3 non-host messages,
+    // clearing host pending count back to 0 so ExternalHost can post post-turn-1 alerts.
+    engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &root.session_id,
+            SubmitTurnRequest {
+                text: "deliver turn 1".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("turn 1");
+    let post_t1_host = engine
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &root.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Alert,
+                subject: Some("post-t1".to_owned()),
+                body: "host channel open again".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("host pending cleared after turn 1 delivery");
+    assert_eq!(post_t1_host.sender_kind, MailboxSenderKind::Host);
 
     let listed = engine
         .list_mailbox_messages(&CallerContext::ExternalHost, &root.session_id, None, 20)
         .await
         .expect("list");
-    assert_eq!(listed.messages.len(), 3);
+    assert_eq!(listed.messages.len(), 7);
 }
 
 #[tokio::test]
@@ -1753,4 +1903,257 @@ async fn epic035_unattended_end_to_end_acceptance_under_auto_deny() {
         .await
         .expect("shared artifact preserved");
     assert_eq!(shared_bytes, b"shared-epic035-evidence");
+}
+
+#[tokio::test]
+async fn task131_remediation_post_send_turn_timeout_and_concurrent_close_preserve_delivery_claim() {
+    // 1. Submission timeout after send_turn leaves turn 1 interrupted with
+    //    delivered_in_turn_id preserved -> resuming does NOT redeliver turn-1 notes.
+    let home = TempDir::new("timeout-redeliver-home");
+    let ws = TempDir::new("timeout-redeliver-ws");
+    let (drv, rec) = MockMailboxDriver::new("drv-tm", true);
+    let engine = Arc::new(
+        CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
+            .await
+            .expect("engine"),
+    );
+
+    let snap = engine
+        .create_session(&CallerContext::ExternalHost, base_req(ws.path(), "drv-tm"))
+        .await
+        .expect("create");
+    engine
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Instruction,
+                subject: Some("once".to_owned()),
+                body: "deliver-at-most-once-note".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post");
+
+    rec.timeout_next_send_turn.store(true, Ordering::SeqCst);
+    let err = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "turn 1 timeout".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect_err("submission timeout must fail");
+    assert_eq!(err.code, ErrorCode::InternalError);
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("driver_error_kind")),
+        Some(&json!("timeout"))
+    );
+
+    // Resumed session must have 1 interrupted turn and claimed mailbox message,
+    // so turn 2 receives plain prompt without re-framing turn-1 mailbox message.
+    let resumed = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resume");
+    assert_eq!(resumed.status, SessionStatus::Active);
+    engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "plain turn 2".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("turn 2");
+
+    {
+        let received = rec.received_turns.lock().unwrap();
+        assert_eq!(received.len(), 2);
+        assert!(received[0].1.text.contains("deliver-at-most-once-note"));
+        assert_eq!(received[1].1.text, "plain turn 2");
+    }
+
+    let turns_after_timeout = engine
+        .list_turns(&CallerContext::ExternalHost, &snap.session_id)
+        .await
+        .expect("list turns after timeout");
+    assert_eq!(turns_after_timeout.turns.len(), 2);
+    assert_eq!(
+        turns_after_timeout.turns[0].status,
+        TurnRecordStatus::Interrupted
+    );
+    assert_eq!(
+        turns_after_timeout.turns[0]
+            .delivered_mailbox_message_ids
+            .len(),
+        1
+    );
+    assert!(
+        turns_after_timeout.turns[1]
+            .delivered_mailbox_message_ids
+            .is_empty()
+    );
+
+    // 2. Concurrent driver failure during send_turn causing finalize_turn_start failure also
+    //    preserves delivered_in_turn_id and does NOT redeliver on resume.
+    let snap2 = engine
+        .create_session(&CallerContext::ExternalHost, base_req(ws.path(), "drv-tm"))
+        .await
+        .expect("create2");
+    engine
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &snap2.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Note,
+                subject: Some("race".to_owned()),
+                body: "concurrent-close-once-only".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post2");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    *rec.close_sync_gate.lock().unwrap() = Some((entered_tx, proceed_rx));
+
+    let eng_turn = Arc::clone(&engine);
+    let sid2 = snap2.session_id.clone();
+    let turn_handle = tokio::spawn(async move {
+        eng_turn
+            .submit_turn(
+                &CallerContext::ExternalHost,
+                &sid2,
+                SubmitTurnRequest {
+                    text: "turn 1 race".to_owned(),
+                    effort: None,
+                    attachments: Vec::new(),
+                    output_schema_override: None,
+                },
+            )
+            .await
+    });
+
+    entered_rx.await.expect("send_turn reached gate");
+    for _ in 0..100 {
+        let s = engine
+            .get_session(&CallerContext::ExternalHost, &snap2.session_id)
+            .await
+            .expect("poll failed status");
+        if s.status == SessionStatus::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = proceed_tx.send(());
+
+    let race_err = turn_handle
+        .await
+        .unwrap()
+        .expect_err("finalize after fail must conflict");
+    assert_eq!(race_err.code, ErrorCode::SnapshotConflict);
+
+    let resumed2 = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap2.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resume2");
+    assert_eq!(resumed2.status, SessionStatus::Active);
+    engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap2.session_id,
+            SubmitTurnRequest {
+                text: "plain after close".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("turn after resume2");
+    {
+        let received2 = rec.received_turns.lock().unwrap();
+        let tail = received2.last().unwrap();
+        assert_eq!(tail.1.text, "plain after close");
+    }
+    let turns2 = engine
+        .list_turns(&CallerContext::ExternalHost, &snap2.session_id)
+        .await
+        .expect("list turns2");
+    assert_eq!(turns2.turns[0].status, TurnRecordStatus::Interrupted);
+    assert_eq!(turns2.turns[0].delivered_mailbox_message_ids.len(), 1);
+    assert!(turns2.turns[1].delivered_mailbox_message_ids.is_empty());
+}
+
+#[tokio::test]
+async fn task131_remediation_self_only_without_mcp_bin_path_fails_501() {
+    let home = TempDir::new("nomcpbin-home");
+    let ws = TempDir::new("nomcpbin-ws");
+    let (drv, _rec) = MockMailboxDriver::new("drv-nb", true);
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.mcp_bin_path = None;
+    let engine = CoreEngine::new(cfg, vec![drv]).await.expect("engine");
+
+    let mut req = base_req(ws.path(), "drv-nb");
+    req.mailbox_tools = Some(MailboxToolProfile::SelfOnly);
+    let err = engine
+        .create_session(&CallerContext::ExternalHost, req)
+        .await
+        .expect_err("SelfOnly without mcp_bin_path must fail closed with 501");
+    assert_eq!(err.code, ErrorCode::DriverUnsupported);
+
+    // Start with mcp_bin_path set, then restart engine without mcp_bin_path -> resume 501.
+    let mut cfg_with = CoreConfig::new(home.path().to_path_buf());
+    cfg_with.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    let (drv2, _rec2) = MockMailboxDriver::new("drv-nb", true);
+    let engine2 = CoreEngine::new(cfg_with, vec![drv2])
+        .await
+        .expect("engine2");
+    let mut req2 = base_req(ws.path(), "drv-nb");
+    req2.mailbox_tools = Some(MailboxToolProfile::SelfOnly);
+    let snap = engine2
+        .create_session(&CallerContext::ExternalHost, req2)
+        .await
+        .expect("create with bin");
+    drop(engine2);
+
+    let (drv3, _rec3) = MockMailboxDriver::new("drv-nb", true);
+    let mut cfg_without = CoreConfig::new(home.path().to_path_buf());
+    cfg_without.mcp_bin_path = None;
+    let engine3 = CoreEngine::new(cfg_without, vec![drv3])
+        .await
+        .expect("engine3");
+    let res_err = engine3
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect_err("resume SelfOnly without mcp_bin_path must fail closed with 501");
+    assert_eq!(res_err.code, ErrorCode::DriverUnsupported);
 }

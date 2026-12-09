@@ -671,7 +671,9 @@ impl CoreEngine {
                     .unwrap_or_else(|| format!("driver '{driver_id}' is unavailable")),
             ));
         }
-        if mailbox_tool_profile == MailboxToolProfile::SelfOnly && !caps.mcp_injection_supported() {
+        if mailbox_tool_profile == MailboxToolProfile::SelfOnly
+            && (!caps.mcp_injection_supported() || self.inner.config.mcp_bin_path.is_none())
+        {
             return Err(CoreError::driver_unsupported(format!(
                 "driver '{driver_id}' does not support MCP injection required for mailbox_tools 'self_only'"
             )));
@@ -1069,7 +1071,9 @@ impl CoreEngine {
             } else {
                 rec.mailbox_tool_profile
             };
-        if mailbox_tool_profile == MailboxToolProfile::SelfOnly && !caps.mcp_injection_supported() {
+        if mailbox_tool_profile == MailboxToolProfile::SelfOnly
+            && (!caps.mcp_injection_supported() || self.inner.config.mcp_bin_path.is_none())
+        {
             return Err(CoreError::driver_unsupported(format!(
                 "driver '{}' does not support MCP injection required for mailbox_tools 'self_only'",
                 rec.snapshot.driver
@@ -1671,10 +1675,16 @@ impl CoreEngine {
         {
             Ok(res) => res,
             Err(err) => {
+                // `driver.send_turn` already succeeded synchronously, so preserve
+                // `delivered_in_turn_id` and leave `prior_turns >= 1`.
                 let _ = self
                     .inner
                     .store
-                    .release_turn_reservation(session_id, &placeholder)
+                    .abandon_post_send_turn_reservation(
+                        session_id,
+                        &placeholder,
+                        "TURN_FINALIZE_FAILED",
+                    )
                     .await;
                 return Err(err);
             }
@@ -1937,9 +1947,25 @@ impl CoreEngine {
         }
 
         let max_messages = self.inner.config.max_mailbox_messages_per_session;
-        // Validate any referenced artifact IDs against caller scope.
-        // When ExternalHost attaches artifacts to a session mailbox, grant the
-        // target session tree read scope so scoped actors can read them.
+        let current_count = self
+            .inner
+            .store
+            .mailbox_message_count(target_session_id, sender_kind)
+            .await?;
+        if current_count >= max_messages {
+            return Err(CoreError::payload_too_large(format!(
+                "session '{target_session_id}' mailbox reached maximum message limit ({max_messages})"
+            ))
+            .with_details(json!({
+                "limit_kind": "mailbox_message_count",
+                "limit": max_messages,
+                "actual": current_count,
+            })));
+        }
+
+        // Validate referenced artifact IDs against caller scope before spilling.
+        // ExternalHost artifact_scopes grants happen atomically inside the
+        // mailbox insert transaction after re-checking the count limit.
         let (msg, ev) = {
             let _gc_guard = self.inner.artifact_gc_lock.read().await;
             let required_root = match caller {
@@ -1952,30 +1978,6 @@ impl CoreEngine {
                     .store
                     .get_artifact_meta(aid, required_root)
                     .await?;
-                if matches!(caller, CallerContext::ExternalHost) {
-                    self.inner
-                        .store
-                        .grant_artifact_scope(aid, &target.snapshot.root_session_id)
-                        .await?;
-                }
-            }
-
-            if req.body.len() > crate::MAX_INLINE_BYTES {
-                let current_count = self
-                    .inner
-                    .store
-                    .mailbox_message_count(target_session_id)
-                    .await?;
-                if current_count >= max_messages {
-                    return Err(CoreError::payload_too_large(format!(
-                        "session '{target_session_id}' mailbox reached maximum message limit ({max_messages})"
-                    ))
-                    .with_details(json!({
-                        "limit_kind": "mailbox_message_count",
-                        "limit": max_messages,
-                        "actual": current_count,
-                    })));
-                }
             }
 
             let (inline_body, artifact) = self

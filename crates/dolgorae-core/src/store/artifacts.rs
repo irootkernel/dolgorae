@@ -53,25 +53,6 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn grant_artifact_scope(
-        &self,
-        artifact_id: &str,
-        root_session_id: &str,
-    ) -> Result<(), CoreError> {
-        let aid = artifact_id.to_owned();
-        let root = root_session_id.to_owned();
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO artifact_scopes (artifact_id, root_session_id)
-                 VALUES (?1, ?2)",
-                params![aid, root],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
     pub(crate) async fn get_artifact_meta(
         &self,
         artifact_id: &str,
