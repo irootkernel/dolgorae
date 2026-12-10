@@ -1547,6 +1547,44 @@ fn cli_session_turns_and_turn_get_json_and_human() {
         turns_human_str
     );
 
+    // Turn 2 on the same `output_schema` session: `approval_all` hits a permission request
+    // auto-denied by `auto-deny` and finishes without output -> `completed_after_denial` / `DENIED_INTERACTION`
+    // (proving denial-ended precedes missing-output `output_schema` mismatch).
+    let dturn1 = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "turn", &sid, "approval_all"],
+    );
+    let dtid1 = dturn1["turn_id"].as_str().unwrap().to_owned();
+    let dwaited1 = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "wait", &sid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(dwaited1["timed_out"], json!(false));
+
+    let turns_after_deny = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "turns", &sid],
+    );
+    let turns_arr2 = turns_after_deny["turns"].as_array().unwrap();
+    assert_eq!(turns_arr2.len(), 2);
+    assert_eq!(turns_arr2[1]["turn_id"], dtid1);
+    assert_eq!(turns_arr2[1]["status"], "completed_after_denial");
+    assert_eq!(turns_arr2[1]["error_code"], "DENIED_INTERACTION");
+    assert_eq!(turns_arr2[1]["denied_interactions_count"], 1);
+    let dt1_single = run_cli_json(
+        home.path(),
+        &sock,
+        &driver_envs,
+        &["session", "turn-get", &sid, &dtid1],
+    );
+    assert_eq!(dt1_single, turns_arr2[1]);
+
     // Missing turn or unknown session returns non-zero exit code.
     let missing = Command::new(dolgorae_bin())
         .env("HOME", home.path())
@@ -1573,8 +1611,8 @@ fn cli_session_turns_and_turn_get_json_and_human() {
         .expect("run unknown session turns");
     assert!(!missing_sess.status.success());
 
-    // Also verify denial-ended no-output turn (`completed_after_denial` / `DENIED_INTERACTION`)
-    // via a local fake `claude` wrapper that omits `"result"` after `can_use_tool` denial.
+    // Also verify post-denial `OUTPUT_SCHEMA_MISMATCH` (`denied_interactions_count == 1` with a
+    // non-matching final answer after an earlier denial) via a test-only `fake_agy_acp.py` wrapper.
     let pid = daemon.id().to_string();
     assert!(
         Command::new("kill")
@@ -1586,43 +1624,61 @@ fn cli_session_turns_and_turn_get_json_and_human() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 
-    let home2 = TempDir::new("t128-deny-home");
+    let home2 = TempDir::new("t128-deny-mismatch-home");
     let sock2 = home2.path().join("run").join("dolgorae.sock");
-    let real_fake_claude = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../drivers/driver-claude-wire/tests/fake_claude.py")
+    let real_fake_agy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../drivers/driver-agy-acp/tests/fake_agy_acp.py")
         .canonicalize()
-        .expect("fake_claude path");
-    let no_out_claude = bins.path().join("fake-claude-no-out");
+        .expect("fake_agy_acp path");
+    let post_deny_agy = bins.path().join("fake-agy-post-denial");
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, subprocess, sys
 p = subprocess.Popen([sys.executable, {path:?}, *sys.argv[1:]], stdout=subprocess.PIPE)
 assert p.stdout is not None
+saw_perm = False
+last_sid = None
 for raw in p.stdout:
     try:
         obj = json.loads(raw.decode("utf-8"))
-        if isinstance(obj, dict) and obj.get("type") == "result" and obj.get("subtype") == "success":
-            obj["result"] = None
-            raw = (json.dumps(obj) + "\n").encode("utf-8")
+        if isinstance(obj, dict):
+            if obj.get("method") == "session/request_permission":
+                saw_perm = True
+                last_sid = (obj.get("params") or {{}}).get("sessionId")
+            elif saw_perm and isinstance(obj.get("result"), dict) and obj["result"].get("stopReason") == "end_turn":
+                chunk = {{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": last_sid,
+                        "update": {{
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {{"type": "text", "text": "POST_DENIAL_NON_JSON_SECRET"}},
+                        }},
+                    }},
+                }}
+                sys.stdout.buffer.write((json.dumps(chunk) + "\n").encode("utf-8"))
+                sys.stdout.buffer.flush()
+                saw_perm = False
     except Exception:
         pass
     sys.stdout.buffer.write(raw)
     sys.stdout.buffer.flush()
 sys.exit(p.wait())
 "#,
-        path = real_fake_claude.to_str().unwrap()
+        path = real_fake_agy.to_str().unwrap()
     );
-    std::fs::write(&no_out_claude, script).expect("write wrapper");
+    std::fs::write(&post_deny_agy, script).expect("write wrapper");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&no_out_claude, std::fs::Permissions::from_mode(0o755))
+        std::fs::set_permissions(&post_deny_agy, std::fs::Permissions::from_mode(0o755))
             .expect("chmod wrapper");
     }
     let driver_envs2 = [
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
-        ("DOLGORAE_CLAUDE_BIN", no_out_claude.as_path()),
-        ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+        ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
+        ("DOLGORAE_AGY_BIN", post_deny_agy.as_path()),
     ];
     let mut serve_cmd2 = Command::new(dolgorae_bin());
     serve_cmd2
@@ -1630,8 +1686,8 @@ sys.exit(p.wait())
         .env("DOLGORAE_HOME", home2.path())
         .env("DOLGORAE_SOCKET", &sock2)
         .env("DOLGORAE_CODEX_BIN", &fake_codex)
-        .env("DOLGORAE_CLAUDE_BIN", &no_out_claude)
-        .env("DOLGORAE_AGY_BIN", &fake_agy)
+        .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
+        .env("DOLGORAE_AGY_BIN", &post_deny_agy)
         .arg("--home")
         .arg(home2.path())
         .arg("--socket")
@@ -1656,9 +1712,11 @@ sys.exit(p.wait())
             "--workspace",
             ws.path().to_str().unwrap(),
             "--driver",
-            "claude-wire",
+            "agy-acp",
             "--approval-policy",
             "auto-deny",
+            "--output-schema",
+            schema,
         ],
     );
     let dsid = denied_sess["session_id"].as_str().unwrap().to_owned();
@@ -1666,12 +1724,7 @@ sys.exit(p.wait())
         home2.path(),
         &sock2,
         &driver_envs2,
-        &[
-            "session",
-            "turn",
-            &dsid,
-            r#"SCENARIO:can_use_tool:Bash:{"command":"false"}"#,
-        ],
+        &["session", "turn", &dsid, "approval_all"],
     );
     let dtid = dturn["turn_id"].as_str().unwrap().to_owned();
     let dwaited = run_cli_json(
@@ -1689,13 +1742,13 @@ sys.exit(p.wait())
         &["session", "turns", &dsid],
     );
     assert_eq!(dturns["turns"].as_array().unwrap().len(), 1);
-    assert_eq!(dturns["turns"][0]["status"], "completed_after_denial");
-    assert_eq!(dturns["turns"][0]["error_code"], "DENIED_INTERACTION");
+    assert_eq!(dturns["turns"][0]["status"], "failed");
+    assert_eq!(dturns["turns"][0]["error_code"], "OUTPUT_SCHEMA_MISMATCH");
     assert_eq!(dturns["turns"][0]["denied_interactions_count"], 1);
     assert!(
         !serde_json::to_string(&dturns)
             .unwrap()
-            .contains("SCENARIO:can_use_tool")
+            .contains("POST_DENIAL_NON_JSON_SECRET")
     );
 
     let dsingle = run_cli_json(

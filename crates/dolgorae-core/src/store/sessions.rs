@@ -292,24 +292,8 @@ impl Store {
             }
 
             tx.execute(
-                "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
-                 WHERE session_id = ?1
-                   AND delivered_in_turn_id IN (
-                       SELECT turn_id FROM turns WHERE session_id = ?1 AND status = 'reserved'
-                   )",
-                params![upd.session_id],
-            )
-            .map_err(db_err)?;
-
-            tx.execute(
-                "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
-                params![upd.session_id],
-            )
-            .map_err(db_err)?;
-
-            tx.execute(
                 "UPDATE turns SET status = 'interrupted', completed_at = ?1
-                 WHERE session_id = ?2 AND status = 'running'",
+                 WHERE session_id = ?2 AND status IN ('reserved', 'running')",
                 params![now, upd.session_id],
             )
             .map_err(db_err)?;
@@ -912,10 +896,10 @@ impl Store {
 }
 
 /// Shared transaction helper (DF-V2-005) transitioning one `active` session to
-/// resumable `idle`: removes reserved turns, marks running turns
-/// `interrupted_unknown`, expires pending interactions, revokes active actor
-/// tokens, releases writer leases, bumps `session_generation`, and appends
-/// `session_recovered`.
+/// resumable `idle`: marks reserved and running turns `interrupted_unknown`
+/// (preserving post-dispatch mailbox delivery claims), expires pending
+/// interactions, revokes active actor tokens, releases writer leases, bumps
+/// `session_generation`, and appends `session_recovered`.
 pub(super) fn detach_active_session_tx(
     tx: &Transaction<'_>,
     max_retained_events: u64,
@@ -924,26 +908,10 @@ pub(super) fn detach_active_session_tx(
     interaction_expire_reason: &str,
     recovery_reason: Option<&str>,
 ) -> Result<Vec<SessionEvent>, CoreError> {
-    tx.execute(
-        "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
-         WHERE session_id = ?1
-           AND delivered_in_turn_id IN (
-               SELECT turn_id FROM turns WHERE session_id = ?1 AND status = 'reserved'
-           )",
-        params![session_id],
-    )
-    .map_err(db_err)?;
-
-    tx.execute(
-        "DELETE FROM turns WHERE session_id = ?1 AND status = 'reserved'",
-        params![session_id],
-    )
-    .map_err(db_err)?;
-
     let interrupted_turns = tx
         .execute(
             "UPDATE turns SET status = 'interrupted_unknown', completed_at = ?1
-             WHERE session_id = ?2 AND status = 'running'",
+             WHERE session_id = ?2 AND status IN ('reserved', 'running')",
             params![now, session_id],
         )
         .map_err(db_err)?;

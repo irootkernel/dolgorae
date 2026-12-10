@@ -144,6 +144,8 @@ paths:
                     items: { $ref: "#/components/schemas/SessionSnapshot" }
         "400":
           $ref: "#/components/responses/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
     post:
       operationId: createSession
       summary: Start a new root session or delegated child actor
@@ -252,6 +254,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionSnapshot" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -371,6 +375,8 @@ paths:
                     description: Whether a caller-requested per-turn effort was applied (`false` when the driver cannot apply per-turn effort; omitted when no per-turn effort was requested or unverified).
         "400":
           $ref: "#/components/responses/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "409":
           $ref: "#/components/responses/ErrorResponse"
         "413":
@@ -421,6 +427,8 @@ paths:
                   session_id: { type: string }
                   turn_id: { type: string }
                   status: { type: string, const: interrupt_requested }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -480,6 +488,8 @@ paths:
             text/event-stream:
               schema:
                 type: string
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
@@ -508,6 +518,8 @@ paths:
                   interactions:
                     type: array
                     items: { $ref: "#/components/schemas/InteractionRecord" }
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
 
   /v2/sessions/{session_id}/interactions/{interaction_id}/answer:
     post:
@@ -539,6 +551,8 @@ paths:
                   interaction_revision: { type: integer, minimum: 0 }
                   head_cursor: { $ref: "#/components/schemas/Cursor" }
         "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "403":
           $ref: "#/components/responses/ErrorResponse"
         "409":
           description: Snapshot or revision mismatch (`SNAPSHOT_CONFLICT`)
@@ -591,8 +605,11 @@ paths:
         `403 Forbidden` (`FORBIDDEN_SCOPE`). External Host callers cannot pass
         `from_session_id == session_id` (`400 BAD_REQUEST`). Bodies exceeding 256 KiB
         spill to immutable artifacts; bodies exceeding the per-message byte ceiling
-        (default 1 MiB) or per-session message count ceiling (default 256) fail with
-        `413 Payload Too Large` (`PAYLOAD_TOO_LARGE`) with `details.limit_kind`.
+        (default 1 MiB), undelivered External Host pending message ceiling
+        (default 256; post-Turn-1 host messages remain counted within 256), or
+        per-sender non-host (`self` or individual peer/child `actor`) ceiling
+        (default 256) fail with `413 Payload Too Large` (`PAYLOAD_TOO_LARGE`) with
+        `details.limit_kind`.
       parameters:
         - $ref: "#/components/parameters/SessionId"
       requestBody:
@@ -1618,7 +1635,7 @@ components:
 
     TurnRecord:
       type: object
-      description: Status-only turn record omitting prompt text, assistant text, structured_output, and assistant artifacts.
+      description: Status-only turn record omitting prompt text, assistant text, structured_output, and assistant artifacts. Includes `pending-<uuid>` placeholder records when a post-dispatch turn cannot finalize its provider ID (`failed`/`TURN_FINALIZE_FAILED`, `interrupted`, or `interrupted_unknown`).
       required:
         - turn_id
         - session_id
@@ -1629,7 +1646,10 @@ components:
         - denied_interactions_count
         - delivered_mailbox_message_ids
       properties:
-        turn_id: { type: string, minLength: 1 }
+        turn_id:
+          type: string
+          minLength: 1
+          description: Provider turn ID or `pending-<uuid>` placeholder ID for post-dispatch abandoned turns.
         session_id: { type: string }
         session_generation: { type: integer, minimum: 1 }
         status: { $ref: "#/components/schemas/TurnRecordStatus" }
@@ -1637,7 +1657,7 @@ components:
         completed_at: { type: [string, "null"], format: date-time }
         error_code:
           type: [string, "null"]
-          description: Optional turn-level error code such as `DENIED_INTERACTION` or `OUTPUT_SCHEMA_MISMATCH`.
+          description: Optional turn-level error code such as `DENIED_INTERACTION`, `OUTPUT_SCHEMA_MISMATCH`, or `TURN_FINALIZE_FAILED`.
         error_message: { type: [string, "null"] }
         error_details: { type: [object, "null"] }
         denied_interactions_count: { type: integer, minimum: 0 }

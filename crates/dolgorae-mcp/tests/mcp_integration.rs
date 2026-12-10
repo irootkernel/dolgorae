@@ -137,6 +137,7 @@ impl DriverSession for MockSession {
 struct MockDriver {
     seq: AtomicU64,
     ctrls: Mutex<HashMap<u64, Arc<MockCtrl>>>,
+    started_specs: Mutex<Vec<SessionSpec>>,
 }
 
 impl MockDriver {
@@ -144,7 +145,12 @@ impl MockDriver {
         Arc::new(Self {
             seq: AtomicU64::new(0),
             ctrls: Mutex::new(HashMap::new()),
+            started_specs: Mutex::new(Vec::new()),
         })
+    }
+
+    fn started_specs(&self) -> Vec<SessionSpec> {
+        self.started_specs.lock().unwrap().clone()
     }
 
     fn last_ctrl(&self) -> Arc<MockCtrl> {
@@ -185,7 +191,7 @@ impl AgentDriver for MockDriver {
 
     fn start_session<'life0, 'async_trait>(
         &'life0 self,
-        _spec: SessionSpec,
+        spec: SessionSpec,
     ) -> Pin<
         Box<dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>> + Send + 'async_trait>,
     >
@@ -194,6 +200,7 @@ impl AgentDriver for MockDriver {
         Self: 'async_trait,
     {
         Box::pin(async move {
+            self.started_specs.lock().unwrap().push(spec);
             let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = event_channel(64);
             let ctrl = Arc::new(MockCtrl {
@@ -1587,8 +1594,9 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
 
-    // Also verify `OUTPUT_SCHEMA_MISMATCH` and `effective_settings.output_schema`
-    // via External Host MCP when core enforces output_schema (`native_output_schema = false`).
+    // Also verify `completed_after_denial` / `DENIED_INTERACTION` (with `output_schema`
+    // configured and no final answer) AND post-denial `OUTPUT_SCHEMA_MISMATCH` via
+    // External Host MCP when core enforces `output_schema` (`native_output_schema = false`).
     struct NonNativeSchemaSession {
         prov_id: String,
         rx: Mutex<Option<EventReceiver>>,
@@ -1616,14 +1624,47 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
                 let tx = self.tx.clone();
                 let tid_c = tid.clone();
                 tokio::spawn(async move {
+                    let int_id = format!("nn-int-{n}");
                     let _ = tx
-                        .send(NormalizedEvent::AssistantMessage {
-                            turn_id: tid_c.clone(),
-                            item_id: Some("nn-msg".to_owned()),
-                            text: "MCP_SECRET_NOT_JSON_OUTPUT".to_owned(),
-                            structured_output: None,
+                        .send(NormalizedEvent::InteractionRequested {
+                            request: InteractionRequest {
+                                interaction_id: int_id.clone(),
+                                turn_id: tid_c.clone(),
+                                kind: InteractionKind::CommandApproval {
+                                    command: vec!["false".to_owned()],
+                                    cwd: None,
+                                    reason: None,
+                                },
+                                original_kind: "command".to_owned(),
+                                title: "Deny".to_owned(),
+                                decisions: vec![DecisionOption {
+                                    decision_id: "deny_once".to_owned(),
+                                    label: "Deny".to_owned(),
+                                    kind: DecisionKind::DenyOnce,
+                                }],
+                                protected: false,
+                                response_schema: None,
+                                max_response_bytes: None,
+                            },
                         })
                         .await;
+                    let _ = tx
+                        .send(NormalizedEvent::InteractionResolved {
+                            interaction_id: int_id,
+                            turn_id: tid_c.clone(),
+                            decision_id: Some("deny_once".to_owned()),
+                        })
+                        .await;
+                    if n >= 2 {
+                        let _ = tx
+                            .send(NormalizedEvent::AssistantMessage {
+                                turn_id: tid_c.clone(),
+                                item_id: Some(format!("nn-msg-{n}")),
+                                text: "MCP_SECRET_NOT_JSON_OUTPUT".to_owned(),
+                                structured_output: None,
+                            })
+                            .await;
+                    }
                     let _ = tx
                         .send(NormalizedEvent::TurnCompleted {
                             turn_id: tid_c,
@@ -1800,6 +1841,35 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
         })
     );
     let nn_sid = nn_sess["session_id"].as_str().unwrap().to_owned();
+    // Turn 1 under output_schema: denied interaction with no output -> completed_after_denial / DENIED_INTERACTION.
+    let (t_err_d, nn_td) = ext_nn
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": nn_sid, "text": "MCP_SECRET_PROMPT_NN_DENY" }),
+        )
+        .await;
+    assert!(!t_err_d, "nn deny turn submit failed: {nn_td}");
+    let nn_tid_d = nn_td["turn_id"].as_str().unwrap().to_owned();
+    let mut nn_deny_rec = Value::Null;
+    for _ in 0..100 {
+        let (ge, gv) = ext_nn
+            .call_tool(
+                "dolgorae_turn_get",
+                json!({ "session_id": nn_sid, "turn_id": nn_tid_d }),
+            )
+            .await;
+        assert!(!ge, "nn turn get failed: {gv}");
+        if gv["status"] == "completed_after_denial" {
+            nn_deny_rec = gv;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(nn_deny_rec["status"], "completed_after_denial");
+    assert_eq!(nn_deny_rec["error_code"], "DENIED_INTERACTION");
+    assert_eq!(nn_deny_rec["denied_interactions_count"], 1);
+
+    // Turn 2 under output_schema: denied interaction + non-matching assistant answer -> OUTPUT_SCHEMA_MISMATCH.
     let (t_err, nn_t) = ext_nn
         .call_tool(
             "dolgorae_turn_submit",
@@ -1826,10 +1896,15 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
     }
     assert_eq!(nn_rec["status"], "failed");
     assert_eq!(nn_rec["error_code"], "OUTPUT_SCHEMA_MISMATCH");
+    assert_eq!(nn_rec["denied_interactions_count"], 1);
     let (le, lv) = ext_nn
         .call_tool("dolgorae_turn_list", json!({ "session_id": nn_sid }))
         .await;
     assert!(!le, "nn turn list failed: {lv}");
+    let lv_arr = lv["turns"].as_array().unwrap();
+    assert_eq!(lv_arr.len(), 2);
+    assert_eq!(lv_arr[0]["status"], "completed_after_denial");
+    assert_eq!(lv_arr[1]["error_code"], "OUTPUT_SCHEMA_MISMATCH");
     let lv_str = serde_json::to_string(&lv).unwrap();
     assert!(!lv_str.contains("MCP_SECRET_PROMPT_NN"));
     assert!(!lv_str.contains("MCP_SECRET_NOT_JSON_OUTPUT"));
@@ -2409,7 +2484,7 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
 }
 
 #[tokio::test]
-async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
+async fn task131_mcp_profiles_delegation_and_kind_framing() {
     let home = TempDir::new("t131-mcp-all-home");
     let ws = TempDir::new("t131-mcp-all-ws");
     let drv = MockDriver::new();
@@ -2442,7 +2517,7 @@ async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
     .unwrap();
     let mut ext = McpTestHarness::spawn(ext_mcp);
 
-    // 1. None profile default + rejected full on non-delegating root.
+    // 1. None profile default + rejected full on non-delegating root + opt-in self_only root.
     let (none_err, none_sess) = ext
         .call_tool(
             "dolgorae_session_start",
@@ -2468,7 +2543,20 @@ async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
         .await;
     assert!(full_bad_err && full_bad_val["error"]["code"] == "BAD_REQUEST");
 
-    // 2. Delegating root -> mailbox_tools="full" (start + resume) & full 7-tool scoped surface.
+    let (so_err, so_sess) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "mailbox_tools": "self_only"
+            }),
+        )
+        .await;
+    assert!(!so_err, "self_only start failed: {so_sess}");
+    assert_eq!(so_sess["mailbox_tools"], "self_only");
+
+    // 2. Delegating root & child -> mailbox_tools="full", rejecting none/self_only, and Core injects MCP args.
     let (del_bad_err, del_bad_val) = ext
         .call_tool(
             "dolgorae_session_start",
@@ -2496,6 +2584,21 @@ async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
     assert_eq!(root_sess["mailbox_tools"], "full");
     let root_sid = root_sess["session_id"].as_str().unwrap().to_owned();
 
+    for rejected in ["none", "self_only"] {
+        let (c_bad_err, c_bad_val) = ext
+            .call_tool(
+                "dolgorae_session_start",
+                json!({
+                    "workspace": ws.path().to_str().unwrap(),
+                    "driver": "mock-drv",
+                    "parent_session_id": root_sid,
+                    "mailbox_tools": rejected
+                }),
+            )
+            .await;
+        assert!(c_bad_err && c_bad_val["error"]["code"] == "BAD_REQUEST");
+    }
+
     let (c_err, child_sess) = ext
         .call_tool(
             "dolgorae_session_start",
@@ -2510,6 +2613,37 @@ async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
     assert_eq!(child_sess["mailbox_tools"], "full");
     let child_sid = child_sess["session_id"].as_str().unwrap().to_owned();
     let child_ctrl = drv.last_ctrl();
+
+    // Verify Core actually injected the expected internal MCP args on MockDriver SessionSpecs:
+    // [0]=none root, [1]=self_only root, [2]=delegating root, [3]=delegated child.
+    let specs = drv.started_specs();
+    assert_eq!(specs.len(), 4);
+    assert!(specs[0].mcp_servers.is_empty());
+    assert_eq!(specs[1].mcp_servers.len(), 1);
+    assert!(
+        specs[1].mcp_servers[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--mailbox-profile", "self-only"]),
+        "expected self-only MCP args on SessionSpec, got {:?}",
+        specs[1].mcp_servers[0].args
+    );
+    for idx in [2usize, 3usize] {
+        assert_eq!(specs[idx].mcp_servers.len(), 1);
+        assert_eq!(specs[idx].mcp_servers[0].name, "dolgorae");
+        assert!(
+            specs[idx].mcp_servers[0]
+                .args
+                .windows(2)
+                .any(|w| w == ["mcp", "--scoped"])
+                && !specs[idx].mcp_servers[0]
+                    .args
+                    .iter()
+                    .any(|a| a == "self-only"),
+            "expected full scoped MCP args on SessionSpec {idx}, got {:?}",
+            specs[idx].mcp_servers[0].args
+        );
+    }
 
     // Scoped MCP in Full profile preserves all 7 tools.
     let child_tok = engine
@@ -2559,6 +2693,7 @@ async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
             error: None,
         })
         .await;
+    let mut t1_completed = false;
     for _ in 0..100 {
         let (ge, gv) = ext
             .call_tool(
@@ -2567,10 +2702,15 @@ async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
             )
             .await;
         if !ge && gv["status"] == "completed" {
+            t1_completed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        t1_completed,
+        "MCP turn 1 must complete before polling timeout"
+    );
 
     let (t2_err, t2_val) = ext
         .call_tool(
@@ -2585,6 +2725,7 @@ async fn task131_mcp_profiles_delegation_resume_and_kind_framing() {
         assert_eq!(prompts.len(), 2);
         assert!(prompts[0].contains("[kind: alert | sender: host |"));
         assert!(prompts[0].contains("[kind: result | sender: self |"));
+        assert!(prompts[0].ends_with("MCP_T1"));
         assert_eq!(prompts[1], "MCP_T2");
     }
 

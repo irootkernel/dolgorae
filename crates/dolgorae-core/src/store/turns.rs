@@ -277,23 +277,29 @@ impl Store {
         let sid = session_id.to_owned();
         let placeholder = placeholder_turn_id.to_owned();
         self.with_tx(move |tx| {
-            tx.execute(
-                "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
-                 WHERE session_id = ?1 AND delivered_in_turn_id = ?2",
-                params![sid, placeholder],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
-                params![sid, placeholder],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
-                 WHERE session_id = ?2 AND active_turn_id = ?3",
-                params![now_rfc3339(), sid, placeholder],
-            )
-            .map_err(db_err)?;
+            // Delete only while still `'reserved'`; if a concurrent close, fail,
+            // detach, or resume already moved the turn out of `'reserved'`,
+            // keep `delivered_in_turn_id` intact so claim and turn stay consistent.
+            let deleted = tx
+                .execute(
+                    "DELETE FROM turns WHERE session_id = ?1 AND turn_id = ?2 AND status = 'reserved'",
+                    params![sid, placeholder],
+                )
+                .map_err(db_err)?;
+            if deleted > 0 {
+                tx.execute(
+                    "UPDATE mailbox_messages SET delivered_in_turn_id = NULL
+                     WHERE session_id = ?1 AND delivered_in_turn_id = ?2",
+                    params![sid, placeholder],
+                )
+                .map_err(db_err)?;
+                tx.execute(
+                    "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
+                     WHERE session_id = ?2 AND active_turn_id = ?3",
+                    params![now_rfc3339(), sid, placeholder],
+                )
+                .map_err(db_err)?;
+            }
             Ok(())
         })
         .await
@@ -323,13 +329,18 @@ impl Store {
             let now = now_rfc3339();
             if matches!(
                 rec.snapshot.status,
-                SessionStatus::Closed | SessionStatus::Failed
+                SessionStatus::Closed | SessionStatus::Failed | SessionStatus::Idle
             ) {
                 if let Some(ref ph) = placeholder {
+                    let next_status = if rec.snapshot.status == SessionStatus::Idle {
+                        "interrupted_unknown"
+                    } else {
+                        "interrupted"
+                    };
                     tx.execute(
-                        "UPDATE turns SET status = 'interrupted', completed_at = ?1
-                         WHERE session_id = ?2 AND turn_id = ?3 AND status = 'reserved'",
-                        params![now, sid, ph],
+                        "UPDATE turns SET status = ?1, completed_at = ?2
+                         WHERE session_id = ?3 AND turn_id = ?4 AND status = 'reserved'",
+                        params![next_status, now, sid, ph],
                     )
                     .map_err(db_err)?;
                     tx.execute(
@@ -339,7 +350,7 @@ impl Store {
                     )
                     .map_err(db_err)?;
                     return Ok(Err(CoreError::snapshot_conflict(
-                        "cannot start turn on closed or failed session",
+                        "cannot start turn on closed, failed, or detached session",
                     )));
                 }
                 return Ok(Ok((rec.snapshot.revision, rec.snapshot.head_cursor, None)));
@@ -1484,5 +1495,70 @@ mod tests {
             "reserved status must transition before returning SnapshotConflict"
         );
         assert_eq!(interrupted_status.as_deref(), Some("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn abandon_post_send_turn_reservation_marks_failed_and_preserves_claim() {
+        let (_home, store, sid) = setup_store_with_session("abandon-ph").await;
+
+        store
+            .post_mailbox_message(
+                crate::store::NewMailboxRow {
+                    message_id: "msg-abandon-1".to_owned(),
+                    session_id: sid.clone(),
+                    from_session_id: None,
+                    kind: crate::MailboxMessageKind::Note,
+                    sender_kind: crate::MailboxSenderKind::Host,
+                    subject: None,
+                    inline_body: Some("note".to_owned()),
+                    artifact: None,
+                    artifact_ids: Vec::new(),
+                },
+                256,
+            )
+            .await
+            .expect("post note");
+
+        let claimed = store
+            .reserve_active_turn(
+                &sid,
+                "pending-abandon",
+                Some("p1".to_owned()),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("reserve turn 1");
+        assert_eq!(claimed.len(), 1);
+
+        store
+            .abandon_post_send_turn_reservation(&sid, "pending-abandon", "TURN_FINALIZE_FAILED")
+            .await
+            .expect("abandon");
+
+        let rec = store.get_session_record(&sid).await.expect("session");
+        assert_eq!(rec.snapshot.active_turn_id, None);
+        let turns = store.list_turns(&sid).await.expect("list turns");
+        assert_eq!(turns.turns.len(), 1);
+        assert_eq!(turns.turns[0].turn_id, "pending-abandon");
+        assert_eq!(turns.turns[0].status, crate::TurnRecordStatus::Failed);
+        assert_eq!(
+            turns.turns[0].error_code.as_deref(),
+            Some("TURN_FINALIZE_FAILED")
+        );
+        assert!(turns.turns[0].completed_at.is_some());
+        assert_eq!(
+            turns.turns[0].delivered_mailbox_message_ids,
+            vec!["msg-abandon-1".to_owned()]
+        );
+        let mb = store
+            .list_mailbox_messages(&sid, None, 10)
+            .await
+            .expect("mailbox");
+        assert_eq!(
+            mb.messages[0].delivered_in_turn_id.as_deref(),
+            Some("pending-abandon")
+        );
     }
 }

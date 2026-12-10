@@ -3145,7 +3145,6 @@ async fn task131_http_mailbox_notes_profiles_limits_and_self_only_scope() {
 
 #[tokio::test]
 async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
-    use std::sync::atomic::AtomicBool;
     use tokio::sync::Mutex as TokioMutex;
 
     struct FramingMockSession {
@@ -3231,7 +3230,6 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         prompts: Arc<TokioMutex<Vec<String>>>,
         started: Arc<std::sync::Mutex<Vec<SessionSpec>>>,
         resumed: Arc<std::sync::Mutex<Vec<ResumeSpec>>>,
-        _marker: AtomicBool,
     }
     impl AgentDriver for FramingDriver {
         fn driver_id(&self) -> &'static str {
@@ -3332,7 +3330,6 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         prompts: Arc::clone(&prompts),
         started: Arc::clone(&started),
         resumed: Arc::clone(&resumed),
-        _marker: AtomicBool::new(false),
     });
 
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
@@ -3367,14 +3364,17 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         none_root["effective_settings"]["mailbox_output_available"],
         json!({ "value": false, "evidence": "dolgorae_enforced" })
     );
+    assert!(started.lock().unwrap()[0].mcp_servers.is_empty());
     let none_sid = none_root["session_id"].as_str().unwrap();
     let none_res: Value = client
         .post_json(&format!("/v2/sessions/{none_sid}/resume"), &json!({}))
         .await
         .expect("resume none");
     assert_eq!(none_res["mailbox_tools"], "none");
+    assert!(resumed.lock().unwrap()[0].mcp_servers.is_empty());
 
-    // B. Non-delegating root rejecting mailbox_tools="full" -> 400.
+    // B. Non-delegating root rejecting mailbox_tools="full" -> 400 BAD_REQUEST;
+    //    opt-in mailbox_tools="self_only" -> injects `--scoped --mailbox-profile self-only` (start + resume).
     let full_bad_body = serde_json::to_string(&json!({
         "workspace": ws.path(),
         "driver": "framing-drv",
@@ -3386,10 +3386,56 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         full_bad_body.len(),
         full_bad_body
     );
-    let (st_fb, _) = raw_http(&sock, &full_bad_req).await;
+    let (st_fb, val_fb) = raw_http(&sock, &full_bad_req).await;
     assert_eq!(st_fb, 400);
+    assert_eq!(val_fb["error"]["code"], "BAD_REQUEST");
 
-    // C. Delegating root -> mailbox_tools="full" (start + resume), self_only rejected 400.
+    let self_only_root: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "framing-drv",
+                "mailbox_tools": "self_only"
+            }),
+        )
+        .await
+        .expect("self_only root");
+    assert_eq!(self_only_root["mailbox_tools"], "self_only");
+    assert_eq!(
+        self_only_root["effective_settings"]["mailbox_output_available"],
+        json!({ "value": true, "evidence": "dolgorae_enforced" })
+    );
+    let so_start_mcp = started.lock().unwrap()[1].mcp_servers.clone();
+    assert_eq!(so_start_mcp.len(), 1);
+    assert_eq!(so_start_mcp[0].name, "dolgorae");
+    assert!(
+        so_start_mcp[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--mailbox-profile", "self-only"]),
+        "expected self-only MCP args on start, got {:?}",
+        so_start_mcp[0].args
+    );
+    let so_sid = self_only_root["session_id"].as_str().unwrap();
+    let so_res: Value = client
+        .post_json(&format!("/v2/sessions/{so_sid}/resume"), &json!({}))
+        .await
+        .expect("resume self_only");
+    assert_eq!(so_res["mailbox_tools"], "self_only");
+    let so_res_mcp = resumed.lock().unwrap()[1].mcp_servers.clone();
+    assert_eq!(so_res_mcp.len(), 1);
+    assert_eq!(so_res_mcp[0].name, "dolgorae");
+    assert!(
+        so_res_mcp[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--mailbox-profile", "self-only"]),
+        "expected self-only MCP args on resume, got {:?}",
+        so_res_mcp[0].args
+    );
+
+    // C. Delegating root -> mailbox_tools="full" (start + resume), self_only rejected 400 BAD_REQUEST.
     let del_so_body = serde_json::to_string(&json!({
         "workspace": ws.path(),
         "driver": "framing-drv",
@@ -3402,8 +3448,9 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         del_so_body.len(),
         del_so_body
     );
-    let (st_ds, _) = raw_http(&sock, &del_so_req).await;
+    let (st_ds, val_ds) = raw_http(&sock, &del_so_req).await;
     assert_eq!(st_ds, 400);
+    assert_eq!(val_ds["error"]["code"], "BAD_REQUEST");
 
     let root_full: Value = client
         .post_json(
@@ -3413,28 +3460,55 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         .await
         .expect("delegating root");
     assert_eq!(root_full["mailbox_tools"], "full");
+    let root_start_mcp = started.lock().unwrap()[2].mcp_servers.clone();
+    assert_eq!(root_start_mcp.len(), 1);
+    assert_eq!(root_start_mcp[0].name, "dolgorae");
+    assert!(
+        root_start_mcp[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["mcp", "--scoped"])
+            && !root_start_mcp[0].args.iter().any(|a| a == "self-only"),
+        "expected full scoped MCP args on delegating root start, got {:?}",
+        root_start_mcp[0].args
+    );
     let root_sid = root_full["session_id"].as_str().unwrap().to_owned();
     let root_res: Value = client
         .post_json(&format!("/v2/sessions/{root_sid}/resume"), &json!({}))
         .await
         .expect("resume root");
     assert_eq!(root_res["mailbox_tools"], "full");
-
-    // D. Delegated child session -> mailbox_tools="full" (start + resume), none rejected 400.
-    let child_bad_body = serde_json::to_string(&json!({
-        "workspace": ws.path(),
-        "driver": "framing-drv",
-        "parent_session_id": root_sid,
-        "mailbox_tools": "none"
-    }))
-    .unwrap();
-    let child_bad_req = format!(
-        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        child_bad_body.len(),
-        child_bad_body
+    let root_res_mcp = resumed.lock().unwrap()[2].mcp_servers.clone();
+    assert_eq!(root_res_mcp.len(), 1);
+    assert_eq!(root_res_mcp[0].name, "dolgorae");
+    assert!(
+        root_res_mcp[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["mcp", "--scoped"])
+            && !root_res_mcp[0].args.iter().any(|a| a == "self-only"),
+        "expected full scoped MCP args on delegating root resume, got {:?}",
+        root_res_mcp[0].args
     );
-    let (st_cb, _) = raw_http(&sock, &child_bad_req).await;
-    assert_eq!(st_cb, 400);
+
+    // D. Delegated child session -> mailbox_tools="full" (start + resume), none & self_only rejected 400 BAD_REQUEST.
+    for rejected in ["none", "self_only"] {
+        let child_bad_body = serde_json::to_string(&json!({
+            "workspace": ws.path(),
+            "driver": "framing-drv",
+            "parent_session_id": root_sid,
+            "mailbox_tools": rejected
+        }))
+        .unwrap();
+        let child_bad_req = format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            child_bad_body.len(),
+            child_bad_body
+        );
+        let (st_cb, val_cb) = raw_http(&sock, &child_bad_req).await;
+        assert_eq!(st_cb, 400);
+        assert_eq!(val_cb["error"]["code"], "BAD_REQUEST");
+    }
 
     let child_full: Value = client
         .post_json(
@@ -3444,7 +3518,36 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         .await
         .expect("child");
     assert_eq!(child_full["mailbox_tools"], "full");
+    let child_start_mcp = started.lock().unwrap()[3].mcp_servers.clone();
+    assert_eq!(child_start_mcp.len(), 1);
+    assert_eq!(child_start_mcp[0].name, "dolgorae");
+    assert!(
+        child_start_mcp[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["mcp", "--scoped"])
+            && !child_start_mcp[0].args.iter().any(|a| a == "self-only"),
+        "expected full scoped MCP args on child start, got {:?}",
+        child_start_mcp[0].args
+    );
     let child_sid = child_full["session_id"].as_str().unwrap().to_owned();
+    let child_res: Value = client
+        .post_json(&format!("/v2/sessions/{child_sid}/resume"), &json!({}))
+        .await
+        .expect("resume child");
+    assert_eq!(child_res["mailbox_tools"], "full");
+    let child_res_mcp = resumed.lock().unwrap()[3].mcp_servers.clone();
+    assert_eq!(child_res_mcp.len(), 1);
+    assert_eq!(child_res_mcp[0].name, "dolgorae");
+    assert!(
+        child_res_mcp[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["mcp", "--scoped"])
+            && !child_res_mcp[0].args.iter().any(|a| a == "self-only"),
+        "expected full scoped MCP args on child resume, got {:?}",
+        child_res_mcp[0].args
+    );
 
     // E. Post all 5 kinds & sender kinds before child turn 1; inspect framed prompt on turn 1 vs turn 2.
     let mut expected_ids = Vec::new();
@@ -3504,16 +3607,19 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         .await
         .expect("child turn 1");
     let t1_id = t1["turn_id"].as_str().unwrap().to_owned();
+    let mut t1_completed = false;
     for _ in 0..100 {
         let tr: Value = client
             .get_json(&format!("/v2/sessions/{child_sid}/turns/{t1_id}"))
             .await
             .expect("poll turn 1");
         if tr["status"] == "completed" {
+            t1_completed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(t1_completed, "turn 1 must complete before polling timeout");
     let t2: Value = client
         .post_json(
             &format!("/v2/sessions/{child_sid}/turns"),
@@ -3522,16 +3628,19 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         .await
         .expect("child turn 2");
     let t2_id = t2["turn_id"].as_str().unwrap().to_owned();
+    let mut t2_completed = false;
     for _ in 0..100 {
         let tr: Value = client
             .get_json(&format!("/v2/sessions/{child_sid}/turns/{t2_id}"))
             .await
             .expect("poll turn 2");
         if tr["status"] == "completed" {
+            t2_completed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(t2_completed, "turn 2 must complete before polling timeout");
 
     let cap_prompts = prompts.lock().await;
     assert_eq!(cap_prompts.len(), 2);
@@ -3544,6 +3653,7 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
     assert!(t1_prompt.contains("[kind: note | sender: self |"));
     assert!(t1_prompt.contains("[kind: instruction | sender: actor |"));
     assert!(t1_prompt.contains("  | parent-actor-inst"));
+    assert!(t1_prompt.ends_with("FIRST_TURN_PROMPT"));
     assert_eq!(cap_prompts[1], "SECOND_TURN_PROMPT");
 
     let turns: Value = client

@@ -51,6 +51,7 @@ struct DriverRecorder {
     received_turns: Mutex<Vec<(String, TurnInput)>>,
     fail_next_send_turn: AtomicBool,
     timeout_next_send_turn: AtomicBool,
+    drop_tx_on_gate: AtomicBool,
     close_sync_gate: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -113,13 +114,27 @@ impl DriverSession for MockMailboxSession {
     {
         let rec = Arc::clone(&self.recorder);
         let gate = rec.close_sync_gate.lock().unwrap().take();
-        if gate.is_some() {
+        if gate.is_some() && rec.drop_tx_on_gate.swap(false, Ordering::SeqCst) {
             // Simulate provider event channel EOF while send_turn is in flight so
             // engine transitions the session to Failed before send_turn resolves.
             let _ = self.tx.lock().unwrap().take();
         }
         let tx_opt = self.tx.lock().unwrap().clone();
         Box::pin(async move {
+            if let Some((entered_tx, proceed_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.await;
+                if rec.fail_next_send_turn.swap(false, Ordering::SeqCst) {
+                    return Err(DriverError::Protocol(
+                        "simulated sync send_turn failure".to_owned(),
+                    ));
+                }
+                let seq = rec.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                return Ok(TurnAck {
+                    turn_id: format!("turn-{seq}"),
+                    effort_applied: None,
+                });
+            }
             if rec.fail_next_send_turn.swap(false, Ordering::SeqCst) {
                 return Err(DriverError::Protocol(
                     "simulated sync send_turn failure".to_owned(),
@@ -132,15 +147,6 @@ impl DriverSession for MockMailboxSession {
                 return Err(DriverError::Timeout(
                     "simulated submission timeout after dispatch".to_owned(),
                 ));
-            }
-            if let Some((entered_tx, proceed_rx)) = gate {
-                let _ = entered_tx.send(());
-                let _ = proceed_rx.await;
-                let seq = rec.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                return Ok(TurnAck {
-                    turn_id: format!("turn-{seq}"),
-                    effort_applied: None,
-                });
             }
             let seq = rec.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let turn_id = format!("turn-{seq}");
@@ -722,8 +728,38 @@ async fn task131_sender_attribution_and_mailbox_limits() {
         .expect("self msg");
     assert_eq!(msg_self.sender_kind, MailboxSenderKind::Self_);
 
-    // 3. Child actor message -> sender_kind = Actor (now 2/3 non-host messages).
-    let msg_actor = engine
+    // 3. Two distinct child actors -> independent per-sender quotas so one chatty child
+    //    cannot starve `self`, sibling actors, or the ExternalHost control channel.
+    let mut child2_req = base_req(ws.path(), "drv-lim");
+    child2_req.parent_session_id = Some(root.session_id.clone());
+    let child2 = engine
+        .create_session(&CallerContext::ExternalHost, child2_req)
+        .await
+        .expect("child2");
+    let child2_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &child2.session_id)
+        .await
+        .unwrap();
+    let child2_scope = engine.authenticate_actor_token(&child2_tok).await.unwrap();
+
+    for i in 1..=3 {
+        let msg_actor = engine
+            .post_mailbox_message(
+                &CallerContext::ScopedActor(child_scope.clone()),
+                &root.session_id,
+                PostMailboxRequest {
+                    from_session_id: None,
+                    kind: MailboxMessageKind::Message,
+                    subject: None,
+                    body: format!("from child1 #{i}"),
+                    artifact_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("child1 actor msg");
+        assert_eq!(msg_actor.sender_kind, MailboxSenderKind::Actor);
+    }
+    let child1_413 = engine
         .post_mailbox_message(
             &CallerContext::ScopedActor(child_scope.clone()),
             &root.session_id,
@@ -731,31 +767,58 @@ async fn task131_sender_attribution_and_mailbox_limits() {
                 from_session_id: None,
                 kind: MailboxMessageKind::Message,
                 subject: None,
-                body: "from child".to_owned(),
+                body: "4th child1 fails".to_owned(),
                 artifact_ids: Vec::new(),
             },
         )
         .await
-        .expect("actor msg");
-    assert_eq!(msg_actor.sender_kind, MailboxSenderKind::Actor);
+        .expect_err("child1 per-sender quota must fail 413");
+    assert_eq!(child1_413.code, ErrorCode::PayloadTooLarge);
+    assert_eq!(
+        child1_413.details,
+        Some(json!({
+            "limit_kind": "mailbox_message_count",
+            "limit": 3,
+            "actual": 3,
+        }))
+    );
 
-    // Fill non-host bucket to 3/3 -> 4th non-host fails 413 with limit_kind=mailbox_message_count.
-    engine
+    // Sibling child2 retains its own quota while child1 is saturated.
+    let msg_child2 = engine
         .post_mailbox_message(
-            &CallerContext::ScopedActor(root_scope.clone()),
+            &CallerContext::ScopedActor(child2_scope),
             &root.session_id,
             PostMailboxRequest {
                 from_session_id: None,
                 kind: MailboxMessageKind::Result,
                 subject: None,
-                body: "self 3/3".to_owned(),
+                body: "from child2".to_owned(),
                 artifact_ids: Vec::new(),
             },
         )
         .await
-        .expect("3rd non-host msg");
+        .expect("child2 quota unaffected by child1");
+    assert_eq!(msg_child2.sender_kind, MailboxSenderKind::Actor);
 
-    let non_host_413 = engine
+    // Fill `self` bucket to 3/3 (already has 1) -> 4th `self` fails 413 independently.
+    for i in 2..=3 {
+        engine
+            .post_mailbox_message(
+                &CallerContext::ScopedActor(root_scope.clone()),
+                &root.session_id,
+                PostMailboxRequest {
+                    from_session_id: None,
+                    kind: MailboxMessageKind::Result,
+                    subject: None,
+                    body: format!("self {i}/3"),
+                    artifact_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("self msg");
+    }
+
+    let self_413 = engine
         .post_mailbox_message(
             &CallerContext::ScopedActor(root_scope),
             &root.session_id,
@@ -763,15 +826,15 @@ async fn task131_sender_attribution_and_mailbox_limits() {
                 from_session_id: None,
                 kind: MailboxMessageKind::Result,
                 subject: None,
-                body: "4th non-host fails".to_owned(),
+                body: "4th self fails".to_owned(),
                 artifact_ids: Vec::new(),
             },
         )
         .await
-        .expect_err("non-host count limit must fail 413");
-    assert_eq!(non_host_413.code, ErrorCode::PayloadTooLarge);
+        .expect_err("self count limit must fail 413");
+    assert_eq!(self_413.code, ErrorCode::PayloadTooLarge);
     assert_eq!(
-        non_host_413.details,
+        self_413.details,
         Some(json!({
             "limit_kind": "mailbox_message_count",
             "limit": 3,
@@ -794,7 +857,7 @@ async fn task131_sender_attribution_and_mailbox_limits() {
                 },
             )
             .await
-            .expect("host pending bucket stays open while actor bucket is full");
+            .expect("host pending bucket stays open while actor buckets are full");
         assert_eq!(m.sender_kind, MailboxSenderKind::Host);
     }
 
@@ -851,8 +914,9 @@ async fn task131_sender_attribution_and_mailbox_limits() {
     assert_eq!(scope_err.code, ErrorCode::ForbiddenScope);
     drop(unrelated);
 
-    // Submitting Turn 1 delivers all 3 pending host messages + 3 non-host messages,
-    // clearing host pending count back to 0 so ExternalHost can post post-turn-1 alerts.
+    // Submitting Turn 1 delivers all pending messages and clears pre-turn host pending to 0.
+    // Post-Turn-1 ExternalHost messages count against the same bounded `max_mailbox_messages_per_session`
+    // ceiling (without an ack/prune protocol).
     engine
         .submit_turn(
             &CallerContext::ExternalHost,
@@ -866,27 +930,44 @@ async fn task131_sender_attribution_and_mailbox_limits() {
         )
         .await
         .expect("turn 1");
-    let post_t1_host = engine
+    for i in 1..=3 {
+        let post_t1_host = engine
+            .post_mailbox_message(
+                &CallerContext::ExternalHost,
+                &root.session_id,
+                PostMailboxRequest {
+                    from_session_id: None,
+                    kind: MailboxMessageKind::Alert,
+                    subject: Some(format!("post-t1-{i}")),
+                    body: format!("host post-t1 {i}"),
+                    artifact_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("host pending cleared after turn 1 delivery");
+        assert_eq!(post_t1_host.sender_kind, MailboxSenderKind::Host);
+    }
+    let post_t1_host_413 = engine
         .post_mailbox_message(
             &CallerContext::ExternalHost,
             &root.session_id,
             PostMailboxRequest {
                 from_session_id: None,
                 kind: MailboxMessageKind::Alert,
-                subject: Some("post-t1".to_owned()),
-                body: "host channel open again".to_owned(),
+                subject: None,
+                body: "4th post-t1 host fails".to_owned(),
                 artifact_ids: Vec::new(),
             },
         )
         .await
-        .expect("host pending cleared after turn 1 delivery");
-    assert_eq!(post_t1_host.sender_kind, MailboxSenderKind::Host);
+        .expect_err("post-Turn-1 host channel enforces bounded per-session ceiling");
+    assert_eq!(post_t1_host_413.code, ErrorCode::PayloadTooLarge);
 
     let listed = engine
         .list_mailbox_messages(&CallerContext::ExternalHost, &root.session_id, None, 20)
         .await
         .expect("list");
-    assert_eq!(listed.messages.len(), 7);
+    assert_eq!(listed.messages.len(), 13);
 }
 
 #[tokio::test]
@@ -2035,6 +2116,7 @@ async fn task131_remediation_post_send_turn_timeout_and_concurrent_close_preserv
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    rec.drop_tx_on_gate.store(true, Ordering::SeqCst);
     *rec.close_sync_gate.lock().unwrap() = Some((entered_tx, proceed_rx));
 
     let eng_turn = Arc::clone(&engine);
@@ -2156,4 +2238,186 @@ async fn task131_remediation_self_only_without_mcp_bin_path_fails_501() {
         .await
         .expect_err("resume SelfOnly without mcp_bin_path must fail closed with 501");
     assert_eq!(res_err.code, ErrorCode::DriverUnsupported);
+}
+
+#[tokio::test]
+async fn task131_remediation_concurrent_eof_sync_error_and_detach_preserve_delivery_claims() {
+    // R2-M1: If drain transitions session to Failed (`'reserved'` -> `'interrupted'`) while
+    // `send_turn` is in flight, a subsequent non-timeout error from `send_turn` MUST NOT
+    // roll back `delivered_in_turn_id` on the preserved `'interrupted'` turn row.
+    let home = TempDir::new("eof-sync-err-home");
+    let ws = TempDir::new("eof-sync-err-ws");
+    let (drv, rec) = MockMailboxDriver::new("drv-r2", true);
+    let engine = Arc::new(
+        CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
+            .await
+            .expect("engine"),
+    );
+
+    let s1 = engine
+        .create_session(&CallerContext::ExternalHost, base_req(ws.path(), "drv-r2"))
+        .await
+        .expect("create s1");
+    let m1 = engine
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &s1.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Note,
+                subject: Some("eof-race".to_owned()),
+                body: "must-stay-bound-after-eof-sync-err".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post m1");
+
+    rec.fail_next_send_turn.store(true, Ordering::SeqCst);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    rec.drop_tx_on_gate.store(true, Ordering::SeqCst);
+    *rec.close_sync_gate.lock().unwrap() = Some((entered_tx, proceed_rx));
+
+    let eng_c = Arc::clone(&engine);
+    let sid1 = s1.session_id.clone();
+    let h1 = tokio::spawn(async move {
+        eng_c
+            .submit_turn(
+                &CallerContext::ExternalHost,
+                &sid1,
+                SubmitTurnRequest {
+                    text: "eof + sync error".to_owned(),
+                    effort: None,
+                    attachments: Vec::new(),
+                    output_schema_override: None,
+                },
+            )
+            .await
+    });
+    entered_rx.await.expect("send_turn reached gate");
+    for _ in 0..100 {
+        let snap = engine
+            .get_session(&CallerContext::ExternalHost, &s1.session_id)
+            .await
+            .expect("poll failed");
+        if snap.status == SessionStatus::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = proceed_tx.send(());
+    let turn_err = h1
+        .await
+        .unwrap()
+        .expect_err("sync send_turn failure after EOF");
+    assert_eq!(turn_err.code, ErrorCode::InternalError);
+
+    // Turn 1 remains `interrupted` and STILL owns m1 (no silent partial rollback).
+    let turns1 = engine
+        .list_turns(&CallerContext::ExternalHost, &s1.session_id)
+        .await
+        .expect("turns s1");
+    assert_eq!(turns1.turns.len(), 1);
+    assert_eq!(turns1.turns[0].status, TurnRecordStatus::Interrupted);
+    assert_eq!(
+        turns1.turns[0].delivered_mailbox_message_ids,
+        vec![m1.message_id.clone()]
+    );
+    let mb1 = engine
+        .list_mailbox_messages(&CallerContext::ExternalHost, &s1.session_id, None, 10)
+        .await
+        .expect("mailbox s1");
+    assert_eq!(
+        mb1.messages[0].delivered_in_turn_id.as_deref(),
+        Some(turns1.turns[0].turn_id.as_str())
+    );
+
+    // R2-M3: Daemon shutdown / detach while a reserved turn is in flight preserves
+    // `delivered_in_turn_id` and transitions the turn to `interrupted_unknown` -> no redelivery on resume.
+    let s2 = engine
+        .create_session(&CallerContext::ExternalHost, base_req(ws.path(), "drv-r2"))
+        .await
+        .expect("create s2");
+    let m2 = engine
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &s2.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Instruction,
+                subject: Some("detach-once".to_owned()),
+                body: "deliver-once-across-shutdown-detach".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post m2");
+    let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel();
+    let (proceed_tx2, proceed_rx2) = tokio::sync::oneshot::channel();
+    *rec.close_sync_gate.lock().unwrap() = Some((entered_tx2, proceed_rx2));
+
+    let eng_c2 = Arc::clone(&engine);
+    let sid2 = s2.session_id.clone();
+    let h2 = tokio::spawn(async move {
+        eng_c2
+            .submit_turn(
+                &CallerContext::ExternalHost,
+                &sid2,
+                SubmitTurnRequest {
+                    text: "turn before shutdown".to_owned(),
+                    effort: None,
+                    attachments: Vec::new(),
+                    output_schema_override: None,
+                },
+            )
+            .await
+    });
+    entered_rx2.await.expect("turn 2 reached gate");
+    engine.shutdown_all_sessions().await;
+    let _ = proceed_tx2.send(());
+    let detach_err = h2
+        .await
+        .unwrap()
+        .expect_err("finalize after shutdown detach must fail 409");
+    assert_eq!(detach_err.code, ErrorCode::SnapshotConflict);
+
+    let turns2 = engine
+        .list_turns(&CallerContext::ExternalHost, &s2.session_id)
+        .await
+        .expect("turns after detach");
+    assert_eq!(turns2.turns.len(), 1);
+    assert_eq!(turns2.turns[0].status, TurnRecordStatus::InterruptedUnknown);
+    assert_eq!(
+        turns2.turns[0].delivered_mailbox_message_ids,
+        vec![m2.message_id.clone()]
+    );
+
+    let resumed2 = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &s2.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("resume after detach");
+    assert_eq!(resumed2.status, SessionStatus::Active);
+    engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &s2.session_id,
+            SubmitTurnRequest {
+                text: "plain resumed turn".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit resumed turn");
+    {
+        let received = rec.received_turns.lock().unwrap();
+        let last = received.last().unwrap();
+        assert_eq!(last.1.text, "plain resumed turn");
+    }
 }

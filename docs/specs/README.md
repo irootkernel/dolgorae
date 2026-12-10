@@ -939,6 +939,16 @@ Additive extension to `NormalizedEvent::ToolActivity` and durable
     earlier denied interaction on that turn), core validates that answer
     against the effective schema and marks the turn record failed with
     `OUTPUT_SCHEMA_MISMATCH` if validation fails.
+- **Placeholder turn records (`pending-<uuid>`)**: Before calling the driver's
+  `send_turn`, core reserves an active placeholder turn (`pending-<uuid>`, hidden
+  from `list_turns` and returning `404 NOT_FOUND` on `get_turn` while still
+  `reserved`). Once `send_turn` is dispatched, if a post-dispatch race or
+  persistence failure prevents finalizing the provider's real `turn_id`, the
+  placeholder row leaves `'reserved'` (`failed` with `error_code:
+  "TURN_FINALIZE_FAILED"`, `interrupted` on concurrent close/fail/timeout/resume,
+  or `interrupted_unknown` on daemon shutdown/detach recovery), clears
+  `active_turn_id` so subsequent turns are not blocked, and remains visible on
+  `list_turns` and `get_turn` with its preserved `delivered_mailbox_message_ids`.
 
 ### 14.2 Session Purge, Exit Proof, and Orphan-Session Discovery
 
@@ -996,13 +1006,15 @@ Extends Section 3.2 additively for unattended sessions:
   prepended to that turn's driver input in cursor order framed by `kind` and
   `sender_kind` (reading spilled `> 256 KiB` blobs transparently), and recorded
   in `TurnRecord.delivered_mailbox_message_ids` and
-  `MailboxMessage.delivered_in_turn_id`. Pre-dispatch errors and explicit
-  synchronous non-timeout `send_turn` failures roll back the claim so the next
-  first-turn attempt still delivers the pending messages; once `send_turn` is
-  dispatched (including post-`send_turn` finalization conflicts or submission
-  timeouts) the claim is preserved so resumed sessions do not redeliver
-  already-sent messages. Subsequent turns (`prior_turns > 0`) leave later
-  mailbox messages unfolded (`delivered_mailbox_message_ids == []`).
+  `MailboxMessage.delivered_in_turn_id`. Pre-dispatch errors and synchronous
+  non-timeout `send_turn` failures roll back the claim atomically only while the
+  placeholder turn row is still `'reserved'`; once `send_turn` is dispatched or a
+  concurrent close/fail, daemon shutdown/detach recovery, resume, submission
+  timeout, or post-`send_turn` finalization error moves the row out of
+  `'reserved'`, the claim is preserved (`at-most-once` post-dispatch delivery)
+  across all paths so resumed sessions never redeliver already-sent messages.
+  Subsequent turns (`prior_turns > 0`) leave later mailbox messages unfolded
+  (`delivered_mailbox_message_ids == []`).
 - **Opt-in mailbox tool profile**: A non-delegating root session defaults to
   `mailbox_tools: "none"` (no internal MCP injected,
   `effective_settings.mailbox_output_available = { value: false, evidence:
@@ -1015,13 +1027,12 @@ Extends Section 3.2 additively for unattended sessions:
   returning `"tok:<cursor>"` `next_page_token`s accepted directly by `after`;
   single entries whose serialized JSON exceeds `256 KiB` truncate subjects to
   256 bytes and set `inline_body_omitted: true` while preserving `message_id`,
-  `cursor`, and `next_page_token`, because `self_only` actors have no
-  `actor_artifact_read` access to spilled `> 256 KiB` bodies; enforcing `403
-  FORBIDDEN_SCOPE` defense-in-depth across non-mailbox routes and cross-session
-  mailbox targets, and reporting `SessionSnapshot.mailbox_tools = "self_only"`
-  and `mailbox_output_available = { value: true, evidence: "dolgorae_enforced"
-  }`). Requesting `mailbox_tools: "full"` on a non-delegating root is rejected
-  (`400 BAD_REQUEST`). Delegated child sessions and root sessions with
+  `cursor`, and `next_page_token`; enforcing `403 FORBIDDEN_SCOPE`
+  defense-in-depth across non-mailbox routes and cross-session mailbox targets;
+  and reporting `SessionSnapshot.mailbox_tools = "self_only"` and
+  `mailbox_output_available = { value: true, evidence: "dolgorae_enforced" }`).
+  Requesting `mailbox_tools: "full"` on a non-delegating root is rejected (`400
+  BAD_REQUEST`). Delegated child sessions and root sessions with
   `allow_delegation: true` retain `full` scoped tools across creation and resume
   (reporting `SessionSnapshot.mailbox_tools = "full"`); attempting to disable
   or downgrade their `mailbox_tools` on creation or passing unknown fields
@@ -1029,17 +1040,31 @@ Extends Section 3.2 additively for unattended sessions:
   pre-v7 sessions lack a recorded `mailbox_output_available` snapshot entry,
   `none` defaults to `dolgorae_enforced (false)` and delegating sessions report
   `unverified` until resumed.
+- **No artifact read access under `self_only`**: `self_only` actors cannot read
+  `> 256 KiB` spilled mailbox bodies (whether posted by the External Host or by
+  the session itself) through `actor_mailbox_read` because
+  `actor_artifact_read` is not exposed and `/v2/artifacts` fails with `403
+  FORBIDDEN_SCOPE`; `actor_mailbox_read` returns their `ArtifactRef` metadata
+  with `inline_body: null` and `inline_body_omitted: true` (while pre-turn
+  spilled notes still expand in full into Turn 1 framing).
 - **Limits and approval bypass**: Per-message body size (default `1 MiB`) and
-  atomic per-session message count limits (`256` default for pending External
-  Host messages with `delivered_in_turn_id IS NULL`, tracked separately from `256`
-  default total non-host `self`/`actor` messages so actor traffic cannot starve
-  the host control channel) fail closed before granting artifact scope or
-  spilling blobs with HTTP `413 PAYLOAD_TOO_LARGE` and structured `details`
-  (`limit_kind`: `"mailbox_message_bytes"` or `"mailbox_message_count"`, `limit`,
-  `actual`), propagated verbatim as MCP tool errors (`isError: true`). Because
-  the internal server uses the reserved `"dolgorae"` name, the `allow` rule
-  (`TASK-126`) lets mailbox tools run under any approval policy, including
-  `auto_deny`.
+  per-bucket message count ceilings (`256` default for pending External Host
+  messages with `delivered_in_turn_id IS NULL`, tracked independently from `256`
+  default per non-host `from_session_id` sender across `"self"` and peer/child
+  `"actor"` callers so neither the session itself nor one chatty child can
+  starve the host or sibling actors; Turn 1 clears pre-turn Host quota while
+  post-Turn-1 External Host messages remain unframed and bounded at `256` per
+  session without an ack/prune protocol yet) fail closed with HTTP `413
+  PAYLOAD_TOO_LARGE` and structured `details` (`limit_kind`:
+  `"mailbox_message_bytes"` or `"mailbox_message_count"`, `limit`, `actual`),
+  propagated verbatim as MCP tool errors (`isError: true`). Core performs a fast
+  count pre-check before spilling bodies or reading referenced artifact
+  metadata, followed by an authoritative count re-check and atomic
+  `artifact_scopes` grant inside the mailbox insert transaction (if a concurrent
+  race hits the limit after spill, the spilled blob remains session-owned and
+  is reclaimed on purge without granting cross-tree scope). Because the internal
+  server uses the reserved `"dolgorae"` name, the `allow` rule (`TASK-126`) lets
+  mailbox tools run under any approval policy, including `auto_deny`.
 
 ## 15. Aquarium Correlation Context (I5)
 

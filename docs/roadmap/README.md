@@ -1153,8 +1153,8 @@ Verification: core, API, MCP, and CLI tests cover single/list status-only turn
 records (omitting prompt and assistant bodies), per-turn denied counts,
 denial-ended derivation (`completed_after_denial` / `DENIED_INTERACTION`) under
 core `output_schema` validation, `OUTPUT_SCHEMA_MISMATCH` failures (including
-post-denial non-matching answers in core/API and non-matching answers in
-MCP/CLI), `PromptValidated`/`Unknown` session schema forwarding, and snapshot
+post-denial non-matching answers across core, API, MCP, and CLI),
+`PromptValidated`/`Unknown` session schema forwarding, and snapshot
 `effective_settings.output_schema` evidence; all existing responses keep every
 current field.
 
@@ -1256,40 +1256,47 @@ changing SPI or drivers) in `dolgorae-core`; SQLite `SCHEMA_VERSION = 7` with
 idempotent `v6 -> v7` migration (`sessions.mailbox_tool_profile`,
 `mailbox_messages.kind`, `sender_kind`, `delivered_in_turn_id`); atomic
 first-turn pending-mailbox claim, kind-framed preamble delivery (including
-spilled bodies), `TurnRecord.delivered_mailbox_message_ids` persistence, and
-synchronous `send_turn` failure rollback; opt-in `mailbox_tools` profile
-enforcement on start and resume with `SelfOnly` defense-in-depth (`403
-FORBIDDEN_SCOPE` across non-mailbox operations and cross-session mailbox
-access), `400 BAD_REQUEST` on disallowed combinations, and `501
-DRIVER_UNSUPPORTED` when MCP injection is unavailable; per-message byte ceiling
-and atomic per-session message count ceiling returning `413 PAYLOAD_TOO_LARGE`
-with `details.limit_kind`; MCP `--mailbox-profile self-only` (exposing only
-`actor_mailbox_send` and `actor_mailbox_read`), `mailbox_tools` on
-`dolgorae_session_start`, and `kind` on mailbox send tools; CLI
-`--mailbox-tools`, `--kind`, `--mailbox-profile`, and human-readable
+spilled bodies), `TurnRecord.delivered_mailbox_message_ids` persistence,
+atomic rollback only on un-interrupted synchronous non-timeout `send_turn`
+failure, and `at-most-once` post-dispatch claim preservation across timeout,
+concurrent close/fail, daemon shutdown/detach, and resume; opt-in
+`mailbox_tools` profile enforcement on start and resume with `SelfOnly`
+defense-in-depth (`403 FORBIDDEN_SCOPE` across non-mailbox operations and
+cross-session mailbox access), `400 BAD_REQUEST` on disallowed combinations,
+and `501 DRIVER_UNSUPPORTED` when driver MCP injection or configured
+`mcp_bin_path` is unavailable; per-message byte ceiling and pending-host /
+per-non-host-sender count ceilings returning `413 PAYLOAD_TOO_LARGE` with
+`details.limit_kind` (with count pre-check before spill and authoritative
+in-transaction count check + `artifact_scopes` grant); MCP `--mailbox-profile
+self-only` (exposing only `actor_mailbox_send` and `actor_mailbox_read`),
+`mailbox_tools` on `dolgorae_session_start`, and `kind` on mailbox send tools;
+CLI `--mailbox-tools`, `--kind`, `--mailbox-profile`, and human-readable
 `mailbox_output_available` output; and synchronized `docs/specs/README.md`,
 `docs/protocol/openapi-v2.yaml`, `docs/protocol/mcp-v2.md`,
+`docs/protocol/drivers-v2.md`, `docs/deferred-feedback/README.md`,
 `skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`.
 
-Verification: core, API, and MCP tests cover first-turn delivery (including
+Verification: core, API, MCP, and CLI tests cover first-turn delivery (including
 spilled bodies, injection-proof framing escapes, synchronous `send_turn`
-rollback, post-`send_turn` timeout/concurrent-close redelivery prevention, and
-turn-2 isolation), framing across every message `kind` and `sender_kind`
-attribution, `delivered_mailbox_message_ids`, every `mailbox_tools` profile
-(`none`, `self_only`, `full` on delegating roots and delegated children) across
-start and resume (including `501 DRIVER_UNSUPPORTED` when MCP injection or
-`mcp_bin_path` is missing), rejected combinations (`400 BAD_REQUEST`),
-`SelfOnly` `403` defense-in-depth, idempotent SQLite `v6 -> v7` migration,
-both `413` byte and count limits (including separate host-pending vs non-host
-buckets and pre-spill `413` atomicity, propagated as MCP `isError: true` errors),
+rollback, post-`send_turn` timeout, concurrent close/fail, EOF-plus-sync-error,
+and shutdown/detach `at-most-once` preservation, and turn-2 isolation), framing
+across every message `kind` and `sender_kind` attribution,
+`delivered_mailbox_message_ids`, every `mailbox_tools` profile (`none`,
+`self_only`, `full` on delegating roots and delegated children) with verified
+Core-injected `SessionSpec`/`ResumeSpec` `mcp_servers` args across core, API,
+and MCP (plus HTTP resume in core and API), `501 DRIVER_UNSUPPORTED` when MCP
+injection or `mcp_bin_path` is missing, rejected combinations (`400
+BAD_REQUEST`), `SelfOnly` `403` defense-in-depth, idempotent SQLite `v6 -> v7`
+migration, `413` byte and count ceilings (including separate host-pending vs
+per-sender non-host quotas, post-Turn-1 bounded host ceiling, pre-spill check
+before granting artifact scopes, and MCP `isError: true` propagation), `self_only`
+inline `tok:<cursor>` pagination and oversized single-entry truncation in MCP,
+CLI `--mailbox-tools` / `--kind` / `--mailbox-profile` flags in CLI E2E,
 `TASK-126` `allow` compatibility under `auto_deny`, and the whole-epic
 `EPIC-035` unattended `auto_deny` E2E scenario (inline instructions without a
 role file, pre-posted notes framed in turn 1, status-only turn records,
 self-mailbox output, persisted `exit_proof` on close and `get_session`, and
-purge deleting unshared artifacts while preserving shared artifacts); API and
-MCP tests also verify `self-only` inline `tok:<cursor>` pagination, oversized
-single-entry truncation, and CLI `--mailbox-tools` / `--kind` /
-`--mailbox-profile` flags.
+purge deleting unshared artifacts while preserving shared artifacts).
 
 Epic acceptance: under `auto_deny`, a caller can start a session from inline
 instructions with notes delivered in its first turn, read every turn's record,

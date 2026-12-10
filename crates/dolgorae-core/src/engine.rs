@@ -671,12 +671,17 @@ impl CoreEngine {
                     .unwrap_or_else(|| format!("driver '{driver_id}' is unavailable")),
             ));
         }
-        if mailbox_tool_profile == MailboxToolProfile::SelfOnly
-            && (!caps.mcp_injection_supported() || self.inner.config.mcp_bin_path.is_none())
-        {
-            return Err(CoreError::driver_unsupported(format!(
-                "driver '{driver_id}' does not support MCP injection required for mailbox_tools 'self_only'"
-            )));
+        if mailbox_tool_profile == MailboxToolProfile::SelfOnly {
+            if !caps.mcp_injection_supported() {
+                return Err(CoreError::driver_unsupported(format!(
+                    "driver '{driver_id}' does not support MCP injection required for mailbox_tools 'self_only'"
+                )));
+            }
+            if self.inner.config.mcp_bin_path.is_none() {
+                return Err(CoreError::driver_unsupported(
+                    "daemon has no configured MCP binary path (mcp_bin_path) required for mailbox_tools 'self_only'",
+                ));
+            }
         }
 
         let access = req
@@ -1071,13 +1076,18 @@ impl CoreEngine {
             } else {
                 rec.mailbox_tool_profile
             };
-        if mailbox_tool_profile == MailboxToolProfile::SelfOnly
-            && (!caps.mcp_injection_supported() || self.inner.config.mcp_bin_path.is_none())
-        {
-            return Err(CoreError::driver_unsupported(format!(
-                "driver '{}' does not support MCP injection required for mailbox_tools 'self_only'",
-                rec.snapshot.driver
-            )));
+        if mailbox_tool_profile == MailboxToolProfile::SelfOnly {
+            if !caps.mcp_injection_supported() {
+                return Err(CoreError::driver_unsupported(format!(
+                    "driver '{}' does not support MCP injection required for mailbox_tools 'self_only'",
+                    rec.snapshot.driver
+                )));
+            }
+            if self.inner.config.mcp_bin_path.is_none() {
+                return Err(CoreError::driver_unsupported(
+                    "daemon has no configured MCP binary path (mcp_bin_path) required for mailbox_tools 'self_only'",
+                ));
+            }
         }
 
         let mut new_actor_token_hash = None;
@@ -1950,7 +1960,7 @@ impl CoreEngine {
         let current_count = self
             .inner
             .store
-            .mailbox_message_count(target_session_id, sender_kind)
+            .mailbox_message_count(target_session_id, sender_kind, from_session_id.as_deref())
             .await?;
         if current_count >= max_messages {
             return Err(CoreError::payload_too_large(format!(
