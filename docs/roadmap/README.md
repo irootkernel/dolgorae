@@ -1108,7 +1108,7 @@ silent allow under `auto_deny`), completing the three-provider constraint and
 
 ## EPIC-035: Unattended Session Records
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-034`.
 
 Goal: Give a consumer that runs sessions without a person watching what it
@@ -1303,6 +1303,17 @@ Epic acceptance: under `auto_deny`, a caller can start a session from inline
 instructions with notes delivered in its first turn, read every turn's record,
 and purge the session with exit proof, without a role file and without a person
 present.
+
+Whole-Epic validation (`9d4f19c9..6edcee61`): verified across all four member
+Tasks (`53b3eadc` `TASK-128`, `2a0b229b` `TASK-129`, `272335e5` `TASK-130`,
+`2ea88581` `TASK-131`) and validation remediations (`8bc955e4`, `7581a9aa`,
+`6edcee61`) by direct cross-Task seam and parent-constraint audit (`0` edits in
+`crates/dolgorae-spi` or `crates/drivers/*`; `CORE GROUP TOTAL` `19,068 / 22,000`
+via `python3 tools/check_v2_guards.py`), full 4-layer `make test` (`test-prepare`,
+`test-unit`, `test-int`, `test-e2e`) passing on `6edcee61`, and independent
+whole-Epic technical review (`claude-opus-5-5`, Ordinal 4 confirmation) returning
+`APPROVE` with zero blocking defects and one non-blocking cosmetic source list-marker
+note on `docs/specs/README.md` §3.2.
 
 ## EPIC-031: Session Activity Status
 
