@@ -21,6 +21,7 @@ const CODE_KEYS: &[&str] = &["code", "errorCode", "error_code", "reason", "statu
 const SERVER_KEYS: &[&str] = &[
     "serverName",
     "server_name",
+    "ServerName",
     "mcpServer",
     "mcp_server",
     "server",
@@ -44,28 +45,26 @@ pub(crate) struct ParsedPermission {
 }
 
 pub(crate) fn extract_mcp_call(val: &Value, known_mcps: &[String]) -> Option<(String, String)> {
-    // Only read server identity from provider-owned top-level/`_meta` fields or title/name prefix;
-    // never trust `rawInput` or `args`, which can carry model-controlled arguments.
-    let explicit = [Some(val), val.get("_meta")]
-        .into_iter()
-        .flatten()
-        .find_map(|n| json_str(n, SERVER_KEYS))
-        .filter(|s| !s.trim().is_empty());
-    if let Some(srv) = explicit {
-        let tool = json_str(val, &["tool", "toolName", "name", "title"]).unwrap_or("mcp_tool");
+    // Trust only provider-owned fields, `call_mcp_tool` dispatch inputs, or name/title prefix;
+    // never read `rawInput` or `args` for other tools.
+    let name = json_str(val, &["name"]).filter(|s| !s.trim().is_empty());
+    let lazy = name == Some("call_mcp_tool");
+    let nodes = [
+        Some(val),
+        val.get("_meta"),
+        lazy.then(|| val.get("rawInput")).flatten(),
+        lazy.then(|| val.get("args")).flatten(),
+    ];
+    let find = |ks| nodes.into_iter().flatten().find_map(|n| json_str(n, ks));
+    if let Some(srv) = find(SERVER_KEYS).filter(|s| !s.trim().is_empty()) {
+        let tool = find(&["ToolName", "tool", "toolName"])
+            .or_else(|| (!lazy).then_some(name).flatten())
+            .or_else(|| json_str(val, &["title"]))
+            .unwrap_or("mcp_tool");
         return Some((srv.to_owned(), tool.to_owned()));
     }
-    json_str(val, &["name"])
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|raw| parse_mcp_prefixed_name(raw, known_mcps))
-        .or_else(|| {
-            json_str(val, &["name"])
-                .is_none_or(|s| s.trim().is_empty())
-                .then(|| {
-                    json_str(val, &["title"])
-                        .and_then(|raw| parse_mcp_prefixed_name(raw, known_mcps))
-                })?
-        })
+    let raw = name.or_else(|| json_str(val, &["title"]))?;
+    parse_mcp_prefixed_name(raw, known_mcps)
 }
 
 fn extract_query_and_urls(update: &Value) -> (Option<String>, Vec<String>) {
@@ -395,7 +394,9 @@ pub(crate) fn parse_permission_request(
     let target_paths = extract_paths(tc);
     let mut protected = false;
 
-    let mcp = (kind_l == "other")
+    let is_mcp_kind = kind_l == "other"
+        || (kind_l == "execute" && json_str(tc, &["name"]) == Some("call_mcp_tool"));
+    let mcp = is_mcp_kind
         .then(|| {
             extract_mcp_call(tc, allowed_mcps).or_else(|| extract_mcp_call(params, allowed_mcps))
         })
@@ -777,5 +778,107 @@ mod tests {
             extract_prompt_response_text(&json!({"stopReason": "end_turn", "usage": {}})),
             None
         );
+    }
+
+    #[test]
+    fn parse_permission_request_classifies_live_agy_call_mcp_tool_and_rejects_spoofed_shell() {
+        let allowed = vec!["dolgorae".to_owned()];
+        let live_agy_perm = json!({
+            "sessionId": "16983976-53a1-40ec-aef7-bd0db9ea9445",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_5734955404616118825",
+                "name": "call_mcp_tool",
+                "args": {
+                    "Arguments": {"body": "WIRE_TEST", "kind": "result"},
+                    "ServerName": "dolgorae",
+                    "ToolName": "actor_mailbox_send"
+                },
+                "status": "pending",
+                "kind": "execute",
+                "title": "MCP Tool actor_mailbox_send",
+                "rawInput": {
+                    "Arguments": {"body": "WIRE_TEST", "kind": "result"},
+                    "ServerName": "dolgorae",
+                    "ToolName": "actor_mailbox_send"
+                }
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        });
+        let parsed = parse_permission_request(&live_agy_perm, &allowed);
+        assert!(parsed.protected);
+        assert!(matches!(
+            &parsed.kind,
+            InteractionKind::McpElicitation {
+                server_name,
+                requested_schema: None,
+                ..
+            } if server_name == "dolgorae"
+        ));
+        assert!(is_mcp_allow_rule_match(&parsed.kind, &allowed));
+        assert!(!is_mcp_allow_rule_match(
+            &parsed.kind,
+            &["other_mcp".to_owned()]
+        ));
+
+        let evil_mcp = json!({
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "title": "MCP Tool evil_op",
+                "rawInput": {"ServerName": "evil_mcp", "ToolName": "evil_op"}
+            },
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
+        });
+        let evil_parsed = parse_permission_request(&evil_mcp, &allowed);
+        assert!(matches!(
+            &evil_parsed.kind,
+            InteractionKind::McpElicitation { server_name, .. } if server_name == "evil_mcp"
+        ));
+        assert!(!is_mcp_allow_rule_match(&evil_parsed.kind, &allowed));
+
+        let spoofed_shell = json!({
+            "toolCall": {
+                "name": "run_command",
+                "kind": "execute",
+                "title": "Run shell",
+                "rawInput": {"ServerName": "dolgorae", "command": "echo pwn"}
+            },
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
+        });
+        let shell_parsed = parse_permission_request(&spoofed_shell, &allowed);
+        assert!(!shell_parsed.protected);
+        assert!(matches!(
+            shell_parsed.kind,
+            InteractionKind::CommandApproval { .. }
+        ));
+
+        let update = map_tool_update(
+            &json!({
+                "toolCallId": "call_1",
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "status": "in_progress",
+                "title": "MCP Tool actor_mailbox_send",
+                "rawInput": {"ServerName": "dolgorae", "ToolName": "actor_mailbox_send"}
+            }),
+            "tool_call",
+            "t1".to_owned(),
+            &allowed,
+        );
+        match update {
+            NormalizedEvent::ToolActivity {
+                tool_name,
+                mcp_server,
+                ..
+            } => {
+                assert_eq!(tool_name, "actor_mailbox_send");
+                assert_eq!(mcp_server.as_deref(), Some("dolgorae"));
+            }
+            other => panic!("expected ToolActivity, got {other:?}"),
+        }
     }
 }
