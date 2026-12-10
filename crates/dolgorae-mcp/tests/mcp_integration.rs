@@ -2326,7 +2326,7 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
     cfg_big.socket_path = Some(sock_big.clone());
     cfg_big.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
     cfg_big.max_mailbox_messages_per_session = 64;
-    cfg_big.max_mailbox_message_bytes = 256 * 1024;
+    cfg_big.max_mailbox_message_bytes = 512 * 1024;
     let engine_big = Arc::new(
         CoreEngine::new(cfg_big, vec![MockDriver::new()])
             .await
@@ -2479,6 +2479,49 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
         "single >256KiB escaped entry must still appear cleanly"
     );
 
+    // Spilled (> 256 KiB) mailbox message read via self_only returns `inline_body: null`
+    // and `artifact` metadata WITHOUT `inline_body_omitted`, and cannot read artifact bytes.
+    let spilled_msg = engine_big
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &snap_big.session_id,
+            dolgorae_core::PostMailboxRequest {
+                from_session_id: None,
+                kind: dolgorae_core::MailboxMessageKind::Note,
+                subject: Some("spilled-note".to_owned()),
+                body: "S".repeat(260 * 1024),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post spilled host note");
+    assert!(spilled_msg.artifact.is_some());
+    let (sp_err, sp_read) = scoped_big
+        .call_tool(
+            "actor_mailbox_read",
+            json!({ "after": esc_send_val["cursor"].as_str().unwrap(), "limit": 10 }),
+        )
+        .await;
+    assert!(!sp_err, "self_only spilled read failed: {sp_read}");
+    let sp_msgs = sp_read["messages"].as_array().unwrap();
+    let sp_entry = sp_msgs
+        .iter()
+        .find(|m| m["message_id"] == spilled_msg.message_id)
+        .expect("spilled message in actor_mailbox_read");
+    assert_eq!(sp_entry["inline_body"], Value::Null);
+    assert!(sp_entry["artifact"]["artifact_id"].as_str().is_some());
+    assert!(
+        sp_entry.get("inline_body_omitted").is_none(),
+        "spilled artifact entries must not set inline_body_omitted: {sp_entry}"
+    );
+    let (art_err, art_val) = scoped_big
+        .call_tool(
+            "actor_artifact_read",
+            json!({ "artifact_id": sp_entry["artifact"]["artifact_id"].as_str().unwrap() }),
+        )
+        .await;
+    assert!(art_err && art_val["error"]["code"] == "FORBIDDEN_SCOPE");
+
     let _ = stop_big_tx.send(());
     let _ = h_big.await;
 }
@@ -2620,11 +2663,16 @@ async fn task131_mcp_profiles_delegation_and_kind_framing() {
     assert_eq!(specs.len(), 4);
     assert!(specs[0].mcp_servers.is_empty());
     assert_eq!(specs[1].mcp_servers.len(), 1);
+    assert_eq!(specs[1].mcp_servers[0].name, "dolgorae");
     assert!(
         specs[1].mcp_servers[0]
             .args
             .windows(2)
-            .any(|w| w == ["--mailbox-profile", "self-only"]),
+            .any(|w| w == ["mcp", "--scoped"])
+            && specs[1].mcp_servers[0]
+                .args
+                .windows(2)
+                .any(|w| w == ["--mailbox-profile", "self-only"]),
         "expected self-only MCP args on SessionSpec, got {:?}",
         specs[1].mcp_servers[0].args
     );

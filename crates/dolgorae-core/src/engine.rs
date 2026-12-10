@@ -1694,6 +1694,7 @@ impl CoreEngine {
                         session_id,
                         &placeholder,
                         "TURN_FINALIZE_FAILED",
+                        &err.to_string(),
                     )
                     .await;
                 return Err(err);

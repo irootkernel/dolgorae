@@ -69,10 +69,10 @@ Everything else in `EPIC-036` and `EPIC-037` is additive, so Gul needs no
 change.
 
 `EPIC-035` (`TASK-131`) also adds three defensive mailbox/session checks across
-all sessions: a per-message body limit (`1 MiB` default) and separate per-session
-message count limits (`256` default for pending External Host messages and
-`256` default for non-host `self`/`actor` messages) returning `413
-PAYLOAD_TOO_LARGE` (`details.limit_kind`), rejecting External Host `POST
+all sessions: a per-message body limit (`1 MiB` default) and separate mailbox
+message count ceilings (`256` default for undelivered External Host messages and
+`256` default per non-host `self`/`actor` `from_session_id` sender) returning
+`413 PAYLOAD_TOO_LARGE` (`details.limit_kind`), rejecting External Host `POST
 /v2/sessions/{id}/mailbox` requests where `from_session_id` equals `session_id`
 (`400 BAD_REQUEST`), and rejecting unknown fields on `POST
 /v2/sessions/{id}/resume` (`400 BAD_REQUEST`).
@@ -1258,8 +1258,8 @@ idempotent `v6 -> v7` migration (`sessions.mailbox_tool_profile`,
 first-turn pending-mailbox claim, kind-framed preamble delivery (including
 spilled bodies), `TurnRecord.delivered_mailbox_message_ids` persistence,
 atomic rollback only on un-interrupted synchronous non-timeout `send_turn`
-failure, and `at-most-once` post-dispatch claim preservation across timeout,
-concurrent close/fail, daemon shutdown/detach, and resume; opt-in
+failure, and `at-most-once` reservation-window claim preservation across
+timeout, concurrent close/fail, daemon shutdown/detach, and resume; opt-in
 `mailbox_tools` profile enforcement on start and resume with `SelfOnly`
 defense-in-depth (`403 FORBIDDEN_SCOPE` across non-mailbox operations and
 cross-session mailbox access), `400 BAD_REQUEST` on disallowed combinations,
@@ -1291,8 +1291,9 @@ migration, `413` byte and count ceilings (including separate host-pending vs
 per-sender non-host quotas, post-Turn-1 bounded host ceiling, pre-spill check
 before granting artifact scopes, and MCP `isError: true` propagation), `self_only`
 inline `tok:<cursor>` pagination and oversized single-entry truncation in MCP,
-CLI `--mailbox-tools` / `--kind` / `--mailbox-profile` flags in CLI E2E,
-`TASK-126` `allow` compatibility under `auto_deny`, and the whole-epic
+CLI `--mailbox-tools` / `--kind` / `--mailbox-profile` flags and both
+`claude-wire` denial-ended no-output and `agy-acp` post-denial mismatch in CLI
+E2E, `TASK-126` `allow` compatibility under `auto_deny`, and the whole-epic
 `EPIC-035` unattended `auto_deny` E2E scenario (inline instructions without a
 role file, pre-posted notes framed in turn 1, status-only turn records,
 self-mailbox output, persisted `exit_proof` on close and `get_session`, and

@@ -3413,7 +3413,11 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         so_start_mcp[0]
             .args
             .windows(2)
-            .any(|w| w == ["--mailbox-profile", "self-only"]),
+            .any(|w| w == ["mcp", "--scoped"])
+            && so_start_mcp[0]
+                .args
+                .windows(2)
+                .any(|w| w == ["--mailbox-profile", "self-only"]),
         "expected self-only MCP args on start, got {:?}",
         so_start_mcp[0].args
     );
@@ -3430,7 +3434,11 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
         so_res_mcp[0]
             .args
             .windows(2)
-            .any(|w| w == ["--mailbox-profile", "self-only"]),
+            .any(|w| w == ["mcp", "--scoped"])
+            && so_res_mcp[0]
+                .args
+                .windows(2)
+                .any(|w| w == ["--mailbox-profile", "self-only"]),
         "expected self-only MCP args on resume, got {:?}",
         so_res_mcp[0].args
     );

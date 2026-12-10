@@ -1611,8 +1611,8 @@ fn cli_session_turns_and_turn_get_json_and_human() {
         .expect("run unknown session turns");
     assert!(!missing_sess.status.success());
 
-    // Also verify post-denial `OUTPUT_SCHEMA_MISMATCH` (`denied_interactions_count == 1` with a
-    // non-matching final answer after an earlier denial) via a test-only `fake_agy_acp.py` wrapper.
+    // Also verify post-denial `OUTPUT_SCHEMA_MISMATCH` via `agy-acp` AND `claude-wire`
+    // denial-ended no-output (`completed_after_denial` / `DENIED_INTERACTION`) in CLI E2E.
     let pid = daemon.id().to_string();
     assert!(
         Command::new("kill")
@@ -1631,7 +1631,7 @@ fn cli_session_turns_and_turn_get_json_and_human() {
         .canonicalize()
         .expect("fake_agy_acp path");
     let post_deny_agy = bins.path().join("fake-agy-post-denial");
-    let script = format!(
+    let agy_script = format!(
         r#"#!/usr/bin/env python3
 import json, subprocess, sys
 p = subprocess.Popen([sys.executable, {path:?}, *sys.argv[1:]], stdout=subprocess.PIPE)
@@ -1668,16 +1668,45 @@ sys.exit(p.wait())
 "#,
         path = real_fake_agy.to_str().unwrap()
     );
-    std::fs::write(&post_deny_agy, script).expect("write wrapper");
+    std::fs::write(&post_deny_agy, agy_script).expect("write agy wrapper");
+
+    let real_fake_claude = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../drivers/driver-claude-wire/tests/fake_claude.py")
+        .canonicalize()
+        .expect("fake_claude path");
+    let no_out_claude = bins.path().join("fake-claude-no-out");
+    let claude_script = format!(
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys
+p = subprocess.Popen([sys.executable, {path:?}, *sys.argv[1:]], stdout=subprocess.PIPE)
+assert p.stdout is not None
+for raw in p.stdout:
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        if isinstance(obj, dict) and obj.get("type") == "result" and obj.get("subtype") == "success":
+            obj["result"] = None
+            raw = (json.dumps(obj) + "\n").encode("utf-8")
+    except Exception:
+        pass
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
+sys.exit(p.wait())
+"#,
+        path = real_fake_claude.to_str().unwrap()
+    );
+    std::fs::write(&no_out_claude, claude_script).expect("write claude wrapper");
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&post_deny_agy, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod wrapper");
+            .expect("chmod agy wrapper");
+        std::fs::set_permissions(&no_out_claude, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod claude wrapper");
     }
     let driver_envs2 = [
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
-        ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
+        ("DOLGORAE_CLAUDE_BIN", no_out_claude.as_path()),
         ("DOLGORAE_AGY_BIN", post_deny_agy.as_path()),
     ];
     let mut serve_cmd2 = Command::new(dolgorae_bin());
@@ -1686,7 +1715,7 @@ sys.exit(p.wait())
         .env("DOLGORAE_HOME", home2.path())
         .env("DOLGORAE_SOCKET", &sock2)
         .env("DOLGORAE_CODEX_BIN", &fake_codex)
-        .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
+        .env("DOLGORAE_CLAUDE_BIN", &no_out_claude)
         .env("DOLGORAE_AGY_BIN", &post_deny_agy)
         .arg("--home")
         .arg(home2.path())
@@ -1758,6 +1787,57 @@ sys.exit(p.wait())
         &["session", "turn-get", &dsid, &dtid],
     );
     assert_eq!(dsingle, dturns["turns"][0]);
+
+    // Also preserve claude-wire denial-ended no-output verification on `home2`.
+    let cl_sess = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "claude-wire",
+            "--approval-policy",
+            "auto-deny",
+        ],
+    );
+    let cl_sid = cl_sess["session_id"].as_str().unwrap().to_owned();
+    let cl_turn = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &[
+            "session",
+            "turn",
+            &cl_sid,
+            r#"SCENARIO:can_use_tool:Bash:{"command":"false"}"#,
+        ],
+    );
+    let cl_tid = cl_turn["turn_id"].as_str().unwrap().to_owned();
+    let cl_waited = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "wait", &cl_sid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(cl_waited["timed_out"], json!(false));
+    let cl_single = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "turn-get", &cl_sid, &cl_tid],
+    );
+    assert_eq!(cl_single["status"], "completed_after_denial");
+    assert_eq!(cl_single["error_code"], "DENIED_INTERACTION");
+    assert_eq!(cl_single["denied_interactions_count"], 1);
+    assert!(
+        !serde_json::to_string(&cl_single)
+            .unwrap()
+            .contains("SCENARIO:can_use_tool")
+    );
 
     let pid2 = daemon2.id().to_string();
     assert!(

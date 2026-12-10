@@ -1635,7 +1635,7 @@ components:
 
     TurnRecord:
       type: object
-      description: Status-only turn record omitting prompt text, assistant text, structured_output, and assistant artifacts. Includes `pending-<uuid>` placeholder records when a post-dispatch turn cannot finalize its provider ID (`failed`/`TURN_FINALIZE_FAILED`, `interrupted`, or `interrupted_unknown`).
+      description: Status-only turn record omitting prompt text, assistant text, structured_output, and assistant artifacts. Includes `pending-<uuid>` placeholder records when a reserved turn leaves `'reserved'` before provider ID finalization (`failed`/`TURN_FINALIZE_FAILED`, `interrupted`, or `interrupted_unknown`).
       required:
         - turn_id
         - session_id
@@ -1649,7 +1649,7 @@ components:
         turn_id:
           type: string
           minLength: 1
-          description: Provider turn ID or `pending-<uuid>` placeholder ID for post-dispatch abandoned turns.
+          description: Provider turn ID or `pending-<uuid>` placeholder ID for reserved turns finalized or interrupted before provider ID reconciliation.
         session_id: { type: string }
         session_generation: { type: integer, minimum: 1 }
         status: { $ref: "#/components/schemas/TurnRecordStatus" }

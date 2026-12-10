@@ -962,6 +962,14 @@ async fn task131_sender_attribution_and_mailbox_limits() {
         .await
         .expect_err("post-Turn-1 host channel enforces bounded per-session ceiling");
     assert_eq!(post_t1_host_413.code, ErrorCode::PayloadTooLarge);
+    assert_eq!(
+        post_t1_host_413.details,
+        Some(json!({
+            "limit_kind": "mailbox_message_count",
+            "limit": 3,
+            "actual": 3,
+        }))
+    );
 
     let listed = engine
         .list_mailbox_messages(&CallerContext::ExternalHost, &root.session_id, None, 20)
@@ -2296,16 +2304,22 @@ async fn task131_remediation_concurrent_eof_sync_error_and_detach_preserve_deliv
             .await
     });
     entered_rx.await.expect("send_turn reached gate");
+    let mut saw_failed = false;
     for _ in 0..100 {
         let snap = engine
             .get_session(&CallerContext::ExternalHost, &s1.session_id)
             .await
             .expect("poll failed");
         if snap.status == SessionStatus::Failed {
+            saw_failed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        saw_failed,
+        "s1 must transition to Failed via EOF before unblocking gate"
+    );
     let _ = proceed_tx.send(());
     let turn_err = h1
         .await
@@ -2392,6 +2406,14 @@ async fn task131_remediation_concurrent_eof_sync_error_and_detach_preserve_deliv
         turns2.turns[0].delivered_mailbox_message_ids,
         vec![m2.message_id.clone()]
     );
+    let mb2 = engine
+        .list_mailbox_messages(&CallerContext::ExternalHost, &s2.session_id, None, 10)
+        .await
+        .expect("mailbox s2");
+    assert_eq!(
+        mb2.messages[0].delivered_in_turn_id.as_deref(),
+        Some(turns2.turns[0].turn_id.as_str())
+    );
 
     let resumed2 = engine
         .resume_session(
@@ -2419,5 +2441,101 @@ async fn task131_remediation_concurrent_eof_sync_error_and_detach_preserve_deliv
         let received = rec.received_turns.lock().unwrap();
         let last = received.last().unwrap();
         assert_eq!(last.1.text, "plain resumed turn");
+    }
+
+    // R3-M3: Concurrent `resume_session` (`update_session_resumed`) while a turn is `'reserved'`
+    // transitions `'reserved'` -> `'interrupted'` and preserves `delivered_in_turn_id`.
+    let s3 = engine
+        .create_session(&CallerContext::ExternalHost, base_req(ws.path(), "drv-r2"))
+        .await
+        .expect("create s3");
+    let m3 = engine
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &s3.session_id,
+            PostMailboxRequest {
+                from_session_id: None,
+                kind: MailboxMessageKind::Instruction,
+                subject: Some("resume-race".to_owned()),
+                body: "deliver-once-across-concurrent-resume".to_owned(),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post m3");
+    rec.fail_next_send_turn.store(true, Ordering::SeqCst);
+    let (entered_tx3, entered_rx3) = tokio::sync::oneshot::channel();
+    let (proceed_tx3, proceed_rx3) = tokio::sync::oneshot::channel();
+    *rec.close_sync_gate.lock().unwrap() = Some((entered_tx3, proceed_rx3));
+
+    let eng_c3 = Arc::clone(&engine);
+    let sid3 = s3.session_id.clone();
+    let h3 = tokio::spawn(async move {
+        eng_c3
+            .submit_turn(
+                &CallerContext::ExternalHost,
+                &sid3,
+                SubmitTurnRequest {
+                    text: "turn during concurrent resume".to_owned(),
+                    effort: None,
+                    attachments: Vec::new(),
+                    output_schema_override: None,
+                },
+            )
+            .await
+    });
+    entered_rx3.await.expect("turn 3 reached gate");
+    let resumed3 = engine
+        .resume_session(
+            &CallerContext::ExternalHost,
+            &s3.session_id,
+            ResumeSessionRequest::default(),
+        )
+        .await
+        .expect("concurrent resume must succeed while turn is reserved");
+    assert_eq!(resumed3.status, SessionStatus::Active);
+    let _ = proceed_tx3.send(());
+    let res3_err = h3
+        .await
+        .unwrap()
+        .expect_err("in-flight send_turn fails after concurrent resume");
+    assert_eq!(res3_err.code, ErrorCode::InternalError);
+
+    let turns3 = engine
+        .list_turns(&CallerContext::ExternalHost, &s3.session_id)
+        .await
+        .expect("turns s3");
+    assert_eq!(turns3.turns.len(), 1);
+    assert_eq!(turns3.turns[0].status, TurnRecordStatus::Interrupted);
+    assert_eq!(
+        turns3.turns[0].delivered_mailbox_message_ids,
+        vec![m3.message_id.clone()]
+    );
+    let mb3 = engine
+        .list_mailbox_messages(&CallerContext::ExternalHost, &s3.session_id, None, 10)
+        .await
+        .expect("mailbox s3");
+    assert_eq!(
+        mb3.messages[0].delivered_in_turn_id.as_deref(),
+        Some(turns3.turns[0].turn_id.as_str())
+    );
+
+    engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &s3.session_id,
+            SubmitTurnRequest {
+                text: "plain after concurrent resume".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("turn after concurrent resume");
+    {
+        let received = rec.received_turns.lock().unwrap();
+        let last = received.last().unwrap();
+        assert_eq!(last.1.text, "plain after concurrent resume");
     }
 }

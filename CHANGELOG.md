@@ -15,9 +15,9 @@ development commits.
   `MailboxSenderKind` (`host`, `self`, `actor`), and `MailboxToolProfile`
   (`none`, `self_only`, `full`); frame pending mailbox messages by kind into a
   session's first turn input with atomic rollback only on un-interrupted
-  synchronous non-timeout `send_turn` failure (`at-most-once` claim
-  preservation across timeout, concurrent close/fail, daemon shutdown/detach,
-  and resume) and record `delivered_mailbox_message_ids` on `TurnRecord` (plus
+  synchronous non-timeout `send_turn` failure (`at-most-once`
+  reservation-window claim preservation across timeout, concurrent close/fail,
+  daemon shutdown/detach, and resume) and record `delivered_mailbox_message_ids` on `TurnRecord` (plus
   `delivered_in_turn_id` on `MailboxMessage`); support opt-in `mailbox_tools`
   profiles (`none` or `self_only` on non-delegating roots, preserving `full`
   scoped tools on delegating roots and delegated children across start and

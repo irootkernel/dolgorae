@@ -245,17 +245,19 @@ impl Store {
         session_id: &str,
         placeholder_turn_id: &str,
         error_code: &str,
+        error_message: &str,
     ) -> Result<(), CoreError> {
         let sid = session_id.to_owned();
         let placeholder = placeholder_turn_id.to_owned();
         let code = error_code.to_owned();
+        let message = error_message.to_owned();
         self.with_tx(move |tx| {
             let now = now_rfc3339();
             tx.execute(
                 "UPDATE turns
-                 SET status = 'failed', completed_at = ?1, error_code = ?2
-                 WHERE session_id = ?3 AND turn_id = ?4 AND status = 'reserved'",
-                params![now, code, sid, placeholder],
+                 SET status = 'failed', completed_at = ?1, error_code = ?2, error_message = ?3
+                 WHERE session_id = ?4 AND turn_id = ?5 AND status = 'reserved'",
+                params![now, code, message, sid, placeholder],
             )
             .map_err(db_err)?;
             tx.execute(
@@ -1533,7 +1535,12 @@ mod tests {
         assert_eq!(claimed.len(), 1);
 
         store
-            .abandon_post_send_turn_reservation(&sid, "pending-abandon", "TURN_FINALIZE_FAILED")
+            .abandon_post_send_turn_reservation(
+                &sid,
+                "pending-abandon",
+                "TURN_FINALIZE_FAILED",
+                "finalize turn failed",
+            )
             .await
             .expect("abandon");
 
@@ -1547,6 +1554,10 @@ mod tests {
             turns.turns[0].error_code.as_deref(),
             Some("TURN_FINALIZE_FAILED")
         );
+        assert_eq!(
+            turns.turns[0].error_message.as_deref(),
+            Some("finalize turn failed")
+        );
         assert!(turns.turns[0].completed_at.is_some());
         assert_eq!(
             turns.turns[0].delivered_mailbox_message_ids,
@@ -1559,6 +1570,97 @@ mod tests {
         assert_eq!(
             mb.messages[0].delivered_in_turn_id.as_deref(),
             Some("pending-abandon")
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_turn_start_on_idle_session_marks_reserved_interrupted_unknown_and_preserves_claim()
+     {
+        let (_home, store, sid) = setup_store_with_session("idle-finalize").await;
+        store
+            .detach_session_on_shutdown(&sid)
+            .await
+            .expect("detach to idle");
+
+        store
+            .post_mailbox_message(
+                crate::store::NewMailboxRow {
+                    message_id: "msg-idle-1".to_owned(),
+                    session_id: sid.clone(),
+                    from_session_id: None,
+                    kind: crate::MailboxMessageKind::Note,
+                    sender_kind: crate::MailboxSenderKind::Host,
+                    subject: None,
+                    inline_body: Some("idle-note".to_owned()),
+                    artifact: None,
+                    artifact_ids: Vec::new(),
+                },
+                256,
+            )
+            .await
+            .expect("post idle note");
+
+        store
+            .with_tx({
+                let sid = sid.clone();
+                move |tx| {
+                    tx.execute(
+                        "INSERT INTO turns (turn_id, session_id, session_generation, status, created_at, delivered_mailbox_message_ids_json)
+                         VALUES ('pending-idle', ?1, 2, 'reserved', '2026-01-01T00:00:00Z', '[\"msg-idle-1\"]')",
+                        params![sid],
+                    )
+                    .map_err(db_err)?;
+                    tx.execute(
+                        "UPDATE mailbox_messages SET delivered_in_turn_id = 'pending-idle' WHERE message_id = 'msg-idle-1'",
+                        [],
+                    )
+                    .map_err(db_err)?;
+                    tx.execute(
+                        "UPDATE sessions SET active_turn_id = 'pending-idle' WHERE session_id = ?1",
+                        params![sid],
+                    )
+                    .map_err(db_err)?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("seed reserved row on idle session");
+
+        let err = store
+            .finalize_turn_start(
+                &sid,
+                "turn-idle",
+                Some("pending-idle"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("idle finalize must return 409");
+        assert_eq!(err.code, ErrorCode::SnapshotConflict);
+
+        let rec = store.get_session_record(&sid).await.expect("session");
+        assert_eq!(rec.snapshot.active_turn_id, None);
+        let turns = store.list_turns(&sid).await.expect("list turns");
+        assert_eq!(turns.turns.len(), 1);
+        assert_eq!(turns.turns[0].turn_id, "pending-idle");
+        assert_eq!(
+            turns.turns[0].status,
+            crate::TurnRecordStatus::InterruptedUnknown
+        );
+        assert_eq!(
+            turns.turns[0].delivered_mailbox_message_ids,
+            vec!["msg-idle-1".to_owned()]
+        );
+        let mb = store
+            .list_mailbox_messages(&sid, None, 10)
+            .await
+            .expect("mailbox");
+        assert_eq!(
+            mb.messages[0].delivered_in_turn_id.as_deref(),
+            Some("pending-idle")
         );
     }
 }

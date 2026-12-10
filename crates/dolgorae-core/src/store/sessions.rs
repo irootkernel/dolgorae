@@ -897,7 +897,7 @@ impl Store {
 
 /// Shared transaction helper (DF-V2-005) transitioning one `active` session to
 /// resumable `idle`: marks reserved and running turns `interrupted_unknown`
-/// (preserving post-dispatch mailbox delivery claims), expires pending
+/// (preserving reserved/running mailbox delivery claims), expires pending
 /// interactions, revokes active actor tokens, releases writer leases, bumps
 /// `session_generation`, and appends `session_recovered`.
 pub(super) fn detach_active_session_tx(

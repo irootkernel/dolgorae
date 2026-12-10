@@ -85,7 +85,7 @@ Authorization rules for scoped actor delivery (`actor_mailbox_send`):
 3. **Collaboration Disabled**: When `SessionPolicy.allow_actor_collaboration == false`, only parent <-> direct child delivery is allowed; sibling/peer delivery is rejected with HTTP `403 Forbidden` (`FORBIDDEN_SCOPE`).
 4. **Cross-Tree Rejection**: Delivery to any session outside `self.root_session_id` is always rejected with HTTP `403 Forbidden` (`FORBIDDEN_SCOPE`).
 5. **`self_only` Mailbox Profile**: When a non-delegating root session opts into `mailbox_tools: "self_only"`, its scoped actor token may only read and post to its own mailbox (`self.session_id`); cross-session mailbox access and all non-mailbox operations fail closed with HTTP `403 Forbidden` (`FORBIDDEN_SCOPE`).
-6. **Sender Attribution and Bounds**: Every mailbox message carries a `kind` (`message`, `note`, `instruction`, `result`, `alert`; default `message`) and `sender_kind` (`host`, `self`, `actor`). External Host callers cannot pass `from_session_id == session_id` (`400 BAD_REQUEST`). Messages exceeding the per-message byte ceiling (default `1 MiB`) or per-session count ceiling (default `256`) fail closed with HTTP `413 Payload Too Large` (`PAYLOAD_TOO_LARGE` with `details.limit_kind`).
+8. **Sender Attribution and Bounds**: Every mailbox message carries a `kind` (`message`, `note`, `instruction`, `result`, `alert`; default `message`) and `sender_kind` (`host`, `self`, `actor`). External Host callers cannot pass `from_session_id == session_id` (`400 BAD_REQUEST`). Messages exceeding the per-message byte ceiling (default `1 MiB`), undelivered External Host pending count ceiling (default `256`; post-Turn-1 host messages stay bounded within `256`), or per-sender non-host (`self` or individual peer/child `actor`) count ceiling (default `256`) fail closed with HTTP `413 Payload Too Large` (`PAYLOAD_TOO_LARGE` with `details.limit_kind`).
 
 ### 3.3 Session Wait / Join (`wait_sessions`)
 
@@ -286,12 +286,12 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 | `SNAPSHOT_CONFLICT` | `409` | Optimistic concurrency mismatch on `turn_id`, `session_generation`, or revision stamps, or purging a non-closed session or a session with unpurged children |
 | `DELEGATION_DEPTH_EXCEEDED` | `409` | Delegated child `depth = parent.depth + 1` exceeds `SessionPolicy.max_delegation_depth` |
 | `DELEGATION_CYCLE` | `409` | Ancestor `(role_or_instruction_name, workspace)` delegation re-entry or cyclic delegation wait graph |
-| `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB`, artifact `> 64 MiB`, or mailbox message exceeding per-message byte or per-session count limits (`details.limit_kind`: `"mailbox_message_bytes"` or `"mailbox_message_count"`) |
+| `PAYLOAD_TOO_LARGE` | `413` | HTTP body `> 8 MiB`, artifact `> 64 MiB`, or mailbox message exceeding the per-message byte, undelivered External Host pending count, or per-sender non-host count ceiling (`details.limit_kind`: `"mailbox_message_bytes"` or `"mailbox_message_count"`) |
 | `DRIVER_UNAVAILABLE` | `503` | Selected Tier-1 driver binary missing or failed capability probe |
 | `DRIVER_UNSUPPORTED` | `501` | Selected driver or active session does not support the requested operation (such as session resume, resuming a non-persistent session, enforcing a `required: true` constraint, MCP server injection, or attaching a caller-declared MCP server before the first turn) |
 | `INTERNAL_ERROR` | `500` | Unexpected local daemon/storage error or classified driver failure (such as `usage_billed` rejection with `details.driver_error_kind = "auth"`) |
 
-Turn records (`GET /v2/sessions/{id}/turns` and `{turn_id}`, Sections 9 and 14.1) also use turn-level `error_code` values `DENIED_INTERACTION` and `OUTPUT_SCHEMA_MISMATCH` without introducing separate HTTP status codes.
+Turn records (`GET /v2/sessions/{id}/turns` and `{turn_id}`, Sections 9 and 14.1) also use turn-level `error_code` values `DENIED_INTERACTION`, `OUTPUT_SCHEMA_MISMATCH`, and `TURN_FINALIZE_FAILED` without introducing separate HTTP status codes.
 
 ## 11. Unified Driver Contract, Capabilities, Invariants, and Errors
 
@@ -942,13 +942,14 @@ Additive extension to `NormalizedEvent::ToolActivity` and durable
 - **Placeholder turn records (`pending-<uuid>`)**: Before calling the driver's
   `send_turn`, core reserves an active placeholder turn (`pending-<uuid>`, hidden
   from `list_turns` and returning `404 NOT_FOUND` on `get_turn` while still
-  `reserved`). Once `send_turn` is dispatched, if a post-dispatch race or
-  persistence failure prevents finalizing the provider's real `turn_id`, the
-  placeholder row leaves `'reserved'` (`failed` with `error_code:
-  "TURN_FINALIZE_FAILED"`, `interrupted` on concurrent close/fail/timeout/resume,
-  or `interrupted_unknown` on daemon shutdown/detach recovery), clears
-  `active_turn_id` so subsequent turns are not blocked, and remains visible on
-  `list_turns` and `get_turn` with its preserved `delivered_mailbox_message_ids`.
+  `reserved`). If a reserved turn leaves `'reserved'` before provider `turn_id`
+  finalization completes (because post-`send_turn` finalization failed with
+  `failed` / `error_code: "TURN_FINALIZE_FAILED"`, raced with close, fail,
+  submission timeout, or resume as `interrupted`, or detached during daemon
+  shutdown/recovery as `interrupted_unknown`), core clears `active_turn_id` so
+  subsequent turns are not blocked and keeps the placeholder record visible on
+  `list_turns` and `get_turn` with its preserved
+  `delivered_mailbox_message_ids`.
 
 ### 14.2 Session Purge, Exit Proof, and Orphan-Session Discovery
 
@@ -1006,15 +1007,16 @@ Extends Section 3.2 additively for unattended sessions:
   prepended to that turn's driver input in cursor order framed by `kind` and
   `sender_kind` (reading spilled `> 256 KiB` blobs transparently), and recorded
   in `TurnRecord.delivered_mailbox_message_ids` and
-  `MailboxMessage.delivered_in_turn_id`. Pre-dispatch errors and synchronous
-  non-timeout `send_turn` failures roll back the claim atomically only while the
-  placeholder turn row is still `'reserved'`; once `send_turn` is dispatched or a
-  concurrent close/fail, daemon shutdown/detach recovery, resume, submission
-  timeout, or post-`send_turn` finalization error moves the row out of
-  `'reserved'`, the claim is preserved (`at-most-once` post-dispatch delivery)
-  across all paths so resumed sessions never redeliver already-sent messages.
-  Subsequent turns (`prior_turns > 0`) leave later mailbox messages unfolded
-  (`delivered_mailbox_message_ids == []`).
+  `MailboxMessage.delivered_in_turn_id`. Pre-dispatch body-resolution errors and
+  synchronous non-timeout `send_turn` failures roll back the claim atomically
+  only while the placeholder turn row is still `'reserved'`; any concurrent
+  close/fail, daemon shutdown/detach recovery, resume, submission timeout, or
+  post-`send_turn` finalization error moves the row out of `'reserved'` and
+  preserves `delivered_in_turn_id` (`at-most-once` reservation-window claim
+  preservation so dispatched first-turn inputs never redeliver on resume; see
+  `DF-V2-009` regarding future cancellation separation between pre-dispatch and
+  post-dispatch interruptions). Subsequent turns (`prior_turns > 0`) leave later
+  mailbox messages unfolded (`delivered_mailbox_message_ids == []`).
 - **Opt-in mailbox tool profile**: A non-delegating root session defaults to
   `mailbox_tools: "none"` (no internal MCP injected,
   `effective_settings.mailbox_output_available = { value: false, evidence:
@@ -1045,8 +1047,9 @@ Extends Section 3.2 additively for unattended sessions:
   the session itself) through `actor_mailbox_read` because
   `actor_artifact_read` is not exposed and `/v2/artifacts` fails with `403
   FORBIDDEN_SCOPE`; `actor_mailbox_read` returns their `ArtifactRef` metadata
-  with `inline_body: null` and `inline_body_omitted: true` (while pre-turn
-  spilled notes still expand in full into Turn 1 framing).
+  with `inline_body: null` (without `inline_body_omitted`, which is added only
+  when an oversized JSON-escaped inline entry is stripped from inline pages;
+  pre-turn spilled notes still expand in full into Turn 1 framing).
 - **Limits and approval bypass**: Per-message body size (default `1 MiB`) and
   per-bucket message count ceilings (`256` default for pending External Host
   messages with `delivered_in_turn_id IS NULL`, tracked independently from `256`
