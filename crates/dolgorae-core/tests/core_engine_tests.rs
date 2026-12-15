@@ -3310,7 +3310,7 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 }
 
 #[tokio::test]

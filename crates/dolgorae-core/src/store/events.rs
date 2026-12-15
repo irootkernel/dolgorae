@@ -1,17 +1,18 @@
 //! Durable session event log, replay gap detection, and bounded timeline queries.
 
+use dolgorae_spi::DriverErrorKind;
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::MAX_PAGE_BYTES;
 use crate::error::CoreError;
 use crate::types::{
-    ArtifactRef, Cursor, ReplayResult, SessionEvent, TimelineItem, TimelinePage, is_valid_rfc3339,
-    now_rfc3339,
+    ArtifactRef, Cursor, ReplayResult, SessionEvent, SessionStatus, TimelineItem, TimelinePage,
+    is_valid_rfc3339, now_rfc3339,
 };
 
 use super::helpers::{db_err, de_err, format_page_token, parse_page_token, ser_err};
-use super::sessions::load_session_record_tx;
+use super::sessions::{load_session_record_tx, persist_activity_status_tx};
 use super::{NewDurableEvent, Store};
 
 impl Store {
@@ -22,6 +23,47 @@ impl Store {
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let (ev, _, _) = append_event_tx(tx, max_ret, &event)?;
+            Ok(ev)
+        })
+        .await
+    }
+
+    pub(crate) async fn record_session_error(
+        &self,
+        session_id: &str,
+        turn_id: Option<String>,
+        message: String,
+        will_retry: bool,
+        error_kind: DriverErrorKind,
+        native_code: Option<String>,
+    ) -> Result<SessionEvent, CoreError> {
+        let sid = session_id.to_owned();
+        let max_ret = self.max_retained_events();
+        self.with_tx(move |tx| {
+            let rec = load_session_record_tx(tx, &sid)?;
+            let (ev, _, _) = append_event_tx(
+                tx,
+                max_ret,
+                &NewDurableEvent {
+                    session_id: sid.clone(),
+                    event_type: "error".to_owned(),
+                    turn_id,
+                    inline_text: Some(message.clone()),
+                    payload: json!({
+                        "message": message,
+                        "will_retry": will_retry,
+                        "error_kind": error_kind,
+                        "native_code": native_code,
+                    }),
+                    artifact: None,
+                    bump_interaction_revision: false,
+                },
+            )?;
+            if rec.snapshot.status != SessionStatus::Closed {
+                let mut tracker = rec.activity_tracker;
+                tracker.on_classified_error(error_kind, will_retry);
+                let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+            }
             Ok(ev)
         })
         .await

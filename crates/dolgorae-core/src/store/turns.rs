@@ -14,7 +14,9 @@ use crate::types::{
 
 use super::events::append_event_tx;
 use super::helpers::{db_err, de_err, ser_err};
-use super::sessions::load_session_record_tx;
+use super::sessions::{
+    load_activity_tracker_tx, load_session_record_tx, persist_activity_status_tx,
+};
 use super::{NewDurableEvent, Store};
 
 struct ReservedTurnMeta {
@@ -253,19 +255,28 @@ impl Store {
         let message = error_message.to_owned();
         self.with_tx(move |tx| {
             let now = now_rfc3339();
-            tx.execute(
-                "UPDATE turns
-                 SET status = 'failed', completed_at = ?1, error_code = ?2, error_message = ?3
-                 WHERE session_id = ?4 AND turn_id = ?5 AND status = 'reserved'",
-                params![now, code, message, sid, placeholder],
-            )
-            .map_err(db_err)?;
+            let updated = tx
+                .execute(
+                    "UPDATE turns
+                     SET status = 'failed', completed_at = ?1, error_code = ?2, error_message = ?3
+                     WHERE session_id = ?4 AND turn_id = ?5 AND status = 'reserved'",
+                    params![now, code, message, sid, placeholder],
+                )
+                .map_err(db_err)?;
             tx.execute(
                 "UPDATE sessions SET active_turn_id = NULL, updated_at = ?1
                  WHERE session_id = ?2 AND active_turn_id = ?3",
                 params![now, sid, placeholder],
             )
             .map_err(db_err)?;
+            if updated > 0 {
+                let rec = load_session_record_tx(tx, &sid)?;
+                if rec.snapshot.status != SessionStatus::Closed {
+                    let mut tracker = rec.activity_tracker;
+                    tracker.on_turn_failed();
+                    let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+                }
+            }
             Ok(())
         })
         .await
@@ -583,6 +594,10 @@ impl Store {
                 },
             )?;
 
+            let mut tracker = load_activity_tracker_tx(tx, &sid)?;
+            tracker.on_turn_started();
+            let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+
             Ok(Ok((new_rev, Cursor(new_rev), Some(ev))))
         })
         .await?
@@ -733,14 +748,23 @@ impl Store {
             let now = now_rfc3339();
             let rec = load_session_record_tx(tx, &sid)?;
 
-            let existing_turn: Option<Option<String>> = tx
+            let existing_turn: Option<(Option<String>, String, i64)> = tx
                 .query_row(
-                    "SELECT output_schema_json FROM turns WHERE session_id = ?1 AND turn_id = ?2",
+                    "SELECT output_schema_json, status, session_generation
+                     FROM turns WHERE session_id = ?1 AND turn_id = ?2",
                     params![sid, tid],
-                    |r| r.get::<_, Option<String>>(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(db_err)?;
+
+            let is_fresh_current_gen_completion = match existing_turn.as_ref() {
+                Some((_, st, turn_gen)) => {
+                    (st == "running" || st == "reserved")
+                        && (*turn_gen as u64) == rec.snapshot.session_generation
+                }
+                None => true,
+            };
 
             let reserved = if existing_turn.is_none() {
                 match placeholder.as_deref() {
@@ -753,7 +777,7 @@ impl Store {
 
             let turn_schema_json = existing_turn
                 .as_ref()
-                .and_then(|s| s.clone())
+                .and_then(|(s, _, _)| s.clone())
                 .or_else(|| reserved.as_ref().and_then(|m| m.output_schema_json.clone()));
             let effective_schema: Option<Value> = match turn_schema_json {
                 Some(raw) => Some(serde_json::from_str(&raw).map_err(de_err)?),
@@ -901,7 +925,7 @@ impl Store {
                 tx,
                 max_ret,
                 &NewDurableEvent {
-                    session_id: sid,
+                    session_id: sid.clone(),
                     event_type: "turn_completed".to_owned(),
                     turn_id: Some(tid.clone()),
                     inline_text: None,
@@ -910,6 +934,25 @@ impl Store {
                     bump_interaction_revision: false,
                 },
             )?;
+
+            if is_fresh_current_gen_completion
+                && !matches!(
+                    rec.snapshot.status,
+                    SessionStatus::Closed | SessionStatus::Failed
+                )
+            {
+                let mut tracker = rec.activity_tracker;
+                match derived.status {
+                    TurnRecordStatus::Completed
+                    | TurnRecordStatus::CompletedAfterDenial
+                    | TurnRecordStatus::Interrupted => tracker.on_turn_completed_clean(),
+                    TurnRecordStatus::Failed => tracker.on_turn_failed(),
+                    TurnRecordStatus::Running
+                    | TurnRecordStatus::InterruptedUnknown
+                    | TurnRecordStatus::Unknown => {}
+                }
+                let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+            }
 
             Ok(ev)
         })

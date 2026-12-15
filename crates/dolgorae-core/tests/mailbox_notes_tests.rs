@@ -1642,7 +1642,7 @@ async fn task131_sqlite_v6_to_v7_migration_backfills_profile_and_sender_kind_ide
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     let plain = engine
         .get_session(&CallerContext::ExternalHost, "sess-plain")
@@ -1694,7 +1694,7 @@ async fn task131_sqlite_v6_to_v7_migration_backfills_profile_and_sender_kind_ide
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver2, 7);
+    assert_eq!(ver2, 8);
     assert_eq!(
         engine2
             .get_session(&CallerContext::ExternalHost, "sess-del")

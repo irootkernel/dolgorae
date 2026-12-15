@@ -1243,7 +1243,7 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     // Closed & failed sessions receive ExitProof::unknown(); idle session keeps None.
     assert_eq!(
@@ -1311,7 +1311,7 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 7);
+    assert_eq!(partial_ver, 8);
     assert_eq!(
         partial_engine
             .get_session(&CallerContext::ExternalHost, "sess-v4-closed")

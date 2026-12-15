@@ -7,6 +7,9 @@ use dolgorae_spi::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
+use crate::activity::{
+    ActivityStatus, ActivityTracker, blocked_kind_for_interaction_json, derive_activity_status,
+};
 use crate::error::CoreError;
 use crate::types::{
     Cursor, MailboxToolProfile, PurgeSessionResponse, SessionEffectiveSettings, SessionEvent,
@@ -350,6 +353,10 @@ impl Store {
                 )
                 .map_err(db_err)?;
             }
+
+            let mut tracker = current.activity_tracker;
+            tracker.on_session_resumed();
+            let _ = persist_activity_status_tx(tx, &upd.session_id, &tracker)?;
 
             let new_gen = current.snapshot.session_generation + 1;
             let (ev, _, _) = append_event_tx(
@@ -950,6 +957,10 @@ pub(super) fn detach_active_session_tx(
     )
     .map_err(db_err)?;
 
+    let mut tracker = load_activity_tracker_tx(tx, session_id)?;
+    tracker.on_session_detached();
+    let _ = persist_activity_status_tx(tx, session_id, &tracker)?;
+
     let mut payload = json!({
         "interrupted_turns": interrupted_turns,
         "expired_interactions": expired_interactions,
@@ -985,6 +996,8 @@ pub(super) fn finalize_closed_or_failed_tx(
     reason: Option<String>,
     exit_proof: Option<ExitProof>,
 ) -> Result<Vec<SessionEvent>, CoreError> {
+    let current_before = load_session_record_tx(tx, session_id)?;
+
     tx.execute(
         "UPDATE turns SET status = 'interrupted', completed_at = ?1
          WHERE session_id = ?2 AND status IN ('reserved', 'running')",
@@ -1023,6 +1036,14 @@ pub(super) fn finalize_closed_or_failed_tx(
     )
     .map_err(db_err)?;
 
+    let mut tracker = current_before.activity_tracker;
+    match target_status {
+        SessionStatus::Closed => tracker.on_clean_close(current_before.activity_status),
+        SessionStatus::Failed => tracker.on_session_failed(),
+        _ => {}
+    }
+    let _ = persist_activity_status_tx(tx, session_id, &tracker)?;
+
     let (ev, _, _) = append_event_tx(
         tx,
         max_retained_events,
@@ -1043,6 +1064,81 @@ pub(super) fn finalize_closed_or_failed_tx(
     )?;
     events.push(ev);
     Ok(events)
+}
+
+pub(super) fn load_activity_tracker_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+) -> Result<ActivityTracker, CoreError> {
+    let raw: String = tx
+        .query_row(
+            "SELECT activity_tracker_json FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    serde_json::from_str(&raw).map_err(de_err)
+}
+
+/// Re-derives and persists `activity_status` and its minimal internal tracker
+/// inside the current SQLite transaction, returning `(previous, next)`.
+pub(super) fn persist_activity_status_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    tracker: &ActivityTracker,
+) -> Result<(ActivityStatus, ActivityStatus), CoreError> {
+    let (prev_state, prev_blocked): (String, Option<String>) = tx
+        .query_row(
+            "SELECT activity_state, activity_blocked_kind FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_err)?;
+    let previous = ActivityStatus::from_db(&prev_state, prev_blocked.as_deref())?;
+
+    let running: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'running')",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let has_running_turn = running != 0;
+
+    let pending_kinds = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT kind_json FROM interactions
+                 WHERE session_id = ?1 AND status = 'pending'",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![session_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut kinds = Vec::new();
+        for row in rows {
+            kinds.push(blocked_kind_for_interaction_json(&row.map_err(db_err)?));
+        }
+        kinds
+    };
+
+    let next = derive_activity_status(tracker, &pending_kinds, has_running_turn);
+    let tracker_json = serde_json::to_string(tracker).map_err(ser_err)?;
+    tx.execute(
+        "UPDATE sessions
+         SET activity_state = ?1,
+             activity_blocked_kind = ?2,
+             activity_tracker_json = ?3
+         WHERE session_id = ?4",
+        params![
+            next.state.as_str(),
+            next.blocked_kind.map(|k| k.as_str()),
+            tracker_json,
+            session_id,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok((previous, next))
 }
 
 pub(super) fn load_session_record_tx(
@@ -1068,6 +1164,9 @@ pub(super) fn load_session_record_tx(
         effort: Option<String>,
         workspace: String,
         status_str: String,
+        activity_state_str: String,
+        activity_blocked_kind_str: Option<String>,
+        activity_tracker_json: String,
         access_str: String,
         approval_str: String,
         output_schema_json: Option<String>,
@@ -1088,7 +1187,9 @@ pub(super) fn load_session_record_tx(
                     mailbox_tool_profile,
                     role, instruction_name, role_snapshot_sha256, role_instructions,
                     driver, provider_session_id,
-                    model, effort, workspace, status, access, approval_policy,
+                    model, effort, workspace, status,
+                    activity_state, activity_blocked_kind, activity_tracker_json,
+                    access, approval_policy,
                     output_schema_json, constraints_json, effective_settings_json,
                     exit_proof_json, session_generation, revision,
                     interaction_revision, earliest_retained_cursor, active_turn_id
@@ -1114,17 +1215,20 @@ pub(super) fn load_session_record_tx(
                     effort: r.get(15)?,
                     workspace: r.get(16)?,
                     status_str: r.get(17)?,
-                    access_str: r.get(18)?,
-                    approval_str: r.get(19)?,
-                    output_schema_json: r.get(20)?,
-                    constraints_json: r.get(21)?,
-                    effective_settings_json: r.get(22)?,
-                    exit_proof_json: r.get(23)?,
-                    session_generation: r.get(24)?,
-                    revision: r.get(25)?,
-                    interaction_revision: r.get(26)?,
-                    earliest_retained_cursor: r.get(27)?,
-                    active_turn_id: r.get(28)?,
+                    activity_state_str: r.get(18)?,
+                    activity_blocked_kind_str: r.get(19)?,
+                    activity_tracker_json: r.get(20)?,
+                    access_str: r.get(21)?,
+                    approval_str: r.get(22)?,
+                    output_schema_json: r.get(23)?,
+                    constraints_json: r.get(24)?,
+                    effective_settings_json: r.get(25)?,
+                    exit_proof_json: r.get(26)?,
+                    session_generation: r.get(27)?,
+                    revision: r.get(28)?,
+                    interaction_revision: r.get(29)?,
+                    earliest_retained_cursor: r.get(30)?,
+                    active_turn_id: r.get(31)?,
                 })
             },
         )
@@ -1211,6 +1315,12 @@ pub(super) fn load_session_record_tx(
     }
     let rev_u64 = r.revision as u64;
     let status = SessionStatus::parse_str(&r.status_str)?;
+    let activity_status = ActivityStatus::from_db(
+        &r.activity_state_str,
+        r.activity_blocked_kind_str.as_deref(),
+    )?;
+    let activity_tracker: ActivityTracker =
+        serde_json::from_str(&r.activity_tracker_json).map_err(de_err)?;
     let exit_proof: Option<ExitProof> = match r.exit_proof_json {
         Some(s) => Some(serde_json::from_str(&s).map_err(de_err)?),
         None if matches!(status, SessionStatus::Closed | SessionStatus::Failed) => {
@@ -1250,6 +1360,8 @@ pub(super) fn load_session_record_tx(
             effective_settings,
             exit_proof,
         },
+        activity_status,
+        activity_tracker,
         allow_delegation: r.allow_delegation != 0,
         mailbox_tool_profile,
         provider_session_id: r.provider_session_id,

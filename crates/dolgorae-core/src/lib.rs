@@ -4,6 +4,7 @@
 //! durable SQLite event log and mailbox storage, cursor/revision minting,
 //! optimistic concurrency checks, and bounded artifact storage.
 
+pub mod activity;
 pub mod artifacts;
 pub mod context;
 pub mod engine;
@@ -26,6 +27,7 @@ pub use dolgorae_spi::{
     TurnTerminalStatus, UsageMetrics, WebToolMode, WriteScope,
 };
 
+pub use activity::{ActivityBlockedKind, ActivityState, ActivityStatus};
 pub use artifacts::ArtifactStore;
 pub use context::{
     AQUARIUM_CONTEXT_ENV, AQUARIUM_CONTEXT_HEADER, ComposedAquariumContext, DOLGORAE_REF_PREFIX,

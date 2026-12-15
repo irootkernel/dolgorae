@@ -16,7 +16,9 @@ use crate::types::{
 
 use super::events::append_event_tx;
 use super::helpers::{db_err, de_err, ser_err};
-use super::sessions::load_session_record_tx;
+use super::sessions::{
+    load_activity_tracker_tx, load_session_record_tx, persist_activity_status_tx,
+};
 use super::{NewDurableEvent, Store};
 
 pub(super) fn decision_is_denied(decisions_json: &str, decision_id: Option<&str>) -> bool {
@@ -295,7 +297,7 @@ impl Store {
                 tx,
                 max_ret,
                 &NewDurableEvent {
-                    session_id: sid,
+                    session_id: sid.clone(),
                     event_type: "interaction_requested".to_owned(),
                     turn_id: Some(request.turn_id),
                     inline_text: None,
@@ -304,6 +306,10 @@ impl Store {
                     bump_interaction_revision: true,
                 },
             )?;
+
+            if rec.snapshot.status != SessionStatus::Closed {
+                let _ = persist_activity_status_tx(tx, &sid, &rec.activity_tracker)?;
+            }
 
             Ok(Some((record, ev)))
         })
@@ -384,7 +390,7 @@ impl Store {
             let mut emitted = vec![ev];
             if is_denied == 1 {
                 let denied_ev = build_denied_tool_activity(
-                    sid,
+                    sid.clone(),
                     &iid,
                     tid,
                     &kind_json,
@@ -394,6 +400,11 @@ impl Store {
                 );
                 let (tool_ev, _, _) = append_event_tx(tx, max_ret, &denied_ev)?;
                 emitted.push(tool_ev);
+            }
+
+            let sess = load_session_record_tx(tx, &sid)?;
+            if sess.snapshot.status != SessionStatus::Closed {
+                let _ = persist_activity_status_tx(tx, &sid, &sess.activity_tracker)?;
             }
 
             Ok(emitted)
@@ -511,7 +522,7 @@ impl Store {
                     let mut emitted = vec![ev];
                     if is_denied == 1 {
                         let denied_ev = build_denied_tool_activity(
-                            sid,
+                            sid.clone(),
                             &iid,
                             req.turn_id,
                             &kind_json,
@@ -522,6 +533,11 @@ impl Store {
                         let (tool_ev, tool_rev, _) = append_event_tx(tx, max_ret, &denied_ev)?;
                         final_rev = tool_rev;
                         emitted.push(tool_ev);
+                    }
+
+                    if session.snapshot.status != SessionStatus::Closed {
+                        let tracker = load_activity_tracker_tx(tx, &sid)?;
+                        let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
                     }
 
                     let resp = AnswerInteractionResponse {

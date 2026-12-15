@@ -928,7 +928,7 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     let legacy = engine
         .get_session(&CallerContext::ExternalHost, "sess-v2-legacy")
@@ -989,7 +989,7 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 7);
+    assert_eq!(partial_ver, 8);
     let partial_legacy = partial_engine
         .get_session(&CallerContext::ExternalHost, "sess-v2-legacy")
         .await

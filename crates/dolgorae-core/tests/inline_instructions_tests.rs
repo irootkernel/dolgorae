@@ -759,7 +759,7 @@ async fn sqlite_v5_to_v6_migration_backfills_instruction_name_and_is_idempotent(
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     let role_snap = engine
         .get_session(&CallerContext::ExternalHost, "sess-v5-role")
@@ -799,7 +799,7 @@ async fn sqlite_v5_to_v6_migration_backfills_instruction_name_and_is_idempotent(
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 7);
+    assert_eq!(partial_ver, 8);
     let partial_role = partial_engine
         .get_session(&CallerContext::ExternalHost, "sess-v5-role")
         .await

@@ -23,11 +23,14 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use dolgorae_spi::{AccessMode, ApprovalPolicy, ExitProof, SessionConstraints};
+use dolgorae_spi::{AccessMode, ApprovalPolicy, DriverErrorKind, ExitProof, SessionConstraints};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
+use crate::activity::{
+    ActivityStatus, ActivityTracker, blocked_kind_for_interaction_json, derive_activity_status,
+};
 use crate::artifacts::ensure_dir_0700;
 use crate::error::CoreError;
 use crate::types::{
@@ -39,7 +42,7 @@ use self::helpers::db_err;
 
 pub(crate) use self::tokens::generate_actor_token;
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 const DB_CHANNEL_CAPACITY: usize = 1024;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -48,6 +51,8 @@ type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 #[derive(Debug, Clone)]
 pub(crate) struct SessionRecord {
     pub snapshot: SessionSnapshot,
+    pub activity_status: ActivityStatus,
+    pub activity_tracker: ActivityTracker,
     pub allow_delegation: bool,
     pub mailbox_tool_profile: MailboxToolProfile,
     pub provider_session_id: String,
@@ -325,6 +330,7 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
                 migrate_v6_to_v7(&tx)?;
+                migrate_v7_to_v8(&tx)?;
             }
             2 => {
                 migrate_v2_to_v3(&tx)?;
@@ -332,23 +338,31 @@ fn open_and_init_db(db_path: &Path) -> Result<Connection, CoreError> {
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
                 migrate_v6_to_v7(&tx)?;
+                migrate_v7_to_v8(&tx)?;
             }
             3 => {
                 migrate_v3_to_v4(&tx)?;
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
                 migrate_v6_to_v7(&tx)?;
+                migrate_v7_to_v8(&tx)?;
             }
             4 => {
                 migrate_v4_to_v5(&tx)?;
                 migrate_v5_to_v6(&tx)?;
                 migrate_v6_to_v7(&tx)?;
+                migrate_v7_to_v8(&tx)?;
             }
             5 => {
                 migrate_v5_to_v6(&tx)?;
                 migrate_v6_to_v7(&tx)?;
+                migrate_v7_to_v8(&tx)?;
             }
-            6 => migrate_v6_to_v7(&tx)?,
+            6 => {
+                migrate_v6_to_v7(&tx)?;
+                migrate_v7_to_v8(&tx)?;
+            }
+            7 => migrate_v7_to_v8(&tx)?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
@@ -700,6 +714,247 @@ fn migrate_v6_to_v7(tx: &Transaction<'_>) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    if !has_column(tx, "sessions", "activity_state")? {
+        tx.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN activity_state TEXT NOT NULL DEFAULT 'idle';",
+        )
+        .map_err(db_err)?;
+    }
+    if !has_column(tx, "sessions", "activity_blocked_kind")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN activity_blocked_kind TEXT;")
+            .map_err(db_err)?;
+    }
+    if !has_column(tx, "sessions", "activity_tracker_json")? {
+        tx.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN activity_tracker_json TEXT NOT NULL DEFAULT '{}';",
+        )
+        .map_err(db_err)?;
+    }
+
+    let sessions_rows: Vec<(String, String, i64)> = {
+        let mut stmt = tx
+            .prepare("SELECT session_id, status, session_generation FROM sessions")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+    };
+
+    let has_turns = has_table(tx, "turns")?;
+    let has_interactions = has_table(tx, "interactions")?;
+    let has_events = has_table(tx, "session_events")?;
+
+    for (sid, status_str, session_gen) in sessions_rows {
+        let mut tracker = ActivityTracker::default();
+
+        // 1. Replay retained durable events from the latest `session_resumed` boundary
+        //    so unrecovered classified errors without a failed turn row are preserved
+        //    while pre-resume generations never leak into a resumed session.
+        if has_events {
+            let boundary_cursor: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(cursor), 0)
+                     FROM session_events
+                     WHERE session_id = ?1
+                       AND event_type = 'session_resumed'",
+                    rusqlite::params![sid],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+
+            let mut stmt = tx
+                .prepare(
+                    "SELECT event_type, turn_id, payload_json
+                     FROM session_events
+                     WHERE session_id = ?1 AND cursor > ?2
+                     ORDER BY cursor ASC",
+                )
+                .map_err(db_err)?;
+            let ev_rows = stmt
+                .query_map(rusqlite::params![sid, boundary_cursor], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut active_replay_turn: Option<String> = None;
+            let mut completed_replay_turns = std::collections::HashSet::<String>::new();
+            for ev_row in ev_rows {
+                let (ev_type, ev_turn_id, payload_json) = ev_row.map_err(db_err)?;
+                match ev_type.as_str() {
+                    "turn_started" => {
+                        active_replay_turn = ev_turn_id;
+                        tracker.on_turn_started();
+                    }
+                    "session_recovered" => {
+                        active_replay_turn = None;
+                        tracker.on_session_detached();
+                    }
+                    "error" => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&payload_json) {
+                            let will_retry = val
+                                .get("will_retry")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let kind = val
+                                .get("error_kind")
+                                .cloned()
+                                .and_then(|k| serde_json::from_value::<DriverErrorKind>(k).ok())
+                                .unwrap_or(DriverErrorKind::ProviderErrorUnknown);
+                            tracker.on_classified_error(kind, will_retry);
+                        }
+                    }
+                    "turn_completed" => {
+                        let is_fresh = match ev_turn_id.as_deref() {
+                            Some(tid) => {
+                                !completed_replay_turns.contains(tid)
+                                    && (active_replay_turn.is_none()
+                                        || active_replay_turn.as_deref() == Some(tid))
+                            }
+                            None => true,
+                        };
+                        if is_fresh {
+                            if let Some(tid) = ev_turn_id {
+                                if active_replay_turn.as_deref() == Some(tid.as_str()) {
+                                    active_replay_turn = None;
+                                }
+                                completed_replay_turns.insert(tid);
+                            }
+                            let failed = serde_json::from_str::<Value>(&payload_json)
+                                .ok()
+                                .is_some_and(|v| {
+                                    v.get("record_status").and_then(Value::as_str) == Some("failed")
+                                        || v.get("status").and_then(Value::as_str) == Some("failed")
+                                });
+                            if failed {
+                                tracker.on_turn_failed();
+                            } else {
+                                tracker.on_turn_completed_clean();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Reconcile against current-generation `turns` rows (handles pruned events
+        //    while ignoring turns from older pre-resume generations).
+        let mut has_running_turn = false;
+        if has_turns {
+            let running: i64 = tx
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM turns
+                         WHERE session_id = ?1
+                           AND session_generation = ?2
+                           AND status = 'running'
+                     )",
+                    rusqlite::params![sid, session_gen],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            has_running_turn = running != 0 && status_str == "active";
+
+            let latest_turn: Option<String> = {
+                use rusqlite::OptionalExtension;
+                tx.query_row(
+                    "SELECT status FROM turns
+                     WHERE session_id = ?1
+                       AND session_generation = ?2
+                       AND status != 'reserved'
+                     ORDER BY rowid DESC LIMIT 1",
+                    rusqlite::params![sid, session_gen],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?
+            };
+            if latest_turn.as_deref() == Some("failed") {
+                tracker.on_turn_failed();
+            }
+            if status_str != "idle" && !tracker.unrecovered_error {
+                let clean: i64 = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM turns
+                             WHERE session_id = ?1
+                               AND session_generation = ?2
+                               AND status IN ('completed', 'completed_after_denial', 'interrupted')
+                         )",
+                        rusqlite::params![sid, session_gen],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                if clean != 0 {
+                    tracker.has_clean_turn = true;
+                }
+            }
+        }
+
+        match status_str.as_str() {
+            "failed" => tracker.on_session_failed(),
+            "idle" => tracker.on_session_detached(),
+            "closed" => {
+                let pre_close = derive_activity_status(&tracker, &[], has_running_turn);
+                tracker.on_clean_close(pre_close);
+            }
+            _ => {}
+        }
+
+        let pending_kinds = if has_interactions && status_str == "active" {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT kind_json FROM interactions
+                     WHERE session_id = ?1
+                       AND session_generation = ?2
+                       AND status = 'pending'",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params![sid, session_gen], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(db_err)?;
+            let mut kinds = Vec::new();
+            for row in rows {
+                kinds.push(blocked_kind_for_interaction_json(&row.map_err(db_err)?));
+            }
+            kinds
+        } else {
+            Vec::new()
+        };
+
+        let derived = derive_activity_status(&tracker, &pending_kinds, has_running_turn);
+        let tracker_json = serde_json::to_string(&tracker).map_err(helpers::ser_err)?;
+        tx.execute(
+            "UPDATE sessions
+             SET activity_state = ?1,
+                 activity_blocked_kind = ?2,
+                 activity_tracker_json = ?3
+             WHERE session_id = ?4",
+            rusqlite::params![
+                derived.state.as_str(),
+                derived.blocked_kind.map(|k| k.as_str()),
+                tracker_json,
+                sid,
+            ],
+        )
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 fn chmod_0600_if_exists(path: &Path) -> Result<(), CoreError> {
     if path.exists() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -741,6 +996,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     effort TEXT,
     workspace TEXT NOT NULL,
     status TEXT NOT NULL,
+    activity_state TEXT NOT NULL DEFAULT 'idle',
+    activity_blocked_kind TEXT,
+    activity_tracker_json TEXT NOT NULL DEFAULT '{}',
     access TEXT NOT NULL,
     approval_policy TEXT NOT NULL,
     output_schema_json TEXT,

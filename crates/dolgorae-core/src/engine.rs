@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::activity::ActivityStatus;
 use crate::artifacts::ArtifactStore;
 use crate::error::CoreError;
 use crate::roles;
@@ -949,6 +950,17 @@ impl CoreEngine {
         let rec = self.inner.store.get_session_record(session_id).await?;
         authorize_self_or_direct_child(caller, &rec.snapshot)?;
         Ok(rec.snapshot)
+    }
+
+    /// Fetches the derived provider-neutral activity status of a session (`specs` §12).
+    pub async fn get_activity_status(
+        &self,
+        caller: &CallerContext,
+        session_id: &str,
+    ) -> Result<ActivityStatus, CoreError> {
+        let rec = self.inner.store.get_session_record(session_id).await?;
+        authorize_self_or_direct_child(caller, &rec.snapshot)?;
+        Ok(rec.activity_status)
     }
 
     /// Lists sessions visible to `caller`, automatically scoped to the actor's
@@ -2794,20 +2806,14 @@ async fn drain_driver_events(
                 }
                 match inner
                     .store
-                    .append_durable_event(NewDurableEvent {
-                        session_id: session_id.clone(),
-                        event_type: "error".to_owned(),
+                    .record_session_error(
+                        &session_id,
                         turn_id,
-                        inline_text: Some(message.clone()),
-                        payload: json!({
-                            "message": message,
-                            "will_retry": will_retry,
-                            "error_kind": error_kind,
-                            "native_code": native_code,
-                        }),
-                        artifact: None,
-                        bump_interaction_revision: false,
-                    })
+                        message,
+                        will_retry,
+                        error_kind,
+                        native_code,
+                    )
                     .await
                 {
                     Ok(ev) => {

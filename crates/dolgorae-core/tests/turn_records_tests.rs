@@ -1028,7 +1028,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     let list = engine
         .list_turns(&CallerContext::ExternalHost, "sess-v3")
@@ -1068,7 +1068,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(partial_ver, 7);
+    assert_eq!(partial_ver, 8);
     let rec = partial_engine
         .get_turn(&CallerContext::ExternalHost, "sess-v3", "turn-legacy-1")
         .await
@@ -1851,7 +1851,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v1_upgraded, 7);
+    assert_eq!(v1_upgraded, 8);
     assert!(
         eng1.list_turns(&CallerContext::ExternalHost, "sess-v1")
             .await
@@ -2015,7 +2015,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v2_upgraded, 7);
+    assert_eq!(v2_upgraded, 8);
     assert!(
         eng2.list_turns(&CallerContext::ExternalHost, "sess-v2")
             .await
