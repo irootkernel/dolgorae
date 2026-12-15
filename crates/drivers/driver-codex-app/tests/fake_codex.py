@@ -463,6 +463,7 @@ def main() -> int:
 
         if method == "thread/resume":
             thread_id = params.get("threadId", thread_id)
+            turn_counter = max(turn_counter, 100)
             workspace = params.get("cwd", workspace)
             req_sandbox = params.get("sandbox", "workspace-write")
             cfg = params.get("config") or {}
@@ -569,6 +570,75 @@ def main() -> int:
                     "params": {"threadId": thread_id, "turn": {"id": turn_id}},
                 }
             )
+
+            if prompt == "parity_permission":
+                emit(
+                    {
+                        "id": 901,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": {
+                            "turnId": turn_id,
+                            "command": ["echo", "parity"],
+                            "cwd": workspace,
+                            "reason": "Parity permission check",
+                        },
+                    }
+                )
+                read_reply_for(901)
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {"id": "msg-pp", "type": "agentMessage", "text": "parity-ok"},
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
+
+            if prompt == "parity_question":
+                emit(
+                    {
+                        "id": 902,
+                        "method": "item/tool/requestUserInput",
+                        "params": {
+                            "turnId": turn_id,
+                            "questions": [
+                                {
+                                    "id": "q-parity",
+                                    "header": "Confirm",
+                                    "question": "Proceed?",
+                                    "isSecret": False,
+                                    "isOther": True,
+                                    "options": [{"label": "Yes", "description": "Continue"}],
+                                }
+                            ],
+                        },
+                    }
+                )
+                read_reply_for(902)
+                emit(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": turn_id,
+                            "item": {"id": "msg-pq", "type": "agentMessage", "text": "question-ok"},
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+                continue
 
             if prompt == "classified_errors":
                 for code, msg in [

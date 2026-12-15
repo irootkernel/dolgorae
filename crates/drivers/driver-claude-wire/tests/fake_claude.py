@@ -1263,6 +1263,53 @@ def main() -> int:
                         "session_id": session_id,
                     }
                 )
+        elif trigger == "parity_permission":
+            run_can_use_tool(
+                stdin_log,
+                "native-pp-1",
+                "Bash",
+                {"command": "echo parity"},
+                "toolu_pp_1",
+                "Parity permission check",
+            )
+            emit(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": "parity-ok",
+                    "stop_reason": "end_turn",
+                    "session_id": session_id,
+                }
+            )
+        elif trigger == "parity_question":
+            run_can_use_tool(
+                stdin_log,
+                "native-pq-1",
+                "AskUserQuestion",
+                {
+                    "questions": [
+                        {
+                            "header": "Confirm",
+                            "question": "Proceed?",
+                            "multiSelect": False,
+                            "options": [{"label": "Yes", "description": "Continue"}],
+                        }
+                    ]
+                },
+                "toolu_pq_1",
+                "Parity question check",
+            )
+            emit(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": "question-ok",
+                    "stop_reason": "end_turn",
+                    "session_id": session_id,
+                }
+            )
         elif trigger == "classified_errors":
             emit(
                 {

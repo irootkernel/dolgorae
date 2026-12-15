@@ -1351,6 +1351,39 @@ def main() -> int:
                 )
                 continue
 
+            if "parity_permission" in prompt_text:
+                _resp, cancelled = ask_permission_1520(
+                    {
+                        "toolCallId": "tc-parity-1",
+                        "title": "Run echo parity",
+                        "kind": "execute",
+                        "rawInput": {"command": ["echo", "parity"], "cwd": workspace},
+                    }
+                )
+                if cancelled:
+                    send_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"stopReason": "cancelled", "usage": agy_1520_usage(10, 0)},
+                        }
+                    )
+                    continue
+                emit_update(
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "parity-ok"},
+                    }
+                )
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": agy_1520_usage(15, 5)},
+                    }
+                )
+                continue
+
             if "classified_errors" in prompt_text:
                 emit_update(
                     {

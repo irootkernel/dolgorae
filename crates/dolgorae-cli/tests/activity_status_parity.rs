@@ -1,0 +1,838 @@
+//! Cross-driver `activity_status` parity verification (`EPIC-031 / TASK-121`).
+//!
+//! Runs one identical black-box scenario set through real `dolgorae serve`
+//! (HTTP JSON + SSE + CLI) against all three Tier-1 drivers (`codex-app`,
+//! `claude-wire`, `agy-acp`) and asserts identical `activity_status` sequences.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use dolgorae_api::UdsClient;
+use serde_json::{Value, json};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Keep socket path well under macOS 104-byte SUN_LEN limit.
+        let dir = PathBuf::from("/tmp").join(format!("dgp-{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn stop_sigterm(mut self) {
+        if let Some(mut child) = self.0.take() {
+            let pid = child.id().to_string();
+            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn dolgorae_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dolgorae"))
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn make_python_wrapper(dir: &Path, name: &str, script_rel: &str) -> PathBuf {
+    let wrapper = dir.join(name);
+    let script = workspace_root().join(script_rel);
+    let body = format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", script.display());
+    fs::write(&wrapper, body).expect("write wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+    wrapper
+}
+
+fn spawn_daemon(home: &Path, sock: &Path, envs: &[(&str, &Path)]) -> ChildGuard {
+    let mut cmd = Command::new(dolgorae_bin());
+    cmd.env("HOME", home)
+        .env("DOLGORAE_HOME", home)
+        .env("DOLGORAE_SOCKET", sock)
+        .arg("--home")
+        .arg(home)
+        .arg("--socket")
+        .arg(sock)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let guard = ChildGuard::new(cmd.spawn().expect("spawn dolgorae serve"));
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "daemon socket did not appear at {}",
+            sock.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    guard
+}
+
+fn run_cli_json(home: &Path, sock: &Path, args: &[&str]) -> Value {
+    let out = Command::new(dolgorae_bin())
+        .env("HOME", home)
+        .env("DOLGORAE_HOME", home)
+        .env("DOLGORAE_SOCKET", sock)
+        .arg("--home")
+        .arg(home)
+        .arg("--socket")
+        .arg(sock)
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("run cli");
+    assert!(
+        out.status.success(),
+        "cli {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse cli json")
+}
+
+/// Compact canonical representation of `activity_status` for parity comparison.
+fn fmt_activity(val: &Value) -> String {
+    let state = val["state"].as_str().unwrap_or("missing");
+    match val.get("blocked_kind").and_then(Value::as_str) {
+        Some(kind) => format!("{state}/{kind}"),
+        None => state.to_owned(),
+    }
+}
+
+/// Extracts the ordered `activity_status` sequence from the observed initial
+/// session creation snapshot plus every durable `activity_status_changed` item
+/// in the session's timeline.
+async fn collect_activity_sequence(client: &UdsClient, sid: &str, initial: String) -> Vec<String> {
+    let tl: Value = client
+        .get_json(&format!("/v2/sessions/{sid}/timeline?limit=200"))
+        .await
+        .expect("timeline");
+    let mut seq = vec![initial];
+    for item in tl["items"].as_array().expect("timeline items") {
+        if item["kind"] == "activity_status_changed" {
+            seq.push(fmt_activity(&item["payload"]["current"]));
+        }
+    }
+    seq
+}
+
+/// Verifies SSE `Last-Event-ID: 0` replay emits the exact same `activity_status_changed`
+/// transition sequence as the durable timeline.
+async fn collect_sse_activity_transitions(
+    client: &UdsClient,
+    sid: &str,
+    expected_count: usize,
+) -> Vec<String> {
+    let mut sse = client
+        .open_sse(&format!("/v2/sessions/{sid}/events"), Some("0"))
+        .await
+        .expect("open parity sse");
+    let mut transitions = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while transitions.len() < expected_count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out reading {expected_count} SSE activity transitions on {sid}, got {transitions:?}"
+        );
+        let frame = tokio::time::timeout(remaining, sse.next_frame())
+            .await
+            .expect("sse frame timeout")
+            .expect("sse frame io")
+            .expect("sse eof");
+        if frame.event.as_deref() == Some("activity_status_changed") {
+            assert!(
+                frame.id.is_some(),
+                "durable SSE event must carry id:<cursor>"
+            );
+            let ev: Value = serde_json::from_str(&frame.data).expect("parse sse json");
+            transitions.push(fmt_activity(&ev["payload"]["current"]));
+        }
+    }
+    transitions
+}
+
+async fn wait_activity_equals(client: &UdsClient, sid: &str, label: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let snap: Value = client
+            .get_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("get session");
+        if fmt_activity(&snap["activity_status"]) == expected {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let tl: Value = client
+                .get_json(&format!("/v2/sessions/{sid}/timeline?limit=50"))
+                .await
+                .unwrap_or(Value::Null);
+            panic!(
+                "[{label}] session {sid} timed out waiting for activity={expected}, last={}, snap={snap}, timeline={tl}",
+                fmt_activity(&snap["activity_status"])
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn run_driver_parity_suite(
+    home: &Path,
+    ws: &Path,
+    sock: &Path,
+    envs: &[(&str, &Path)],
+    driver: &str,
+) -> Vec<(&'static str, Vec<String>)> {
+    let client = UdsClient::new(sock.to_path_buf());
+    let mut results: Vec<(&'static str, Vec<String>)> = Vec::new();
+
+    // Scenario 1: Basic lifecycle, `done` persistence across reads, Turn 2, clean close retaining `done`.
+    {
+        let s = run_cli_json(
+            home,
+            sock,
+            &[
+                "session",
+                "start",
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--driver",
+                driver,
+            ],
+        );
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        assert_eq!(initial, "idle");
+
+        let _ = run_cli_json(home, sock, &["session", "turn", &sid, "hello parity 1"]);
+        wait_activity_equals(&client, &sid, &format!("{driver}:s1-t1"), "done").await;
+        // Repeated CLI `session activity` reads never clear `done`.
+        for _ in 0..2 {
+            let act = run_cli_json(home, sock, &["session", "activity", &sid]);
+            assert_eq!(fmt_activity(&act["activity_status"]), "done");
+        }
+
+        let _ = run_cli_json(home, sock, &["session", "turn", &sid, "hello parity 2"]);
+        wait_activity_equals(&client, &sid, &format!("{driver}:s1-t2"), "done").await;
+
+        let closed = run_cli_json(home, sock, &["session", "close", &sid]);
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(fmt_activity(&closed["activity_status"]), "done");
+        let seq = collect_activity_sequence(&client, &sid, initial).await;
+        let sse_transitions = collect_sse_activity_transitions(&client, &sid, 4).await;
+        assert_eq!(
+            sse_transitions,
+            seq[1..],
+            "{driver}: SSE vs timeline mismatch"
+        );
+        results.push(("basic_lifecycle", seq));
+    }
+
+    // Scenario 2: Interactive permission approval (`idle -> working -> blocked/permission -> working -> done`).
+    {
+        let s: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws,
+                    "driver": driver,
+                    "access": "workspace_write",
+                    "approval_policy": "interactive"
+                }),
+            )
+            .await
+            .expect("create perm session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let _: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "parity_permission" }),
+            )
+            .await
+            .expect("submit parity_permission");
+        wait_activity_equals(
+            &client,
+            &sid,
+            &format!("{driver}:s2-blk"),
+            "blocked/permission",
+        )
+        .await;
+
+        let list: Value = client
+            .get_json(&format!(
+                "/v2/sessions/{sid}/interactions?pending_only=true"
+            ))
+            .await
+            .expect("list interactions");
+        let rec = &list["interactions"][0];
+        let allow_id = rec["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["kind"] == "allow_once" || d["kind"] == "allow_session")
+            .expect("allow decision")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _: Value = client
+            .post_json(
+                &format!(
+                    "/v2/sessions/{sid}/interactions/{}/answer",
+                    rec["interaction_id"].as_str().unwrap()
+                ),
+                &json!({
+                    "turn_id": rec["turn_id"],
+                    "session_generation": rec["session_generation"],
+                    "expected_interaction_revision": list["interaction_revision"],
+                    "expected_session_revision": list["session_revision"],
+                    "decision_id": allow_id
+                }),
+            )
+            .await
+            .expect("answer permission");
+        wait_activity_equals(&client, &sid, &format!("{driver}:s2-done"), "done").await;
+        let _: Value = client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close perm session");
+        results.push((
+            "permission_approval",
+            collect_activity_sequence(&client, &sid, initial).await,
+        ));
+    }
+
+    // Scenario 3: Turn interrupt (`idle -> working -> done`).
+    {
+        let s: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws,
+                    "driver": driver,
+                    "access": "read_only",
+                    "approval_policy": "interactive"
+                }),
+            )
+            .await
+            .expect("create interrupt session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let t: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "interrupt_me" }),
+            )
+            .await
+            .expect("submit interrupt_me");
+        wait_activity_equals(&client, &sid, &format!("{driver}:s3-work"), "working").await;
+        let tid = t["turn_id"].as_str().unwrap();
+        let _: Value = client
+            .post_empty(&format!("/v2/sessions/{sid}/turns/{tid}/interrupt"))
+            .await
+            .expect("interrupt turn");
+        wait_activity_equals(&client, &sid, &format!("{driver}:s3-done"), "done").await;
+        let _: Value = client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close interrupt session");
+        results.push((
+            "turn_interrupt",
+            collect_activity_sequence(&client, &sid, initial).await,
+        ));
+    }
+
+    // Scenario 4: Classified errors (`idle -> working -> blocked/auth -> error`).
+    {
+        let s: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws,
+                    "driver": driver,
+                    "access": "read_only",
+                    "approval_policy": "interactive"
+                }),
+            )
+            .await
+            .expect("create error session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let _: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "classified_errors" }),
+            )
+            .await
+            .expect("submit classified_errors");
+        wait_activity_equals(&client, &sid, &format!("{driver}:s4-err"), "error").await;
+        let _: Value = client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close error session");
+        results.push((
+            "classified_errors",
+            collect_activity_sequence(&client, &sid, initial).await,
+        ));
+    }
+
+    // Scenario 5: Unexpected process exit (`idle -> working -> error`).
+    {
+        let s: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws,
+                    "driver": driver,
+                    "access": "read_only",
+                    "approval_policy": "interactive"
+                }),
+            )
+            .await
+            .expect("create exit session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let _: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "ack_then_exit" }),
+            )
+            .await
+            .expect("submit ack_then_exit");
+        wait_activity_equals(&client, &sid, &format!("{driver}:s5-err"), "error").await;
+        results.push((
+            "unexpected_exit",
+            collect_activity_sequence(&client, &sid, initial).await,
+        ));
+    }
+
+    // Scenario 6: Clean close while `working` emits `activity_status_changed(done)` BEFORE `session_closed`.
+    {
+        let s: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws,
+                    "driver": driver,
+                    "access": "read_only",
+                    "approval_policy": "interactive"
+                }),
+            )
+            .await
+            .expect("create close-working session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let _: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "interrupt_me" }),
+            )
+            .await
+            .expect("submit interrupt_me for close");
+        wait_activity_equals(&client, &sid, &format!("{driver}:s6-work"), "working").await;
+        let closed: Value = client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close while working");
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(fmt_activity(&closed["activity_status"]), "done");
+
+        let tl: Value = client
+            .get_json(&format!("/v2/sessions/{sid}/timeline?limit=50"))
+            .await
+            .expect("close timeline");
+        let items = tl["items"].as_array().unwrap();
+        let closed_pos = items
+            .iter()
+            .position(|i| i["kind"] == "session_closed")
+            .unwrap();
+        let prev_item = &items[closed_pos - 1];
+        assert_eq!(
+            prev_item["kind"], "activity_status_changed",
+            "{driver}: expected activity_status_changed immediately before session_closed: {items:?}"
+        );
+        assert_eq!(
+            fmt_activity(&prev_item["payload"]["current"]),
+            "done",
+            "{driver}: pre-close activity_status_changed must target `done`: {prev_item}"
+        );
+        results.push((
+            "clean_close_working",
+            collect_activity_sequence(&client, &sid, initial).await,
+        ));
+    }
+
+    // Scenario 7: Daemon restart recovery & resume (`working` -> SIGTERM/restart -> `idle` -> resume -> `working` -> `done`).
+    {
+        let rec_home = TempDir::new(&format!("rec-{driver}"));
+        let rec_sock = rec_home.path().join("run").join("dolgorae.sock");
+        let daemon1 = spawn_daemon(rec_home.path(), &rec_sock, envs);
+        let rec_client = UdsClient::new(rec_sock.clone());
+
+        let s: Value = rec_client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws,
+                    "driver": driver,
+                    "access": "workspace_write",
+                    "approval_policy": "interactive"
+                }),
+            )
+            .await
+            .expect("create recovery session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let _: Value = rec_client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "parity_permission" }),
+            )
+            .await
+            .expect("submit parity_permission for restart");
+        wait_activity_equals(
+            &rec_client,
+            &sid,
+            &format!("{driver}:s7-blk"),
+            "blocked/permission",
+        )
+        .await;
+
+        daemon1.stop_sigterm();
+        let daemon2 = spawn_daemon(rec_home.path(), &rec_sock, envs);
+        let after_restart: Value = rec_client
+            .get_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("get after restart");
+        assert_eq!(after_restart["status"], "idle");
+        assert_eq!(fmt_activity(&after_restart["activity_status"]), "idle");
+        assert_eq!(after_restart["pending_interaction_count"], 0);
+
+        let resumed: Value = rec_client
+            .post_json(&format!("/v2/sessions/{sid}/resume"), &json!({}))
+            .await
+            .expect("resume after restart");
+        assert_eq!(resumed["status"], "active");
+        assert_eq!(fmt_activity(&resumed["activity_status"]), "idle");
+
+        let _: Value = rec_client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "after restart ok" }),
+            )
+            .await
+            .expect("turn after resume");
+        wait_activity_equals(&rec_client, &sid, &format!("{driver}:s7-done"), "done").await;
+        let seq = collect_activity_sequence(&rec_client, &sid, initial).await;
+        let _: Value = rec_client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close recovered");
+        daemon2.stop_sigterm();
+        results.push(("restart_recovery_resume", seq));
+    }
+
+    results
+}
+
+#[tokio::test]
+async fn task121_three_driver_activity_status_parity_offline() {
+    let home = TempDir::new("main-home");
+    let ws = TempDir::new("ws");
+    let bins = TempDir::new("bins");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let fake_claude = make_python_wrapper(
+        bins.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let fake_agy = make_python_wrapper(
+        bins.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+    let envs = [
+        ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
+        ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
+        ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+    ];
+
+    let daemon = spawn_daemon(home.path(), &sock, &envs);
+
+    let codex = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "codex-app").await;
+    let claude = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "claude-wire").await;
+    let agy = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "agy-acp").await;
+
+    let expected: Vec<(&str, Vec<String>)> = vec![
+        (
+            "basic_lifecycle",
+            vec!["idle", "working", "done", "working", "done"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "permission_approval",
+            vec!["idle", "working", "blocked/permission", "working", "done"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "turn_interrupt",
+            vec!["idle", "working", "done"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "classified_errors",
+            vec!["idle", "working", "blocked/auth", "error"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "unexpected_exit",
+            vec!["idle", "working", "error"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "clean_close_working",
+            vec!["idle", "working", "done"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "restart_recovery_resume",
+            vec![
+                "idle",
+                "working",
+                "blocked/permission",
+                "idle",
+                "working",
+                "done",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        ),
+    ];
+
+    assert_eq!(codex, expected, "codex-app activity_status parity mismatch");
+    assert_eq!(
+        claude, expected,
+        "claude-wire activity_status parity mismatch"
+    );
+    assert_eq!(agy, expected, "agy-acp activity_status parity mismatch");
+    assert_eq!(codex, claude);
+    assert_eq!(codex, agy);
+
+    // Additional `blocked/question` parity across both drivers supporting UserQuestion
+    let client = UdsClient::new(sock.clone());
+    let mut question_seqs = Vec::new();
+    for driver in ["codex-app", "claude-wire"] {
+        let s: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws.path(),
+                    "driver": driver,
+                    "access": "workspace_write",
+                    "approval_policy": "interactive"
+                }),
+            )
+            .await
+            .expect("create question session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let _: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "parity_question" }),
+            )
+            .await
+            .expect("submit parity_question");
+        wait_activity_equals(
+            &client,
+            &sid,
+            &format!("{driver}:q-blk"),
+            "blocked/question",
+        )
+        .await;
+
+        let list: Value = client
+            .get_json(&format!(
+                "/v2/sessions/{sid}/interactions?pending_only=true"
+            ))
+            .await
+            .expect("list question interaction");
+        let rec = &list["interactions"][0];
+        let q_id = rec["kind"]["questions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let submit_id = rec["decisions"][0]["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _: Value = client
+            .post_json(
+                &format!(
+                    "/v2/sessions/{sid}/interactions/{}/answer",
+                    rec["interaction_id"].as_str().unwrap()
+                ),
+                &json!({
+                    "turn_id": rec["turn_id"],
+                    "session_generation": rec["session_generation"],
+                    "expected_interaction_revision": list["interaction_revision"],
+                    "expected_session_revision": list["session_revision"],
+                    "decision_id": submit_id,
+                    "answers": { q_id: ["Yes"] }
+                }),
+            )
+            .await
+            .expect("answer question");
+        wait_activity_equals(&client, &sid, &format!("{driver}:q-done"), "done").await;
+        let seq = collect_activity_sequence(&client, &sid, initial).await;
+        let _: Value = client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close question session");
+        question_seqs.push((driver, seq));
+    }
+    let expected_q: Vec<String> = vec!["idle", "working", "blocked/question", "working", "done"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for (driver, seq) in question_seqs {
+        assert_eq!(seq, expected_q, "{driver} user_question parity mismatch");
+    }
+
+    daemon.stop_sigterm();
+}
+
+/// Authorized opt-in live parity smoke test across local `codex-app`, `claude-wire`,
+/// and `agy-acp` CLIs inside isolated temporary homes.
+#[tokio::test]
+#[ignore = "opt-in live provider CLI parity test; requires DOLGORAE_LIVE_SMOKE=1"]
+async fn task121_three_driver_activity_status_parity_live_opt_in() {
+    if std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() != Ok("1") {
+        return;
+    }
+    let home = TempDir::new("live-home");
+    let ws = TempDir::new("live-ws");
+    let sock = home.path().join("run").join("dolgorae.sock");
+    let daemon = spawn_daemon(home.path(), &sock, &[]);
+    let client = UdsClient::new(sock.clone());
+
+    let mut sequences = Vec::new();
+    for driver in ["codex-app", "claude-wire", "agy-acp"] {
+        let s: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws.path(),
+                    "driver": driver,
+                    "access": "read_only",
+                    "approval_policy": "auto_deny"
+                }),
+            )
+            .await
+            .expect("start live session");
+        let sid = s["session_id"].as_str().unwrap().to_owned();
+        let initial = fmt_activity(&s["activity_status"]);
+        let _: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "Reply with the single word OK." }),
+            )
+            .await
+            .expect("submit live turn");
+        wait_activity_equals(&client, &sid, &format!("{driver}:live-done"), "done").await;
+        let seq = collect_activity_sequence(&client, &sid, initial).await;
+        let _: Value = client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close live session");
+        sequences.push((driver, seq));
+    }
+
+    let expected: Vec<String> = vec!["idle", "working", "done"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for (driver, seq) in sequences {
+        assert_eq!(seq, expected, "live {driver} parity mismatch");
+    }
+
+    daemon.stop_sigterm();
+}
