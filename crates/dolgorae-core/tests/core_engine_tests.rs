@@ -613,8 +613,9 @@ async fn stamps_ephemeral_deltas_and_distinct_page_tokens() {
         )
         .await
         .expect("submit turn");
-    assert_eq!(accepted.revision, 2);
-    assert_eq!(accepted.head_cursor, Cursor(2));
+    // `turn_started` (2) + durable `activity_status_changed` (`idle` -> `working`, 3).
+    assert_eq!(accepted.revision, 3);
+    assert_eq!(accepted.head_cursor, Cursor(3));
 
     // Emit ephemeral TextDelta and ToolActivityStatus::Delta, followed by durable AssistantMessage.
     let ctrl = drv.last_control();
@@ -683,14 +684,15 @@ async fn stamps_ephemeral_deltas_and_distinct_page_tokens() {
     }
     assert!(saw_text_delta && saw_tool_delta && saw_completed);
 
-    // Durable revision must be exactly 5: session_created(1), turn_started(2),
-    // assistant_message(3), usage(4), turn_completed(5). Ephemeral deltas MUST NOT advance revision!
+    // Durable revision must be exactly 7: session_created(1), turn_started(2),
+    // activity_status_changed(3), assistant_message(4), usage(5), turn_completed(6),
+    // activity_status_changed(7). Ephemeral deltas MUST NOT advance revision!
     let final_snap = engine
         .get_session(&CallerContext::ExternalHost, &snap.session_id)
         .await
         .expect("get session");
-    assert_eq!(final_snap.revision, 5);
-    assert_eq!(final_snap.head_cursor, Cursor(5));
+    assert_eq!(final_snap.revision, 7);
+    assert_eq!(final_snap.head_cursor, Cursor(7));
     assert_eq!(final_snap.active_turn_id, None);
     assert!(final_snap.interaction_revision <= final_snap.revision);
 
@@ -699,7 +701,7 @@ async fn stamps_ephemeral_deltas_and_distinct_page_tokens() {
         .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 2)
         .await
         .expect("page 1");
-    assert_eq!(page1.highest_cursor, Cursor(5));
+    assert_eq!(page1.highest_cursor, Cursor(7));
     assert_eq!(page1.items.len(), 2);
     assert_eq!(page1.items[0].cursor, Cursor(1));
     assert_eq!(page1.items[1].cursor, Cursor(2));
@@ -716,9 +718,9 @@ async fn stamps_ephemeral_deltas_and_distinct_page_tokens() {
         )
         .await
         .expect("page 2");
-    assert_eq!(page2.highest_cursor, Cursor(5));
+    assert_eq!(page2.highest_cursor, Cursor(7));
     assert_eq!(page2.next_page_token, None);
-    assert_eq!(page2.items.len(), 3);
+    assert_eq!(page2.items.len(), 5);
     assert!(
         page2
             .items
@@ -2682,8 +2684,9 @@ async fn answer_interaction_succeeds_when_driver_advances_revision_during_delive
         .expect("answer_interaction must succeed even when driver emits ToolActivity mid-delivery");
 
     assert_eq!(resp.status, InteractionStatus::Resolved);
-    // Revision advanced by ToolActivity (+1) AND interaction_resolved (+1).
-    assert_eq!(resp.session_revision, list.session_revision + 2);
+    // Revision advanced by ToolActivity (+1), interaction_resolved (+1),
+    // AND activity_status_changed (`blocked(permission)` -> `working`, +1).
+    assert_eq!(resp.session_revision, list.session_revision + 3);
     assert_eq!(resp.head_cursor, Cursor(resp.session_revision));
 
     let tl = engine

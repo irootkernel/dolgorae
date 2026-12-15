@@ -2413,9 +2413,11 @@ async fn task136_durable_tool_activity_records_read_write_web_mcp_legacy_and_den
         )
         .await
         .expect("cancel answer");
+    // Resolving the final pending interaction transitions `blocked(permission)` -> `working`
+    // and emits a durable `activity_status_changed` event (+1 revision beyond interaction_revision).
     assert_eq!(
         cancel_resp.session_revision,
-        cancel_resp.interaction_revision
+        cancel_resp.interaction_revision + 1
     );
 
     // 9. Concurrent race-upgrade branch on a second session where driver emits

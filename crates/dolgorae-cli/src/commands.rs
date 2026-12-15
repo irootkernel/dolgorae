@@ -394,11 +394,20 @@ pub async fn run_session_list(
                                     .join(",")
                             })
                             .unwrap_or_default();
+                        let activity = match (
+                            s["activity_status"]["state"].as_str(),
+                            s["activity_status"]["blocked_kind"].as_str(),
+                        ) {
+                            (Some("blocked"), Some(kind)) => format!("blocked/{kind}"),
+                            (Some(state), _) => state.to_owned(),
+                            _ => "-".to_owned(),
+                        };
                         format!(
-                            "{}\t{}\t{}\trev={}\tcontext_refs=[{}]",
+                            "{}\t{}\t{}\tactivity={}\trev={}\tcontext_refs=[{}]",
                             s["session_id"].as_str().unwrap_or("-"),
                             s["driver"].as_str().unwrap_or("-"),
                             s["status"].as_str().unwrap_or("-"),
+                            activity,
                             s["revision"].as_u64().unwrap_or(0),
                             refs
                         )
@@ -421,6 +430,39 @@ pub async fn run_session_get(
         .await
         .map_err(|e| e.to_string())?;
     print_value(json_mode, &snap, || format_session_human(&snap));
+    Ok(())
+}
+
+pub async fn run_session_activity(
+    json_mode: bool,
+    client: &UdsClient,
+    session_id: &str,
+) -> Result<(), String> {
+    let snap: SessionSnapshot = client
+        .get_json(&format!("/v2/sessions/{}", url_encode(session_id)))
+        .await
+        .map_err(|e| e.to_string())?;
+    let payload = json!({
+        "session_id": snap.session_id,
+        "status": snap.status,
+        "activity_status": snap.activity_status,
+        "revision": snap.revision,
+        "head_cursor": snap.head_cursor,
+        "active_turn_id": snap.active_turn_id,
+        "pending_interaction_count": snap.pending_interaction_count,
+    });
+    print_value(json_mode, &payload, || {
+        format!(
+            "session={} activity={} lifecycle={} rev={} head={} active_turn={} pending_interactions={}",
+            snap.session_id,
+            snap.activity_status,
+            snap.status.as_str(),
+            snap.revision,
+            snap.head_cursor,
+            snap.active_turn_id.as_deref().unwrap_or("-"),
+            snap.pending_interaction_count,
+        )
+    });
     Ok(())
 }
 
@@ -1043,10 +1085,11 @@ fn format_purge_human(resp: &PurgeSessionResponse) -> String {
 
 fn format_session_human(snap: &SessionSnapshot) -> String {
     let mut line = format!(
-        "session={} driver={} status={:?} gen={} rev={} head={} active_turn={} context_refs=[{}]",
+        "session={} driver={} status={:?} activity={} gen={} rev={} head={} active_turn={} context_refs=[{}]",
         snap.session_id,
         snap.driver,
         snap.status,
+        snap.activity_status,
         snap.session_generation,
         snap.revision,
         snap.head_cursor,

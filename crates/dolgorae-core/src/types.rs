@@ -13,6 +13,7 @@ use dolgorae_spi::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::activity::ActivityStatus;
 use crate::error::CoreError;
 use crate::{MAX_ARTIFACT_BYTES, MAX_INLINE_BYTES, MAX_PAGE_BYTES, MAX_RECEIVE_BYTES};
 
@@ -478,6 +479,8 @@ pub struct SessionSnapshot {
     pub effort: Option<String>,
     pub workspace: String,
     pub status: SessionStatus,
+    #[serde(default)]
+    pub activity_status: ActivityStatus,
     pub access: AccessMode,
     pub approval_policy: ApprovalPolicy,
     pub session_generation: u64,

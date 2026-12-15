@@ -15,7 +15,7 @@ use crate::types::{
 use super::events::append_event_tx;
 use super::helpers::{db_err, de_err, ser_err};
 use super::sessions::{
-    load_activity_tracker_tx, load_session_record_tx, persist_activity_status_tx,
+    load_activity_tracker_tx, load_session_record_tx, reconcile_activity_status_tx,
 };
 use super::{NewDurableEvent, Store};
 
@@ -248,11 +248,12 @@ impl Store {
         placeholder_turn_id: &str,
         error_code: &str,
         error_message: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<SessionEvent>, CoreError> {
         let sid = session_id.to_owned();
         let placeholder = placeholder_turn_id.to_owned();
         let code = error_code.to_owned();
         let message = error_message.to_owned();
+        let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
             let now = now_rfc3339();
             let updated = tx
@@ -269,15 +270,25 @@ impl Store {
                 params![now, sid, placeholder],
             )
             .map_err(db_err)?;
+            let mut emitted = Vec::new();
             if updated > 0 {
                 let rec = load_session_record_tx(tx, &sid)?;
                 if rec.snapshot.status != SessionStatus::Closed {
                     let mut tracker = rec.activity_tracker;
                     tracker.on_turn_failed();
-                    let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+                    if let (_, Some((act_ev, _))) = reconcile_activity_status_tx(
+                        tx,
+                        max_ret,
+                        &sid,
+                        &tracker,
+                        Some(placeholder),
+                        "turn_finalize_failed",
+                    )? {
+                        emitted.push(act_ev);
+                    }
                 }
             }
-            Ok(())
+            Ok(emitted)
         })
         .await
     }
@@ -329,7 +340,7 @@ impl Store {
         output_schema_override: Option<Value>,
         requested_effort: Option<String>,
         effort_applied: Option<bool>,
-    ) -> Result<(u64, Cursor, Option<SessionEvent>), CoreError> {
+    ) -> Result<(u64, Cursor, Vec<SessionEvent>), CoreError> {
         let sid = session_id.to_owned();
         let tid = turn_id.to_owned();
         let placeholder = placeholder_turn_id.map(str::to_owned);
@@ -366,7 +377,7 @@ impl Store {
                         "cannot start turn on closed, failed, or detached session",
                     )));
                 }
-                return Ok(Ok((rec.snapshot.revision, rec.snapshot.head_cursor, None)));
+                return Ok(Ok((rec.snapshot.revision, rec.snapshot.head_cursor, Vec::new())));
             }
 
             let supplied_art_json = input_artifact
@@ -530,7 +541,7 @@ impl Store {
                     }
                 }
 
-                return Ok(Ok((rec.snapshot.revision, rec.snapshot.head_cursor, None)));
+                return Ok(Ok((rec.snapshot.revision, rec.snapshot.head_cursor, Vec::new())));
             }
 
             if placeholder.is_some() && reserved_ph_id.is_none() {
@@ -580,7 +591,7 @@ impl Store {
                 }
             }
 
-            let (ev, new_rev, _) = append_event_tx(
+            let (ev, mut final_rev, _) = append_event_tx(
                 tx,
                 max_ret,
                 &NewDurableEvent {
@@ -594,11 +605,22 @@ impl Store {
                 },
             )?;
 
+            let mut emitted = vec![ev];
             let mut tracker = load_activity_tracker_tx(tx, &sid)?;
             tracker.on_turn_started();
-            let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+            if let (_, Some((act_ev, act_rev))) = reconcile_activity_status_tx(
+                tx,
+                max_ret,
+                &sid,
+                &tracker,
+                Some(tid),
+                "turn_started",
+            )? {
+                final_rev = act_rev;
+                emitted.push(act_ev);
+            }
 
-            Ok(Ok((new_rev, Cursor(new_rev), Some(ev))))
+            Ok(Ok((final_rev, Cursor(final_rev), emitted)))
         })
         .await?
     }
@@ -739,7 +761,7 @@ impl Store {
         status: TurnTerminalStatus,
         error: Option<String>,
         requires_core_validation: bool,
-    ) -> Result<SessionEvent, CoreError> {
+    ) -> Result<Vec<SessionEvent>, CoreError> {
         let sid = session_id.to_owned();
         let tid = turn_id.to_owned();
         let placeholder = placeholder_turn_id.map(str::to_owned);
@@ -935,6 +957,7 @@ impl Store {
                 },
             )?;
 
+            let mut emitted = vec![ev];
             if is_fresh_current_gen_completion
                 && !matches!(
                     rec.snapshot.status,
@@ -951,10 +974,19 @@ impl Store {
                     | TurnRecordStatus::InterruptedUnknown
                     | TurnRecordStatus::Unknown => {}
                 }
-                let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+                if let (_, Some((act_ev, _))) = reconcile_activity_status_tx(
+                    tx,
+                    max_ret,
+                    &sid,
+                    &tracker,
+                    Some(tid),
+                    "turn_completed",
+                )? {
+                    emitted.push(act_ev);
+                }
             }
 
-            Ok(ev)
+            Ok(emitted)
         })
         .await
     }

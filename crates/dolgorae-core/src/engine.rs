@@ -1680,7 +1680,7 @@ impl CoreEngine {
                 Some((requested_effort.clone(), effort_applied));
         }
 
-        let (revision, head_cursor, maybe_ev) = match self
+        let (revision, head_cursor, start_evs) = match self
             .inner
             .store
             .finalize_turn_start(
@@ -1699,7 +1699,7 @@ impl CoreEngine {
             Err(err) => {
                 // `driver.send_turn` already succeeded synchronously, so preserve
                 // `delivered_in_turn_id` and leave `prior_turns >= 1`.
-                let _ = self
+                if let Ok(fail_evs) = self
                     .inner
                     .store
                     .abandon_post_send_turn_reservation(
@@ -1708,14 +1708,19 @@ impl CoreEngine {
                         "TURN_FINALIZE_FAILED",
                         &err.to_string(),
                     )
-                    .await;
+                    .await
+                {
+                    for ev in fail_evs {
+                        self.inner.emit_live(session_id, ev);
+                    }
+                }
                 return Err(err);
             }
         };
         drop(_effort_guard);
         drop(_placeholder_guard);
 
-        if let Some(ev) = maybe_ev {
+        for ev in start_evs {
             self.inner.emit_live(session_id, ev);
         }
         Ok(TurnAccepted {
@@ -2389,9 +2394,9 @@ async fn drain_driver_events(
                     )
                     .await
                 {
-                    Ok((_, _, maybe_ev)) => {
+                    Ok((_, _, evs)) => {
                         consecutive_store_errors = 0;
-                        if let Some(ev) = maybe_ev {
+                        for ev in evs {
                             inner.emit_live(&session_id, ev);
                         }
                     }
@@ -2658,9 +2663,11 @@ async fn drain_driver_events(
                     .record_interaction_requested(&session_id, request)
                     .await
                 {
-                    Ok(Some((_, ev))) => {
+                    Ok(Some((_, evs))) => {
                         consecutive_store_errors = 0;
-                        inner.emit_live(&session_id, ev);
+                        for ev in evs {
+                            inner.emit_live(&session_id, ev);
+                        }
                     }
                     Ok(None) => {
                         consecutive_store_errors = 0;
@@ -2774,9 +2781,11 @@ async fn drain_driver_events(
                     )
                     .await
                 {
-                    Ok(ev) => {
+                    Ok(evs) => {
                         consecutive_store_errors = 0;
-                        inner.emit_live(&session_id, ev);
+                        for ev in evs {
+                            inner.emit_live(&session_id, ev);
+                        }
                         inner.wait_notify.notify_waiters();
                     }
                     Err(err) => {
@@ -2816,9 +2825,11 @@ async fn drain_driver_events(
                     )
                     .await
                 {
-                    Ok(ev) => {
+                    Ok(evs) => {
                         consecutive_store_errors = 0;
-                        inner.emit_live(&session_id, ev);
+                        for ev in evs {
+                            inner.emit_live(&session_id, ev);
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(session_id = %session_id, %err, "store error on error event");

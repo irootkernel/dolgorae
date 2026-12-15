@@ -2366,3 +2366,140 @@ fn cli_mailbox_tools_kind_human_output_and_scoped_self_only_mcp() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 }
+
+#[test]
+fn task120_cli_session_activity_json_and_human_output() {
+    let home = TempDir::new("t120-cli-home");
+    let ws = TempDir::new("t120-cli-ws");
+    let bins = TempDir::new("t120-cli-bins");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+
+    let mut serve_cmd = Command::new(dolgorae_bin());
+    serve_cmd
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env("DOLGORAE_CODEX_BIN", &fake_codex)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let daemon = ChildGuard::new(serve_cmd.spawn().expect("spawn dolgorae serve"));
+
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let started = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+        ],
+    );
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "active");
+    assert_eq!(started["activity_status"]["state"], "idle");
+    assert!(started["activity_status"].get("blocked_kind").is_none());
+
+    // `dolgorae session activity <id> --json` and human output while idle
+    let act_idle = run_cli_json(home.path(), &sock, &[], &["session", "activity", &sid]);
+    assert_eq!(act_idle["session_id"], sid);
+    assert_eq!(act_idle["status"], "active");
+    assert_eq!(act_idle["activity_status"]["state"], "idle");
+
+    let act_idle_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "activity", &sid])
+        .output()
+        .expect("run human session activity");
+    assert!(act_idle_human.status.success());
+    let human_str = String::from_utf8_lossy(&act_idle_human.stdout);
+    assert!(
+        human_str.contains("activity=idle") && human_str.contains("lifecycle=active"),
+        "unexpected human output: {human_str}"
+    );
+
+    // Run a turn and wait -> `activity` becomes `done` in both `session activity` and `session get`/`list`
+    let _turn = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &["session", "turn", &sid, "hello world"],
+    );
+    let _waited = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &["session", "wait", &sid, "--timeout-ms", "5000"],
+    );
+    let act_done = run_cli_json(home.path(), &sock, &[], &["session", "activity", &sid]);
+    assert_eq!(act_done["activity_status"]["state"], "done");
+    assert_eq!(act_done["status"], "active");
+
+    let get_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "get", &sid])
+        .output()
+        .expect("run human session get");
+    assert!(get_human.status.success());
+    assert!(String::from_utf8_lossy(&get_human.stdout).contains("activity=done"));
+
+    let list_human = Command::new(dolgorae_bin())
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "list"])
+        .output()
+        .expect("run human session list");
+    assert!(list_human.status.success());
+    assert!(String::from_utf8_lossy(&list_human.stdout).contains("activity=done"));
+
+    let closed = run_cli_json(home.path(), &sock, &[], &["session", "close", &sid]);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["activity_status"]["state"], "done");
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

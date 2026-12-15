@@ -356,8 +356,6 @@ impl Store {
 
             let mut tracker = current.activity_tracker;
             tracker.on_session_resumed();
-            let _ = persist_activity_status_tx(tx, &upd.session_id, &tracker)?;
-
             let new_gen = current.snapshot.session_generation + 1;
             let (ev, _, _) = append_event_tx(
                 tx,
@@ -376,6 +374,16 @@ impl Store {
                 },
             )?;
             events.push(ev);
+            if let (_, Some((act_ev, _))) = reconcile_activity_status_tx(
+                tx,
+                max_ret,
+                &upd.session_id,
+                &tracker,
+                None,
+                "session_resumed",
+            )? {
+                events.push(act_ev);
+            }
 
             let snap = load_session_record_tx(tx, &upd.session_id)?.snapshot;
             Ok((snap, events))
@@ -959,7 +967,6 @@ pub(super) fn detach_active_session_tx(
 
     let mut tracker = load_activity_tracker_tx(tx, session_id)?;
     tracker.on_session_detached();
-    let _ = persist_activity_status_tx(tx, session_id, &tracker)?;
 
     let mut payload = json!({
         "interrupted_turns": interrupted_turns,
@@ -984,6 +991,17 @@ pub(super) fn detach_active_session_tx(
         },
     )?;
     events.push(ev);
+
+    if let (_, Some((act_ev, _))) = reconcile_activity_status_tx(
+        tx,
+        max_retained_events,
+        session_id,
+        &tracker,
+        None,
+        recovery_reason.unwrap_or("session_recovered"),
+    )? {
+        events.push(act_ev);
+    }
     Ok(events)
 }
 
@@ -1037,12 +1055,28 @@ pub(super) fn finalize_closed_or_failed_tx(
     .map_err(db_err)?;
 
     let mut tracker = current_before.activity_tracker;
-    match target_status {
-        SessionStatus::Closed => tracker.on_clean_close(current_before.activity_status),
-        SessionStatus::Failed => tracker.on_session_failed(),
-        _ => {}
+    let transition_reason = match target_status {
+        SessionStatus::Closed => {
+            tracker.on_clean_close(current_before.activity_status);
+            "session_closed"
+        }
+        SessionStatus::Failed => {
+            tracker.on_session_failed();
+            "session_failed"
+        }
+        _ => "session_closed",
+    };
+    // Emit durable `activity_status_changed` BEFORE `session_closed` (`specs` §12.2).
+    if let (_, Some((act_ev, _))) = reconcile_activity_status_tx(
+        tx,
+        max_retained_events,
+        session_id,
+        &tracker,
+        None,
+        transition_reason,
+    )? {
+        events.push(act_ev);
     }
-    let _ = persist_activity_status_tx(tx, session_id, &tracker)?;
 
     let (ev, _, _) = append_event_tx(
         tx,
@@ -1138,6 +1172,88 @@ pub(super) fn persist_activity_status_tx(
         ],
     )
     .map_err(db_err)?;
+    Ok((previous, next))
+}
+
+/// Re-derives and persists `activity_status` inside the current SQLite transaction,
+/// and emits a durable `activity_status_changed` event whenever `previous != next`.
+pub(super) fn reconcile_activity_status_tx(
+    tx: &Transaction<'_>,
+    max_retained_events: u64,
+    session_id: &str,
+    tracker: &ActivityTracker,
+    turn_id: Option<String>,
+    reason: &str,
+) -> Result<(ActivityStatus, Option<(SessionEvent, u64)>), CoreError> {
+    let (previous, next) = persist_activity_status_tx(tx, session_id, tracker)?;
+    if previous == next {
+        return Ok((next, None));
+    }
+    let (ev, new_rev, _) = append_event_tx(
+        tx,
+        max_retained_events,
+        &NewDurableEvent {
+            session_id: session_id.to_owned(),
+            event_type: "activity_status_changed".to_owned(),
+            turn_id,
+            inline_text: None,
+            payload: json!({
+                "session_id": session_id,
+                "previous": previous,
+                "current": next,
+                "reason": reason,
+            }),
+            artifact: None,
+            bump_interaction_revision: false,
+        },
+    )?;
+    Ok((next, Some((ev, new_rev))))
+}
+
+/// Computes the next `activity_status` without mutating the database (used to align
+/// `InteractionRecord.session_revision` when a single transaction emits both
+/// `interaction_requested` and `activity_status_changed`).
+pub(super) fn preview_activity_status_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    tracker: &ActivityTracker,
+) -> Result<(ActivityStatus, ActivityStatus), CoreError> {
+    let (prev_state, prev_blocked): (String, Option<String>) = tx
+        .query_row(
+            "SELECT activity_state, activity_blocked_kind FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_err)?;
+    let previous = ActivityStatus::from_db(&prev_state, prev_blocked.as_deref())?;
+
+    let running: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'running')",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let has_running_turn = running != 0;
+
+    let pending_kinds = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT kind_json FROM interactions
+                 WHERE session_id = ?1 AND status = 'pending'",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![session_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut kinds = Vec::new();
+        for row in rows {
+            kinds.push(blocked_kind_for_interaction_json(&row.map_err(db_err)?));
+        }
+        kinds
+    };
+
+    let next = derive_activity_status(tracker, &pending_kinds, has_running_turn);
     Ok((previous, next))
 }
 
@@ -1347,6 +1463,7 @@ pub(super) fn load_session_record_tx(
             effort: r.effort,
             workspace: r.workspace,
             status,
+            activity_status,
             access: parse_access(&r.access_str)?,
             approval_policy,
             session_generation: r.session_generation as u64,

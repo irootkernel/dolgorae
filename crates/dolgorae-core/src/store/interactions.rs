@@ -17,7 +17,8 @@ use crate::types::{
 use super::events::append_event_tx;
 use super::helpers::{db_err, de_err, ser_err};
 use super::sessions::{
-    load_activity_tracker_tx, load_session_record_tx, persist_activity_status_tx,
+    load_activity_tracker_tx, load_session_record_tx, preview_activity_status_tx,
+    reconcile_activity_status_tx,
 };
 use super::{NewDurableEvent, Store};
 
@@ -221,7 +222,7 @@ impl Store {
         &self,
         session_id: &str,
         request: InteractionRequest,
-    ) -> Result<Option<(InteractionRecord, SessionEvent)>, CoreError> {
+    ) -> Result<Option<(InteractionRecord, Vec<SessionEvent>)>, CoreError> {
         let sid = session_id.to_owned();
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
@@ -236,23 +237,7 @@ impl Store {
                 .transpose()
                 .map_err(ser_err)?;
 
-            let next_rev = rec.snapshot.revision + 1;
-            let record = InteractionRecord {
-                interaction_id: request.interaction_id.clone(),
-                turn_id: request.turn_id.clone(),
-                session_generation: rec.snapshot.session_generation,
-                interaction_revision: next_rev,
-                session_revision: next_rev,
-                kind: request.kind.clone(),
-                original_kind: request.original_kind.clone(),
-                title: request.title.clone(),
-                decisions: request.decisions.clone(),
-                protected: request.protected,
-                response_schema: request.response_schema.clone(),
-                max_response_bytes: request.max_response_bytes,
-                status: InteractionStatus::Pending,
-            };
-
+            let next_int_rev = rec.snapshot.revision + 1;
             let inserted = tx
                 .execute(
                     "INSERT OR IGNORE INTO interactions (
@@ -273,8 +258,8 @@ impl Store {
                         request.interaction_id,
                         request.turn_id,
                         rec.snapshot.session_generation as i64,
-                        next_rev as i64,
-                        next_rev as i64,
+                        next_int_rev as i64,
+                        next_int_rev as i64,
                         kind_json,
                         request.original_kind,
                         request.title,
@@ -292,6 +277,43 @@ impl Store {
                 return Ok(None);
             }
 
+            // Predict whether this transaction will also append `activity_status_changed`
+            // so `InteractionRecord.session_revision` (persisted row + SSE payload) matches
+            // the final transaction revision (`F-PLAN-02`, preserving `interaction_revision <= revision`).
+            let will_emit_activity = rec.snapshot.status != SessionStatus::Closed && {
+                let (prev, next) = preview_activity_status_tx(tx, &sid, &rec.activity_tracker)?;
+                prev != next
+            };
+            let final_session_rev = if will_emit_activity {
+                next_int_rev + 1
+            } else {
+                next_int_rev
+            };
+            if final_session_rev != next_int_rev {
+                tx.execute(
+                    "UPDATE interactions SET session_revision = ?1
+                     WHERE session_id = ?2 AND interaction_id = ?3",
+                    params![final_session_rev as i64, sid, request.interaction_id],
+                )
+                .map_err(db_err)?;
+            }
+
+            let record = InteractionRecord {
+                interaction_id: request.interaction_id.clone(),
+                turn_id: request.turn_id.clone(),
+                session_generation: rec.snapshot.session_generation,
+                interaction_revision: next_int_rev,
+                session_revision: final_session_rev,
+                kind: request.kind.clone(),
+                original_kind: request.original_kind.clone(),
+                title: request.title.clone(),
+                decisions: request.decisions.clone(),
+                protected: request.protected,
+                response_schema: request.response_schema.clone(),
+                max_response_bytes: request.max_response_bytes,
+                status: InteractionStatus::Pending,
+            };
+
             let payload = serde_json::to_value(&record).map_err(ser_err)?;
             let (ev, _, _) = append_event_tx(
                 tx,
@@ -299,7 +321,7 @@ impl Store {
                 &NewDurableEvent {
                     session_id: sid.clone(),
                     event_type: "interaction_requested".to_owned(),
-                    turn_id: Some(request.turn_id),
+                    turn_id: Some(request.turn_id.clone()),
                     inline_text: None,
                     payload,
                     artifact: None,
@@ -307,11 +329,21 @@ impl Store {
                 },
             )?;
 
-            if rec.snapshot.status != SessionStatus::Closed {
-                let _ = persist_activity_status_tx(tx, &sid, &rec.activity_tracker)?;
+            let mut emitted = vec![ev];
+            if rec.snapshot.status != SessionStatus::Closed
+                && let (_, Some((act_ev, _))) = reconcile_activity_status_tx(
+                    tx,
+                    max_ret,
+                    &sid,
+                    &rec.activity_tracker,
+                    Some(request.turn_id),
+                    "interaction_requested",
+                )?
+            {
+                emitted.push(act_ev);
             }
 
-            Ok(Some((record, ev)))
+            Ok(Some((record, emitted)))
         })
         .await
     }
@@ -392,7 +424,7 @@ impl Store {
                 let denied_ev = build_denied_tool_activity(
                     sid.clone(),
                     &iid,
-                    tid,
+                    tid.clone(),
                     &kind_json,
                     &original_kind,
                     &title,
@@ -403,8 +435,17 @@ impl Store {
             }
 
             let sess = load_session_record_tx(tx, &sid)?;
-            if sess.snapshot.status != SessionStatus::Closed {
-                let _ = persist_activity_status_tx(tx, &sid, &sess.activity_tracker)?;
+            if sess.snapshot.status != SessionStatus::Closed
+                && let (_, Some((act_ev, _))) = reconcile_activity_status_tx(
+                    tx,
+                    max_ret,
+                    &sid,
+                    &sess.activity_tracker,
+                    Some(tid),
+                    "interaction_resolved",
+                )?
+            {
+                emitted.push(act_ev);
             }
 
             Ok(emitted)
@@ -524,7 +565,7 @@ impl Store {
                         let denied_ev = build_denied_tool_activity(
                             sid.clone(),
                             &iid,
-                            req.turn_id,
+                            req.turn_id.clone(),
                             &kind_json,
                             &original_kind,
                             &title,
@@ -537,7 +578,17 @@ impl Store {
 
                     if session.snapshot.status != SessionStatus::Closed {
                         let tracker = load_activity_tracker_tx(tx, &sid)?;
-                        let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+                        if let (_, Some((act_ev, act_rev))) = reconcile_activity_status_tx(
+                            tx,
+                            max_ret,
+                            &sid,
+                            &tracker,
+                            Some(req.turn_id),
+                            "interaction_resolved",
+                        )? {
+                            final_rev = act_rev;
+                            emitted.push(act_ev);
+                        }
                     }
 
                     let resp = AnswerInteractionResponse {

@@ -471,6 +471,8 @@ paths:
         scope mask. Heartbeats emit `event: heartbeat` without advancing the
         cursor. When `event_type` is `tool_activity`, the `SessionEvent.payload`
         object conforms to `#/components/schemas/ToolActivityPayload`.
+        When `event_type` is `activity_status_changed`, the `SessionEvent.payload`
+        object conforms to `#/components/schemas/ActivityStatusChangedPayload`.
       parameters:
         - $ref: "#/components/parameters/SessionId"
         - name: Last-Event-ID
@@ -1538,6 +1540,7 @@ components:
         - driver
         - workspace
         - status
+        - activity_status
         - access
         - approval_policy
         - session_generation
@@ -1562,6 +1565,7 @@ components:
         effort: { type: [string, "null"] }
         workspace: { type: string }
         status: { type: string, enum: [active, idle, closed, failed] }
+        activity_status: { $ref: "#/components/schemas/ActivityStatus" }
         access: { $ref: "#/components/schemas/AccessMode" }
         approval_policy: { $ref: "#/components/schemas/ApprovalPolicy" }
         session_generation: { type: integer, minimum: 1 }
@@ -1582,6 +1586,32 @@ components:
         exit_proof:
           $ref: "#/components/schemas/ExitProof"
           description: Persisted driver teardown proof on `closed` and `failed` sessions (omitted while `active` or `idle`).
+
+    ActivityState:
+      type: string
+      enum: [idle, working, done, blocked, error]
+
+    ActivityBlockedKind:
+      type: string
+      enum: [auth, quota, rate_limit, permission, question]
+
+    ActivityStatus:
+      type: object
+      required: [state]
+      properties:
+        state: { $ref: "#/components/schemas/ActivityState" }
+        blocked_kind:
+          $ref: "#/components/schemas/ActivityBlockedKind"
+          description: Present ONLY when `state` is `blocked`; omitted otherwise.
+
+    ActivityStatusChangedPayload:
+      type: object
+      required: [session_id, previous, current, reason]
+      properties:
+        session_id: { type: string }
+        previous: { $ref: "#/components/schemas/ActivityStatus" }
+        current: { $ref: "#/components/schemas/ActivityStatus" }
+        reason: { type: string }
 
     PurgeSessionResponse:
       type: object
@@ -1695,8 +1725,10 @@ components:
             optional `error_code`, `record_error_message`, and `error_details`.
             When `kind` is `session_closed`, preserves `session_id`, `status`, and `reason`, while
             adding `exit_proof` (`ExitProof`).
+            When `kind` is `activity_status_changed`, conforms to `ActivityStatusChangedPayload`.
           anyOf:
             - $ref: "#/components/schemas/ToolActivityPayload"
+            - $ref: "#/components/schemas/ActivityStatusChangedPayload"
             - type: object
             - type: "null"
         artifact:

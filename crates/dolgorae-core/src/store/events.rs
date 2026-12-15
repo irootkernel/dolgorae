@@ -12,7 +12,7 @@ use crate::types::{
 };
 
 use super::helpers::{db_err, de_err, format_page_token, parse_page_token, ser_err};
-use super::sessions::{load_session_record_tx, persist_activity_status_tx};
+use super::sessions::{load_session_record_tx, reconcile_activity_status_tx};
 use super::{NewDurableEvent, Store};
 
 impl Store {
@@ -36,7 +36,7 @@ impl Store {
         will_retry: bool,
         error_kind: DriverErrorKind,
         native_code: Option<String>,
-    ) -> Result<SessionEvent, CoreError> {
+    ) -> Result<Vec<SessionEvent>, CoreError> {
         let sid = session_id.to_owned();
         let max_ret = self.max_retained_events();
         self.with_tx(move |tx| {
@@ -47,7 +47,7 @@ impl Store {
                 &NewDurableEvent {
                     session_id: sid.clone(),
                     event_type: "error".to_owned(),
-                    turn_id,
+                    turn_id: turn_id.clone(),
                     inline_text: Some(message.clone()),
                     payload: json!({
                         "message": message,
@@ -59,12 +59,17 @@ impl Store {
                     bump_interaction_revision: false,
                 },
             )?;
+            let mut emitted = vec![ev];
             if rec.snapshot.status != SessionStatus::Closed {
                 let mut tracker = rec.activity_tracker;
                 tracker.on_classified_error(error_kind, will_retry);
-                let _ = persist_activity_status_tx(tx, &sid, &tracker)?;
+                if let (_, Some((act_ev, _))) =
+                    reconcile_activity_status_tx(tx, max_ret, &sid, &tracker, turn_id, "error")?
+                {
+                    emitted.push(act_ev);
+                }
             }
-            Ok(ev)
+            Ok(emitted)
         })
         .await
     }

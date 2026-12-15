@@ -2793,3 +2793,140 @@ async fn task131_mcp_profiles_delegation_and_kind_framing() {
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
 }
+
+#[tokio::test]
+async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
+    let home = TempDir::new("t120-mcp-home");
+    let ws = TempDir::new("t120-mcp-ws");
+    let drv = MockDriver::new();
+
+    let lock = DaemonLock::acquire(home.path()).unwrap();
+    let sock = home.path().join("run/dolgorae.sock");
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.socket_path = Some(sock.clone());
+    cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    let engine = Arc::new(CoreEngine::new(cfg, vec![drv.clone()]).await.unwrap());
+    let server = BoundUdsServer::bind(lock, Arc::clone(&engine), ServerConfig::new(sock.clone()))
+        .await
+        .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server
+            .serve_until(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let mut ext = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+            socket_path: sock.clone(),
+            actor_token: None,
+            self_session_id: None,
+        })
+        .unwrap(),
+    );
+
+    // External Host `dolgorae_session_start`: returns `activity_status` (`idle`), omits `context_refs` (D11)
+    let (se, sv) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "allow_delegation": true,
+                "context_refs": ["aq:podway:session:t120"]
+            }),
+        )
+        .await;
+    assert!(!se, "start failed: {sv}");
+    let root_sid = sv["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(sv["status"], "active");
+    assert_eq!(sv["activity_status"]["state"], "idle");
+    assert!(sv.get("context_refs").is_none());
+
+    // Submit turn -> `dolgorae_session_get` reports `working`, then completion reports `done`
+    let (te, tv) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": root_sid, "text": "ping" }),
+        )
+        .await;
+    assert!(!te, "turn submit failed: {tv}");
+    let tid = tv["turn_id"].as_str().unwrap().to_owned();
+
+    let (ge1, gv1) = ext
+        .call_tool("dolgorae_session_get", json!({ "session_id": root_sid }))
+        .await;
+    assert!(!ge1);
+    assert_eq!(gv1["activity_status"]["state"], "working");
+    assert!(gv1.get("context_refs").is_none());
+
+    drv.last_ctrl()
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: tid,
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+
+    let (we, wv) = ext
+        .call_tool(
+            "dolgorae_session_wait",
+            json!({ "session_ids": [root_sid], "mode": "all", "timeout_ms": 3000 }),
+        )
+        .await;
+    assert!(!we, "wait failed: {wv}");
+    assert_eq!(wv["sessions"][0]["activity_status"]["state"], "done");
+    assert!(wv["sessions"][0].get("context_refs").is_none());
+
+    // Scoped Actor `actor_delegate` & `actor_child_status` expose `activity_status` and omit `context_refs`
+    let root_token = drv.started_specs()[0].mcp_servers[0]
+        .env
+        .get("DOLGORAE_ACTOR_TOKEN")
+        .cloned()
+        .expect("root actor token");
+    let mut scoped = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ScopedActor,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+            socket_path: sock,
+            actor_token: Some(Zeroizing::new(root_token)),
+            self_session_id: Some(root_sid.clone()),
+        })
+        .unwrap(),
+    );
+    let (de, dv) = scoped
+        .call_tool(
+            "actor_delegate",
+            json!({ "driver": "mock-drv", "prompt": "child task" }),
+        )
+        .await;
+    assert!(!de, "delegate failed: {dv}");
+    let child_sid = dv["session"]["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(dv["session"]["activity_status"]["state"], "idle");
+    assert!(dv["session"].get("context_refs").is_none());
+
+    let (ce, cv) = scoped
+        .call_tool(
+            "actor_child_status",
+            json!({ "child_session_id": child_sid }),
+        )
+        .await;
+    assert!(!ce, "child_status failed: {cv}");
+    assert_eq!(cv["session"]["activity_status"]["state"], "working");
+    assert!(cv["session"].get("context_refs").is_none());
+
+    // External Host `dolgorae_session_close` retains `done` on root
+    let (cle, clv) = ext
+        .call_tool("dolgorae_session_close", json!({ "session_id": root_sid }))
+        .await;
+    assert!(!cle);
+    assert_eq!(clv["status"], "closed");
+    assert_eq!(clv["activity_status"]["state"], "done");
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}

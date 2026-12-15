@@ -3680,3 +3680,237 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
     let _ = stop_tx.send(());
     handle.await.expect("join").expect("stop");
 }
+
+#[tokio::test]
+async fn task120_http_snapshot_sse_activity_status_and_pre_close_ordering() {
+    let home = TempDir::new("t120-http-home");
+    let ws = TempDir::new("t120-http-ws");
+    let sock = home.path().join("run").join("dolgorae.sock");
+    let drv = MockDriver::new();
+
+    let lock = DaemonLock::acquire(home.path()).expect("lock");
+    let engine = Arc::new(
+        CoreEngine::new(
+            CoreConfig::new(home.path().to_path_buf()),
+            vec![drv.clone()],
+        )
+        .await
+        .expect("engine"),
+    );
+    let server = BoundUdsServer::bind(lock, Arc::clone(&engine), ServerConfig::new(sock.clone()))
+        .await
+        .expect("bind");
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        server
+            .serve_until(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let client = UdsClient::new(sock);
+
+    // 1. Create session -> additive `activity_status` is `idle` (no `blocked_kind`), lifecycle `active`
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "access": "workspace_write",
+                "approval_policy": "interactive"
+            }),
+        )
+        .await
+        .expect("create session");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["status"], "active");
+    assert_eq!(created["activity_status"]["state"], "idle");
+    assert!(created["activity_status"].get("blocked_kind").is_none());
+
+    // Open SSE stream before Turn 1
+    let mut sse = client
+        .open_sse(&format!("/v2/sessions/{sid}/events"), Some("0"))
+        .await
+        .expect("open sse");
+    let f0 = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f0.event.as_deref(), Some("session_created"));
+    assert_eq!(f0.id.as_deref(), Some("1"));
+
+    // 2. Submit turn -> SSE `turn_started` then `activity_status_changed` (`idle` -> `working`)
+    let turn1: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "go" }),
+        )
+        .await
+        .expect("submit turn 1");
+    let tid1 = turn1["turn_id"].as_str().unwrap().to_owned();
+    let f_ts = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_ts.event.as_deref(), Some("turn_started"));
+    let f_work = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_work.event.as_deref(), Some("activity_status_changed"));
+    assert!(f_work.id.is_some());
+    let work_ev: Value = serde_json::from_str(&f_work.data).unwrap();
+    assert_eq!(work_ev["payload"]["previous"]["state"], "idle");
+    assert_eq!(work_ev["payload"]["current"]["state"], "working");
+
+    // 3. Emit interaction -> `interaction_requested` SSE payload carries final tx `session_revision == interaction_revision + 1` (F-PLAN-02)
+    let ctrl = drv.last_ctrl();
+    ctrl.emit(NormalizedEvent::InteractionRequested {
+        request: dolgorae_core::InteractionRequest {
+            interaction_id: "int-t120".to_owned(),
+            turn_id: tid1.clone(),
+            kind: dolgorae_core::InteractionKind::CommandApproval {
+                command: vec!["ls".to_owned()],
+                cwd: None,
+                reason: None,
+            },
+            original_kind: "command_approval".to_owned(),
+            title: "Approve ls".to_owned(),
+            decisions: vec![dolgorae_core::DecisionOption {
+                decision_id: "allow".to_owned(),
+                label: "Allow".to_owned(),
+                kind: dolgorae_core::DecisionKind::AllowOnce,
+            }],
+            protected: false,
+            response_schema: None,
+            max_response_bytes: None,
+        },
+    })
+    .await;
+
+    let f_ir = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_ir.event.as_deref(), Some("interaction_requested"));
+    let ir_ev: Value = serde_json::from_str(&f_ir.data).unwrap();
+    let ir_int_rev = ir_ev["payload"]["interaction_revision"].as_u64().unwrap();
+    let ir_sess_rev = ir_ev["payload"]["session_revision"].as_u64().unwrap();
+    assert_eq!(ir_sess_rev, ir_int_rev + 1);
+
+    let f_blk = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_blk.event.as_deref(), Some("activity_status_changed"));
+    let blk_ev: Value = serde_json::from_str(&f_blk.data).unwrap();
+    assert_eq!(blk_ev["payload"]["current"]["state"], "blocked");
+    assert_eq!(blk_ev["payload"]["current"]["blocked_kind"], "permission");
+
+    // Answering directly using the SSE `interaction_requested` payload's revisions MUST succeed (no 409)
+    let ans: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/interactions/int-t120/answer"),
+            &json!({
+                "turn_id": tid1,
+                "session_generation": ir_ev["payload"]["session_generation"],
+                "expected_interaction_revision": ir_int_rev,
+                "expected_session_revision": ir_sess_rev,
+                "decision_id": "allow"
+            }),
+        )
+        .await
+        .expect("answer using SSE interaction_requested revisions");
+    assert_eq!(ans["status"], "resolved");
+
+    // Drain `interaction_resolved` + `activity_status_changed(working)`
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let f_unblk = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_unblk.event.as_deref(), Some("activity_status_changed"));
+    let unblk_ev: Value = serde_json::from_str(&f_unblk.data).unwrap();
+    assert_eq!(unblk_ev["payload"]["current"]["state"], "working");
+
+    // 4. Complete Turn 1 -> `done` on snapshot & list, preserving existing fields
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: tid1,
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let f_done = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_done.event.as_deref(), Some("activity_status_changed"));
+    let done_cursor = f_done.id.clone().expect("done cursor");
+    let got: Value = client
+        .get_json(&format!("/v2/sessions/{sid}"))
+        .await
+        .expect("get session");
+    assert_eq!(got["status"], "active");
+    assert_eq!(got["activity_status"]["state"], "done");
+    assert!(got["activity_status"].get("blocked_kind").is_none());
+
+    // 5. Start Turn 2 (`working`), then clean close -> `activity_status_changed(done)` BEFORE `session_closed`
+    let _turn2: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "t2" }),
+        )
+        .await
+        .expect("submit turn 2");
+    let closed: Value = client
+        .delete_json(&format!("/v2/sessions/{sid}"))
+        .await
+        .expect("close while working");
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["activity_status"]["state"], "done");
+
+    // Last-Event-ID replay from `done_cursor` proves ordering: turn_started, activity(working), activity(done), session_closed
+    let mut replay = client
+        .open_sse(&format!("/v2/sessions/{sid}/events"), Some(&done_cursor))
+        .await
+        .expect("replay sse");
+    let mut replayed_types = Vec::new();
+    for _ in 0..4 {
+        let fr = tokio::time::timeout(Duration::from_secs(2), replay.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        replayed_types.push(fr.event.unwrap());
+    }
+    assert_eq!(
+        replayed_types,
+        vec![
+            "turn_started",
+            "activity_status_changed",
+            "activity_status_changed",
+            "session_closed",
+        ]
+    );
+
+    let _ = stop_tx.send(());
+    handle.await.expect("join").expect("stop");
+}

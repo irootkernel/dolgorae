@@ -28,8 +28,10 @@ including `dolgorae_turn_list` / `dolgorae_turn_get` and
 `dolgorae_session_purge`, Scoped Actor 7-tool `full` mode, and 2-tool
 `self-only` mailbox mode), and human-readable or `--json` CLI subcommands
 (`version`, `driver list|doctor` with top-level `drivers` alias for `driver
-list`, `role list|show`, `session ...` including `turns` / `turn-get`, `purge`,
-persisted `exit_proof` on `get`/`close`, paired
+list`, `role list|show`, `session ...` including `activity`, `turns` / `turn-get`,
+`purge`, additive `activity_status` on snapshots and durable
+`activity_status_changed` SSE/timeline events, persisted `exit_proof` on
+`get`/`close`, paired
 `--instructions-name`/`--instructions-text` inline instructions with
 `instruction_name`/`instruction_sha256` on snapshots, `--mailbox-tools`
 opt-in profile with `effective_settings.mailbox_output_available`, typed

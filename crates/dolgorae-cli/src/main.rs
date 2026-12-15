@@ -258,6 +258,10 @@ enum SessionCmd {
     Get {
         session_id: String,
     },
+    /// Show the provider-neutral activity status of a session.
+    Activity {
+        session_id: String,
+    },
     Resume {
         session_id: String,
         #[arg(long)]
@@ -517,6 +521,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             }
             SessionCmd::Get { session_id } => {
                 commands::run_session_get(cli.json, &client, &session_id).await
+            }
+            SessionCmd::Activity { session_id } => {
+                commands::run_session_activity(cli.json, &client, &session_id).await
             }
             SessionCmd::Resume {
                 session_id,

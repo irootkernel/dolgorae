@@ -15,7 +15,7 @@ local account. Authenticated to `dolgorae serve` via same-user `LOCAL_PEERCRED`.
 | `dolgorae_capabilities` | _(none)_ | Probe registered drivers, models, and normative size bounds. |
 | `dolgorae_role_list` | `workspace?` | List resolved Role / Persona definitions. |
 | `dolgorae_session_start` | `workspace`, `driver?`, `role?`, `inline_instructions?`, `parent_session_id?`, `model?`, `effort?`, `access?`, `approval_policy?`, `output_schema?`, `allow_delegation?`, `mailbox_tools?`, `policy?`, `context_refs?`, `constraints?`, `mcp_servers?` | Start a root session (`depth = 0`, or delegated child when `parent_session_id` is set) with optional `role` or `inline_instructions` (`{ name, text }`, `additionalProperties: false`, non-empty `<= 64 KiB`, mutually exclusive with `role`), opt-in `mailbox_tools` (`none`, `self_only`, `full`; non-delegating roots accept `none` or `self_only`, while delegating roots and delegated children require `full` or omitted), `SessionPolicy { max_delegation_depth (default 3, max 8), allow_actor_collaboration (default true) }`, up to `16` explicit I5 `context_refs`, optional `constraints` (`write_scope`, `read_scope`, `read_roots`, `network_access`, `non_persistent_history`, `tool_surface`, `config_isolation`, `web_search`, each `{ value, required }` with `additionalProperties: false`), and optional launch-time stdio `mcp_servers` (`name`, `command`, `args?`, `env?`, `additionalProperties: false`; `env` values are never persisted or returned). Returns the `SessionSnapshot` including `mailbox_tools`, `effective_settings` (with `mailbox_output_available`), `instruction_name`, and `instruction_sha256` when instructions are configured; `driver` defaults from `role` when omitted (required when using `inline_instructions`). |
-| `dolgorae_session_get` | `session_id` | Return current session snapshot including `depth`, `policy`, `revision`, `head_cursor`, `interaction_revision`, and persisted `exit_proof` on `closed`/`failed` sessions. |
+| `dolgorae_session_get` | `session_id` | Return current session snapshot including `status`, `activity_status` (`{ state, blocked_kind? }`), `depth`, `policy`, `revision`, `head_cursor`, `interaction_revision`, and persisted `exit_proof` on `closed`/`failed` sessions. |
 | `dolgorae_session_wait` | `session_ids`, `mode?`, `timeout_ms?`, `waiter_session_id?` | Wait for `any` or `all` target sessions to finish a turn, transition status, or deliver mailbox output (rejects cyclic wait graphs with `DELEGATION_CYCLE`). |
 | `dolgorae_session_close` | `session_id` | Gracefully close a session, terminate its driver, and return the snapshot with persisted `exit_proof`. |
 | `dolgorae_session_purge` | `session_id` | Permanently purge a `closed` or `failed` session's records, events, turns, interactions, mailbox messages, and unshared artifacts while preserving shared artifacts (`SNAPSHOT_CONFLICT` if non-closed or children remain; `NOT_FOUND` if missing or already purged). |
@@ -71,7 +71,7 @@ lets mailbox tools run under any approval policy, including `auto_deny`.
 | Tool | Required Arguments | Scope & Error Rule |
 | --- | --- | --- |
 | `actor_delegate` | `role?`, `driver?`, `model?`, `effort?`, `access?`, `prompt`, `output_schema?` | Spawns child with `parent_session_id = self`, `depth = self.depth + 1`, `access <= self.access`. Rejects with `DELEGATION_DEPTH_EXCEEDED`, `DELEGATION_CYCLE`, or `FORBIDDEN_SCOPE`. |
-| `actor_child_status` | `child_session_id` | Allowed only when `child.parent_session_id == self` (else `FORBIDDEN_SCOPE`). |
+| `actor_child_status` | `child_session_id` | Return child `SessionSnapshot` (including `status` and `activity_status`); allowed only when `child.parent_session_id == self` (else `FORBIDDEN_SCOPE`). |
 | `actor_child_wait` | `child_session_ids`, `mode?`, `timeout_ms?` | Wait (`any` or `all`) for same-tree child/target sessions; rejects cross-tree targets (`FORBIDDEN_SCOPE`) and cyclic wait graphs (`DELEGATION_CYCLE`). |
 | `actor_child_cancel` | `child_session_id` | Interrupts/closes only direct children of `self` and revokes their actor tokens (else `FORBIDDEN_SCOPE`). |
 | `actor_mailbox_send` | `target_session_id` (optional in `self-only`), `body`, `kind?`, `subject?`, `artifact_ids?` | Records `sender_kind: "self"` for self-delivery and `"actor"` for peer/parent/child delivery; enforces `self_only`, parent/child, collaboration, and tree rules (`FORBIDDEN_SCOPE`) plus byte size and per-sender count ceilings (`PAYLOAD_TOO_LARGE` with `details.limit_kind`). |
@@ -92,8 +92,9 @@ lets mailbox tools run under any approval policy, including `auto_deny`.
   (`dolgorae_session_start`, `dolgorae_session_get`, `dolgorae_session_wait`,
   `dolgorae_session_close`, `actor_delegate`, `actor_child_status`,
   `actor_child_wait`, and `actor_child_cancel`) omit `context_refs` from
-  returned `SessionSnapshot` objects. HTTP `/v2/sessions*` and CLI
-  `dolgorae session *` return full `context_refs`.
+  returned `SessionSnapshot` objects while preserving additive `activity_status`
+  (`{ state, blocked_kind? }`) alongside lifecycle `status`. HTTP `/v2/sessions*`
+  and CLI `dolgorae session *` return full `context_refs` and `activity_status`.
 
 ## 4. Canonical Error Code Mapping
 
