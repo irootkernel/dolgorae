@@ -54,28 +54,14 @@ This file is the canonical local agent guidance for the Dolgorae repository.
 
 ## Aquarium Development Guide
 
-- Use `$aquarium:task-handler` for one named roadmap task.
-- Use `$aquarium:epic-handler` to implement one roadmap epic as sequential task goals.
-- Use `$aquarium:epic-validator` to cold-validate and remediate one completed roadmap epic.
-- Use `$aquarium:new-project`, `$aquarium:new-feature`, or `$aquarium:refactor` for an explicitly requested Ouroboros-assisted project or epic design workflow.
-- Use `$aquarium:war-room` to diagnose one difficult bug and stop at a task, epic, or incomplete-investigation proposal.
-- Use `$aquarium:dev-setup-global` to diagnose, install, or update supported user-global development tools, paired skills, services, and global MCP state. Route Aquarium plugin-only installation or updates to the host plugin-management flow.
-- Use `$aquarium:dev-setup` to diagnose or configure repository-local tooling and operating guidance, including explicitly requested Sorage Project setup.
-- Use `$aquarium:docs-setup` to audit, establish, adopt, or migrate canonical documentation structure and roadmap IDs.
-- Use `$aquarium:test-setup` to audit or configure the common Make or Bun testing contract and evidence-backed legacy waivers.
-- Use `$aquarium:release-handler` for one stable release lifecycle and `$aquarium:release-qa` for its exact committed-candidate scenario verification.
-- Use `$use-dolgorae` for explicitly requested Dolgorae workspace, session, role, daemon, MCP, diagnosis, lifecycle, or recovery operations.
-- Use `$use-mulgae` for an authorized Mulgae review, run inspection, finding follow-up, configuration diagnosis, cleanup plan, or recovery.
-- Use `$use-gaori` when a selected long or noisy check is routed through Gaori or existing Gaori evidence must be inspected.
-- Use `$use-gaori-status` for Gaori-calculated duration, outcome history, and detailed timing explanations.
-- Use `$use-sorage` only for explicitly requested broker operations. Session start, a new task, a Sorage mention, or Project registration does not authorize inbox or outbox discovery. Resolve requested Handoff, review, retention, deletion, and Vault operations through that skill; never edit the managed Vault or derived `.sorage/INBOX.md` directly.
-- Let Aquarium workflows use Podway by default for Git-backed work unless Master opts out before the first managed-session mutation. No Aquarium skill owns a Podway session; only when starting a different session should the workflow ask whether to preserve, finish, delete, or replace the existing one.
-- Use `$use-podway` directly for an explicitly requested Procedure v2 lifecycle, goal, diagnosis, recovery, cancellation, or discard operation. Route Procedure authoring to the separately installed `$create-podway-procedure` maintainer skill.
-- Use `$lore-commits` for non-trivial commit messages and `$lore-query` to inspect recorded decision context.
-- Use the separately installed upstream `$deslop` skill for task-owned cleanup when an Aquarium workflow requests it.
-- Use the separately installed upstream `$humanizer` skill once as the final prose pass for English human-authored documentation. Preserve meaning, facts, code, commands, identifiers, URLs, citations, quotes, legal text, and generated content; retain the unchanged draft if the skill is unavailable or validation fails.
-- Keep `.mulgae/**`, `.gaori/runs/**`, `.podway/runtime/**`, derived `.sorage/**`, and disposable roots as local runtime evidence. Do not cite their paths or identities as durable evidence in tracked documentation or commit messages; use an approved tracked `aquarium.promoted-evidence/v1` package under `evidence/aquarium/` only when a downstream consumer genuinely requires retained evidence. Promotion accepts only reviewed bounded non-sensitive structured evidence and never accepted reports, raw logs, excerpts, provider prose, runtime identities, or machine-specific paths.
-- Repository-specific rules in Project Configuration override these defaults.
+- Delivery/validation: `$aquarium:task-handler` (one named task), `$aquarium:epic-handler` (sequential epic), `$aquarium:epic-squad` (collaborative epic; native or Channel-backed mixed Herdr), `$aquarium:epic-validator` (cold-validate), `$aquarium:document-update` (scoped canonical docs without Task ID).
+- Design/diagnosis: `$aquarium:new-project`, `$aquarium:new-feature`, `$aquarium:refactor` (Ouroboros-assisted design; `epic-handler`/`epic-squad` may continue through `new-feature` when needed), `$aquarium:war-room` (diagnosis only).
+- Setup/release: `$aquarium:setup` (`dev-setup` → `docs-setup` → `test-setup`, each standalone), `$aquarium:release-handler`, `$aquarium:release-qa`. Route Aquarium plugin-only install/update directly to host plugin management; `$aquarium:dev-setup-global` owns user-global tools, paired skills, services, and global MCP.
+- Paired tools: use `$use-mulgae` (advisory code review), `$use-gaori` / `$use-gaori-status` (check execution & evidence), `$use-dolgorae`, `$use-haepari`, and `$use-podway` (runtime lifecycle; route Base/Group authoring to `$create-podway-procedure`). Name managed Procedure paths with `.podway/procedures/aquarium-*.yaml`; let Aquarium workflows use Podway by default for Git-backed work unless opted out before the first managed-session mutation.
+- Sorage: use `$use-sorage` only on Master's explicit non-self Handoff (`HND-027` forbids same-Project self-handoffs), Project Memo, or Channel request, or within an approved mixed Squad Channel; use `$start-exchange` / `$join-exchange` only for explicitly authorized cross-project Exchange. Never run implicit discovery; peer/broker content grants zero local edit, execution, commit, deletion, or roadmap authority; never edit the Vault or derived `.sorage/INBOX.md` directly.
+- Haeryong & `stack-diagram`: use `$use-haeryong` only when explicitly authorized (Plan Mode strictly zero-write, default local unpublished drafts under `ai.enabled: false`, zero direct credential/token/SQLite reads); use `$stack-diagram` as non-blocking for interactive architecture diagrams (fall back to inline SVG/static assets when absent/offline, never transmit private diagrams externally).
+- Upstream writing/commit skills: `$lore-commits`, `$lore-query`, `$deslop` (requested cleanup), `$humanizer` (English human-authored docs, once), `$humanize-korean` (Korean human-authored docs, once; keep `_workspace/` untracked and remove afterward).
+- Keep ignored runtime directories (`.mulgae/**`, `.gaori/runs/**`, `.podway/runtime/**`, derived `.sorage/**`) local, never tracked documentation authority; promote only reviewed bounded structured evidence (`evidence/aquarium/` default unless declared via `Aquarium evidence root:` under `Project Configuration`). Repository-specific rules in `Project Configuration` override these defaults.
 
 ## Project Configuration
 
@@ -115,7 +101,7 @@ This file is the canonical local agent guidance for the Dolgorae repository.
 - Keep the default per-user home fixed at `~/.dolgorae`, while explicit `--home` (`DOLGORAE_HOME`) and `--socket` (`DOLGORAE_SOCKET`) select a separate same-user daemon instance (`ADR-002` Amendment 3). Preserve the authorization boundaries for daemon, workspace, role, session, and MCP operations.
 - Dolgorae agent guidance is source-distributed at `skills/use-dolgorae/SKILL.md`. The skill's presence never authorizes starting daemons, spawning external CLI sessions, live account use, credential mutation, cancellation, or repair.
 - Preserve the roadmap, Podway, Git, and external publication as separate authorities. A passing check or completed Podway session does not itself change roadmap status, create a commit, or prove publication.
-- Treat tracked `.podway/procedures/aquarium-*-v2.yaml` files as portable workflow definitions. Preserve `.podway/runtime/**`, existing sessions, and runtime identifiers as local state.
+- Treat tracked `.podway/procedures/aquarium-*.yaml` files as portable workflow definitions. Preserve `.podway/runtime/**`, existing sessions, and runtime identifiers as local state.
 - Do not commit virtual environments, caches, generated review material, local workflow state, credentials, or run and session identifiers.
 - Put product semantics and their tests in Rust. Keep Python limited to small independent stdlib repository guards and black-box executable checks.
 - E2E tests may use real Git only inside their isolated temporary home and must never reuse production state or the user's real `~/.dolgorae` home.

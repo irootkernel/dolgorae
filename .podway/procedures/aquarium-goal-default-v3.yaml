@@ -1,0 +1,967 @@
+schema: podway.execution-group/v1
+id: aquarium-goal-default-v3
+version: "1"
+name: Aquarium Goal Default V3
+purpose: Perform the bounded goal work and return a current reviewed result or explicit stopped disposition.
+node_definitions:
+  deliver-work:
+    type: action
+    title: Deliver work
+    intent: Deliver the exact authorized member work or record applicability of completed Epic Validation for closeout.
+    instructions:
+      - "Accountable role: Executor. Deliver the exact authorized member work or record applicability of completed Epic Validation for closeout."
+      - Obtain exclusive scoped Writer authority. Preserve every original criterion, applicable commit and remaining grant.
+    items:
+      - id: work-evidence
+        type: artifact
+        prompt: Record the current work evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  verify-work:
+    type: action
+    title: Verify work
+    intent: Run due checks on the actual changed candidate and record applicable original outcomes.
+    instructions:
+      - "Accountable role: Executor. Run due checks on the actual changed candidate and record applicable original outcomes."
+    items:
+      - id: verification-evidence
+        type: artifact
+        prompt: Record the current verification evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  phase-assessment:
+    type: action
+    title: Phase assessment
+    intent: Independently assess the selected original evidence against the current phase requirements.
+    instructions:
+      - "Accountable role: Evaluator. Independently assess the selected original evidence against the current phase requirements."
+      - Use the original requirements and selected current evidence. Report the technical findings and applicability in the independent handoff.
+      - Record success with not-scored and score zero. Use local correction on first failure, lightweight screening on second entry, and scored assessment thereafter.
+      - Score an earlier structural defect only with concrete evidence. Allocate 50 points to structural need, 30 to local correction difficulty and 20 to lack of progress.
+      - Check the current or next Decision entry ordinal. Keep unscored assessments at zero. Explain the evidence and exact component scores outside the typed fields.
+      - Preserve required gaps and earlier failures. The assessment grants no correction, settlement or provider authority.
+    items:
+      - id: assessment-verdict
+        type: choice
+        prompt: Record the current assessment verdict.
+        required: true
+        choices:
+          - success
+          - rework
+          - failure
+          - blocker-found
+          - incomplete
+      - id: assessment-stage
+        type: choice
+        prompt: Record the current assessment stage.
+        required: true
+        choices:
+          - not-scored
+          - lightweight
+          - scored
+      - id: assessment-score
+        type: integer
+        prompt: Record the current assessment score.
+        required: true
+        minimum: 0
+        maximum: 100
+  decide-work:
+    type: decision
+    title: Decide work
+    objective: Select verified work for review or identify the evidence and authorized correction to revisit.
+    prompt: Which current evidence supports the decide work disposition?
+    options:
+      - id: acceptable
+        label: Acceptable
+        criteria: The independent work and verification assessment supports completion review.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-work
+              item: assessment-verdict
+            equals: success
+      - id: correct
+        label: Correct
+        criteria: The independent assessment identifies a viable authorized correction in this work.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-work
+              item: assessment-verdict
+            equals: rework
+      - id: replan
+        label: Replan
+        criteria: A scored current failure justifies changing the execution topology after Coordinator settlement.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-work
+              item: assessment-verdict
+            equals: failure
+          - evidence:
+              scope: local
+              node: assess-work
+              item: assessment-stage
+            equals: scored
+          - evidence:
+              scope: local
+              node: assess-work
+              item: assessment-score
+            at_least: 80
+      - id: request-direction
+        label: Request direction
+        criteria: Authorization for additional work is unresolved and needs original user direction.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-work
+              item: assessment-verdict
+            equals: incomplete
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  review-work:
+    type: action
+    title: Review work
+    intent: Record the exact technical review route, candidate, operation result and remaining review authority.
+    instructions:
+      - "Accountable role: Coordinator. Record the exact technical review route, candidate, operation result and remaining review authority."
+      - Resolve the original approved provider, waiver or explicit policy, original operation, exact target and finding lineage before any dispatch.
+      - Reconcile ordinals 1–3 as work-unit and ordinal 4 as remediation confirmation with retained history. An unsettled operation keeps its pending ordinal.
+      - After exhaustion use current Master direction for exactly one scoped correction and confirmation. A failed or unresolved route does not authorize a fallback provider.
+      - Check the exact Mulgae 0.1.28 contract for Mulgae. Preserve settled original handles and all required read-only support and Writer descendant fences.
+    items:
+      - id: review-evidence
+        type: artifact
+        prompt: Record the current review evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: review-summary
+        type: text
+        prompt: Record the current review summary.
+        required: true
+        min_length: 1
+        max_length: 500
+        multiline: true
+      - id: review-ordinal
+        type: integer
+        prompt: Record the current review ordinal.
+        required: true
+        minimum: 0
+      - id: review-route-binding-check
+        type: check_result
+        prompt: Record the evidenced outcome for review route binding check.
+        help: Reconcile approved policy, provider or waiver, exact operation identity, candidate digest, finding lineage, slot ordinal and current authority from retained evidence.
+        required: true
+        operation_id: aquarium-v3-review-route-binding
+        operation_digest: sha256:a91c10aebc00509994caa83e4846db6570ed042a18204e72eb72236bd09e3d92
+        accepted_outcomes:
+          - pass
+          - fail
+          - inconclusive
+      - id: review-direction
+        type: choice
+        prompt: Record the current review direction.
+        required: true
+        choices:
+          - standard
+          - local-settle
+          - hardening-eligible
+          - direction-required
+  decide-review:
+    type: decision
+    title: Decide review
+    objective: Use accepted technical evidence and carried review authority to select the next scoped step.
+    prompt: Which current evidence supports the decide review disposition?
+    options:
+      - id: reviewed
+        label: Reviewed
+        criteria: The independent assessment accepts the actual current review result and bound route.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-review
+              item: assessment-verdict
+            equals: success
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-direction
+            equals: standard
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-route-binding-check
+            field: outcome
+            equals: pass
+      - id: settle-low
+        label: Settle low
+        criteria: Current review qualifies for finite Local settlement of Low findings.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-review
+              item: assessment-verdict
+            equals: success
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-direction
+            equals: local-settle
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-route-binding-check
+            field: outcome
+            equals: pass
+      - id: hardening
+        label: Hardening
+        criteria: The bound second ordinal supports the eligible Mulgae hardening handoff.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-review
+              item: assessment-verdict
+            equals: success
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-ordinal
+            equals: 2
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-route-binding-check
+            field: outcome
+            equals: pass
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-direction
+            equals: hardening-eligible
+      - id: correct-work-unit
+        label: Correct work unit
+        criteria: Independent review requires an in-scope correction while work-unit authority remains.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-review
+              item: assessment-verdict
+            equals: rework
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-ordinal
+            at_most: 3
+          - evidence:
+              scope: plan
+              item: consumed-review-ordinals
+            at_most: 3
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-route-binding-check
+            field: outcome
+            equals: pass
+      - id: await-direction
+        label: Await direction
+        criteria: An unsettled route or new authority gap requires direction while the carried count is below four.
+        guards:
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-direction
+            equals: direction-required
+          - evidence:
+              scope: plan
+              item: consumed-review-ordinals
+            at_most: 3
+      - id: budget-exhausted
+        label: Budget exhausted
+        criteria: Four carried review ordinals are consumed and the next correction needs fresh explicit authority.
+        guards:
+          - evidence:
+              scope: local
+              node: review-work
+              item: review-direction
+            equals: direction-required
+          - evidence:
+              scope: plan
+              item: consumed-review-ordinals
+            at_least: 4
+      - id: replan
+        label: Replan
+        criteria: A scored current failure justifies changing the execution topology after Coordinator settlement.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-review
+              item: assessment-verdict
+            equals: failure
+          - evidence:
+              scope: local
+              node: assess-review
+              item: assessment-stage
+            equals: scored
+          - evidence:
+              scope: local
+              node: assess-review
+              item: assessment-score
+            at_least: 80
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  local-settle:
+    type: action
+    title: Local settle
+    intent: Settle eligible Low findings locally and record the resulting exact bounded candidate and checks.
+    instructions:
+      - "Accountable role: Coordinator. Direct the bounded Low settlement and record its current candidate and checks."
+      - Use proportionate checks and actual Writer authority. An observed blocker is not a Low disposition.
+      - Only the authorized Writer performs any permitted Low correction. The Coordinator records the live authority fields after the settlement evidence is available.
+      - Read current Group and retained review history, including reviews consumed since activation. Verify the exact candidate, used ordinals, settled operation and any unused one-shot authority.
+      - Record correction-authorized only for an applicable unused correction authority. Record direction-required for an exhausted or unresolved authority basis, including a fourth review consumed in this Group. An Anchor snapshot alone cannot establish live authority.
+    items:
+      - id: settlement-evidence
+        type: artifact
+        prompt: Record the current settlement evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: local-settlement-authority
+        type: choice
+        prompt: Record the current Coordinator disposition of remaining scoped correction authority.
+        required: true
+        choices:
+          - correction-authorized
+          - direction-required
+      - id: local-settlement-authority-evidence
+        type: artifact
+        prompt: Bind the exact candidate, live review history and current remaining authority to the settlement.
+        required: true
+        allowed_media_types:
+          - application/json
+  decide-local-settle:
+    type: decision
+    title: Decide local settle
+    objective: Select completion only after independent disposition of the local correction evidence.
+    prompt: Which current evidence supports the decide local settle disposition?
+    evidence_guidance:
+      - Use the live Coordinator history and authority for this attempt and candidate. Refresh stale or changed authority before choosing. The Anchor snapshot does not establish it.
+    options:
+      - id: settled
+        label: Settled
+        criteria: Every due Low obligation is settled on current independent evidence.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-local-settle
+              item: assessment-verdict
+            equals: success
+      - id: blocker-found
+        label: Blocker found
+        criteria: An identified mandatory blocker returns to its authorized phase owner.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-local-settle
+              item: assessment-verdict
+            equals: blocker-found
+          - evidence:
+              scope: local
+              node: local-settle
+              item: local-settlement-authority
+            equals: correction-authorized
+      - id: incomplete
+        label: Incomplete
+        criteria: The finite local correction remains incomplete and needs bounded evidence work.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-local-settle
+              item: assessment-verdict
+            equals: incomplete
+          - evidence:
+              scope: local
+              node: local-settle
+              item: local-settlement-authority
+            equals: correction-authorized
+      - id: await-direction
+        label: Await direction
+        criteria: Independent settlement is incomplete or adverse and the current Coordinator authority record requires fresh user direction.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-local-settle
+              item: assessment-verdict
+            not_equals: success
+          - evidence:
+              scope: local
+              node: local-settle
+              item: local-settlement-authority
+            equals: direction-required
+      - id: replan
+        label: Replan
+        criteria: A scored current failure justifies changing the execution topology after Coordinator settlement.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-local-settle
+              item: assessment-verdict
+            equals: failure
+          - evidence:
+              scope: local
+              node: assess-local-settle
+              item: assessment-stage
+            equals: scored
+          - evidence:
+              scope: local
+              node: assess-local-settle
+              item: assessment-score
+            at_least: 80
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  record-hardening:
+    type: action
+    title: Record hardening
+    intent: Record the exact eligible second-ordinal Mulgae finding and proposed bounded deferral.
+    instructions:
+      - "Accountable role: Coordinator. Record the exact eligible second-ordinal Mulgae finding and proposed bounded deferral."
+      - Preserve applicable original evidence, owner and canonical proposal. Pending completion obligations cannot be deferred.
+      - Keep any tracked record application in the Base after approval.
+    items:
+      - id: hardening-state
+        type: choice
+        prompt: Record the current hardening state.
+        required: true
+        choices:
+          - eligible
+          - basis-incomplete
+          - direction-required
+      - id: hardening-evidence
+        type: artifact
+        prompt: Record the current hardening evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  decide-hardening:
+    type: decision
+    title: Decide hardening
+    objective: Select eligible hardening or return incomplete evidence to the original review owner.
+    prompt: Which current evidence supports the decide hardening disposition?
+    options:
+      - id: deferred
+        label: Deferred
+        criteria: The actual second-ordinal evidence supports the bounded original deferral.
+        guards:
+          - evidence:
+              scope: local
+              node: record-hardening
+              item: hardening-state
+            equals: eligible
+      - id: basis-incomplete
+        label: Basis incomplete
+        criteria: The same originally authorized review basis needs readback or completion.
+        guards:
+          - evidence:
+              scope: local
+              node: record-hardening
+              item: hardening-state
+            equals: basis-incomplete
+      - id: direction-required
+        label: Direction required
+        criteria: The actual authority gap prevents deferral or another review operation.
+        guards:
+          - evidence:
+              scope: local
+              node: record-hardening
+              item: hardening-state
+            equals: direction-required
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  await-user-direction:
+    type: action
+    title: Await user direction
+    intent: Obtain actual current user direction for the scoped correction or explicit stop.
+    instructions:
+      - "Accountable role: Coordinator. Obtain actual current user direction for the scoped correction or explicit stop."
+      - Preserve the requested effect, exact result and unconsumed one-shot grant. Keep a blocker while current direction is unavailable.
+    items:
+      - id: user-direction
+        type: choice
+        prompt: Record the current user direction.
+        required: true
+        choices:
+          - fix-and-review
+          - stop
+          - escalate
+      - id: scope-unchanged
+        type: choice
+        prompt: Record the current scope unchanged.
+        required: true
+        choices:
+          - in-scope
+          - out-of-scope
+      - id: direction-evidence
+        type: artifact
+        prompt: Record the current direction evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  decide-user-direction:
+    type: decision
+    title: Decide user direction
+    objective: Apply the actual direction to a bounded correction, assessed stop or escalation.
+    prompt: Which current evidence supports the decide user direction disposition?
+    options:
+      - id: fix-and-review
+        label: Fix and review
+        criteria: The current unused one-shot grant covers this correction and its next confirmation.
+        guards:
+          - evidence:
+              scope: local
+              node: await-user-direction
+              item: user-direction
+            equals: fix-and-review
+          - evidence:
+              scope: local
+              node: await-user-direction
+              item: scope-unchanged
+            equals: in-scope
+      - id: stop
+        label: Stop
+        criteria: The user directs an explicit stop with current gaps and original effects retained.
+        guards:
+          - evidence:
+              scope: local
+              node: await-user-direction
+              item: user-direction
+            equals: stop
+      - id: escalate
+        label: Escalate
+        criteria: An actual scope escalation settles the Group as stopped and preserves the reopened handoff.
+        guards:
+          - evidence:
+              scope: local
+              node: await-user-direction
+              item: user-direction
+            equals: escalate
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  return-group-result:
+    type: action
+    title: Return group result
+    intent: Return the exact scoped verification and review proof or the actual stopped result to the Base.
+    instructions:
+      - "Accountable role: Coordinator. Return the exact scoped verification and review proof or the actual stopped result to the Base."
+      - The Group lifecycle is completed on return even for execution-status stopped. Record original stop direction, open gaps and affected candidate evidence.
+      - Return pass for completion and route binding only from applicable original evidence. Preserve deferred hardening and its bounded exact scope.
+    items:
+      - id: execution-status
+        type: choice
+        prompt: Record the current execution status.
+        required: true
+        choices:
+          - completed
+          - stopped
+      - id: completion-boundary
+        type: check_result
+        prompt: Record the evidenced outcome for completion boundary.
+        help: Verify current exact candidate, required verification and review, scope and settlement against the selected complete work, with explicit stopped exclusion.
+        required: true
+        operation_id: aquarium-v3-completion-boundary
+        operation_digest: sha256:50270d1937e4a676584a4715cae0ca7d6471174dc1549d0a00c105caf0703614
+        accepted_outcomes:
+          - pass
+          - fail
+          - inconclusive
+      - id: review-route-binding-check
+        type: check_result
+        prompt: Record the evidenced outcome for review route binding check.
+        help: Reconcile approved policy, provider or waiver, exact operation identity, candidate digest, finding lineage, slot ordinal and current authority from retained evidence.
+        required: true
+        operation_id: aquarium-v3-review-route-binding
+        operation_digest: sha256:a91c10aebc00509994caa83e4846db6570ed042a18204e72eb72236bd09e3d92
+        accepted_outcomes:
+          - pass
+          - fail
+          - inconclusive
+      - id: candidate-evidence
+        type: artifact
+        prompt: Record the current candidate evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: candidate-digest
+        type: text
+        prompt: Record the current candidate digest.
+        required: false
+        required_when:
+          - item: execution-status
+            equals: completed
+        min_length: 1
+        max_length: 71
+        multiline: true
+      - id: verification-evidence
+        type: artifact
+        prompt: Record the current verification evidence.
+        required: false
+        required_when:
+          - item: execution-status
+            equals: completed
+        allowed_media_types:
+          - application/json
+      - id: review-evidence
+        type: artifact
+        prompt: Record the current review evidence.
+        required: false
+        required_when:
+          - item: execution-status
+            equals: completed
+        allowed_media_types:
+          - application/json
+      - id: hardening-disposition
+        type: choice
+        prompt: Record the current hardening disposition.
+        required: true
+        choices:
+          - none
+          - deferred
+      - id: hardening-evidence
+        type: artifact
+        prompt: Record the current hardening evidence.
+        required: false
+        required_when:
+          - item: hardening-disposition
+            equals: deferred
+        allowed_media_types:
+          - application/json
+      - id: stop-evidence
+        type: artifact
+        prompt: Record the current stop evidence.
+        required: false
+        required_when:
+          - item: execution-status
+            equals: stopped
+        allowed_media_types:
+          - application/json
+graph:
+  entry: deliver-work
+  nodes:
+    - id: deliver-work
+      use: deliver-work
+      evidence_from:
+        - scope: plan
+          required: true
+          items:
+            - scope-evidence
+            - team-roster
+            - consumed-review-ordinals
+            - remaining-review-authority
+      next: verify-work
+    - id: verify-work
+      use: verify-work
+      evidence_from:
+        - scope: local
+          node: deliver-work
+          required: true
+          items:
+            - work-evidence
+      next: assess-work
+    - id: assess-work
+      use: phase-assessment
+      evidence_from:
+        - scope: local
+          node: deliver-work
+          required: true
+          items:
+            - work-evidence
+        - scope: local
+          node: verify-work
+          required: true
+          items:
+            - verification-evidence
+      next: decide-work
+    - id: decide-work
+      use: decide-work
+      evidence_from:
+        - scope: local
+          node: assess-work
+          required: true
+          items:
+            - assessment-verdict
+            - assessment-stage
+            - assessment-score
+      routes:
+        acceptable:
+          to: review-work
+          effect: advance
+        correct:
+          to: deliver-work
+          effect: rework
+        replan:
+          effect: replan
+        request-direction:
+          to: await-user-direction
+          effect: advance
+    - id: review-work
+      use: review-work
+      evidence_from:
+        - scope: local
+          node: verify-work
+          required: true
+          items:
+            - verification-evidence
+        - scope: plan
+          required: true
+          items:
+            - consumed-review-ordinals
+            - remaining-review-authority
+      next: assess-review
+    - id: assess-review
+      use: phase-assessment
+      evidence_from:
+        - scope: local
+          node: review-work
+          required: true
+          items:
+            - review-evidence
+            - review-summary
+            - review-ordinal
+            - review-route-binding-check
+            - review-direction
+      next: decide-review
+    - id: decide-review
+      use: decide-review
+      evidence_from:
+        - scope: local
+          node: assess-review
+          required: true
+          items:
+            - assessment-verdict
+            - assessment-stage
+            - assessment-score
+        - scope: local
+          node: review-work
+          required: true
+          items:
+            - review-evidence
+            - review-summary
+            - review-ordinal
+            - review-route-binding-check
+            - review-direction
+        - scope: plan
+          required: true
+          items:
+            - consumed-review-ordinals
+            - remaining-review-authority
+      routes:
+        reviewed:
+          to: return-group-result
+          effect: advance
+        settle-low:
+          to: local-settle
+          effect: advance
+        hardening:
+          to: record-hardening
+          effect: advance
+        correct-work-unit:
+          to: deliver-work
+          effect: rework
+        await-direction:
+          to: await-user-direction
+          effect: advance
+        budget-exhausted:
+          to: await-user-direction
+          effect: advance
+        replan:
+          effect: replan
+    - id: local-settle
+      use: local-settle
+      evidence_from:
+        - scope: local
+          node: review-work
+          required: true
+          items:
+            - review-evidence
+        - scope: local
+          node: decide-review
+          required: true
+      next: assess-local-settle
+    - id: assess-local-settle
+      use: phase-assessment
+      evidence_from:
+        - scope: local
+          node: local-settle
+          required: true
+          items:
+            - settlement-evidence
+      next: decide-local-settle
+    - id: decide-local-settle
+      use: decide-local-settle
+      evidence_from:
+        - scope: local
+          node: assess-local-settle
+          required: true
+          items:
+            - assessment-verdict
+            - assessment-stage
+            - assessment-score
+        - scope: local
+          node: local-settle
+          required: true
+          items:
+            - local-settlement-authority
+            - local-settlement-authority-evidence
+      routes:
+        settled:
+          to: return-group-result
+          effect: advance
+        blocker-found:
+          to: deliver-work
+          effect: rework
+        incomplete:
+          to: deliver-work
+          effect: rework
+        await-direction:
+          to: await-user-direction
+          effect: advance
+        replan:
+          effect: replan
+    - id: record-hardening
+      use: record-hardening
+      evidence_from:
+        - scope: local
+          node: review-work
+          required: true
+          items:
+            - review-evidence
+            - review-summary
+            - review-ordinal
+            - review-route-binding-check
+            - review-direction
+        - scope: local
+          node: decide-review
+          required: true
+      next: decide-hardening
+    - id: decide-hardening
+      use: decide-hardening
+      evidence_from:
+        - scope: local
+          node: record-hardening
+          required: true
+          items:
+            - hardening-state
+            - hardening-evidence
+      routes:
+        deferred:
+          to: return-group-result
+          effect: advance
+        basis-incomplete:
+          to: review-work
+          effect: rework
+        direction-required:
+          to: await-user-direction
+          effect: advance
+    - id: await-user-direction
+      use: await-user-direction
+      next: decide-user-direction
+    - id: decide-user-direction
+      use: decide-user-direction
+      evidence_from:
+        - scope: local
+          node: await-user-direction
+          required: true
+          items:
+            - user-direction
+            - scope-unchanged
+            - direction-evidence
+      routes:
+        fix-and-review:
+          to: deliver-work
+          effect: rework
+        stop:
+          to: return-group-result
+          effect: advance
+        escalate:
+          to: return-group-result
+          effect: advance
+    - id: return-group-result
+      use: return-group-result
+      evidence_from:
+        - scope: local
+          node: deliver-work
+          required: true
+        - scope: local
+          node: review-work
+          required: false
+          items:
+            - review-evidence
+            - review-summary
+            - review-ordinal
+            - review-route-binding-check
+            - review-direction
+        - scope: local
+          node: local-settle
+          required: false
+          items:
+            - settlement-evidence
+        - scope: local
+          node: record-hardening
+          required: false
+          items:
+            - hardening-evidence
+        - scope: local
+          node: decide-user-direction
+          required: false
+        - scope: local
+          node: verify-work
+          required: false
+          items:
+            - verification-evidence
+      terminal: true
+manual_rework:
+  allowed_targets:
+    - verify-work
+plan_inputs:
+  - id: scope-evidence
+    type: artifact
+    prompt: Bind original criteria, the exact approved scope and current plan evidence.
+    required: true
+    allowed_media_types:
+      - application/json
+  - id: team-roster
+    type: artifact
+    prompt: Identify actual role assignments and the independent assessment basis.
+    required: true
+    allowed_media_types:
+      - application/json
+  - id: consumed-review-ordinals
+    type: integer
+    prompt: Record the number of consumed initial review ordinals across retained activation history.
+    required: true
+    minimum: 0
+    maximum: 4
+  - id: remaining-review-authority
+    type: choice
+    prompt: Record the current remaining review authority.
+    required: true
+    choices:
+      - work-unit
+      - confirmation
+      - direction-required
+  - id: plan-assessment-check
+    type: check_result
+    prompt: Record the evidenced outcome for plan assessment check.
+    help: Verify the current independently approved work plan against its exact original criteria, scope, evidence, Writer boundaries and plan identity.
+    required: true
+    operation_id: aquarium-v3-task-plan-assessment
+    operation_digest: sha256:51ce1fad915402e172a6cbbf2e7315ea4ecc550e880ca49b073d99a8f7fb10b7
+    accepted_outcomes:
+      - pass

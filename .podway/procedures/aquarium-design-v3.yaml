@@ -1,0 +1,660 @@
+schema: podway.procedure/v3
+id: aquarium-design-v3
+version: "2"
+name: Aquarium Design V3
+purpose: Keep design read-only until exact pre-write approval and independently verify the applied documentation.
+goal_tracking: true
+node_definitions:
+  capture-context:
+    type: action
+    title: Capture context
+    intent: Capture the original scope, roster, tracked baseline and unrelated repository state before research.
+    instructions:
+      - "Accountable role: Coordinator. Capture the original scope, roster, tracked baseline and unrelated repository state before research."
+      - Record context and baseline. Preserve unrelated product and record changes.
+    items:
+      - id: scope-evidence
+        type: artifact
+        prompt: Bind original criteria, the exact approved scope and current plan evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: team-roster
+        type: artifact
+        prompt: Identify actual role assignments and the independent assessment basis.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: baseline-evidence
+        type: artifact
+        prompt: Record the current baseline evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  design-basis:
+    type: action
+    title: Design basis
+    intent: Read the attributable proposed artifact, baseline, scope and actual Master direction for that exact diff.
+    instructions:
+      - "Accountable role: Coordinator. Read the attributable proposed artifact, baseline, scope and actual Master direction for that exact diff."
+      - An exact binding checks Master approval, current scope, authorized paths and byte digest of the selected proposal. Hold on changed or unverified scope.
+    items:
+      - id: approval-direction
+        type: choice
+        prompt: Record the current approval direction.
+        required: true
+        choices:
+          - approved
+          - stopped
+          - changes-requested
+          - replan-requested
+      - id: scope-unchanged
+        type: choice
+        prompt: Record the current scope unchanged.
+        required: true
+        choices:
+          - in-scope
+          - out-of-scope
+      - id: diff-approval-binding
+        type: choice
+        prompt: Record the current diff approval binding.
+        required: true
+        choices:
+          - exact
+          - unbound
+      - id: approved-diff-digest
+        type: text
+        prompt: Record the current approved diff digest.
+        required: false
+        required_when:
+          - item: approval-direction
+            equals: approved
+        min_length: 1
+        max_length: 71
+        multiline: true
+      - id: approval-evidence
+        type: artifact
+        prompt: Record the current approval evidence.
+        required: false
+        required_when:
+          - item: approval-direction
+            equals: approved
+        allowed_media_types:
+          - application/json
+  approve-diff:
+    type: decision
+    title: Approve diff
+    objective: Authorize only the exact current proposed documentation diff before the first tracked write.
+    prompt: Which current evidence supports the approve diff disposition?
+    options:
+      - id: approved
+        label: Approved
+        criteria: Actual Master approval covers the exact completed read-only proposal and current scope.
+        guards:
+          - evidence:
+              scope: execution_result
+              item: execution-status
+            equals: completed
+          - evidence:
+              scope: local
+              node: design-basis
+              item: approval-direction
+            equals: approved
+          - evidence:
+              scope: local
+              node: design-basis
+              item: diff-approval-binding
+            equals: exact
+      - id: stopped
+        label: Stopped
+        criteria: Actual stop or decline preserves the proposed draft and performs no write.
+        guards:
+          - evidence:
+              scope: local
+              node: design-basis
+              item: approval-direction
+            equals: stopped
+      - id: changes-requested
+        label: Changes requested
+        criteria: The user directs changes to the exact selected candidate within the original scope.
+        guards:
+          - evidence:
+              scope: local
+              node: design-basis
+              item: approval-direction
+            equals: changes-requested
+          - evidence:
+              scope: local
+              node: design-basis
+              item: scope-unchanged
+            equals: in-scope
+      - id: replan-requested
+        label: Replan requested
+        criteria: The user authorizes replacing the current execution plan within the original scope.
+        guards:
+          - evidence:
+              scope: local
+              node: design-basis
+              item: approval-direction
+            equals: replan-requested
+          - evidence:
+              scope: local
+              node: design-basis
+              item: scope-unchanged
+            equals: in-scope
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  apply-documents:
+    type: action
+    title: Apply documents
+    intent: Apply exactly the currently approved documentation bytes within the narrow tracked-write scope.
+    instructions:
+      - "Accountable role: Coordinator. Apply exactly the currently approved documentation bytes within the narrow tracked-write scope."
+      - Read back the selected approved option and recheck digest, scope and baseline before any write.
+      - A changed proposal or unapproved product change blocks. Do not apply an alternate draft.
+      - When application stops, record the actual no-write or failure evidence and preserve the preimage.
+    items:
+      - id: application-status
+        type: choice
+        prompt: Record whether the approved application was verified or stopped.
+        required: true
+        choices:
+          - applied
+          - stopped
+      - id: applied-evidence
+        type: artifact
+        prompt: Record the current applied evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  evaluator-design:
+    type: action
+    title: Evaluator design
+    intent: Independently verify the actual applied bytes against the approved diff and original current criteria.
+    instructions:
+      - "Accountable role: Evaluator. Independently verify the actual applied bytes against the approved diff and original current criteria."
+      - Read the actual baseline and applied paths. Preserve any failure or product delta and report its exact original evidence.
+    items:
+      - id: evaluator-assessment
+        type: artifact
+        prompt: Record the current evaluator assessment.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: evaluator-applicability
+        type: check_result
+        prompt: Record the evidenced outcome for evaluator applicability.
+        help: Verify independent original criterion coverage, evidence applicability and exact candidate, goal revision and current attempt identity.
+        required: true
+        operation_id: aquarium-v3-evaluator-applicability
+        operation_digest: sha256:4685751b948c810031f2428090ebf3ea20fbdd3355ee01adbfa324c8a851cd84
+        accepted_outcomes:
+          - pass
+          - fail
+          - inconclusive
+      - id: applied-matches-approved
+        type: check_result
+        prompt: Record the evidenced outcome for applied matches approved.
+        help: Read back actual applied bytes and scope against the current independently assessed exact diff and recorded pre-write approval.
+        required: true
+        operation_id: aquarium-v3-approved-diff-match
+        operation_digest: sha256:b93347920be81bdc98e1c750964e4d4ed30465493b6f2b51a51f4055644746a7
+        accepted_outcomes:
+          - pass
+          - fail
+          - inconclusive
+  record-review-applied:
+    type: action
+    title: Record review applied
+    intent: Record the original read-only assessment and exact current Master application disposition.
+    instructions:
+      - "Accountable role: Coordinator. Record the original read-only assessment and exact current Master application disposition."
+      - Retry authority must refer to the same previously approved exact diff. Record real Master direction for any changed draft.
+    items:
+      - id: approval-direction
+        type: choice
+        prompt: Record the current approval direction.
+        required: true
+        choices:
+          - approved
+          - stopped
+          - changes-requested
+          - replan-requested
+          - retry-application
+      - id: scope-unchanged
+        type: choice
+        prompt: Record the current scope unchanged.
+        required: true
+        choices:
+          - in-scope
+          - out-of-scope
+      - id: approval-evidence
+        type: artifact
+        prompt: Record the current approval evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  approve-application:
+    type: decision
+    title: Approve application
+    objective: Settle exact independently checked documentation or select an authorized application retry or draft redesign.
+    prompt: Which current evidence supports the approve application disposition?
+    options:
+      - id: approved
+        label: Approved
+        criteria: Current Master application approval and exact independent checks support the applied result.
+        guards:
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: approval-direction
+            equals: approved
+          - evidence:
+              scope: local
+              node: evaluator-design
+              item: evaluator-applicability
+            field: outcome
+            equals: pass
+          - evidence:
+              scope: local
+              node: evaluator-design
+              item: applied-matches-approved
+            field: outcome
+            equals: pass
+      - id: retry-application
+        label: Retry application
+        criteria: Fresh authority permits only retrying application of the unchanged exact approved bytes.
+        guards:
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: approval-direction
+            equals: retry-application
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: scope-unchanged
+            equals: in-scope
+          - evidence:
+              scope: local
+              node: design-basis
+              item: approval-direction
+            equals: approved
+      - id: stopped
+        label: Stopped
+        criteria: Document the exact negative application outcome or actual declined approval.
+        guards:
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: approval-direction
+            equals: stopped
+      - id: changes-requested
+        label: Changes requested
+        criteria: The user directs changes to the exact selected candidate within the original scope.
+        guards:
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: approval-direction
+            equals: changes-requested
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: scope-unchanged
+            equals: in-scope
+      - id: replan-requested
+        label: Replan requested
+        criteria: The user authorizes replacing the current execution plan within the original scope.
+        guards:
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: approval-direction
+            equals: replan-requested
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: scope-unchanged
+            equals: in-scope
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  record-nonachievement:
+    type: action
+    title: Record nonachievement
+    intent: Preserve the current stopped application, independent adverse evidence and any residue.
+    instructions:
+      - "Accountable role: Coordinator. Record the current stopped application and any actual residue."
+    items:
+      - id: negative-evidence
+        type: artifact
+        prompt: Record the current negative evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  assess-goal:
+    type: decision
+    title: Assess goal
+    objective: Record current native goal assessment against exact applied or negative result evidence.
+    prompt: Which current evidence supports the assess goal disposition?
+    options:
+      - id: achieved
+        label: Achieved
+        criteria: The current authorized application passed independent verification and supports every due criterion.
+        guards:
+          - evidence:
+              scope: local
+              node: design-basis
+              item: approval-direction
+            equals: approved
+          - evidence:
+              scope: local
+              node: apply-documents
+              item: application-status
+            equals: applied
+          - evidence:
+              scope: local
+              node: record-review-applied
+              item: approval-direction
+            equals: approved
+          - evidence:
+              scope: local
+              node: evaluator-design
+              item: applied-matches-approved
+            field: outcome
+            equals: pass
+      - id: not-achieved
+        label: Not achieved
+        criteria: An unapplied, declined or adverse application leaves actual original criteria unmet.
+      - id: superseded
+        label: Superseded
+        criteria: Actual supersession authority ends this result without altering its history.
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+    assessment:
+      target: session_goal
+      outcomes:
+        achieved: achieved
+        not-achieved: not_achieved
+        superseded: superseded
+  closeout:
+    type: action
+    title: Closeout
+    intent: Record the exact authorized documentation disposition and preserve any actual residue.
+    instructions:
+      - "Accountable role: Coordinator. Record the exact authorized documentation disposition and preserve any actual residue."
+      - No implicit commit. Any separately authorized commit remains a Base-only effect with its own exact grant.
+    items:
+      - id: closeout-evidence
+        type: artifact
+        prompt: Record the current closeout evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+graph:
+  entry: capture-context
+  nodes:
+    - id: capture-context
+      use: capture-context
+      next: design-basis
+    - id: design-basis
+      use: design-basis
+      evidence_from:
+        - scope: execution_result
+          required: true
+          items:
+            - execution-status
+            - group-evidence
+            - proposed-diff
+            - proposed-diff-digest
+            - stop-evidence
+      next: approve-diff
+    - id: approve-diff
+      use: approve-diff
+      evidence_from:
+        - scope: local
+          node: design-basis
+          required: true
+          items:
+            - approval-direction
+            - scope-unchanged
+            - diff-approval-binding
+            - approved-diff-digest
+            - approval-evidence
+        - scope: execution_result
+          required: true
+          items:
+            - execution-status
+      routes:
+        approved:
+          to: apply-documents
+          effect: advance
+        stopped:
+          to: apply-documents
+          effect: advance
+        changes-requested:
+          effect: replan
+        replan-requested:
+          effect: replan
+    - id: apply-documents
+      use: apply-documents
+      evidence_from:
+        - scope: local
+          node: approve-diff
+          required: true
+        - scope: local
+          node: design-basis
+          required: true
+          items:
+            - approved-diff-digest
+            - approval-evidence
+        - scope: execution_result
+          required: false
+          items:
+            - proposed-diff
+            - proposed-diff-digest
+      next: evaluator-design
+    - id: evaluator-design
+      use: evaluator-design
+      evidence_from:
+        - scope: local
+          node: apply-documents
+          required: true
+          items:
+            - applied-evidence
+        - scope: local
+          node: design-basis
+          required: true
+          items:
+            - approved-diff-digest
+            - approval-evidence
+        - scope: local
+          node: capture-context
+          required: true
+          items:
+            - baseline-evidence
+      next: record-review-applied
+    - id: record-review-applied
+      use: record-review-applied
+      evidence_from:
+        - scope: local
+          node: evaluator-design
+          required: true
+          items:
+            - evaluator-assessment
+            - evaluator-applicability
+            - applied-matches-approved
+        - scope: local
+          node: apply-documents
+          required: true
+          items:
+            - applied-evidence
+      next: approve-application
+    - id: approve-application
+      use: approve-application
+      evidence_from:
+        - scope: local
+          node: evaluator-design
+          required: true
+          items:
+            - evaluator-assessment
+            - evaluator-applicability
+            - applied-matches-approved
+        - scope: local
+          node: record-review-applied
+          required: true
+          items:
+            - approval-direction
+            - scope-unchanged
+            - approval-evidence
+        - scope: local
+          node: design-basis
+          required: true
+          items:
+            - approval-direction
+      routes:
+        approved:
+          to: assess-goal
+          effect: advance
+        retry-application:
+          to: apply-documents
+          effect: rework
+        stopped:
+          to: record-nonachievement
+          effect: advance
+        changes-requested:
+          effect: replan
+        replan-requested:
+          effect: replan
+    - id: record-nonachievement
+      use: record-nonachievement
+      evidence_from:
+        - scope: local
+          node: design-basis
+          required: true
+          items:
+            - approval-direction
+            - diff-approval-binding
+        - scope: local
+          node: approve-diff
+          required: true
+        - scope: local
+          node: evaluator-design
+          required: false
+          items:
+            - evaluator-assessment
+            - evaluator-applicability
+            - applied-matches-approved
+        - scope: local
+          node: approve-application
+          required: false
+      next: assess-goal
+    - id: assess-goal
+      use: assess-goal
+      evidence_from:
+        - scope: local
+          node: approve-application
+          required: true
+        - scope: local
+          node: design-basis
+          required: true
+          items:
+            - approval-direction
+        - scope: local
+          node: apply-documents
+          required: true
+          items:
+            - application-status
+        - scope: local
+          node: record-review-applied
+          required: true
+          items:
+            - approval-direction
+        - scope: local
+          node: evaluator-design
+          required: true
+          items:
+            - applied-matches-approved
+        - scope: local
+          node: record-nonachievement
+          required: false
+          items:
+            - negative-evidence
+      routes:
+        achieved:
+          to: closeout
+          effect: advance
+        not-achieved:
+          to: closeout
+          effect: advance
+        superseded:
+          to: closeout
+          effect: advance
+    - id: closeout
+      use: closeout
+      evidence_from:
+        - scope: local
+          node: assess-goal
+          required: true
+        - scope: local
+          node: record-nonachievement
+          required: false
+          items:
+            - negative-evidence
+      terminal: true
+execution_group:
+  anchor: capture-context
+  success_return: design-basis
+  plan_inputs:
+    - scope-evidence
+    - team-roster
+    - baseline-evidence
+  result_items:
+    - id: execution-status
+      type: choice
+      prompt: Record the current execution status.
+      required: true
+      choices:
+        - completed
+        - stopped
+    - id: group-evidence
+      type: artifact
+      prompt: Record the current group evidence.
+      required: true
+      allowed_media_types:
+        - application/json
+    - id: proposed-diff
+      type: artifact
+      prompt: Record the current proposed diff.
+      required: false
+      required_when:
+        - item: execution-status
+          equals: completed
+      allowed_media_types:
+        - application/json
+        - text/plain
+    - id: proposed-diff-digest
+      type: text
+      prompt: Record the current proposed diff digest.
+      required: false
+      required_when:
+        - item: execution-status
+          equals: completed
+      min_length: 1
+      max_length: 71
+      multiline: true
+    - id: stop-evidence
+      type: artifact
+      prompt: Record the current stop evidence.
+      required: false
+      required_when:
+        - item: execution-status
+          equals: stopped
+      allowed_media_types:
+        - application/json
+  replan_decisions:
+    - approve-diff
+    - approve-application

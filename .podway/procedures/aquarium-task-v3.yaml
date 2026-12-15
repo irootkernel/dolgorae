@@ -1,0 +1,731 @@
+schema: podway.procedure/v3
+id: aquarium-task-v3
+version: "1"
+name: Aquarium Task V3
+purpose: Govern the exact task result from independently reviewed planning through tracked closeout.
+goal_tracking: true
+node_definitions:
+  record-plan:
+    type: action
+    title: Record plan
+    intent: Bind the approved scope and the independent passing plan assessment to this Anchor attempt.
+    instructions:
+      - "Accountable role: Coordinator. Bind the approved scope and the independent passing plan assessment to this Anchor attempt."
+      - Reconcile the carried review ordinals against retained Group and attempt history.
+      - After a fresh goal revision or replan, validate the current plan and unconsumed authority before activation.
+    items:
+      - id: scope-evidence
+        type: artifact
+        prompt: Bind original criteria, the exact approved scope and current plan evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: team-roster
+        type: artifact
+        prompt: Identify actual role assignments and the independent assessment basis.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: consumed-review-ordinals
+        type: integer
+        prompt: Record the number of consumed initial review ordinals across retained activation history.
+        required: true
+        minimum: 0
+        maximum: 4
+      - id: remaining-review-authority
+        type: choice
+        prompt: Record the current remaining review authority.
+        required: true
+        choices:
+          - work-unit
+          - confirmation
+          - direction-required
+      - id: plan-assessment-check
+        type: check_result
+        prompt: Record the evidenced outcome for plan assessment check.
+        help: Verify the current independently approved work plan against its exact original criteria, scope, evidence, Writer boundaries and plan identity.
+        required: true
+        operation_id: aquarium-v3-task-plan-assessment
+        operation_digest: sha256:51ce1fad915402e172a6cbbf2e7315ea4ecc550e880ca49b073d99a8f7fb10b7
+        accepted_outcomes:
+          - pass
+  task-basis:
+    type: action
+    title: Task basis
+    intent: Assemble the selected Group result, original candidate evidence and any explicit stopped facts.
+    instructions:
+      - "Accountable role: Coordinator. Assemble the selected Group result, original candidate evidence and any explicit stopped facts."
+    items:
+      - id: final-basis
+        type: artifact
+        prompt: Record the current final basis.
+        required: true
+        allowed_media_types:
+          - application/json
+  task-assessment:
+    type: action
+    title: Task assessment
+    intent: Independently assess the complete current result against each criterion and the exact candidate.
+    instructions:
+      - "Accountable role: Evaluator. Independently assess the complete current result against each criterion and the exact candidate."
+      - Require current applicable evidence and zero unmet or unverified criteria for achievement.
+      - Treat a stopped result as nonachievement regardless of the native Group lifecycle.
+    items:
+      - id: evaluator-assessment
+        type: artifact
+        prompt: Record the current evaluator assessment.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: evaluator-applicability
+        type: check_result
+        prompt: Record the evidenced outcome for evaluator applicability.
+        help: Verify independent original criterion coverage, evidence applicability and exact candidate, goal revision and current attempt identity.
+        required: true
+        operation_id: aquarium-v3-evaluator-applicability
+        operation_digest: sha256:4685751b948c810031f2428090ebf3ea20fbdd3355ee01adbfa324c8a851cd84
+        accepted_outcomes:
+          - pass
+          - fail
+          - inconclusive
+      - id: evaluator-unmet-criteria
+        type: integer
+        prompt: Record the current evaluator unmet criteria.
+        required: true
+        minimum: 0
+      - id: evaluator-unverified-criteria
+        type: integer
+        prompt: Record the current evaluator unverified criteria.
+        required: true
+        minimum: 0
+      - id: evaluator-final-outcome
+        type: choice
+        prompt: Record the current evaluator final outcome.
+        required: true
+        choices:
+          - achieved
+          - not-achieved
+          - superseded
+  task-proof-decision:
+    type: decision
+    title: Task proof decision
+    objective: Separate exact achieved proof from stopped work and other negative dispositions.
+    prompt: Which current evidence supports the task proof decision disposition?
+    evidence_guidance:
+      - If the selected hardening disposition is deferred, confirm its original second-ordinal Mulgae evidence applies to this candidate and leaves no due completion obligation open.
+      - Keep the positive proof unselected if the deferral receipt, scope, finding lineage or current candidate applicability cannot be verified.
+    options:
+      - id: verify-achieved
+        label: Verify achieved
+        criteria: The selected result is completed, both proof checks pass and the independent assessment supports achievement.
+        guards:
+          - evidence:
+              scope: execution_result
+              item: execution-status
+            equals: completed
+          - evidence:
+              scope: execution_result
+              item: completion-boundary
+            field: outcome
+            equals: pass
+          - evidence:
+              scope: execution_result
+              item: review-route-binding-check
+            field: outcome
+            equals: pass
+          - evidence:
+              scope: local
+              node: task-assessment
+              item: evaluator-final-outcome
+            equals: achieved
+      - id: record-nonachievement
+        label: Record nonachievement
+        criteria: The selected execution result is stopped even if Podway completed the Group.
+        guards:
+          - evidence:
+              scope: execution_result
+              item: execution-status
+            equals: stopped
+      - id: record-negative-assessment
+        label: Record negative assessment
+        criteria: The completed candidate still has independently established unmet or unverified criteria.
+        guards:
+          - evidence:
+              scope: execution_result
+              item: execution-status
+            equals: completed
+          - evidence:
+              scope: local
+              node: task-assessment
+              item: evaluator-final-outcome
+            equals: not-achieved
+      - id: record-superseded
+        label: Record superseded
+        criteria: An applicable supersession disposition preserves the exact effects already recorded.
+        guards:
+          - evidence:
+              scope: local
+              node: task-assessment
+              item: evaluator-final-outcome
+            equals: superseded
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  task-commit-proof:
+    type: action
+    title: Task commit proof
+    intent: Check the exact candidate and any applicable previous commit, scope, residue and separate effect authority.
+    instructions:
+      - "Accountable role: Coordinator. Check the exact candidate and any applicable previous commit, scope, residue and separate effect authority."
+      - This proof is read-only. Record whether a commit is due, already verified, or outside the approved scope.
+    items:
+      - id: commit-proof
+        type: artifact
+        prompt: Record the current commit proof.
+        required: true
+        allowed_media_types:
+          - application/json
+  record-nonachievement:
+    type: action
+    title: Record nonachievement
+    intent: Record actual negative or superseded work, partial effects and the task-reopen handoff.
+    instructions:
+      - "Accountable role: Coordinator. Record actual negative or superseded work, partial effects and the task-reopen handoff."
+    items:
+      - id: nonachievement-evidence
+        type: artifact
+        prompt: Record the current nonachievement evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  assess-goal:
+    type: decision
+    title: Assess goal
+    objective: Record the native session goal assessment using applicable original criterion evidence.
+    prompt: Which current evidence supports the assess goal disposition?
+    options:
+      - id: achieved
+        label: Achieved
+        criteria: Current criterion evidence and the achieved proof branch support the exact completed target.
+        guards:
+          - evidence:
+              scope: execution_result
+              item: execution-status
+            equals: completed
+          - evidence:
+              scope: execution_result
+              item: completion-boundary
+            field: outcome
+            equals: pass
+          - evidence:
+              scope: execution_result
+              item: review-route-binding-check
+            field: outcome
+            equals: pass
+          - evidence:
+              scope: local
+              node: task-assessment
+              item: evaluator-final-outcome
+            equals: achieved
+      - id: not-achieved
+        label: Not achieved
+        criteria: At least one original criterion is unmet or a verified stop rules out completion.
+      - id: superseded
+        label: Superseded
+        criteria: Actual supersession authority retires the goal and leaves prior effects intact.
+        guards:
+          - evidence:
+              scope: local
+              node: task-assessment
+              item: evaluator-final-outcome
+            equals: superseded
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+    assessment:
+      target: session_goal
+      outcomes:
+        achieved: achieved
+        not-achieved: not_achieved
+        superseded: superseded
+  record-outcome:
+    type: action
+    title: Record outcome
+    intent: Bind the current selected proof, native goal assessment, accepted target and exactly applicable authority.
+    instructions:
+      - "Accountable role: Coordinator. Bind the current selected proof, native goal assessment, accepted target and exactly applicable authority."
+      - Record verify-achieved-status as passed only when the current proof Decision selected verify-achieved and the current commit proof matches the completed candidate.
+      - Read the actual native goal outcome for this revision and activation. Missing or stale outcomes block recording.
+      - Record candidate-binding pass only when the current achieved proof, native outcome, accepted target and authorized effect scope agree.
+      - Require actual user approval or eligible unconsumed Epic delegation. Validation delegation is Epic Handler only. Task approval is user-only.
+    items:
+      - id: verify-achieved-status
+        type: choice
+        prompt: Record the current verify achieved status.
+        required: true
+        choices:
+          - passed
+          - not-passed
+      - id: current-goal-outcome
+        type: choice
+        prompt: Record the current current goal outcome.
+        required: true
+        choices:
+          - achieved
+          - not-achieved
+          - superseded
+      - id: closeout-candidate-binding
+        type: check_result
+        prompt: Record the evidenced outcome for closeout candidate binding.
+        help: Verify that exact selected work, positive proof, current achieved assessment, accepted target and effect scope name the same session, goal revision, activation and candidate.
+        required: true
+        operation_id: aquarium-v3-closeout-candidate-binding
+        operation_digest: sha256:9b9bc0e619100711146906d8be029e4c21c625d93335248444152974fec0733f
+        accepted_outcomes:
+          - pass
+          - fail
+          - inconclusive
+      - id: closeout-direction
+        type: choice
+        prompt: Record the current closeout direction.
+        required: true
+        choices:
+          - approved
+          - delegated
+          - stopped
+          - superseded
+          - changes-requested
+          - replan-requested
+      - id: closeout-basis
+        type: artifact
+        prompt: Record the current closeout basis.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: acceptance-source
+        type: choice
+        prompt: Record the current acceptance source.
+        required: true
+        choices:
+          - user
+          - epic-delegation
+          - none
+      - id: scope-unchanged
+        type: choice
+        prompt: Record the current scope unchanged.
+        required: true
+        choices:
+          - in-scope
+          - out-of-scope
+      - id: accepted-target
+        type: text
+        prompt: Record the current accepted target.
+        required: false
+        required_when:
+          - item: closeout-candidate-binding
+            field: outcome
+            equals: pass
+        min_length: 1
+        max_length: 71
+        multiline: true
+  approve-closeout:
+    type: decision
+    title: Approve closeout
+    objective: Admit closeout effects only for the exact current achieved and approved scope.
+    prompt: Which current evidence supports the approve closeout disposition?
+    options:
+      - id: approved
+        label: Approved
+        criteria: Current exact user approval and achieved proof authorize the recorded closeout boundary.
+        guards:
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: verify-achieved-status
+            equals: passed
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: current-goal-outcome
+            equals: achieved
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: closeout-candidate-binding
+            field: outcome
+            equals: pass
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: closeout-direction
+            equals: approved
+      - id: stopped
+        label: Stopped
+        criteria: The current native result remains non-achieved and the disposition requests a no-effect stop.
+        guards:
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: closeout-direction
+            equals: stopped
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: current-goal-outcome
+            equals: not-achieved
+      - id: superseded
+        label: Superseded
+        criteria: The current native supersession disposition preserves the existing record and effects.
+        guards:
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: closeout-direction
+            equals: superseded
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: current-goal-outcome
+            equals: superseded
+      - id: changes-requested
+        label: Changes requested
+        criteria: The user directs changes to the exact selected candidate within the original scope.
+        guards:
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: closeout-direction
+            equals: changes-requested
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: scope-unchanged
+            equals: in-scope
+      - id: replan-requested
+        label: Replan requested
+        criteria: The user authorizes replacing the current execution plan within the original scope.
+        guards:
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: closeout-direction
+            equals: replan-requested
+          - evidence:
+              scope: local
+              node: record-outcome
+              item: scope-unchanged
+            equals: in-scope
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  closeout:
+    type: action
+    title: Closeout
+    intent: Settle the selected outcome and read back only its admitted effects.
+    instructions:
+      - "Accountable role: Coordinator. Settle the selected outcome and read back only its admitted effects."
+      - Apply records, stage or commit only on an actual approved or eligible delegated option, with positive proof, current achieved native outcome and exact candidate-binding pass.
+      - Recheck the live target, selected Decision attempt and each effect-specific grant before writing. Reverify affected bytes and read back the exact commit and residue.
+      - A non-achieved, superseded, stale or mismatched basis authorizes no repository or index effects.
+    items:
+      - id: closeout-evidence
+        type: artifact
+        prompt: Record the current closeout evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+graph:
+  entry: record-plan
+  nodes:
+    - id: record-plan
+      use: record-plan
+      next: task-basis
+    - id: task-basis
+      use: task-basis
+      evidence_from:
+        - scope: execution_result
+          required: true
+          items:
+            - execution-status
+            - completion-boundary
+            - review-route-binding-check
+            - candidate-evidence
+            - candidate-digest
+            - verification-evidence
+            - review-evidence
+            - hardening-disposition
+            - hardening-evidence
+            - stop-evidence
+      next: task-assessment
+    - id: task-assessment
+      use: task-assessment
+      evidence_from:
+        - scope: local
+          node: task-basis
+          required: true
+          items:
+            - final-basis
+      next: task-proof-decision
+    - id: task-proof-decision
+      use: task-proof-decision
+      evidence_from:
+        - scope: execution_result
+          required: true
+          items:
+            - execution-status
+            - completion-boundary
+            - review-route-binding-check
+            - hardening-disposition
+            - hardening-evidence
+        - scope: local
+          node: task-assessment
+          required: true
+          items:
+            - evaluator-final-outcome
+      routes:
+        verify-achieved:
+          to: task-commit-proof
+          effect: advance
+        record-nonachievement:
+          to: record-nonachievement
+          effect: advance
+        record-negative-assessment:
+          to: record-nonachievement
+          effect: advance
+        record-superseded:
+          to: record-nonachievement
+          effect: advance
+    - id: task-commit-proof
+      use: task-commit-proof
+      evidence_from:
+        - scope: local
+          node: task-proof-decision
+          required: true
+        - scope: local
+          node: task-basis
+          required: true
+          items:
+            - final-basis
+      next: assess-goal
+    - id: record-nonachievement
+      use: record-nonachievement
+      evidence_from:
+        - scope: local
+          node: task-proof-decision
+          required: true
+        - scope: local
+          node: task-basis
+          required: true
+          items:
+            - final-basis
+      next: assess-goal
+    - id: assess-goal
+      use: assess-goal
+      evidence_from:
+        - scope: local
+          node: task-commit-proof
+          required: false
+          items:
+            - commit-proof
+        - scope: local
+          node: record-nonachievement
+          required: false
+          items:
+            - nonachievement-evidence
+        - scope: execution_result
+          required: true
+          items:
+            - execution-status
+            - completion-boundary
+            - review-route-binding-check
+        - scope: local
+          node: task-assessment
+          required: true
+          items:
+            - evaluator-final-outcome
+      routes:
+        achieved:
+          to: record-outcome
+          effect: advance
+        not-achieved:
+          to: record-outcome
+          effect: advance
+        superseded:
+          to: record-outcome
+          effect: advance
+    - id: record-outcome
+      use: record-outcome
+      evidence_from:
+        - scope: local
+          node: task-proof-decision
+          required: true
+        - scope: local
+          node: assess-goal
+          required: true
+        - scope: execution_result
+          required: true
+          items:
+            - execution-status
+            - candidate-digest
+            - candidate-evidence
+            - completion-boundary
+            - review-route-binding-check
+        - scope: local
+          node: task-commit-proof
+          required: false
+          items:
+            - commit-proof
+        - scope: local
+          node: record-nonachievement
+          required: false
+          items:
+            - nonachievement-evidence
+      next: approve-closeout
+    - id: approve-closeout
+      use: approve-closeout
+      evidence_from:
+        - scope: local
+          node: record-outcome
+          required: true
+          items:
+            - verify-achieved-status
+            - current-goal-outcome
+            - closeout-candidate-binding
+            - closeout-direction
+            - closeout-basis
+            - acceptance-source
+            - scope-unchanged
+            - accepted-target
+      routes:
+        approved:
+          to: closeout
+          effect: advance
+        stopped:
+          to: closeout
+          effect: advance
+        superseded:
+          to: closeout
+          effect: advance
+        changes-requested:
+          effect: replan
+        replan-requested:
+          effect: replan
+    - id: closeout
+      use: closeout
+      evidence_from:
+        - scope: local
+          node: record-outcome
+          required: true
+          items:
+            - verify-achieved-status
+            - current-goal-outcome
+            - closeout-candidate-binding
+            - closeout-direction
+            - closeout-basis
+            - acceptance-source
+            - scope-unchanged
+            - accepted-target
+        - scope: local
+          node: approve-closeout
+          required: true
+      terminal: true
+execution_group:
+  anchor: record-plan
+  success_return: task-basis
+  plan_inputs:
+    - scope-evidence
+    - team-roster
+    - consumed-review-ordinals
+    - remaining-review-authority
+    - plan-assessment-check
+  result_items:
+    - id: execution-status
+      type: choice
+      prompt: Record the current execution status.
+      required: true
+      choices:
+        - completed
+        - stopped
+    - id: completion-boundary
+      type: check_result
+      prompt: Record the evidenced outcome for completion boundary.
+      help: Verify current exact candidate, required verification and review, scope and settlement against the selected complete work, with explicit stopped exclusion.
+      required: true
+      operation_id: aquarium-v3-completion-boundary
+      operation_digest: sha256:50270d1937e4a676584a4715cae0ca7d6471174dc1549d0a00c105caf0703614
+      accepted_outcomes:
+        - pass
+        - fail
+        - inconclusive
+    - id: review-route-binding-check
+      type: check_result
+      prompt: Record the evidenced outcome for review route binding check.
+      help: Reconcile approved policy, provider or waiver, exact operation identity, candidate digest, finding lineage, slot ordinal and current authority from retained evidence.
+      required: true
+      operation_id: aquarium-v3-review-route-binding
+      operation_digest: sha256:a91c10aebc00509994caa83e4846db6570ed042a18204e72eb72236bd09e3d92
+      accepted_outcomes:
+        - pass
+        - fail
+        - inconclusive
+    - id: candidate-evidence
+      type: artifact
+      prompt: Record the current candidate evidence.
+      required: true
+      allowed_media_types:
+        - application/json
+    - id: candidate-digest
+      type: text
+      prompt: Record the current candidate digest.
+      required: false
+      required_when:
+        - item: execution-status
+          equals: completed
+      min_length: 1
+      max_length: 71
+      multiline: true
+    - id: verification-evidence
+      type: artifact
+      prompt: Record the current verification evidence.
+      required: false
+      required_when:
+        - item: execution-status
+          equals: completed
+      allowed_media_types:
+        - application/json
+    - id: review-evidence
+      type: artifact
+      prompt: Record the current review evidence.
+      required: false
+      required_when:
+        - item: execution-status
+          equals: completed
+      allowed_media_types:
+        - application/json
+    - id: hardening-disposition
+      type: choice
+      prompt: Record the current hardening disposition.
+      required: true
+      choices:
+        - none
+        - deferred
+    - id: hardening-evidence
+      type: artifact
+      prompt: Record the current hardening evidence.
+      required: false
+      required_when:
+        - item: hardening-disposition
+          equals: deferred
+      allowed_media_types:
+        - application/json
+    - id: stop-evidence
+      type: artifact
+      prompt: Record the current stop evidence.
+      required: false
+      required_when:
+        - item: execution-status
+          equals: stopped
+      allowed_media_types:
+        - application/json
+  replan_decisions:
+    - approve-closeout

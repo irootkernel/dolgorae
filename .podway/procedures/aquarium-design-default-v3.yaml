@@ -1,0 +1,594 @@
+schema: podway.execution-group/v1
+id: aquarium-design-default-v3
+version: "1"
+name: Aquarium Design Default V3
+purpose: Research, draft and independently verify a proposed exact design diff without tracked writes.
+node_definitions:
+  discover:
+    type: action
+    title: Discover
+    intent: Record attributable research facts, original scope and the current baseline without repository writes.
+    instructions:
+      - "Accountable role: Executor. Record attributable research facts, original scope and the current baseline without repository writes."
+      - Only the Coordinator may record control-direction, control-scope and control-direction-evidence from actual current authority and original scope.
+      - Bind baseline or candidate, exact attempt and source directive in the control evidence. Separate researcher or QA facts from authority.
+      - If the authority is missing or stale hold the native blocker and escalate externally. Use Coordinator-authorized kept-scope rework to the visited producer when actual late direction arrives.
+    items:
+      - id: research-evidence
+        type: artifact
+        prompt: Record the current research evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: context-constraints
+        type: list
+        prompt: Record the current context constraints.
+        required: true
+        min_items: 1
+        max_items: 12
+        max_item_length: 200
+        max_total_length: 2400
+        unique: true
+      - id: control-direction
+        type: choice
+        prompt: Record the current control direction.
+        required: true
+        choices:
+          - continue
+          - stop
+          - escalate
+          - unbound
+      - id: control-scope
+        type: choice
+        prompt: Record the current control scope.
+        required: true
+        choices:
+          - in-scope
+          - out-of-scope
+          - unverified
+      - id: control-direction-evidence
+        type: artifact
+        prompt: Record the current control direction evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  assess-discovery:
+    type: action
+    title: Assess discovery
+    intent: Independently assess the selected original evidence against the current phase requirements.
+    instructions:
+      - "Accountable role: Evaluator. Independently assess the selected original evidence against the current phase requirements."
+      - Use the original requirements and selected current evidence. Report the technical findings and applicability in the independent handoff.
+      - Record success with not-scored and score zero. Use local correction on first failure, lightweight screening on second entry, and scored assessment thereafter.
+      - Score an earlier structural defect only with concrete evidence. Allocate 50 points to structural need, 30 to local correction difficulty and 20 to lack of progress.
+      - Check the current or next Decision entry ordinal. Keep unscored assessments at zero. Explain the evidence and exact component scores outside the typed fields.
+      - Preserve required gaps and earlier failures. The assessment grants no correction, settlement or provider authority.
+    items:
+      - id: assessment-verdict
+        type: choice
+        prompt: Record the current assessment verdict.
+        required: true
+        choices:
+          - success
+          - rework
+          - failure
+          - blocker-found
+          - incomplete
+      - id: assessment-stage
+        type: choice
+        prompt: Record the current assessment stage.
+        required: true
+        choices:
+          - not-scored
+          - lightweight
+          - scored
+      - id: assessment-score
+        type: integer
+        prompt: Record the current assessment score.
+        required: true
+        minimum: 0
+        maximum: 100
+  decide-discovery:
+    type: decision
+    title: Decide discovery
+    objective: Select a read-only step from independent research and current attributed scope or stop evidence.
+    prompt: Which current evidence supports the decide discovery disposition?
+    options:
+      - id: adequate
+        label: Adequate
+        criteria: Independent discovery evidence supports a continuing scope and the next read-only action.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-discovery
+              item: assessment-verdict
+            equals: success
+          - evidence:
+              scope: local
+              node: discover
+              item: control-direction
+            equals: continue
+          - evidence:
+              scope: local
+              node: discover
+              item: control-scope
+            equals: in-scope
+      - id: investigate-more
+        label: Investigate more
+        criteria: The continuing scope permits a bounded correction of the current research evidence.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-discovery
+              item: assessment-verdict
+            equals: rework
+          - evidence:
+              scope: local
+              node: discover
+              item: control-direction
+            equals: continue
+          - evidence:
+              scope: local
+              node: discover
+              item: control-scope
+            equals: in-scope
+      - id: replan
+        label: Replan
+        criteria: A scored current failure justifies changing the execution topology after Coordinator settlement.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-discovery
+              item: assessment-verdict
+            equals: failure
+          - evidence:
+              scope: local
+              node: assess-discovery
+              item: assessment-stage
+            equals: scored
+          - evidence:
+              scope: local
+              node: assess-discovery
+              item: assessment-score
+            at_least: 80
+      - id: stop-with-direction
+        label: Stop with direction
+        criteria: Current attributed stop direction settles the selected read-only Group without applying a change.
+        guards:
+          - evidence:
+              scope: local
+              node: discover
+              item: control-direction
+            equals: stop
+          - evidence:
+              scope: local
+              node: discover
+              item: control-scope
+            not_equals: unverified
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  draft:
+    type: action
+    title: Draft
+    intent: Prepare a bounded exact proposed documentation diff as an artifact for independent review.
+    instructions:
+      - "Accountable role: Executor. Prepare a bounded exact proposed documentation diff as an artifact for independent review."
+      - Do not edit product files, documentation, the index or tracked records. The Base owns approval and application.
+    items:
+      - id: draft-evidence
+        type: artifact
+        prompt: Record the current draft evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  challenge:
+    type: action
+    title: Challenge
+    intent: Challenge the proposed design against original constraints, alternatives and edge cases.
+    instructions:
+      - "Accountable role: Executor. Challenge the proposed design against original constraints, alternatives and edge cases."
+    items:
+      - id: challenge-evidence
+        type: artifact
+        prompt: Record the current challenge evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  quality:
+    type: action
+    title: Quality
+    intent: Run bounded Ouroboros QA or local adjudication of the proposal and record actual results.
+    instructions:
+      - "Accountable role: Executor. Run bounded Ouroboros QA or local adjudication of the proposal and record actual results."
+      - Only the Coordinator may record control-direction, control-scope and control-direction-evidence from actual current authority and original scope.
+      - Bind baseline or candidate, exact attempt and source directive in the control evidence. Separate researcher or QA facts from authority.
+      - If the authority is missing or stale hold the native blocker and escalate externally. Use Coordinator-authorized kept-scope rework to the visited producer when actual late direction arrives.
+    items:
+      - id: quality-evidence
+        type: artifact
+        prompt: Record the current quality evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: control-direction
+        type: choice
+        prompt: Record the current control direction.
+        required: true
+        choices:
+          - continue
+          - stop
+          - escalate
+          - unbound
+      - id: control-scope
+        type: choice
+        prompt: Record the current control scope.
+        required: true
+        choices:
+          - in-scope
+          - out-of-scope
+          - unverified
+      - id: control-direction-evidence
+        type: artifact
+        prompt: Record the current control direction evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+  assess-quality:
+    type: action
+    title: Assess quality
+    intent: Independently assess the selected original evidence against the current phase requirements.
+    instructions:
+      - "Accountable role: Evaluator. Independently assess the selected original evidence against the current phase requirements."
+      - Use the original requirements and selected current evidence. Report the technical findings and applicability in the independent handoff.
+      - Record success with not-scored and score zero. Use local correction on first failure, lightweight screening on second entry, and scored assessment thereafter.
+      - Score an earlier structural defect only with concrete evidence. Allocate 50 points to structural need, 30 to local correction difficulty and 20 to lack of progress.
+      - Check the current or next Decision entry ordinal. Keep unscored assessments at zero. Explain the evidence and exact component scores outside the typed fields.
+      - Preserve required gaps and earlier failures. The assessment grants no correction, settlement or provider authority.
+    items:
+      - id: assessment-verdict
+        type: choice
+        prompt: Record the current assessment verdict.
+        required: true
+        choices:
+          - success
+          - rework
+          - failure
+          - blocker-found
+          - incomplete
+      - id: assessment-stage
+        type: choice
+        prompt: Record the current assessment stage.
+        required: true
+        choices:
+          - not-scored
+          - lightweight
+          - scored
+      - id: assessment-score
+        type: integer
+        prompt: Record the current assessment score.
+        required: true
+        minimum: 0
+        maximum: 100
+  decide-quality:
+    type: decision
+    title: Decide quality
+    objective: Use the distinct independent QA assessment and current scope to route the proposal.
+    prompt: Which current evidence supports the decide quality disposition?
+    options:
+      - id: ready
+        label: Ready
+        criteria: Current independent quality evidence supports the prepared proposal.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-quality
+              item: assessment-verdict
+            equals: success
+          - evidence:
+              scope: local
+              node: quality
+              item: control-direction
+            equals: continue
+          - evidence:
+              scope: local
+              node: quality
+              item: control-scope
+            equals: in-scope
+      - id: revise-draft
+        label: Revise draft
+        criteria: The independent assessment finds a viable scoped proposal correction.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-quality
+              item: assessment-verdict
+            equals: rework
+          - evidence:
+              scope: local
+              node: quality
+              item: control-direction
+            equals: continue
+          - evidence:
+              scope: local
+              node: quality
+              item: control-scope
+            equals: in-scope
+      - id: replan
+        label: Replan
+        criteria: A scored current failure justifies changing the execution topology after Coordinator settlement.
+        guards:
+          - evidence:
+              scope: local
+              node: assess-quality
+              item: assessment-verdict
+            equals: failure
+          - evidence:
+              scope: local
+              node: assess-quality
+              item: assessment-stage
+            equals: scored
+          - evidence:
+              scope: local
+              node: assess-quality
+              item: assessment-score
+            at_least: 80
+      - id: stop-with-direction
+        label: Stop with direction
+        criteria: Current attributed stop direction settles the selected read-only Group without applying a change.
+        guards:
+          - evidence:
+              scope: local
+              node: quality
+              item: control-direction
+            equals: stop
+          - evidence:
+              scope: local
+              node: quality
+              item: control-scope
+            not_equals: unverified
+    reason:
+      required: true
+      prompt: Explain the selected route using the current attributed evidence and authority.
+  return-group-result:
+    type: action
+    title: Return group result
+    intent: Return the selected exact proposal and independent evidence or an actual stopped handoff.
+    instructions:
+      - "Accountable role: Coordinator. Return the selected exact proposal and independent evidence or an actual stopped handoff."
+      - Keep repository and index unchanged. Bind a completed proposal to its exact diff digest and actual quality assessment.
+      - On a stop or scope escalation record the actual direction, partial work and remaining blocker, with no applied change.
+    items:
+      - id: execution-status
+        type: choice
+        prompt: Record the current execution status.
+        required: true
+        choices:
+          - completed
+          - stopped
+      - id: group-evidence
+        type: artifact
+        prompt: Record the current group evidence.
+        required: true
+        allowed_media_types:
+          - application/json
+      - id: proposed-diff
+        type: artifact
+        prompt: Record the current proposed diff.
+        required: false
+        required_when:
+          - item: execution-status
+            equals: completed
+        allowed_media_types:
+          - application/json
+          - text/plain
+      - id: proposed-diff-digest
+        type: text
+        prompt: Record the current proposed diff digest.
+        required: false
+        required_when:
+          - item: execution-status
+            equals: completed
+        min_length: 1
+        max_length: 71
+        multiline: true
+      - id: stop-evidence
+        type: artifact
+        prompt: Record the current stop evidence.
+        required: false
+        required_when:
+          - item: execution-status
+            equals: stopped
+        allowed_media_types:
+          - application/json
+graph:
+  entry: discover
+  nodes:
+    - id: discover
+      use: discover
+      evidence_from:
+        - scope: plan
+          required: true
+          items:
+            - scope-evidence
+            - team-roster
+            - baseline-evidence
+      next: assess-discovery
+    - id: assess-discovery
+      use: assess-discovery
+      evidence_from:
+        - scope: local
+          node: discover
+          required: true
+          items:
+            - research-evidence
+            - context-constraints
+      next: decide-discovery
+    - id: decide-discovery
+      use: decide-discovery
+      evidence_from:
+        - scope: local
+          node: assess-discovery
+          required: true
+          items:
+            - assessment-verdict
+            - assessment-stage
+            - assessment-score
+        - scope: local
+          node: discover
+          required: true
+          items:
+            - control-direction
+            - control-scope
+            - control-direction-evidence
+      routes:
+        adequate:
+          to: draft
+          effect: advance
+        investigate-more:
+          to: discover
+          effect: rework
+        replan:
+          effect: replan
+        stop-with-direction:
+          to: return-group-result
+          effect: advance
+    - id: draft
+      use: draft
+      evidence_from:
+        - scope: local
+          node: discover
+          required: true
+          items:
+            - research-evidence
+        - scope: local
+          node: decide-discovery
+          required: true
+      next: challenge
+    - id: challenge
+      use: challenge
+      evidence_from:
+        - scope: local
+          node: draft
+          required: true
+          items:
+            - draft-evidence
+      next: quality
+    - id: quality
+      use: quality
+      evidence_from:
+        - scope: local
+          node: draft
+          required: true
+          items:
+            - draft-evidence
+        - scope: local
+          node: challenge
+          required: true
+          items:
+            - challenge-evidence
+      next: assess-quality
+    - id: assess-quality
+      use: assess-quality
+      evidence_from:
+        - scope: local
+          node: quality
+          required: true
+          items:
+            - quality-evidence
+        - scope: local
+          node: draft
+          required: true
+          items:
+            - draft-evidence
+      next: decide-quality
+    - id: decide-quality
+      use: decide-quality
+      evidence_from:
+        - scope: local
+          node: assess-quality
+          required: true
+          items:
+            - assessment-verdict
+            - assessment-stage
+            - assessment-score
+        - scope: local
+          node: quality
+          required: true
+          items:
+            - control-direction
+            - control-scope
+            - control-direction-evidence
+      routes:
+        ready:
+          to: return-group-result
+          effect: advance
+        revise-draft:
+          to: draft
+          effect: rework
+        replan:
+          effect: replan
+        stop-with-direction:
+          to: return-group-result
+          effect: advance
+    - id: return-group-result
+      use: return-group-result
+      evidence_from:
+        - scope: local
+          node: discover
+          required: true
+          items:
+            - research-evidence
+            - control-direction
+            - control-scope
+            - control-direction-evidence
+        - scope: local
+          node: decide-discovery
+          required: true
+        - scope: local
+          node: draft
+          required: false
+          items:
+            - draft-evidence
+        - scope: local
+          node: quality
+          required: false
+          items:
+            - quality-evidence
+            - control-direction
+            - control-scope
+            - control-direction-evidence
+        - scope: local
+          node: assess-quality
+          required: false
+          items:
+            - assessment-verdict
+            - assessment-stage
+            - assessment-score
+        - scope: local
+          node: decide-quality
+          required: false
+      terminal: true
+manual_rework:
+  allowed_targets:
+    - discover
+    - draft
+plan_inputs:
+  - id: scope-evidence
+    type: artifact
+    prompt: Bind original criteria, the exact approved scope and current plan evidence.
+    required: true
+    allowed_media_types:
+      - application/json
+  - id: team-roster
+    type: artifact
+    prompt: Identify actual role assignments and the independent assessment basis.
+    required: true
+    allowed_media_types:
+      - application/json
+  - id: baseline-evidence
+    type: artifact
+    prompt: Record the current baseline evidence.
+    required: true
+    allowed_media_types:
+      - application/json
