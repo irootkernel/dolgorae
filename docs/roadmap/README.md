@@ -1317,7 +1317,7 @@ note on `docs/specs/README.md` §3.2.
 
 ## EPIC-031: Session Activity Status
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-030`.
 
 Goal: Give external observers one provider-neutral answer to whether a session
@@ -1326,17 +1326,24 @@ terminal-hosted agents already report.
 
 ### TASK-119: Derive Activity Status in Core
 
-Status: `PLANNED`
+Status: `COMPLETED` (`fe01e12`, validation hardening in `7c53937`)
 Depends on: `EPIC-030`.
 
 Compute each live session's activity status from durable events, following the
 `TASK-107` state machine. Cover delegation and daemon restart recovery.
 
-Verification: unit tests cover every transition; a recovery test covers restart.
+Verification: unit tests in `crates/dolgorae-core/src/activity.rs` and
+integration tests in `crates/dolgorae-core/tests/activity_status_tests.rs` cover
+every transition, concurrent blocker precedence
+(`auth > quota > rate_limit > question > permission`), `done` persistence,
+`completed_after_denial` vs `OUTPUT_SCHEMA_MISMATCH`, unrecovered error
+preservation across `interrupted` completions, duplicate `TurnCompleted`
+filtering, delegation isolation, daemon restart recovery, failed active-session
+`resume` rollback, and idempotent SQLite `v7 -> v8` migration/backfill.
 
 ### TASK-120: Expose Activity Status Through the API, MCP, and CLI
 
-Status: `PLANNED`
+Status: `COMPLETED` (`17f71f1`, SSE gap catchup in `7c53937`)
 Depends on: `TASK-119`.
 
 Add the status to the session snapshot, emit an event on each transition,
@@ -1344,23 +1351,46 @@ return it from the MCP session tools, and add a CLI query. The change is
 additive, and the lifecycle `status` is unchanged. Synchronize
 `docs/protocol/openapi-v2.yaml` and `docs/protocol/mcp-v2.md`.
 
-Verification: API, MCP, and CLI tests cover the new surface; existing responses
-keep every current field.
+Verification: API HTTP/SSE (`task120_http_snapshot_sse_activity_status_and_pre_close_ordering`),
+MCP (`task120_mcp_session_tools_expose_activity_status_and_preserve_d11`), and
+CLI (`task120_cli_session_activity_json_and_human_output` for
+`dolgorae session activity <session_id>`) tests cover the new surface, durable
+`activity_status_changed` ordering before `session_closed`, optimistic
+concurrency alignment (`interaction_revision <= session_revision`), and D11
+`context_refs` omission while preserving every existing response field.
 
 ### TASK-121: Verify Status Parity Across the Three Drivers
 
-Status: `PLANNED`
+Status: `COMPLETED` (`4107a69`)
 Depends on: `TASK-120`.
 
 Run one scenario set against all three drivers and assert that each produces
 the same status sequence.
 
-Verification: the parity tests pass against the three fakes; an authorized
-opt-in live run confirms them.
+Verification: `crates/dolgorae-cli/tests/activity_status_parity.rs` passes
+across all three offline fakes (`codex-app`, `claude-wire`, `agy-acp`) for all 7
+shared black-box scenarios (basic lifecycle & `done` persistence with SSE
+`Last-Event-ID` replay, interactive permission approval, turn interrupt,
+classified errors, unexpected exit, clean close while working, and daemon
+restart recovery/resume) plus `blocked/question` parity on `codex-app` and
+`claude-wire`. An opt-in live parity stub (`#[ignore]`, `DOLGORAE_LIVE_SMOKE=1`)
+is included; live provider CLI execution was skipped per Master's opt-out
+(`skipped/unverified`).
 
 Epic acceptance: the same scenario yields the same activity status sequence on
 `codex-app`, `agy-acp`, and `claude-wire`, and Gul needs no change to keep
 working.
+
+Whole-Epic validation (`76662dc..7c53937`): verified across all three member
+Tasks (`fe01e12` `TASK-119`, `17f71f1` `TASK-120`, `4107a69` `TASK-121`) and
+validation remediation (`7c53937`) with zero edits to `crates/dolgorae-spi` or
+`crates/drivers/*/src/*` (`CORE GROUP TOTAL` `20,249 / 22,000` via
+`python3 tools/check_v2_guards.py`), full 4-layer `make test` (`test-prepare`,
+`test-unit`, `test-int`, `test-e2e`) passing, and independent `herdr` / `codex`
+(`gpt-6.3-astra`, `high`) reviews across all member Tasks and the cumulative
+Whole-Epic range (all actionable findings resolved and re-verified). Opt-in live
+CLI parity (`DOLGORAE_LIVE_SMOKE=1`) remains honestly recorded as
+`skipped/unverified` per Master's scope decision.
 
 ## EPIC-032: Haeryong & Aquarium Integration (Stage 3)
 

@@ -9,6 +9,25 @@ development commits.
 
 ### Added
 
+- Derive and expose provider-neutral session `activity_status` (`idle`,
+  `working`, `done`, `blocked` with `blocked_kind` in
+  `auth | quota | rate_limit | permission | question`, `error`) across
+  `dolgorae-core`, HTTP JSON/SSE, `dolgorae-mcp`, and `dolgorae-cli`
+  (`EPIC-031`: `TASK-119`, `TASK-120`, `TASK-121`): persist derived activity
+  state via an atomic, idempotent SQLite `v7 -> v8` migration
+  (`SCHEMA_VERSION = 8`) with strict concurrent blocker precedence
+  (`auth > quota > rate_limit > question > permission`), deterministic `done`
+  persistence, parent-vs-child delegation isolation, and daemon restart /
+  `resume_failed` rollback recovery; include `activity_status` additively on
+  `SessionSnapshot` (leaving lifecycle `status` and MCP D11 `context_refs`
+  omission unchanged); emit durable cursor-advancing `activity_status_changed`
+  events (ordered before `session_closed` on close-from-`working`/`blocked`,
+  aligned with `InteractionRecord.session_revision`, and protected by SSE live
+  cursor-gap durable catchup); add `dolgorae session activity <session_id>` and
+  human-readable `activity=...` output; synchronize OpenAPI, MCP, spec, and
+  skill documentation; and verify cross-driver parity across `codex-app`,
+  `claude-wire`, and `agy-acp` offline fakes without modifying driver production
+  code.
 - Reinforce session mailboxes for unattended notes (`TASK-131`) across
   `dolgorae-core`, HTTP API, `dolgorae-mcp`, and `dolgorae-cli`: add
   `MailboxMessageKind` (`message`, `note`, `instruction`, `result`, `alert`),
