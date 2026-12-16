@@ -758,6 +758,7 @@ fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
         // 1. Replay retained durable events from the latest `session_resumed` boundary
         //    so unrecovered classified errors without a failed turn row are preserved
         //    while pre-resume generations never leak into a resumed session.
+        let mut active_replay_turn: Option<String> = None;
         if has_events {
             let boundary_cursor: i64 = tx
                 .query_row(
@@ -787,7 +788,6 @@ fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
                     ))
                 })
                 .map_err(db_err)?;
-            let mut active_replay_turn: Option<String> = None;
             let mut completed_replay_turns = std::collections::HashSet::<String>::new();
             for ev_row in ev_rows {
                 let (ev_type, ev_turn_id, payload_json) = ev_row.map_err(db_err)?;
@@ -849,7 +849,14 @@ fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
         }
 
         // 2. Reconcile against current-generation `turns` rows (handles pruned events
-        //    while ignoring turns from older pre-resume generations).
+        //    while ignoring turns from older pre-resume generations). Note that
+        //    `finalize_closed_or_failed_tx` bumps `session_generation` by +1 on close,
+        //    so closed sessions' final turns live at `session_gen - 1`.
+        let effective_turn_gen = if status_str == "closed" && session_gen > 1 {
+            session_gen - 1
+        } else {
+            session_gen
+        };
         let mut has_running_turn = false;
         if has_turns {
             let running: i64 = tx
@@ -860,7 +867,7 @@ fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
                            AND session_generation = ?2
                            AND status = 'running'
                      )",
-                    rusqlite::params![sid, session_gen],
+                    rusqlite::params![sid, effective_turn_gen],
                     |r| r.get(0),
                 )
                 .map_err(db_err)?;
@@ -871,10 +878,10 @@ fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
                 tx.query_row(
                     "SELECT status FROM turns
                      WHERE session_id = ?1
-                       AND session_generation = ?2
+                       AND session_generation IN (?2, ?3)
                        AND status != 'reserved'
                      ORDER BY rowid DESC LIMIT 1",
-                    rusqlite::params![sid, session_gen],
+                    rusqlite::params![sid, session_gen, effective_turn_gen],
                     |r| r.get(0),
                 )
                 .optional()
@@ -889,10 +896,10 @@ fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
                         "SELECT EXISTS(
                              SELECT 1 FROM turns
                              WHERE session_id = ?1
-                               AND session_generation = ?2
+                               AND session_generation IN (?2, ?3)
                                AND status IN ('completed', 'completed_after_denial', 'interrupted')
                          )",
-                        rusqlite::params![sid, session_gen],
+                        rusqlite::params![sid, session_gen, effective_turn_gen],
                         |r| r.get(0),
                     )
                     .map_err(db_err)?;
@@ -906,7 +913,11 @@ fn migrate_v7_to_v8(tx: &Transaction<'_>) -> Result<(), CoreError> {
             "failed" => tracker.on_session_failed(),
             "idle" => tracker.on_session_detached(),
             "closed" => {
-                let pre_close = derive_activity_status(&tracker, &[], has_running_turn);
+                let pre_close = derive_activity_status(
+                    &tracker,
+                    &[],
+                    has_running_turn || active_replay_turn.is_some(),
+                );
                 tracker.on_clean_close(pre_close);
             }
             _ => {}

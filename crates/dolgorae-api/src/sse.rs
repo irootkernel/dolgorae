@@ -106,6 +106,54 @@ pub async fn build_session_sse(
                                 if last_delivered.is_some_and(|prev| c <= prev) {
                                     continue;
                                 }
+                                if let Some(prev) = last_delivered
+                                    && c.0 > prev.0.saturating_add(1)
+                                {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        prev_cursor = prev.0,
+                                        live_cursor = c.0,
+                                        "SSE live cursor gap detected; catching up from durable store"
+                                    );
+                                    match engine
+                                        .subscribe_events(&caller, &session_id, Some(prev))
+                                        .await
+                                    {
+                                        Ok((ReplayResult::Events(missed), new_rx)) => {
+                                            for mev in missed {
+                                                if let Some(mc) = mev.cursor {
+                                                    if last_delivered
+                                                        .is_some_and(|seen| mc <= seen)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    last_delivered = Some(mc);
+                                                }
+                                                if tx.send(Ok(session_event_to_sse(&mev))).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            live_rx = new_rx;
+                                            continue;
+                                        }
+                                        Ok((ReplayResult::RefreshRequired { scopes }, _)) => {
+                                            let _ = tx.send(Ok(refresh_required_event(&scopes))).await;
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx
+                                                .send(Ok(refresh_required_event(&[
+                                                    "session".to_owned(),
+                                                    "interaction".to_owned(),
+                                                    "timeline".to_owned(),
+                                                    "artifacts".to_owned(),
+                                                    "mailbox".to_owned(),
+                                                ])))
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                }
                                 last_delivered = Some(c);
                             }
                             if tx.send(Ok(session_event_to_sse(&ev))).await.is_err() {

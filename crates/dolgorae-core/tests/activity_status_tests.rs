@@ -1007,6 +1007,28 @@ async fn sqlite_v7_to_v8_migration_backfills_activity_status() {
         insert_sess("s-err-auth", "active", 1, Some("t1"));
         // Active with unrecovered durable non-blocking `protocol` error -> `error`!
         insert_sess("s-err-proto", "active", 1, Some("t1"));
+        // Real v7 clean close mid-turn: close bumped session_generation 1->2 while
+        // gen-1 turn became `interrupted` -> MUST backfill `done` (not `idle`).
+        insert_sess("s-closed-mid-turn", "closed", 2, None);
+
+        conn.execute(
+            "INSERT INTO turns (turn_id, session_id, session_generation, status, created_at, completed_at)
+             VALUES ('t1', 's-closed-mid-turn', 1, 'interrupted', '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_events (session_id, cursor, event_type, turn_id, payload_json, created_at)
+             VALUES ('s-closed-mid-turn', 2, 'turn_started', 't1', '{\"turn_id\":\"t1\"}', '2026-01-01T00:00:01Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_events (session_id, cursor, event_type, payload_json, created_at)
+             VALUES ('s-closed-mid-turn', 3, 'session_closed', '{\"status\":\"closed\"}', '2026-01-01T00:00:02Z')",
+            [],
+        )
+        .unwrap();
 
         conn.execute(
             "INSERT INTO turns (turn_id, session_id, session_generation, status, created_at, completed_at)
@@ -1106,6 +1128,7 @@ async fn sqlite_v7_to_v8_migration_backfills_activity_status() {
         ("blocked".to_owned(), Some("auth".to_owned()))
     );
     assert_eq!(read("s-err-proto"), ("error".to_owned(), None));
+    assert_eq!(read("s-closed-mid-turn"), ("done".to_owned(), None));
 }
 
 #[tokio::test]
