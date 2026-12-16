@@ -9,6 +9,25 @@ development commits.
 
 ### Added
 
+- Add `driver-grok-acp` (`driver_id = "grok-acp"`, `ADR-004`, `EPIC-038`:
+  `TASK-144`–`TASK-147`) as Dolgorae v2's fourth Tier-1 structured CLI driver
+  targeting unified Grok Build CLI v2.0 (`grok 2.0.21 [unified]`, invoked via
+  `grok --permission-mode default agent --no-leader stdio`, superseding legacy
+  `cursor-agent`) without modifying `dolgorae-spi`, `dolgorae-core`,
+  `dolgorae-api`, or `dolgorae-mcp`: expand `dolgorae-driver-runtime` API-key
+  scrubbing with `XAI_API_KEY` and `CURSOR_API_KEY` (7 denied keys total) and
+  expand `tools/check_v2_guards.py` to 10 workspace crates plus `grok`
+  banned-term scanning; support subscription-only auth checks (`grok whoami
+  --format json` + `grok about --json` + `-32000 Auth`), session-scoped model
+  and `reasoning_effort` selection, denial-vs-interrupt `stopReason: "cancelled"`
+  distinction, caller MCP silent `allow` (`MCPTool` `<server>__<tool>`),
+  `AQUARIUM_CONTEXT` forwarding into injected stdio MCP servers, per-turn
+  `toolCallId` metadata carry-over for `ToolActivity`, `session/close` +
+  `held_by_other_process` retry on `session/resume`, PGID `ExitProof`, and
+  truthful `unverified`/fail-closed constraint reporting; register
+  `QUALIFIED_VERSIONS = &["2.0.21"]` after isolated live verification; and
+  extend shared conformance, `activity_status_parity`, and `cli_e2e` suites to
+  all four drivers.
 - Derive and expose provider-neutral session `activity_status` (`idle`,
   `working`, `done`, `blocked` with `blocked_kind` in
   `auth | quota | rate_limit | permission | question`, `error`) across

@@ -26,13 +26,15 @@ pub fn split_resume_spec(r: ResumeSpec) -> (String, SessionSpec) {
 }
 
 /// Provider API-key variables stripped from every child process to enforce
-/// subscription-only execution (`ADR-002` §6 / spec §13.2).
-pub const DENIED_API_KEY_ENV_VARS: [&str; 5] = [
+/// subscription-only execution (`ADR-002` §6 / `ADR-004` / spec §13.2).
+pub const DENIED_API_KEY_ENV_VARS: [&str; 7] = [
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "CLAUDE_API_KEY",
+    "XAI_API_KEY",
+    "CURSOR_API_KEY",
 ];
 
 /// Returns `true` when `key` is in the built-in API-key denylist.
@@ -136,13 +138,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn denylist_contains_all_five_provider_api_keys() {
+    fn denylist_contains_all_seven_provider_api_keys() {
         for key in [
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "CLAUDE_API_KEY",
+            "XAI_API_KEY",
+            "CURSOR_API_KEY",
         ] {
             assert!(is_denied_api_key_env(key), "missing {key} in denylist");
         }
@@ -195,12 +199,14 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
              \"${OPENAI_API_KEY:-}\" \
              \"${ANTHROPIC_API_KEY:-}\" \
              \"${GEMINI_API_KEY:-}\" \
              \"${GOOGLE_API_KEY:-}\" \
              \"${CLAUDE_API_KEY:-}\" \
+             \"${XAI_API_KEY:-}\" \
+             \"${CURSOR_API_KEY:-}\" \
              \"${DOLGORAE_ACTOR_TOKEN:-}\" \
              \"${AQUARIUM_CONTEXT:-}\" \
              \"${KEEP_ME:-}\"",
@@ -216,7 +222,7 @@ mod tests {
 
         let out = cmd.output().await.expect("run sh");
         assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "|||||||preserved");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "|||||||||preserved");
     }
 
     #[tokio::test]

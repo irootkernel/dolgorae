@@ -26,7 +26,7 @@ A **Role** is a named Markdown file with YAML frontmatter describing reusable
 agent behavior:
 
 - `name`: stable identifier.
-- `driver`: preferred driver ID (e.g., `codex-app`, `claude-wire`, `agy-acp`).
+- `driver`: preferred driver ID (e.g., `codex-app`, `claude-wire`, `agy-acp`, `grok-acp`).
 - `model`, `effort`: optional model and reasoning effort defaults.
 - `access`: `read_only` or `workspace_write`.
 - `approval_policy`: `interactive`, `auto_deny`, or `auto_approve_scoped`.
@@ -345,13 +345,13 @@ flags from Stage 1:
     (`TASK-110`).
   - `non_persistent_history`: native on `codex-app` (`ephemeral: true`, where
     sub-agent startup fails) and `claude-wire` (`--no-session-persistence`);
-    unsupported on `agy-acp` (`TASK-124`, `TASK-133`, `TASK-134`).
+    unsupported on `agy-acp` and `grok-acp` (`TASK-124`, `TASK-133`, `TASK-134`, `TASK-146`).
   - `read_roots`: whether the driver can attach extra read-only directories
     (`claude-wire` and `agy-acp` attach paths via `--add-dir` and rely on
     driver-side denial of observed write prompts as qualified in Section 13.4;
-    absent natively on `codex-app` `0.172.0` `thread/start`, following the
-    `required` rule unless an OS-enforced mechanism exists; `TASK-135`,
-    `TASK-133`, `TASK-134`).
+    absent natively on `codex-app` `0.172.0` `thread/start` and `grok-acp` `2.0.21`
+    `agent stdio`, following the `required` rule unless an OS-enforced mechanism
+    exists; `TASK-135`, `TASK-133`, `TASK-134`, `TASK-146`).
   - `web_tool_mode`: whether each provider's web tool only searches or can also
     fetch arbitrary addresses (`claude-wire` `WebSearch` is search-only while
     `WebFetch` is a separate tool removed by `--restricted` by default unless
@@ -359,18 +359,20 @@ flags from Stage 1:
     payloads `unobserved` in `docs/protocol/drivers-v2.md` row 18; `agy-acp`
     `search_web` is search-only and cannot be removed; `codex-app` `0.172.0`
     `webSearch` is `search_and_fetch`, live-verified in `TASK-127` to perform
-    both `search` and direct `openPage` fetches of arbitrary URLs; `TASK-136`,
-    `TASK-127`, `TASK-133`, `TASK-134`).
+    both `search` and direct `openPage` fetches of arbitrary URLs; `grok-acp`
+    `2.0.21` reports `unknown`; `TASK-136`, `TASK-127`, `TASK-133`, `TASK-134`,
+    `TASK-146`).
   - `workspace_file_deletion`: whether the provider can delete workspace files
-    natively (`true` on `codex-app` via `apply_patch`; `false` on `claude-wire`
-    and `agy-acp`, which have no native file-delete tool; `TASK-110`,
-    `TASK-113`, `TASK-116`).
+    natively (`true` on `codex-app` via `apply_patch`; `false` on `claude-wire`,
+    `agy-acp`, and `grok-acp`, which have no native file-delete tool; `TASK-110`,
+    `TASK-113`, `TASK-116`, `TASK-146`).
   - `qualified_versions`: plain list of verified provider CLI version strings
     (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
     and receives versions only after end-to-end live driver verification passes
     (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
-    `["1.5.25"]` after `TASK-114`, and `claude-wire` lists `["2.1.339"]` after
-    `TASK-117` / `EPIC-030` live re-verification).
+    `["1.5.25"]` after `TASK-114`, `claude-wire` lists `["2.1.339"]` after
+    `TASK-117` / `EPIC-030` live re-verification, and `grok-acp` lists
+    `["2.0.21"]` after `TASK-147`).
 
 ### 11.2 Driver Invariants
 
@@ -405,8 +407,9 @@ Every Tier-1 driver MUST hold these invariants:
    active never overwrites the in-flight turn (`409 SNAPSHOT_CONFLICT`).
 5. **Denial-completed turn reporting**: When a provider finishes a turn after a
    denied interaction without returning a provider error (such as Agy
-   `stopReason: "end_turn"` with no `agent_message_chunk`, Codex `decline`, or
-   Claude `deny` with `interrupt: false`), the driver reports `turn_completed`
+   `stopReason: "end_turn"` with no `agent_message_chunk`, Codex `decline`,
+   Claude `deny` with `interrupt: false`, or Grok `stopReason: "cancelled"`
+   without explicit host cancellation), the driver reports `turn_completed`
    with `status = completed`, not `failed`. Core alone derives denial-ended
    turn status (Section 14.1).
 
@@ -600,9 +603,9 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
 
 ### 13.2 Subscription-Only Authentication
 
-*Implementing Tasks: `TASK-109` / `TASK-112` / `TASK-115` (API-key environment
+*Implementing Tasks: `TASK-109` / `TASK-112` / `TASK-115` / `TASK-145` (API-key environment
 scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
-(Claude).*
+(Claude), `TASK-145` / `TASK-146` (Grok).*
 
 - Authentication mode values are `subscription`, `usage_billed`,
   `login_required`, and `unknown`.
@@ -610,13 +613,15 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
 - On **every** provider process spawn (including unconstrained sessions and
   session-less probes), drivers strip provider API-key environment variables
   (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
-  `CLAUDE_API_KEY`, and any driver-specific billing key override) plus
+  `CLAUDE_API_KEY`, `XAI_API_KEY`, `CURSOR_API_KEY`, and any driver-specific
+  billing key override) plus
   `DOLGORAE_ACTOR_TOKEN` from the child process environment while preserving
   OS/`HOME`/`PATH`/keychain variables needed for OAuth logins.
 - **Pre-creation check vs post-creation detection**:
   - Drivers determine `auth_mode` before session creation or resume returns
     (`codex` via `account/read`, `claude` via `claude auth status --json`,
-    `agy` via `session/new` `_meta.antigravity.tier`) and fail with a classified
+    `agy` via `session/new` `_meta.antigravity.tier`, `grok` via
+    `grok whoami --format json` and `grok about --json`) and fail with a classified
     `auth` error (`INTERNAL_ERROR` / HTTP `500`, `details.driver_error_kind = "auth"`)
     whenever the provider reports `usage_billed`.
   - On Claude (`TASK-134`), `system/init` arrives only after the first turn is
@@ -775,12 +780,12 @@ workspace-editing verification).*
   (with attached `read_roots` kept read-only only where write blocking is
   enforced), run with the shell off, and return a structured final output
   (native schema on Codex and Claude; appended instructions plus core
-  validation on Agy). Because `write_scope`, `network_access`, and
+  validation on Agy and Grok). Because `write_scope`, `network_access`, and
   `tool_surface` evaluate the provider's built-in tools and sandbox boundaries,
   attaching a caller-declared MCP server does **not** downgrade those effective
   settings to `"evidence": "unverified"`, fail `required: true`, or invalidate
   this built-in-tool workspace-editing guarantee; the fact that external MCP
-  servers execute outside the provider sandbox on all three providers is
+  servers execute outside the provider sandbox on all four providers is
   reported separately as factual metadata on `mcp_servers` (Section 13.6).
   Wherever attached `read_roots` writes lack an explicit enforcement mechanism
   (including Claude `--restricted` with `--add-dir` unless driver-side write
@@ -813,7 +818,7 @@ workspace-editing verification).*
   session and are not implicitly inherited by delegated child actors.
 - Enforced natively on Codex (`ephemeral: true`, noting sub-agent startup fails
   on ephemeral threads) and Claude (`--no-session-persistence`), and absent on
-  Agy (following the `required` / `"evidence": "unverified"` rule).
+  Agy and Grok (following the `required` / `"evidence": "unverified"` rule).
 - Resuming a session with persisted `non_persistent_history = true` fails with
   `501 DRIVER_UNSUPPORTED`. Resuming a session with an `access` override that
   contradicts its persisted `constraints.write_scope` fails with
@@ -855,7 +860,7 @@ workspace-editing verification).*
   MCP servers and Dolgorae's own injected mailbox server (`"dolgorae"`) to
   execute under any approval policy without surfacing an interaction, reporting
   who enforces it in `effective_settings.approval_behavior.value.mcp_allow_enforcer`
-  (`provider` on Claude via `--allowedTools`, `dolgorae` on Codex and Agy).
+  (`provider` on Claude via `--allowedTools`, `dolgorae` on Codex, Agy, and Grok).
   Form-input elicitations (non-empty `properties` or `required` in
   `requested_schema`) and URL elicitations (`mode: "url"`) are not bypassed and
   continue through normal `approval_policy` evaluation. Undeclared ambient MCP
@@ -868,13 +873,13 @@ workspace-editing verification).*
   `"dolgorae"` or shares a `<server>_*` prefix remains a documented
   protocol-namespace residual and `supports_caller_mcp_attach_verification()`
   remains `false`). Because caller-supplied MCP servers execute outside the
-  provider sandbox on all three providers (`docs/protocol/drivers-v2.md` row
+  provider sandbox on all four providers (`docs/protocol/drivers-v2.md` row
   16), `allow` governs approval bypass only and makes no claim of provider
   sandbox enforcement over external MCP server side effects.
 - **Secret protection**: MCP `env` values MUST NEVER appear in CLI `argv`,
   durable or ephemeral events, logs (including `Debug` output and error
   messages), SQLite tables, artifacts, or session snapshots (injected via stdin
-  JSON-RPC on Codex/Agy and via `0600` files inside `0700` private temporary
+  JSON-RPC on Codex/Agy/Grok and via `0600` files inside `0700` private temporary
   directories on Claude).
 
 ### 13.7 Extended Tool Activity Record
@@ -1221,8 +1226,8 @@ D31, and D35).
   `4,096`-byte cap stays on the record and produces one structured warning
   diagnostic in `dolgorae serve`'s log per start or resume.
 - **Set-or-remove on every provider spawn (D13, R3-19)**: Every provider
-  subprocess spawn in `driver-codex-app`, `driver-claude-wire`, and
-  `driver-agy-acp` (session start, session resume, and session-less version
+  subprocess spawn in `driver-codex-app`, `driver-claude-wire`,
+  `driver-agy-acp`, and `driver-grok-acp` (session start, session resume, and session-less version
   probes) removes any inherited `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN`,
   never adds any `DOLGORAE_*` variable to the provider process environment, and
   sets `AQUARIUM_CONTEXT` only when the session or resume specification

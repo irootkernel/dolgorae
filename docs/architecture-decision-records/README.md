@@ -5,7 +5,7 @@ rejected alternatives for Dolgorae v2.
 
 ## ADR-001: Dolgorae v2 Clean-Break Multi-Provider Actor Architecture
 
-- **Status**: Accepted (Decisions 1, 3, and 5 amended by `ADR-002`)
+- **Status**: Accepted (Decisions 1, 3, and 5 amended by `ADR-002`; Decisions 1 and 3 amended by `ADR-004`)
 - **Date**: 2026-11-26
 - **Scope**: Entire Dolgorae v2 repository (`feat/v2-actor-core`; v0.1.4 preserved on `legacy/v0.1.4` at `b083146`)
 
@@ -47,7 +47,7 @@ complexity and lock every consumer to Codex-specific assumptions.
 
 ## ADR-002: Driver Runtime Crate, Unified Driver Contract, Session Constraints, and Activity Status
 
-- **Status**: Accepted
+- **Status**: Accepted (Amendments 1 and 4 and Decision 6 amended by `ADR-004`)
 - **Date**: 2026-11-30
 - **Scope**: Workspace layout and mechanical guards, all three Tier-1 drivers (`driver-codex-app`, `driver-claude-wire`, `driver-agy-acp`), `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, `dolgorae-cli`, and consumer daemon topology
 - **Amends**: `ADR-001` Decisions 1, 3, and 5
@@ -582,3 +582,36 @@ Gul is becoming the single Aquarium cockpit frontend and links records across to
 - `TASK-139` adds SPI `env`, core export composition, minimal driver spawn hygiene within each driver's 2,200-line budget, and updates `drivers-v2.md`.
 - `TASK-140` adds isolated black-box E2E coverage and records authorized live CLI propagation observations in `drivers-v2.md`.
 - Existing Gul v2 consumers require no change because all response additions are additive and only provider child environment scrubbing changes for sessions that supply no references.
+
+## ADR-004: Expanding Dolgorae v2 to a 10-Crate Workspace with `driver-grok-acp`
+
+- **Status**: Accepted
+- **Date**: 2026-12-16
+- **Scope**: Workspace layout and mechanical guards (`tools/check_v2_guards.py`), `dolgorae-driver-runtime`, `driver-grok-acp`, `dolgorae-cli`, and canonical documentation (`docs/architecture/README.md`, `docs/protocol/drivers-v2.md`, `docs/roadmap/README.md`, `docs/specs/README.md`, `AGENTS.md`, `README.md`, `skills/use-dolgorae/SKILL.md`)
+- **Amends**: `ADR-001` Decisions 1 and 3; `ADR-002` Amendments 1 and 4 and Decision 6
+
+### Context
+
+On 2026-11-30, Cursor CLI (`cursor-agent`) and Grok CLI (`grok 1.0.x`) were unified into **Grok Build CLI v2.0** (`grok 2.0.21 [unified]`), superseding standalone `cursor-agent`. Live characterization in `TASK-144` (`docs/protocol/drivers-v2.md` §3a and §4.4) confirmed that `grok 2.0.21` exposes a Tier-1 structured ACP v1 JSON-RPC 2.0 stdio protocol via `grok agent --no-leader stdio` with subscription authentication (`grok whoami --format json`, `grok about --json`), native `session/new`, `session/set_model`, `session/set_config_option` (`reasoning_effort`), `session/prompt`, `session/cancel`, `session/resume`, `session/close`, `session/request_permission`, stdio MCP injection, and `AQUARIUM_CONTEXT` forwarding into both shell commands and injected stdio MCP servers.
+
+### Decision
+
+1. **10-Crate Workspace Membership**: Expand Dolgorae v2 from 9 to 10 workspace crates by adding `crates/drivers/driver-grok-acp` (`driver_id = "grok-acp"`, default binary `"grok"`, override `DOLGORAE_GROK_BIN`) following the uniform five-module layout (`lib`, `launch`, `protocol`, `translate`, `session`) within the existing `<= 2,200` physical production line budget per `driver-*` crate.
+2. **Mechanical Guard Updates (`tools/check_v2_guards.py`)**:
+   - Add `"driver-grok-acp"` to `EXPECTED_DRIVER_CRATES` (10 exact workspace crates).
+   - Add `grok` (`\bgrok\b`, case-insensitive) to `BANNED_TERM_PATTERNS` so `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` remain strictly provider-neutral.
+   - Keep `CORE_GROUP_BUDGET = 22,000`, `DRIVER_RUNTIME_BUDGET = 2,000`, and `DRIVER_BUDGET = 2,200` unchanged.
+3. **Extended Subscription-Only API-Key Scrubbing**: Add `XAI_API_KEY` and `CURSOR_API_KEY` to `DENIED_API_KEY_ENV_VARS` in `dolgorae-driver-runtime` (observed live on `grok 2.0.21` that `CURSOR_API_KEY` overrides cached OAuth credentials immediately).
+4. **Honest Constraint Reporting on `grok 2.0.21`**: Live `TASK-144` probes showed that top-level `--tools`, `--sandbox`, `--disable-web-search`, `--no-subagents`, `--no-memory`, and `GROK_HOME` do not remove built-in tools, user hooks, or ambient user MCP servers inside `grok agent --no-leader stdio`, and `session/new` connects MCP servers asynchronously without rejecting nonexistent binaries synchronously. Therefore `driver-grok-acp` sets `supports_caller_mcp_attach_verification() -> false`, fails closed (`DriverError::Unsupported`) when `required: true` is requested for unenforceable constraints, and reports them honestly as `unverified` when `required: false`.
+
+### Rejected Alternatives
+
+1. **Separate `driver-cursor-acp` crate for legacy `cursor-agent`**: Rejected. Legacy `cursor-agent` is merged into and superseded by unified `grok 2.0.21`; maintaining a separate crate for a deprecated CLI adds permanent guard and testing overhead with no forward path.
+2. **Shared ACP helper crate between `driver-agy-acp` and `driver-grok-acp`**: Rejected. Extracting an ACP crate would violate `ADR-002`'s strict 2-layer driver dependency rule (`driver-*` may depend only on `dolgorae-spi` and `dolgorae-driver-runtime`), would leak `acp` into `dolgorae-driver-runtime` (which stays protocol-neutral at `1,995 / 2,000` lines), and would conflate Agy-specific quirks (`thought_level`, flat `mcp_<server>_<tool>`, `--gemini-dir`) with Grok-specific quirks (`reasoning_effort`, `MCPTool`/`<server>__<tool>`, `stopReason: "cancelled"` without `cancellationCategory` on permission denial, `grok whoami`/`about`).
+3. **Embedding `zcode` or bundling `driver-zcode-app` in this ADR**: Deferred. `zcode` (`zcode app-server`) is an independent provider decision and remains out of scope for `ADR-004` / `EPIC-038`.
+
+### Consequences
+
+- `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` require zero production changes.
+- All four Tier-1 drivers (`codex-app`, `claude-wire`, `agy-acp`, `grok-acp`) share one `dolgorae-driver-runtime`, one 18-scenario conformance suite, and one 4-driver black-box `activity_status` parity suite.
+

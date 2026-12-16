@@ -3,7 +3,7 @@
 This document owns the workspace topology, crate dependency boundaries, line
 budgets, state ownership, and explicit non-goals of Dolgorae v2.
 
-## 1. Nine-Crate Cargo Workspace
+## 1. Ten-Crate Cargo Workspace
 
 Dolgorae v2 is organized as a Rust 2024 workspace (`rust-version = "1.97.1"`,
 `resolver = "3"`) with workspace-wide `unsafe_code = "deny"` and
@@ -21,6 +21,7 @@ crates/
     driver-codex-app/         Tier-1 structured driver for `codex app-server --stdio`
     driver-claude-wire/       Tier-1 structured driver for `claude -p --verbose ... stream-json`
     driver-agy-acp/           Tier-1 structured driver for `agy acp --stdio --process-per-session`
+    driver-grok-acp/          Tier-1 structured driver for `grok agent --no-leader stdio`
 ```
 
 ## 2. Mechanical Dependency Rules
@@ -35,7 +36,7 @@ across all dependency kinds (`normal`, `dev`, and `build`):
    - Owns only driver traits, specs, capabilities, interaction types, normalized events, and `DriverError`. Must never contain cursors, revisions, SSE framing, HTTP 409 conflicts, or 256 KiB/64 MiB payload bounds.
 2. **Core / API / MCP isolation**:
    - `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` MUST NOT reach any `driver-*` crate or `dolgorae-driver-runtime` transitively across `normal`, `dev`, and `build` dependencies.
-   - Non-test source (excluding `#[cfg(test)]`; `#[cfg(feature = "test-support")]` modules remain scanned) in `spi`/`core`/`api`/`mcp` MUST NOT leak provider-specific wire vocabulary or legacy v0.1/consumer vocabulary (`codex`, `claude`, `agy`, `acp`, `app-server`, `thread/`, `session/prompt`, `Carrier`, `ControllerKind`, `zcode`, `herdr_core`, `libproc`).
+   - Non-test source (excluding `#[cfg(test)]`; `#[cfg(feature = "test-support")]` modules remain scanned) in `spi`/`core`/`api`/`mcp` MUST NOT leak provider-specific wire vocabulary or legacy v0.1/consumer vocabulary (`codex`, `claude`, `agy`, `grok`, `acp`, `app-server`, `thread/`, `session/prompt`, `Carrier`, `ControllerKind`, `zcode`, `herdr_core`, `libproc`).
 3. **Shared driver runtime (`dolgorae-driver-runtime`)**:
    - Intentionally omits the `driver-` prefix so `driver-*` remains reserved for provider adapters.
    - May depend within the workspace ONLY on `dolgorae-spi` (never on any `driver-*`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, or `dolgorae-cli`).
@@ -76,7 +77,8 @@ dolgorae serve (standalone same-user daemon; default `~/.dolgorae` or explicit `
    └── Driver Supervisors (one child process per active driver session)
          ├── driver-codex-app   ──stdio──▶ codex app-server --stdio
          ├── driver-claude-wire ──stdio──▶ claude -p --verbose ... stream-json
-         └── driver-agy-acp     ──stdio──▶ agy acp --stdio --process-per-session
+         ├── driver-agy-acp     ──stdio──▶ agy acp --stdio --process-per-session
+         └── driver-grok-acp    ──stdio──▶ grok agent --no-leader stdio
                 │
                 └── (optional Scoped MCP) ──stdio──▶ dolgorae mcp --scoped [--mailbox-profile full|self-only]
                                                         │ (DOLGORAE_ACTOR_TOKEN over UDS)
@@ -94,7 +96,7 @@ dolgorae serve (standalone same-user daemon; default `~/.dolgorae` or explicit `
 
 | Concern | Owner | Explicit Non-Goal in Dolgorae v2 |
 | --- | --- | --- |
-| Conversation history & LLM turns | Provider CLIs (`codex`, `claude`, `agy`) | Dolgorae does not re-implement LLM clients or raw HTTP provider APIs |
+| Conversation history & LLM turns | Provider CLIs (`codex`, `claude`, `agy`, `grok`) | Dolgorae does not re-implement LLM clients or raw HTTP provider APIs |
 | Multi-provider actor sessions, delegation, mailbox, approvals, artifacts | **Dolgorae v2** | No PTY scraping or screen-buffer parsing (Tier-1 structured protocols only) |
 | Desktop UI, mobile push, terminal tabs, user profile/carrier vocabulary | Consumers (e.g., Gul) | Gul vocabulary (`ControllerKind`, `Carrier`, `Profile`) never enters Dolgorae v2 API/SPI |
 | Cross-tool observation aggregation & correlation graphs | Gul cockpit (`irootkernel/gul`, `Aquarium interface set v1` @ `a53dd0f`) | Dolgorae does not aggregate, proxy, or relay another Aquarium tool's observations or resolve foreign `aq:*` references |

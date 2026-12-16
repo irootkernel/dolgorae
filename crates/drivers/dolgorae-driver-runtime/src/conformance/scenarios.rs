@@ -592,7 +592,7 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
     let driver = factory.driver_for_binary(wrapper);
     let expectations = factory.expectations();
 
-    // 1. probe(): strips all 5 API keys, AQUARIUM_CONTEXT, and DOLGORAE_ACTOR_TOKEN.
+    // 1. probe(): strips all 7 API keys (`DENIED_API_KEY_ENV_VARS`), AQUARIUM_CONTEXT, and DOLGORAE_ACTOR_TOKEN.
     let before = read_env_records(SCENARIO, &dump_file)?.len();
     let caps = timed_op(SCENARIO, "probe via env wrapper", driver.probe())
         .await?
@@ -647,7 +647,7 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
         Some(start_ctx),
     )?;
 
-    // 3. start_session() with empty env removes inherited AQUARIUM_CONTEXT and all 5 API keys.
+    // 3. start_session() with empty env removes inherited AQUARIUM_CONTEXT and all 7 API keys (`DENIED_API_KEY_ENV_VARS`).
     let before = records.len();
     let s2 = timed_op(
         SCENARIO,

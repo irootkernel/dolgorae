@@ -25,6 +25,7 @@ crates/
     driver-codex-app/         Tier-1 structured driver for `codex app-server --stdio`
     driver-claude-wire/       Tier-1 structured driver for `claude -p --verbose ... stream-json`
     driver-agy-acp/           Tier-1 structured driver for `agy acp --stdio --process-per-session`
+    driver-grok-acp/          Tier-1 structured driver for `grok agent --no-leader stdio`
 ```
 
 ## Toolchain and Verification
@@ -52,7 +53,7 @@ See [docs/README.md](docs/README.md) for the canonical authority map:
 
 - [docs/specs/README.md](docs/specs/README.md) — Product specification
 - [docs/architecture/README.md](docs/architecture/README.md) — Workspace architecture and invariants
-- [docs/architecture-decision-records/README.md](docs/architecture-decision-records/README.md) — Architecture decision records (ADR-001, ADR-002)
+- [docs/architecture-decision-records/README.md](docs/architecture-decision-records/README.md) — Architecture decision records (ADR-001 through ADR-004)
 - [docs/protocol/openapi-v2.yaml](docs/protocol/openapi-v2.yaml) — UDS HTTP/1.1 JSON + SSE OpenAPI 3.1 contract
 - [docs/protocol/mcp-v2.md](docs/protocol/mcp-v2.md) — External Host and Scoped Actor MCP contract
 - [docs/protocol/drivers-v2.md](docs/protocol/drivers-v2.md) — Tier-1 CLI protocol mappings

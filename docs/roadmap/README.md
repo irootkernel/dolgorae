@@ -38,6 +38,7 @@ trailers:
 6. `EPIC-033` follows `EPIC-030` and the Gul release that reads the capability fields added by `TASK-110`.
 7. `EPIC-036` is independent of the driver sequence. It runs alongside `EPIC-027`, which produces only documents, and completes before `EPIC-028` starts, so that the shared runtime port inherits a tested behavior. `EPIC-028` and `TASK-108` carry that dependency. Its store change therefore lands before `TASK-118` splits the store.
 8. `EPIC-037` is optional. It follows `EPIC-036` and depends on no other Epic. Master decides whether and when it runs. Its store changes land either before `TASK-118` starts or after it completes.
+9. `EPIC-038` follows `EPIC-031`. It adds the unified Grok Build CLI v2.0 driver (`driver-grok-acp`, superseding legacy `cursor-agent`) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
 
 Sections below appear in delivery order, not in ID order. `EPIC-037` comes last
 because it has no fixed slot.
@@ -1549,3 +1550,78 @@ Epic acceptance: Gul can read Dolgorae's contract digest, operation classes,
 and error table from the daemon; a state-changing request leaves an audit
 record of its client context; and every client that sends none of the new
 inputs behaves as it did before.
+
+## EPIC-038: Unified Grok Build CLI v2.0 Driver (`driver-grok-acp`)
+
+Status: `COMPLETED`
+Depends on: `EPIC-031`.
+
+Goal: Add `driver-grok-acp` (`driver_id = "grok-acp"`) targeting the unified
+Grok Build CLI v2.0 (`grok 2.0.21 [unified]`, invoked via `grok agent
+--no-leader stdio`), which supersedes legacy `cursor-agent`. Keep
+`dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` untouched,
+extend shared child-process API-key scrubbing with `XAI_API_KEY` and
+`CURSOR_API_KEY`, and verify conformance and 4-driver activity-status parity.
+
+### TASK-144: Characterize Grok 2.0.21 and Record ADR-004
+
+Status: `COMPLETED`
+Depends on: `EPIC-031`.
+
+Characterized `grok 2.0.21` (`grok agent --no-leader stdio`, `grok whoami
+--format json`, `grok about --json`) in isolated temporary workspaces without
+mutating `~/.dolgorae` or `~/.grok`, recorded `ADR-004` (10-crate workspace
+expansion, `grok` banned-term guard, `XAI_API_KEY`/`CURSOR_API_KEY` scrubbing,
+and dropping separate `driver-cursor-acp`), documented the 20-dimension matrix
+and 4-provider constraint table in `docs/protocol/drivers-v2.md`, and aligned
+`docs/architecture/README.md`, `docs/specs/README.md`, `docs/roadmap/README.md`,
+`AGENTS.md`, `README.md`, and `skills/use-dolgorae/SKILL.md`.
+
+### TASK-145: Expand Guards, Shared Env Scrubbing, and Implement Base `driver-grok-acp`
+
+Status: `COMPLETED`
+Depends on: `TASK-144`.
+
+Expanded `tools/check_v2_guards.py` and `tools/test_check_v2_guards.py` to 10
+workspace crates (`driver-grok-acp`) plus `grok` banned-term scanning, added
+`XAI_API_KEY` and `CURSOR_API_KEY` to `DENIED_API_KEY_ENV_VARS` in
+`dolgorae-driver-runtime` (`1,995 / 2,000` prod lines), implemented the
+five-module `driver-grok-acp` crate (`lib`, `launch`, `protocol`, `translate`,
+`session`; `2,199 / 2,200` prod lines) wired into `dolgorae-cli`, and passed all
+10 shared base conformance scenarios + negative controls and runtime env/exit
+proof tests against `tests/fake_grok_acp.py`.
+
+### TASK-146: Meet the Session Constraint Contract on Grok
+
+Status: `COMPLETED`
+Depends on: `TASK-145`.
+
+Implemented `EPIC-034` session constraints, effective settings reporting,
+subscription-only auth enforcement (`grok whoami --format json` + `grok about
+--json` + `-32000 Auth` classification), truthful `unverified`/fail-closed
+reporting for constraints not enforced under `grok agent --no-leader stdio`,
+caller MCP silent `allow` matching (`MCPTool` `<server>__<tool>`), extended
+`ToolActivity` extraction with per-turn `toolCallId` metadata carry-over, and
+passed shared constraint conformance scenarios `11`–`18` plus
+`tests/grok_constraints.rs`.
+
+### TASK-147: Verify Grok 2.0.21 Live and 4-Driver Activity Status Parity
+
+Status: `COMPLETED`
+Depends on: `TASK-146`.
+
+Added opt-in isolated live verification (`tests/live_grok_constraints.rs`,
+`DOLGORAE_LIVE_SMOKE=1`), verified all 5 live tests (`live_grok_01`–`05`)
+against installed `grok 2.0.21` (calibrating `CLOSE_RPC_TIMEOUT = 3s`,
+`session/resume` retry on `held_by_other_process` / `quitting_grok`,
+`tool_call -> tool_call_update` metadata carry-over for `paths_written`, and
+`AQUARIUM_CONTEXT` forwarding into `mcpServers[].env`), registered `"2.0.21"` in
+`QUALIFIED_VERSIONS`, extended `crates/dolgorae-cli/tests/activity_status_parity.rs`
+and `cli_e2e.rs` to all four Tier-1 drivers, and passed full `make test`.
+
+Epic acceptance: `driver-grok-acp` passed all 18 shared conformance scenarios
+plus 8 negative controls, passed 4-driver `activity_status_parity` and `cli_e2e`,
+passed all 5 isolated live verification tests on `grok 2.0.21`, stayed within
+production line budgets (`dolgorae-driver-runtime: 1995/2000`,
+`driver-grok-acp: 2199/2200`, core group `20251/22000`), and passed full
+`make test`.

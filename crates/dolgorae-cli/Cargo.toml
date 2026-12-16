@@ -21,6 +21,7 @@ dolgorae-spi.workspace = true
 driver-agy-acp.workspace = true
 driver-claude-wire.workspace = true
 driver-codex-app.workspace = true
+driver-grok-acp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

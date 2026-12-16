@@ -286,6 +286,7 @@ dependencies = [
  "driver-agy-acp",
  "driver-claude-wire",
  "driver-codex-app",
+ "driver-grok-acp",
  "serde",
  "serde_json",
  "thiserror",
@@ -388,6 +389,18 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "driver-grok-acp"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "dolgorae-driver-runtime",
+ "dolgorae-spi",
+ "serde_json",
+ "tokio",
  "uuid",
 ]
 

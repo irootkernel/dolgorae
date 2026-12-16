@@ -1,7 +1,7 @@
 # Dolgorae v2 Tier-1 Driver Protocol Mappings
 
 This document records the local CLI wire protocols, behavioral quirks, live
-characterization matrices, and offline test-fake discrepancies for the three
+characterization matrices, and offline test-fake discrepancies for the four
 Tier-1 structured drivers in `crates/drivers/`. Every driver implements
 `dolgorae_spi::AgentDriver` and `DriverSession`, keeps native ID and permission
 grant mappings private, and exposes only opaque `String` IDs and
@@ -381,8 +381,8 @@ grant mappings private, and exposes only opaque `String` IDs and
     disabled web/network tools.
   - **Billing/cloud env scrubbing & two-phase `usage_billed` enforcement**:
     strips `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`,
-    `CLAUDE_CODE_USE_VERTEX`, and `CLAUDE_CODE_USE_FOUNDRY` alongside the five
-    shared API-key variables across `probe()`, `claude auth status --json`,
+    `CLAUDE_CODE_USE_VERTEX`, and `CLAUDE_CODE_USE_FOUNDRY` alongside the seven
+    shared API-key variables (`DENIED_API_KEY_ENV_VARS`) across `probe()`, `claude auth status --json`,
     `start_session()`, and `resume_session()`. Runs `claude auth status --json`
     before session creation/resume returns (running inside the private `0700`
     temp dir without workspace `.claude/settings.json` when `--setting-sources ""`
@@ -594,7 +594,7 @@ grant mappings private, and exposes only opaque `String` IDs and
       (`provider_reported`), maps `login_required` to
       `AuthMode::LoginRequired`, and reports `{ value: "unknown", evidence:
       "unverified" }` when signals are missing, ambiguous, or disagree; also
-      strips `GOOGLE_GENAI_USE_VERTEXAI` alongside the 5 shared API-key env vars
+      strips `GOOGLE_GENAI_USE_VERTEXAI` alongside the 7 shared API-key env vars
       on every spawn including `probe()`.
     - **Unverified boundaries, `tool_surface`, & `web_search` decoupling**:
       passes `--sandbox` when `write_scope` or `network_access: false` is
@@ -673,6 +673,27 @@ grant mappings private, and exposes only opaque `String` IDs and
      appends schema instructions via `_meta.antigravity.systemPrompt.append`,
      and `dolgorae-core` validates the final output.
 
+## 3a. `driver-grok-acp` — Grok Build CLI v2.0 (`grok 2.0.21`)
+
+- **Invocation**: `grok --permission-mode default agent --no-leader stdio` (with child `current_dir(&spec.workspace)`). Supersedes legacy `cursor-agent` after the 2026-11-30 Grok Build v2.0 unification (`ADR-004`).
+- **Environment hygiene**: `dolgorae-driver-runtime` strips `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CLAUDE_API_KEY`, `XAI_API_KEY`, `CURSOR_API_KEY`, `DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT` on every `probe()`, auth-check, `start_session()`, and `resume_session()` spawn. Live `TASK-144` probes verified that `CURSOR_API_KEY` immediately overrides cached OAuth credentials on `grok 2.0.21`.
+- **Pre-creation auth check**: Runs `grok whoami --format json` and `grok about --json` with scrubbed env before spawning `agent stdio` (or falls back to `unknown`/`unverified` if unavailable):
+  - `whoami.isAuthenticated == true` + non-empty `about.subscriptionTier` (e.g., `"Super"`) -> `AuthMode::Subscription` (`provider_reported`).
+  - `whoami.isAuthenticated == false` -> `AuthMode::LoginRequired` (`provider_reported`) or `-32000: Authentication required` on `session/new` mapped to `DriverErrorKind::Auth`.
+  - Any explicit API-key / usage-billed signal -> rejected pre-creation with `DriverErrorKind::Auth`.
+- **Handshake**:
+  1. `initialize` (`{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "dolgorae", "version": "..."}}`) returns `protocolVersion`, `agentCapabilities` (`loadSession: true`, `sessionCapabilities: {list, resume, close}`, `mcpCapabilities: {http, sse}`), `authMethods`, and `_meta` (`agentVersion: "2.0.21"`, `cancelRewind: true`, `mcpServers: []`, `modelState`).
+  2. `session/new` (`{"cwd": "<workspace>", "mcpServers": [...]}`) returns `sessionId`, `modes` (`default`, `plan`, `ask`), `models` (`currentModelId`, `availableModels`), `configOptions` (`model`, `reasoning_effort` with `category: "thought_level"` and values `low`/`medium`/`high`/`xhigh`, `fast`), and `_meta`.
+  3. Session configuration: `session/set_mode` (`default` / `plan` / `ask`), `session/set_model` (`{sessionId, modelId}`), and `session/set_config_option` (`{sessionId, configId: "reasoning_effort", value}`).
+- **Turns, streaming, interrupts, and teardown**:
+  - `session/prompt` streams `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `available_commands_update`) and returns `{stopReason, _meta: {modelId, usage: {inputTokens, outputTokens, totalTokens, cachedReadTokens, reasoningTokens}}}`.
+  - Provider-specific notifications (`_x.ai/*`) are safely ignored by the tolerant reader.
+  - **Denial vs explicit interrupt**: `grok 2.0.21` returns `stopReason: "cancelled"` both on explicit `session/cancel` (`_meta.cancellationCategory: "MidTurnAbort"`) and when a `session/request_permission` prompt is answered with `reject-once` (no `cancellationCategory`). `driver-grok-acp` tracks explicit host turn cancellation (`cancelling`) per turn so explicit interrupts emit `TurnTerminalStatus::Interrupted` while denial-ended turns emit `TurnTerminalStatus::Completed` per spec §11.2 #5.
+  - **MCP tool calls**: `session/request_permission` carries `toolCall.rawInput: {"variant": "MCPTool", "tool_name": "<server>__<tool>", "tool_input": {...}}` and completed `tool_call_update` carries `rawOutput: {"type": "MCP", "server_name": "<server>", "tool_name": "<tool>"}`. Because `session/new` connects MCP servers asynchronously and succeeds even on nonexistent binaries, `supports_caller_mcp_attach_verification()` remains `false`. Rather than relying on implicit parent `AQUARIUM_CONTEXT` inheritance into spawned stdio MCP servers (unobserved separately in §6), `driver-grok-acp` propagates session `AQUARIUM_CONTEXT` into each `mcpServers[i].env` entry when not explicitly overridden.
+  - **Tool metadata carry-over**: `grok 2.0.21` omits `kind` and `title` on terminal `tool_call_update(status: "completed")` frames; `driver-grok-acp` retains `(kind, tool_name)` per `toolCallId` within the active turn so `paths_read` and `paths_written` remain populated on completed `ToolActivity` events.
+  - **Resume and close**: `session/resume` (`{sessionId, cwd, mcpServers}`) resumes persisted sessions across fresh processes. `session/close` (`{sessionId}`) returns `{_meta: {"x.ai/closeOutcome": "closed"}}` (typically ~0.6–0.9 s; `CLOSE_RPC_TIMEOUT = 3s`). Because SIGKILL after `CLOSE_GRACE = 500ms` can leave Grok's local `quitting_grok` session lease active for up to ~30 s (`-32600` with `data.code = "held_by_other_process"`), `driver-grok-acp` retries `session/resume` up to 5 times with 500 ms backoff when `held_by_other_process` is returned, while `SupervisedProcess` enforces PGID teardown and `ExitProof` on `close()`.
+  - **Constraints**: Live `TASK-144` / `TASK-147` probes showed that top-level `--tools`, `--sandbox`, `--disable-web-search`, `--no-subagents`, `--no-memory`, and `GROK_HOME` do not remove built-in tools, user hooks, or ambient user MCP servers inside `grok agent --no-leader stdio`. `driver-grok-acp` therefore fails closed (`DriverError::Unsupported`) when `required: true` is requested for those constraints and reports `unverified` when `required: false`. `QUALIFIED_VERSIONS` registers `&["2.0.21"]` (`TASK-147` / `EPIC-038`).
+
 ## 4. Verified Provider Characterization Matrix
 
 The initial `TASK-105` rounds drove the installed CLIs directly in isolated
@@ -680,7 +701,8 @@ temporary workspaces (outside the Dolgorae drivers), `TASK-127` subsequently
 verified `codex-cli 0.172.0` end-to-end through `driver-codex-app`, `TASK-114`
 verified `agy 1.5.25` end-to-end through `driver-agy-acp`, and `TASK-117` / `EPIC-030`
 verified `claude 2.1.337` and `claude 2.1.339` end-to-end through `driver-claude-wire`
-and the full `dolgorae serve` / CLI / `dolgorae mcp` stack in isolated
+and the full `dolgorae serve` / CLI / `dolgorae mcp` stack, and `TASK-144` / `TASK-147`
+characterized and verified `grok 2.0.21` end-to-end through `driver-grok-acp` in isolated
 temporary workspaces:
 
 - **2026-11-28 authorized live rounds (two rounds, direct CLI)**: `codex-cli 0.172.0`,
@@ -783,7 +805,7 @@ driver behavior.
 
 This section is the maintained side-by-side summary of what each Tier-1 driver
 currently enforces, reports as `unverified`, or rejects with
-`501 DRIVER_UNSUPPORTED`, derived from the live CLI observations in §4.1–§4.3
+`501 DRIVER_UNSUPPORTED`, derived from the live CLI observations in §4.1–§4.4
 and each driver's `AgentDriver` / `DriverSession` implementation.
 
 How to read statuses:
@@ -807,23 +829,23 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 
 #### Side-by-Side Capability & Constraint Summary
 
-| Setting / Capability | `driver-codex-app` (`codex-cli 0.172.0`) | `driver-agy-acp` (`agy 1.5.25`) | `driver-claude-wire` (`claude 2.1.339`) |
-| --- | --- | --- | --- |
-| `qualified_versions` | `["0.172.0"]` | `["1.5.25"]` | `["2.1.339"]` |
-| `auth_mode` (pre-creation) | `provider_reported` (`account/read`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `provider_reported` (`claude auth status --json`; rejects `usage_billed` pre-creation + post-creation `system/init` kill-switch with core snapshot persistence; `unknown`/`unverified` if unavailable/unrecognized) |
-| `write_scope` (`none`, `workspace_only`) | `provider_reported` (`readOnly`, or `workspaceWrite` with `excludeSlashTmp`, `excludeTmpdirEnvVar`, and `writableRoots` inside `cwd`) | `unverified` (`--sandbox` allows `/tmp` & `$TMPDIR` shell writes; native `write_file` runs outside terminal sandbox; ACP omits sandbox report) | `dolgorae_enforced` (`--restricted` confines file tools to workspace and refuses `/tmp` & outside writes + `--disallowedTools` for `none`; `unverified` if `tool_surface: full` or sandbox fault) |
-| `read_scope` (`workspace_only`) | `unverified` (outside-workspace and `/tmp` reads follow OS permissions) | `unverified` (unisolated `~/.gemini` allowed prompt-free outside reads; `--gemini-dir` restores `acp:read` prompts, but no enforceable contract) | `dolgorae_enforced` (`--restricted` confines file reads to workspace + `--add-dir` and refuses outside reads; `unverified` if `tool_surface: full` or sandbox fault) |
-| `read_roots` (non-empty list) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; best-effort `--add-dir` + driver write deny under `required: false`) | `dolgorae_enforced` (`features.read_roots = true`; `--restricted` + `--add-dir` for prompt-free reads + driver-side `FileChangeApproval` hard-deny across all policies; `unverified` if `tool_surface: full` or sandbox fault) |
-| `network_access` (`false` / `true`) | `provider_reported` (`sandbox.networkAccess`; `unverified` if omitted) | `unverified` (no network flag/ACP report; `--sandbox` network blocking depends on `--gemini-dir` vs host `~/.gemini` settings) | `dolgorae_enforced` (`--restricted` + shell/`WebFetch`/`Agent` removed when `false`; `unverified` if `tool_surface: full` or sandbox fault) |
-| `non_persistent_history` (`true`) | `provider_reported` (`features = true`; `thread.ephemeral`; sub-agents fail on ephemeral threads) | `unverified` (`features = false`; no ephemeral mode on `agy 1.5.25`) | `dolgorae_enforced` (`features = true`; `--no-session-persistence`; sets `session_capabilities.resume = false`; `--resume` fails with `No conversation found`) |
-| `tool_surface` | `dolgorae_enforced` (`enforcer: provider`; `unverified` if ambient MCP discovery fails or `none` conflicts with non-RO `write_scope`) | `unverified` (`enforcer: dolgorae`; no native tool removal; `read`, `search_web`, `invoke_subagent` start unprompted) | `dolgorae_enforced` (`enforcer: provider`; `--restricted` + exact `--tools` list including `--tools ""` for `none`; `unverified` on sandbox fault) |
-| `config_isolation` Group 1 (hooks, plugins, user MCPs; gates `required: true`) | `dolgorae_enforced` (`isolated: true` when ambient MCP discovery succeeds; `unverified` if discovery fails/truncates) | `unverified` (workspace `.agents/hooks.json` still runs; file OAuth fails `-32000 Auth` under `--gemini-dir`; `DF-V2-008`) | `dolgorae_enforced` (`isolated: true`; `--setting-sources ""` + `--strict-mcp-config` removes hooks, user MCPs, user/marketplace plugins, and hosted `claude.ai` connectors leaving only `@builtin`; cross-checked on `system/init`) |
-| `config_isolation` Group 2 (instructions, memory, skills) | `isolated: false` (`memory_removed: true`, `instructions_removed: false`, `skills_removed: false`; `provider_reported` when observed, else `unverified`) | `unverified` (`isolated: false`; `--gemini-dir` excludes `~/.gemini/config/` under Keychain, falls back unisolated on optional `-32000 Auth`) | `unverified` (`isolated: true`, `instructions_removed: true`, `memory_removed: true`, `skills_removed: true`; actively disabled via `--setting-sources ""` + `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, but `claude 2.1.339` omits protocol-level instruction/memory confirmation) |
-| `web_search` & `web_tool_mode` | `provider_reported` (`true`/`false`; `search_and_fetch`) | `provider_reported(true)` only (`search_only`); `web_search: false` is `unsupported` under `required: true` (`unverified` mismatch under `required: false`) | `dolgorae_enforced` (`true`/`false`, `web_tool_mode: search_only`; `WebFetch` removed under `--restricted`; 3-way decoupled; degrades only `web_search` to `unverified` if provider forces `WebSearch` under `optional(false)`) |
-| Caller `mcp_servers` attach verification | `provider_reported` (`mcpServerStatus/list` + `tool_count`; `mcp_allow_enforcer: dolgorae`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`; silent `allow_once` verified directly) | `provider_reported` (`supports_caller_mcp_attach_verification() == true`; bounded pre-turn `mcp_status` polling past `"pending"` + `tool_count`; provider-enforced `--allowedTools mcp__<server>__*`, `mcp_allow_enforcer: provider`) |
-| `output_schema` | `native_per_turn` (`native_enforcement: true`, `provider_reported`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) | `native_session_only` (`--json-schema` at launch: `provider_reported`, `native_enforcement: true`; conflicting per-turn override fails `400`; unbound per-turn override uses prompt guidance + Core validation: `dolgorae_enforced`, `native_enforcement: false`) |
-| `model_scope` / `effort_scope` | `per_turn` / `per_turn` | `session` / `session` (turn-level overrides restore session baseline) | `session` / `session` (per-turn `effort` reports `effort_applied: false` without failing) |
-| `resume` / `workspace_file_deletion` | `true` (non-ephemeral) / `true` | `true` / `false` (no native file-delete tool) | `true` (non-ephemeral) / `false` (no native file-delete tool) |
+| Setting / Capability | `driver-codex-app` (`codex-cli 0.172.0`) | `driver-agy-acp` (`agy 1.5.25`) | `driver-claude-wire` (`claude 2.1.339`) | `driver-grok-acp` (`grok 2.0.21`) |
+| --- | --- | --- | --- | --- |
+| `qualified_versions` | `["0.172.0"]` | `["1.5.25"]` | `["2.1.339"]` | `["2.0.21"]` |
+| `auth_mode` (pre-creation) | `provider_reported` (`account/read`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `provider_reported` (`claude auth status --json`; rejects `usage_billed` pre-creation + post-creation `system/init` kill-switch with core snapshot persistence; `unknown`/`unverified` if unavailable/unrecognized) | `provider_reported` (`grok whoami --format json` + `grok about --json`; scrubs `XAI_API_KEY` + `CURSOR_API_KEY`; rejects `usage_billed`; `-32000` -> `Auth`; `unknown`/`unverified` if unavailable) |
+| `write_scope` (`none`, `workspace_only`) | `provider_reported` (`readOnly`, or `workspaceWrite` with `excludeSlashTmp`, `excludeTmpdirEnvVar`, and `writableRoots` inside `cwd`) | `unverified` (`--sandbox` allows `/tmp` & `$TMPDIR` shell writes; native `write_file` runs outside terminal sandbox; ACP omits sandbox report) | `dolgorae_enforced` (`--restricted` confines file tools to workspace and refuses `/tmp` & outside writes + `--disallowedTools` for `none`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (top-level `--sandbox` does not enforce confinement inside `agent stdio`; under `ReadOnly`, selects the first advertised mode in order `read-only`, `read_only`, `ask`, `plan`, `default` (`ask` on live `2.0.21`) + driver hard-deny on `FileChangeApproval`) |
+| `read_scope` (`workspace_only`) | `unverified` (outside-workspace and `/tmp` reads follow OS permissions) | `unverified` (unisolated `~/.gemini` allowed prompt-free outside reads; `--gemini-dir` restores `acp:read` prompts, but no enforceable contract) | `dolgorae_enforced` (`--restricted` confines file reads to workspace + `--add-dir` and refuses outside reads; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable read-scope boundary under `agent stdio`) |
+| `read_roots` (non-empty list) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; best-effort `--add-dir` + driver write deny under `required: false`) | `dolgorae_enforced` (`features.read_roots = true`; `--restricted` + `--add-dir` for prompt-free reads + driver-side `FileChangeApproval` hard-deny across all policies; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; driver hard-denies `FileChangeApproval` writes targeting `read_roots`) |
+| `network_access` (`false` / `true`) | `provider_reported` (`sandbox.networkAccess`; `unverified` if omitted) | `unverified` (no network flag/ACP report; `--sandbox` network blocking depends on `--gemini-dir` vs host `~/.gemini` settings) | `dolgorae_enforced` (`--restricted` + shell/`WebFetch`/`Agent` removed when `false`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable network-disable control in `agent stdio`) |
+| `non_persistent_history` (`true`) | `provider_reported` (`features = true`; `thread.ephemeral`; sub-agents fail on ephemeral threads) | `unverified` (`features = false`; no ephemeral mode on `agy 1.5.25`) | `dolgorae_enforced` (`features = true`; `--no-session-persistence`; sets `session_capabilities.resume = false`; `--resume` fails with `No conversation found`) | `unverified` (`features = false`; no ephemeral mode on `grok 2.0.21`) |
+| `tool_surface` | `dolgorae_enforced` (`enforcer: provider`; `unverified` if ambient MCP discovery fails or `none` conflicts with non-RO `write_scope`) | `unverified` (`enforcer: dolgorae`; no native tool removal; `read`, `search_web`, `invoke_subagent` start unprompted) | `dolgorae_enforced` (`enforcer: provider`; `--restricted` + exact `--tools` list including `--tools ""` for `none`; `unverified` on sandbox fault) | `unverified` (`enforcer: dolgorae`; top-level `--tools` does not remove built-in tools inside `agent stdio`) |
+| `config_isolation` Group 1 (hooks, plugins, user MCPs; gates `required: true`) | `dolgorae_enforced` (`isolated: true` when ambient MCP discovery succeeds; `unverified` if discovery fails/truncates) | `unverified` (workspace `.agents/hooks.json` still runs; file OAuth fails `-32000 Auth` under `--gemini-dir`; `DF-V2-008`) | `dolgorae_enforced` (`isolated: true`; `--setting-sources ""` + `--strict-mcp-config` removes hooks, user MCPs, user/marketplace plugins, and hosted `claude.ai` connectors leaving only `@builtin`; cross-checked on `system/init`) | `unverified` (`GROK_HOME` does not suppress user hooks or ambient user MCPs in `grok 2.0.21`) |
+| `config_isolation` Group 2 (instructions, memory, skills) | `isolated: false` (`memory_removed: true`, `instructions_removed: false`, `skills_removed: false`; `provider_reported` when observed, else `unverified`) | `unverified` (`isolated: false`; `--gemini-dir` excludes `~/.gemini/config/` under Keychain, falls back unisolated on optional `-32000 Auth`) | `unverified` (`isolated: true`, `instructions_removed: true`, `memory_removed: true`, `skills_removed: true`; actively disabled via `--setting-sources ""` + `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, but `claude 2.1.339` omits protocol-level instruction/memory confirmation) | `unverified` (`isolated: false`; no isolation confirmation in `agent stdio`) |
+| `web_search` & `web_tool_mode` | `provider_reported` (`true`/`false`; `search_and_fetch`) | `provider_reported(true)` only (`search_only`); `web_search: false` is `unsupported` under `required: true` (`unverified` mismatch under `required: false`) | `dolgorae_enforced` (`true`/`false`, `web_tool_mode: search_only`; `WebFetch` removed under `--restricted`; 3-way decoupled; degrades only `web_search` to `unverified` if provider forces `WebSearch` under `optional(false)`) | `unverified` (`web_tool_mode: unknown`; top-level `--disable-web-search` not verified in `agent stdio`; fails closed on `required: true`) |
+| Caller `mcp_servers` attach verification | `provider_reported` (`mcpServerStatus/list` + `tool_count`; `mcp_allow_enforcer: dolgorae`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`; silent `allow_once` verified directly) | `provider_reported` (`supports_caller_mcp_attach_verification() == true`; bounded pre-turn `mcp_status` polling past `"pending"` + `tool_count`; provider-enforced `--allowedTools mcp__<server>__*`, `mcp_allow_enforcer: provider`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `session/new` connects MCPs asynchronously and accepts nonexistent binaries; silent `allow_once` matches `MCPTool` `<server>__<tool>`) |
+| `output_schema` | `native_per_turn` (`native_enforcement: true`, `provider_reported`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) | `native_session_only` (`--json-schema` at launch: `provider_reported`, `native_enforcement: true`; conflicting per-turn override fails `400`; unbound per-turn override uses prompt guidance + Core validation: `dolgorae_enforced`, `native_enforcement: false`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) |
+| `model_scope` / `effort_scope` | `per_turn` / `per_turn` | `session` / `session` (turn-level overrides restore session baseline) | `session` / `session` (per-turn `effort` reports `effort_applied: false` without failing) | `session` / `session` (`session/set_model`, `session/set_config_option("reasoning_effort")`) |
+| `resume` / `workspace_file_deletion` | `true` (non-ephemeral) / `true` | `true` / `false` (no native file-delete tool) | `true` (non-ephemeral) / `false` (no native file-delete tool) | `true` / `false` |
 
 #### Consolidated `unverified` & Unsupported Function List by Provider
 
@@ -860,6 +882,16 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 | `config_isolation` Group 1 runtime downgrade | `dolgorae_enforced` pre-turn; downgrades to `unverified` on `system/init` leak | If a future CLI release leaks non-`@builtin` plugins, `mcp__claude_ai_*` hosted connectors, or undeclared `mcp_servers` in `system/init` despite `--setting-sources ""` + `--strict-mcp-config`, `reconcile_init_settings` downgrades Group 1 truthfully. | Persisted to the durable session snapshot on `TurnCompleted`/`SessionClosed`. |
 | `web_search: false` when provider forces `WebSearch` | `unverified` mismatch (`required: true` → `501`) | If a provider version retains `WebSearch` despite `--tools`/`--disallowedTools`, `web_search: optional(false)` 3-way decoupling marks only `web_search` `unverified(true)` without downgrading `tool_surface`, `network_access`, or `config_isolation` (when `web_search` is omitted or `required: false` is not requested, undecoupled `tool_surface` and `network_access: false` also downgrade to `unverified`). | Fails closed under `required: true`; proceeds with honest `unverified` mismatch under `required: false`. |
 | `workspace_file_deletion`, per-turn native `output_schema`, & per-turn `effort` | `workspace_file_deletion: false`; `output_schema: native_session_only`; `effort_scope: session` | Claude has no native file-delete tool, binds `--json-schema` at process launch, and applies `--effort` per session. | Conflicting per-turn `output_schema_override` fails `400`; unbound sessions use prompt guidance + Core JSON Schema validation; per-turn `effort` reports `effort_applied: Some(false)` without failing. |
+
+**`driver-grok-acp` (`grok 2.0.21`)**
+
+| Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
+| --- | --- | --- | --- |
+| `write_scope`, `read_scope`, `network_access`, `tool_surface`, `web_search` | `unverified` (`required: true` → `501`) | Top-level `--sandbox`, `--tools`, `--disable-web-search`, `--no-subagents`, and `--no-memory` do not enforce confinement or remove built-in tools inside `grok agent --no-leader stdio`. | Under `ReadOnly`, selects the first advertised mode in order `read-only`, `read_only`, `ask`, `plan`, `default` (`ask` on live `2.0.21`) and hard-denies `FileChangeApproval`; denies disallowed prompted tool categories via ACP callbacks (`enforcer: dolgorae`). Promote when Grok Build CLI enforces and reports per-session containment in ACP. |
+| `read_roots` (non-empty) & `non_persistent_history` | `unverified` (`features = false`; `required: true` → `501`) | `grok 2.0.21` lacks native read-only directory mounts and ephemeral/non-persistent session flags. | Hard-denies `FileChangeApproval` writes targeting `read_roots` (`[]` is `dolgorae_enforced([])`); runs normal persistent resumable sessions. Promote when Grok adds native read-only mounts and ephemeral sessions. |
+| `config_isolation` (Group 1 & Group 2) | `unverified` (`required: true` → `501`) | Setting `GROK_HOME` does not suppress `~/.grok` hooks or ambient user MCP servers inside `agent stdio`. | Reports Group 1 and Group 2 `isolated: false` + `unverified`. Promote when Grok supports isolated per-session configuration without leaking user hooks or MCPs. |
+| Caller `mcp_servers` attach verification | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`) | `session/new` starts MCP servers asynchronously and accepts nonexistent binaries without reporting attach status. | Internal `"dolgorae"` mailbox MCP works (with `AQUARIUM_CONTEXT` propagated into `mcpServers[].env`); caller-declared MCPs remain blocked at `CoreEngine` until Grok reports synchronous attach status. |
+| Native `output_schema` & `workspace_file_deletion` | `prompt_validated` (`native_enforcement: false`); `workspace_file_deletion: false` | ACP v1 lacks a native `outputSchema` parameter and Grok has no dedicated file-delete tool contract. | Prepends role and JSON schema instructions on turn 1 + Core JSON Schema validation (`dolgorae_enforced`). |
 
 ### 4.1 Codex (`codex-cli 0.172.0`)
 
@@ -903,7 +935,7 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 | 11. Inherited `HC_TERMINAL_ID` | `2.1.332` | `observed` | Inheriting `HC_TERMINAL_ID` produces zero terminal escape or OSC 7501 sequences on stdout or stderr (`TASK-105` on `2.1.332`; not separately re-probed on `2.1.337`). |
 | 12. Provider configuration isolation | `2.1.337` | `observed` | Live-verified (`TASK-117` on `2.1.337`, direct CLI comparison + `live_claude_02`): compared against an unisolated session on the same machine that loaded workspace hooks, user MCPs, marketplace plugins, and hosted `claude.ai` connectors (`mcp__claude_ai_Claude_Docs__*`, `mcp__claude_ai_Google_Drive__*`), passing `--setting-sources ""` + `--strict-mcp-config --mcp-config <0600-file>` (even without `--restricted`) kept the OAuth subscription login, did not fire workspace `.claude/settings.json` hooks, ignored workspace `apiKeyHelper`, produced `mcp_servers: []`, removed all user/marketplace plugins and hosted `claude.ai` connectors (leaving only `@builtin` plugins), excluded both `CLAUDE.md` and `AGENTS.md`, and removed user/workspace/plugin skills (leaving only built-in slash commands). Without `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, Claude still included its auto-memory system prompt section; adding `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` removed the auto-memory section (`live_claude_02`). `driver-claude-wire` therefore reports `config_isolation.group_1` as `dolgorae_enforced` (`isolated: true`, cross-checked against `system/init`) and `group_2` as `isolated: true` with `evidence: "unverified"` (no protocol confirmation of instruction/memory suppression). |
 | 13. Native tool removal and containment | `2.1.337` | `observed` | Live-verified (`TASK-117` on `2.1.337`): `--tools ""` removes all built-in tools (`tools: ["mcp__live_echo__ping_echo"]` when only `live_echo` is attached, `live_claude_05a`); `--tools Read,Edit,Write,MultiEdit,NotebookEdit,Glob,Grep` with `--restricted` exposes `["Edit", "Glob", "Grep", "NotebookEdit", "Read", "Write"]` (`MultiEdit` is accepted without error and folded into `Edit` on `2.1.337`; `Bash`, `WebFetch`, `WebSearch`, and `Agent` are all absent). `--restricted` ignores user/project/local settings and confines file tools to working directories (`--add-dir` included); the `--restricted` + denylist variant without an explicit `tool_surface` constraint is carried forward from the `2.1.332` baseline observation. There is no native file-delete tool. |
-| 14. Auth mode reporting and API key override | `2.1.337` | `observed` | Live-verified (`TASK-117` on `2.1.337`): `claude auth status --json` works before session creation and reports `loggedIn: true`, `authMethod: "claude.ai"`, `apiProvider: "firstParty"`, `subscriptionType: "max"` (and in a workspace with `.claude/settings.json` `apiKeyHelper`, reports `authMethod: "api_key_helper"`, `apiKeySource: "apiKeyHelper"` without executing the helper). `driver-claude-wire` strips all five shared provider API-key variables, the four Claude billing/cloud override variables (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`), `DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT` across all spawns (verified live with poisoned parent env in `live_claude_01`), runs `claude auth status --json` in the private `0700` temp dir without workspace settings when `--setting-sources ""`/`--restricted` ignores workspace settings (or in `spec.workspace` for unconstrained sessions), and re-checks `system/init` `apiKeySource` post-creation with immediate kill-switch + durable Core snapshot persistence (`TASK-134`). |
+| 14. Auth mode reporting and API key override | `2.1.337` | `observed` | Live-verified (`TASK-117` on `2.1.337`): `claude auth status --json` works before session creation and reports `loggedIn: true`, `authMethod: "claude.ai"`, `apiProvider: "firstParty"`, `subscriptionType: "max"` (and in a workspace with `.claude/settings.json` `apiKeyHelper`, reports `authMethod: "api_key_helper"`, `apiKeySource: "apiKeyHelper"` without executing the helper). `driver-claude-wire` strips all seven shared provider API-key variables, the four Claude billing/cloud override variables (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`), `DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT` across all spawns (verified live with poisoned parent env in `live_claude_01`), runs `claude auth status --json` in the private `0700` temp dir without workspace settings when `--setting-sources ""`/`--restricted` ignores workspace settings (or in `spec.workspace` for unconstrained sessions), and re-checks `system/init` `apiKeySource` post-creation with immediate kill-switch + durable Core snapshot persistence (`TASK-134`). |
 | 15. Access-mode read and write scope | `2.1.337` | `observed (partial)` | Live-verified (`TASK-117` on `2.1.337`, `live_claude_02` and `live_claude_04`): `--restricted` confines file tools to the workspace and `--add-dir` directories and refuses outside-workspace `Read` and `/tmp` `Write` outright (`is_error: true`, `"--restricted confines the file tools to the working directory"`), while allowing in-workspace `Write`/`Edit` auto-approved under `AutoApproveScoped` with zero caller round trips (`live_claude_04`). `driver-claude-wire` preserves unconstrained Stage-1 launch arguments when no constraints are requested, always launches with `--permission-mode manual`, and evaluates `can_use_tool` with `os_sandboxed = false`. Live read/write boundaries against `/tmp` and outside-workspace paths without `--restricted` remain `unobserved`. |
 | 16. Caller-supplied MCP server | `2.1.337` | `observed` | Runs outside any provider sandbox (`2.1.332` and `2.1.337`). Verified live in `live_claude_05a` (`claude 2.1.337`): passing `--allowedTools mcp__live_echo__*` allows declared caller MCP tool calls silently at the provider level (`tool_result_meta.permission_decision: {decision: "accept", source: "config", reason_type: "rule"}`, zero `can_use_tool` prompts under `ApprovalPolicy::AutoDeny`, `mcp_allow_enforcer: "provider"`), with `ToolActivity.mcp_server == Some("live_echo")` and zero `env` secret leakage. Nonexistent MCP binaries fail pre-turn via `mcp_status` with `DriverError::Unsupported` (`live_claude_05b`). |
 | 17. Turn end after denied request | `2.1.337` | `observed` | Denying `can_use_tool` with `behavior: "deny", interrupt: false` returns the denial message to the tool call, emits `ToolActivity` with `outcome: Denied`, and ends the turn cleanly with `result` (`subtype: "success"`, `is_error: false`, `stop_reason: "end_turn"`) and an assistant explanation (re-verified live in `live_claude_03`). |
@@ -928,13 +960,38 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 | 11. Inherited `HC_TERMINAL_ID` | `1.5.20` | `observed` | Inheriting `HC_TERMINAL_ID` produces zero terminal escape or OSC 7501 sequences on stdout or stderr (`TASK-105` on `1.5.20`; not separately re-probed on `1.5.25`). |
 | 12. Provider configuration isolation | `1.5.25` | `observed (partial)` | Live-observed (`TASK-114` on `1.5.25`): (a) direct CLI probes confirmed `--gemini-dir <tmp> --include-default-customizations=false` with `current_dir(&spec.workspace)` excludes `~/.gemini/config/` (user rules, skills, plugins, ambient MCP servers, and user `hooks.json`) and restores `session/request_permission` (`kind: "read"`) prompting for outside-workspace `read_file` on both parent and `invoke_subagent` calls when Keychain supplies silent sign-in (whereas unisolated `~/.gemini` permitted outside-workspace reads without prompting, and without `current_dir`, parent-process CWD `AGENTS.md` leaked); (b) driver live test `live_agy_02c` confirmed workspace-local `.agents/hooks.json` still runs (justifying `hooks_removed: false` / `unverified`), while `ReadOnly` `session/request_permission` hard-deny still blocks `write_file` even when a `PreToolUse` hook returns `{"decision":"allow"}`; (c) direct CLI and driver tests confirmed file-backed `~/.gemini/antigravity-cli/antigravity-oauth-token` fails `session/new` with `-32000: Authentication required` under `--gemini-dir <tmp>` (`config_isolation: optional(true)` falls back once unisolated reporting all-`false`/`unverified`, while `required(true)` stays fail-closed) and `--include-default-customizations=false` alone does not exclude `~/.gemini/config/`. Unobserved live (`DF-V2-008`): real saved Agy user-level write permission grants ("Always Allow" for edits) under `--gemini-dir`. |
 | 13. Native tool removal and containment | `1.5.25` | `observed (partial)` | Live-observed (`TASK-114` on `1.5.25`): no launch flag or RPC removes individual built-in tools; containment relies on `session/request_permission` and mode selection. `search_web` runs without permission and cannot be removed. `invoke_subagent` starts without a `session/request_permission` prompt, while child subagent `write_file`, `run_command`, and (when isolated via `--gemini-dir`) outside-workspace `read_file` calls propagate to parent ACP `session/request_permission` and fail when denied (`live_agy_03d`; unisolated `~/.gemini` settings permitted outside-workspace reads without prompting, and subagent network egress remains `unobserved`). Under `--sandbox`, `run_command` writes outside `$TMPDIR`, to `read_roots`, and (in `default` mode, direct CLI probe) to workspace fail with `EPERM`, while `accept-edits` allows workspace shell writes (direct CLI probe), `/tmp` and `$TMPDIR` writes still succeed (`TMP_WRITE_RC=0`, `TMPDIR_WRITE_RC=0`, `live_agy_03b`), and shell network egress is blocked in an empty `--gemini-dir` (direct CLI probe) but follows `~/.gemini` user settings when unisolated (`live_agy_03b`). Native `write_file` runs in-process outside the terminal sandbox. |
-| 14. Auth mode reporting and API key override | `1.5.25` / `1.5.20` | `observed (partial)` | Live-observed (`1.5.19`–`1.5.25`, `live_agy_01` on `1.5.25`): subscription tier metadata is returned immediately in `session/new` `_meta.antigravity.tier` before session creation returns (`AuthMode::Subscription`, `provider_reported`). Direct CLI `GEMINI_API_KEY` non-override alongside Google OAuth was observed on `1.5.20` (`TASK-105`, not re-probed on `1.5.25`). `driver-agy-acp` strips the 5 shared API-key variables (`TASK-112`) plus `GOOGLE_GENAI_USE_VERTEXAI` and rejects `usage_billed` pre-creation (`TASK-133`). Unobserved: pure API-key authentication without an active Google OAuth login (testing would risk disturbing global login state). |
+| 14. Auth mode reporting and API key override | `1.5.25` / `1.5.20` | `observed (partial)` | Live-observed (`1.5.19`–`1.5.25`, `live_agy_01` on `1.5.25`): subscription tier metadata is returned immediately in `session/new` `_meta.antigravity.tier` before session creation returns (`AuthMode::Subscription`, `provider_reported`). Direct CLI `GEMINI_API_KEY` non-override alongside Google OAuth was observed on `1.5.20` (`TASK-105`, not re-probed on `1.5.25`). `driver-agy-acp` strips the 7 shared API-key variables (`TASK-112`, expanded in `TASK-145`) plus `GOOGLE_GENAI_USE_VERTEXAI` and rejects `usage_billed` pre-creation (`TASK-133`). Unobserved: pure API-key authentication without an active Google OAuth login (testing would risk disturbing global login state). |
 | 15. Access-mode read and write scope | `1.5.25` | `observed` | Live-observed (`TASK-114` on `1.5.25`): reading outside the workspace prompts (`kind: "read"`) under `--gemini-dir` isolation (both parent and child `invoke_subagent`), while unisolated `~/.gemini` settings permitted outside-workspace reads without prompting, and workspace / `--add-dir` reads are prompt-free. Under `AccessMode::ReadOnly`, `session/set_mode("default")` + driver-side `FileChangeApproval` hard-deny blocks edits even with a `PreToolUse` allow hook (`live_agy_02c`); under `AccessMode::WorkspaceWrite` + `AutoApproveScoped` in `default` mode, canonicalizing `workspace` and `FileChangeApproval` paths via `canonicalize_interaction_paths` lets in-workspace `write_file`/`edit_file` auto-approve with zero caller round trips even across symlinked workspace roots (`live_agy_04`). Under `--sandbox`, `/tmp` and `$TMPDIR` shell writes remain permitted (`live_agy_03b`), so `write_scope` and `read_scope` stay `unverified`. There is no native file-delete tool. |
 | 16. Caller-supplied MCP server | `1.5.25` | `observed` | Runs outside any provider sandbox (`1.5.19`–`1.5.25`). Every MCP tool call triggers `session/request_permission` (`kind: "other"`, `name: "mcp_<server>_<tool>"`, `title: "Run mcp_<server>_<tool>"`, with no separate structured server-identity field); `driver-agy-acp` (`TASK-133`) enforces the silent `allow_once` rule (`mcp_allow_enforcer: "dolgorae"`) for caller-declared calls (verified live with `live_echo` in `live_agy_05a` under `AutoDeny` with zero `InteractionRequested` events) and `"dolgorae"` mailbox calls while continuing to subject distinct undeclared ambient MCPs (see specs §13.6 flat-prefix residual) and form/URL elicitations to `approval_policy` (verified offline in `agy_constraints.rs`). |
 | 17. Turn end after denied request | `1.5.25` | `observed` | Rejecting `session/request_permission` (`optionId: "deny"`) ends `session/prompt` with `stopReason: "end_turn"` and no `agent_message_chunk`. The session stays usable for later turns (`1.5.19`–`1.5.25`). |
 | 18. Web tool scope and observability | `1.5.25` | `observed` | `search_web` runs without permission, performs web search only (no arbitrary URL fetch tool in the default ACP surface), and cannot be removed. `tool_call` and `tool_call_update` record `name: "search_web"`, `kind: "search"`, and `args.query` / `rawInput.query` (verified live in `live_agy_05c`), with empty `urls` / no returned URL list exposed. |
 | 19. Extra read-only directories (`read_roots`) | `1.5.25` | `observed` | Live-observed (`TASK-114`, `live_agy_03c` under `AutoApproveScoped`; offline tests cover all three approval policies): passing `--add-dir <dir>` allows prompt-free reads inside `<dir>`, while writing to `<dir>` triggers `session/request_permission` (`kind: "edit"` with target path in `locations`) and `driver-agy-acp` hard-denies it (including symlink, `..`, non-existent, and dangling-symlink paths verified offline). Because Agy has no native read-only directory mount flag and non-sandboxed shell commands or unisolated user permission grants can bypass ACP prompts, `driver-agy-acp` keeps `features.read_roots = Some(false)` and reports non-empty `read_roots` as `{ value: null, evidence: "unverified" }`. |
 | 20. Non-persistent provider history | `1.5.25` | `observed` | No non-persistent session flag or `session/new` parameter exists in `agy 1.5.25`; `non_persistent_history: required(true)` fails with `Unsupported` and sessions remain resumable via `session/resume` after `session/close` (`live_agy_01`, `live_agy_acp_smoke`). |
+
+### 4.4 Grok Build CLI v2.0 (`2.0.21`; `TASK-144` characterization, 2026-12-16)
+
+| Dimension | Version | Status | Verified behavior |
+| --- | --- | --- | --- |
+| 1. Launch arguments | `2.0.21` | `observed` | `grok --permission-mode default agent --no-leader stdio` launches ACP v1 over stdio; `grok --version` prints `grok 2.0.21 (87734434fd21, public 1.0.112) [unified]`. `agent --reasoning-effort high stdio` warns `--reasoning-effort has no effect on Grok's background service`. |
+| 2. Session start and resume | `2.0.21` | `observed` | `initialize` returns `protocolVersion: 1`, `sessionCapabilities: {list, resume, close}`, `_meta.agentVersion: "2.0.21"`; `session/new` returns `sessionId`, `modes`, `models`, `configOptions`; `session/resume` resumes persisted sessions across fresh processes; `session/close` returns `{_meta: {"x.ai/closeOutcome": "closed"}}`. |
+| 3. Complete turn frames | `2.0.21` | `observed` | `session/prompt` emits `session/update` (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, `available_commands_update`) plus `_x.ai/*` notifications and finishes with `{stopReason, _meta: {modelId, usage: {inputTokens, outputTokens, totalTokens, cachedReadTokens, reasoningTokens}}}`. |
+| 4. Approval, permission, and question requests | `2.0.21` | `observed (partial)` | Live-observed: `session/request_permission` for shell (`kind: "execute"`, `rawInput.variant: "Bash"`), file writes (`kind: "edit"`, `rawInput.variant: "Write"`, `file_path`), and MCP tools (`kind: "other"`, `rawInput.variant: "MCPTool"`, `tool_name: "<server>__<tool>"`), with `options` (`allow_always`, `allow_once`, `reject_once`). Replied with `{"outcome": {"outcome": "selected", "optionId": "..."}}`. |
+| 5. Interrupt | `2.0.21` | `observed` | `session/cancel` (`{sessionId}`) terminates the active turn with `stopReason: "cancelled"` and `_meta.cancellationCategory: "MidTurnAbort"`; subsequent turns succeed normally. |
+| 6. Structured output | `2.0.21` | `observed` | ACP v1 lacks native `outputSchema` on `session/prompt`; `driver-grok-acp` uses `OutputSchemaSupport::PromptValidated` + Core JSON Schema validation (`dolgorae_enforced`). |
+| 7. Model and effort scope | `2.0.21` | `observed` | Session-scoped via `session/set_model` (`{sessionId, modelId}`) and `session/set_config_option` (`{sessionId, configId: "reasoning_effort", value}` with `low`/`medium`/`high`/`xhigh`). (`thought_level` returns `-32602`.) |
+| 8. MCP server injection | `2.0.21` | `observed` | `session/new` `mcpServers` injects stdio MCP servers (`env: [{"name","value"}]`) and starts them asynchronously on the first turn; `session/new` succeeds even for nonexistent binaries without reporting attach status (`supports_caller_mcp_attach_verification() == false`). |
+| 9. Process crash and EOF | `2.0.21` | `observed (partial)` | Live-observed: `session/close` + closing stdin exits cleanly; closing stdin without `session/close` can leave the process alive past 5 s, requiring PGID `SIGTERM`/`SIGKILL` teardown (`SupervisedProcess`). |
+| 10. Expired auth, quota, and rate limits | `2.0.21` | `observed (partial)` | Live-observed: unauthenticated `session/new` returns JSON-RPC `-32000: Authentication required` (`DriverErrorKind::Auth`). Quota/rate-limit faults not provoked on live account. |
+| 11. Inherited `HC_TERMINAL_ID` | `2.0.21` | `unobserved` | Not separately probed on `2.0.21`; stdout carries pure JSON-RPC NDJSON frames. |
+| 12. Provider configuration isolation | `2.0.21` | `observed` | Setting `GROK_HOME=<tmp>` with copied `auth.json` keeps auth (`isAuthenticated: true`), but `grok agent --no-leader stdio` still loads `~/.grok` hooks (`user_prompt_submit`) and ambient user MCP servers (`total: 6`). `config_isolation` stays `unverified` (`required: true` -> `Unsupported`). |
+| 13. Native tool removal and containment | `2.0.21` | `observed` | Top-level `--tools Read --sandbox enabled --disable-web-search --no-subagents --no-memory` before `agent --no-leader stdio` did not remove built-in tools (`Shell`, `Write`, `StrReplace`, `Read`, `SendToAgent`, etc. all remained available). `tool_surface` stays `unverified` (`required: true` -> `Unsupported`). |
+| 14. Auth mode reporting and API key override | `2.0.21` | `observed (partial)` | `grok whoami --format json` reports `{status: "authenticated", isAuthenticated: true, hasAccessToken: true}` and `grok about --json` reports `subscriptionTier: "Super"`. Setting `CURSOR_API_KEY` immediately overrode cached OAuth (`isAuthenticated: false`, `subscriptionTier: null`), while `XAI_API_KEY` did not override OAuth. Both are scrubbed by `dolgorae-driver-runtime`. |
+| 15. Access-mode read and write scope | `2.0.21` | `observed` | Under `--permission-mode default`, writes prompt via `session/request_permission` (`kind: "edit"`), and rejecting blocks file creation. Because top-level `--sandbox` is not enforced in `agent stdio`, `write_scope` and `read_scope` stay `unverified`. |
+| 16. Caller-supplied MCP server | `2.0.21` | `observed` | Runs outside any provider sandbox. `session/request_permission` carries `rawInput: {"variant": "MCPTool", "tool_name": "<server>__<tool>"}` and completed `tool_call_update` carries `rawOutput: {"type": "MCP", "server_name": "<server>", "tool_name": "<tool>"}`. |
+| 17. Turn end after denied request | `2.0.21` | `observed` | Answering `session/request_permission` with `reject-once` blocks tool execution and ends `session/prompt` with `stopReason: "cancelled"` (without `_meta.cancellationCategory: "MidTurnAbort"`). `driver-grok-acp` distinguishes explicit host turn cancellation (`cancelling`) from denial-ended `cancelled` so denial-ended turns emit `TurnTerminalStatus::Completed`. |
+| 18. Web tool scope and observability | `2.0.21` | `observed (partial)` | `initialize._meta["x.ai/capabilities"].toolOverrides` lists `x_*` search flags as `false`; no verifiable `web_search` removal toggle exists on `agent stdio` (`web_tool_mode: unknown`, `web_search` `required: true` -> `Unsupported`). |
+| 19. Extra read-only directories (`read_roots`) | `2.0.21` | `observed (partial)` | No native read-only root mount in `agent stdio`; `features.read_roots = Some(false)`, `[]` is `dolgorae_enforced([])`, non-empty `read_roots` fails `required: true` (`Unsupported`) and hard-denies `FileChangeApproval` writes targeting `read_roots` on `required: false`. |
+| 20. Non-persistent provider history | `2.0.21` | `observed` | No ephemeral/non-persistent session flag or ACP parameter exists on `grok 2.0.21`; `features.non_persistent_history = Some(false)`. |
 
 ## 5. Offline Fake Discrepancies
 
@@ -1164,10 +1221,34 @@ required by `acp_conformance.rs` and `agy_runtime_env.rs` under
    (policy refusal when only `allow_always` is offered), `unknown_and_crash`
    (exit 42), and `ignore_term` (SIGKILL fallback reaper verification).
 
+### 5.4 `crates/drivers/driver-grok-acp/tests/fake_grok_acp.py` vs `grok 2.0.21`
+
+1. **Strict argv validation**: `fake_grok_acp.py` accepts only `--version`,
+   `whoami --format json`, `about --json`, `--mcp-stub`, or the exact ACP argv
+   `["--permission-mode", "default", "agent", "--no-leader", "stdio"]` and exits
+   with code 2 on any other flag so unverified top-level flags (such as
+   `--tools` or `--sandbox`) fail offline tests loudly.
+2. **Auth and version shapes**: `--version` emits `grok <ver> (...) [unified]`,
+   `initialize` emits `_meta.agentVersion: <ver>`, `whoami`/`about` honor
+   `FAKE_GROK_AUTH_MODE` (`subscription`, `usage_billed`, `login_required`,
+   `unknown`), and `FAKE_GROK_AUTH_FAIL_SESSION=1` exercises the live `-32000:
+   Authentication required` rejection path.
+3. **Wire parity and synthetic edge triggers**: Emits `_x.ai/turn_metrics`
+   notifications, `_meta.usage` (`inputTokens`, `outputTokens`,
+   `cachedReadTokens`, `reasoningTokens`), `configOptions` with
+   `reasoning_effort` (rejecting unknown `configId` such as `thought_level` with
+   `-32602`), `MCPTool` `<server>__<tool>` permission requests and
+   `rawOutput.type == "MCP"` completions, and Grok's real denial-ended
+   `stopReason: "cancelled"` (no `cancellationCategory`) versus explicit
+   `session/cancel` (`_meta.cancellationCategory: "MidTurnAbort"`). Synthetic
+   triggers (`reject_turn_quota`, `classified_errors`, `ack_then_exit`,
+   `crash_now`, `spawn_grandchild`, `FAKE_GROK_MCP_ATTACH_FAIL`) exercise shared
+   base and constraint conformance invariants and negative controls.
+
 ## 6. Correlation Context Environment Hygiene (`ADR-003`, `TASK-139`)
 
-Every Tier-1 driver (`driver-codex-app`, `driver-claude-wire`, and
-`driver-agy-acp`) enforces the following process-environment contract on every
+Every Tier-1 driver (`driver-codex-app`, `driver-claude-wire`,
+`driver-agy-acp`, and `driver-grok-acp`) enforces the following process-environment contract on every
 subprocess spawn:
 
 - **Two "provider" boundaries (D11, R1-15)**:
@@ -1194,9 +1275,10 @@ subprocess spawn:
   `AQUARIUM_CONTEXT` value into `env` of every `McpServerInjection` it creates
   on both session start and resume so injected MCP servers receive the context
   regardless of whether a provider forwards process environment variables.
-- **Live provider forwarding observations (`TASK-140`)**:
-  All three Tier-1 CLIs were observed once directly (not through the Dolgorae
-  daemon or drivers) on 2026-11-30 with Master's per-provider authorization,
+- **Live provider forwarding observations (`TASK-140`, extended for Grok in `TASK-144` / `TASK-147`)**:
+  The original three Tier-1 CLIs (`codex`, `claude`, `agy`) were observed directly
+  (not through the Dolgorae daemon or drivers) on 2026-11-30 with Master's
+  per-provider authorization, and Grok (`2.0.21`) was observed on 2026-12-16,
   each inside an isolated temporary workspace with `AQUARIUM_CONTEXT` set in
   the provider process environment and two local stdio MCP echo servers
   registered: one without an explicit `AQUARIUM_CONTEXT` entry (to test
@@ -1209,21 +1291,22 @@ subprocess spawn:
   | Codex (`driver-codex-app`) | `codex-cli 0.172.0` | `observed` | Yes (exact match) | No (not forwarded without explicit `env`) | Yes (exact match) |
   | Claude Code (`driver-claude-wire`) | `2.1.332 (Claude Code)` | `observed` | Yes (exact match) | Yes (exact match) | Yes (exact match) |
   | Agy (`driver-agy-acp`) | `1.5.20` | `observed` | Yes (exact match) | Yes (exact match) | Yes (exact match) |
+  | Grok (`driver-grok-acp`) | `2.0.21` | `observed` | Yes (exact match) | Unobserved separately | Yes (exact match) |
 
   Note: `codex-cli 0.172.0` forwards `AQUARIUM_CONTEXT` to shell commands it
   runs, but does not implicitly pass `AQUARIUM_CONTEXT` from its own process
   environment to stdio MCP servers configured without an explicit `env` entry.
   Passing `AQUARIUM_CONTEXT` explicitly in `config.mcp_servers.<name>.env`
   delivers the value cleanly on Codex as well as via the native explicit `env`
-  config paths on Claude Code (`--mcp-config`) and Agy (`session/new`
-  `mcpServers[].env`).
+  config paths on Claude Code (`--mcp-config`), Agy (`session/new`
+  `mcpServers[].env`), and Grok (`session/new` `mcpServers[].env`).
 
 ## 7. Revised SPI Contract Surface (`TASK-110`)
 
 The provider-neutral SPI contract (`crates/dolgorae-spi/src/lib.rs`) exposes the
-following structured types with tolerant-reader defaults so all three Tier-1
-drivers (`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` after
-`TASK-116`) report structured features and unobserved signals truthfully:
+following structured types with tolerant-reader defaults so all four Tier-1
+drivers (`driver-codex-app`, `driver-agy-acp`, `driver-claude-wire` after
+`TASK-116`, and `driver-grok-acp` after `TASK-145`/`TASK-146`) report structured features and unobserved signals truthfully:
 
 - **Structured driver features (`DriverCapabilities.features: DriverFeatures`)**:
   replaces the five stage-1 boolean fields (`supports_effort`,
@@ -1235,7 +1318,8 @@ drivers (`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` after
   `model_scope`, `effort_scope`, `interactive_approval`, `mcp_injection`,
   `resume`, `non_persistent_history`, `read_roots`, `web_tool_mode`, and
   `workspace_file_deletion`. Populated by `driver-codex-app` (`TASK-110`),
-  `driver-agy-acp` (`TASK-113`), and `driver-claude-wire` (`TASK-116`).
+  `driver-agy-acp` (`TASK-113`), `driver-claude-wire` (`TASK-116`), and
+  `driver-grok-acp` (`TASK-145`/`TASK-146`).
 - **Session-level capabilities (`DriverSession::session_capabilities() -> SessionCapabilities`)**:
   `driver-codex-app` populates per-turn model/effort/schema scopes,
   `resume: Some(true)`, and `default_effort` captured from `thread/start` /
@@ -1255,7 +1339,8 @@ drivers (`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` after
   `provider_error_unknown` with `native_code` intact.
 - **Exit proof (`DriverSession::close(&self) -> Result<ExitProof, DriverError>`)**:
   returns `ExitProof { pgid, leader_exit, pgid_empty }`. `driver-codex-app`,
-  `driver-agy-acp` (`TASK-112`), and `driver-claude-wire` (`TASK-115`) return
+  `driver-agy-acp` (`TASK-112`), `driver-claude-wire` (`TASK-115`), and
+  `driver-grok-acp` (`TASK-145`) return
   the proof recorded by `dolgorae-driver-runtime`
   (`SupervisedProcess::shutdown`).
 - **Per-turn effort reporting (`TurnAck.effort_applied`, `TurnAccepted.effort_applied`)**:
@@ -1305,7 +1390,8 @@ drivers (`driver-codex-app`, `driver-agy-acp`, and `driver-claude-wire` after
   `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
   driver advertises `DriverCapabilities.qualified_versions: Vec<String>`
   (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
-  `["1.5.25"]` after `TASK-114`, and `claude-wire` lists `["2.1.339"]` after
-  `TASK-117` / `EPIC-030`), and `dolgorae-driver-runtime`
+  `["1.5.25"]` after `TASK-114`, `claude-wire` lists `["2.1.339"]` after
+  `TASK-117` / `EPIC-030`, and `grok-acp` lists `["2.0.21"]` after `TASK-147` /
+  `EPIC-038`), and `dolgorae-driver-runtime`
   provides shared streaming SHA-256 binary identity, constraint validation
   helpers, and the `test-support` base + constraint conformance suite.

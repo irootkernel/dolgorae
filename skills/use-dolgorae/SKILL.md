@@ -7,7 +7,7 @@ description: "Use Dolgorae v2 safely through its local CLI, UDS HTTP/1.1 JSON+SS
 
 Dolgorae v2 is a local, multi-provider, durable agent actor control layer
 supporting Tier-1 structured CLI drivers (`codex-app`, `claude-wire`,
-`agy-acp`).
+`agy-acp`, `grok-acp`).
 
 > **Legacy v0.1.4 notice**: The prior Codex-only gRPC v0.1.4 CLI and protocol
 > moved to branch `legacy/v0.1.4` (`b083146`). Do not invoke removed v0.1.4
@@ -19,7 +19,9 @@ supporting Tier-1 structured CLI drivers (`codex-app`, `claude-wire`,
 Dolgorae v2 Stage 1 (`EPIC-025`: `TASK-099` through `TASK-103`) and Stage 2 Gul
 migration (`EPIC-026`: `TASK-104`) completed across the original 8 crates; the
 workspace expanded to 9 crates in `TASK-108` by adding the shared
-`dolgorae-driver-runtime` crate for `EPIC-028` and later driver work.
+`dolgorae-driver-runtime` crate and to 10 crates in `EPIC-038` by adding
+`driver-grok-acp` (unified Grok Build CLI v2.0, superseding legacy
+`cursor-agent`).
 `dolgorae serve` (independent UDS HTTP/1.1 JSON+SSE daemon with
 `LOCAL_PEERCRED` auth; fixed `~/.dolgorae` default home, with explicit
 `--home`/`--socket` selecting a separate same-user instance), `dolgorae mcp
@@ -100,6 +102,17 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   manual E2E verification of unattended workspace editing with native
   `output_schema`, `read_roots`, interactive CLI approval + daemon restart
   resume, caller MCP silent allow, `WebSearch`, and non-persistent history).
+- `grok-acp`: offline fake-stdio tests, direct live CLI protocol
+  characterization (`TASK-144`), shared runtime integration and 7-key API-key
+  scrubbing including `XAI_API_KEY` and `CURSOR_API_KEY` (`TASK-145`), all 10
+  shared base conformance scenarios plus all 8 shared constraint conformance
+  scenarios and 8 negative controls (`TASK-145` / `TASK-146`), 4-driver CLI
+  parity and E2E wiring, and authorized live `grok 2.0.21` verification and
+  version qualification (`qualified_versions: ["2.0.21"]`, `TASK-147` /
+  `EPIC-038`; `write_scope`, `read_scope`, `read_roots`, `network_access`,
+  `non_persistent_history`, `config_isolation`, `tool_surface`, `web_search`,
+  and `supports_caller_mcp_attach_verification() == false` remain honestly
+  unverified/fail-closed on `grok 2.0.21`).
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

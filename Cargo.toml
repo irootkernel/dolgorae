@@ -10,6 +10,7 @@ members = [
     "crates/drivers/driver-codex-app",
     "crates/drivers/driver-claude-wire",
     "crates/drivers/driver-agy-acp",
+    "crates/drivers/driver-grok-acp",
 ]
 
 [workspace.package]
@@ -59,6 +60,7 @@ dolgorae-driver-runtime = { path = "crates/drivers/dolgorae-driver-runtime" }
 driver-codex-app = { path = "crates/drivers/driver-codex-app" }
 driver-claude-wire = { path = "crates/drivers/driver-claude-wire" }
 driver-agy-acp = { path = "crates/drivers/driver-agy-acp" }
+driver-grok-acp = { path = "crates/drivers/driver-grok-acp" }
 
 [profile.dev.package.sha2]
 opt-level = 3

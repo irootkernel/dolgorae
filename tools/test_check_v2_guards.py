@@ -43,7 +43,7 @@ def _write_minimal_workspace(
     extra_files: dict[str, str] | None = None,
     omit_crates: set[str] | None = None,
 ) -> Path:
-    """Create a self-contained offline 9-crate Cargo workspace in a temp directory."""
+    """Create a self-contained offline 10-crate Cargo workspace in a temp directory."""
     omit = omit_crates or set()
     crates: dict[str, tuple[str, str]] = {
         "crates/dolgorae-spi": (
@@ -100,6 +100,11 @@ def _write_minimal_workspace(
             '[dependencies]\ndolgorae-spi = { path = "../../dolgorae-spi" }\n',
             'pub fn id() -> &\'static str { "agy-acp" }\n',
         ),
+        "crates/drivers/driver-grok-acp": (
+            '[package]\nname = "driver-grok-acp"\nversion = "0.1.0"\nedition = "2024"\n\n'
+            '[dependencies]\ndolgorae-spi = { path = "../../dolgorae-spi" }\n',
+            'pub fn id() -> &\'static str { "grok-acp" }\n',
+        ),
     }
 
     for omitted in omit:
@@ -133,7 +138,7 @@ class TestCheckV2Guards(unittest.TestCase):
         self.assertEqual(guards.CORE_GROUP_BUDGET, 22_000)
         self.assertEqual(guards.DRIVER_RUNTIME_BUDGET, 2_000)
         self.assertEqual(guards.DRIVER_BUDGET, 2_200)
-        self.assertEqual(len(guards.EXPECTED_WORKSPACE_CRATES), 9)
+        self.assertEqual(len(guards.EXPECTED_WORKSPACE_CRATES), 10)
 
         report = guards.check_workspace_guards(REPO_ROOT / "Cargo.toml", offline=True)
         self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
@@ -143,7 +148,12 @@ class TestCheckV2Guards(unittest.TestCase):
         self.assertIn(guards.DRIVER_RUNTIME_CRATE, report.crate_prod_lines)
         self.assertNotIn(guards.DRIVER_RUNTIME_CRATE, report.driver_lines)
         self.assertLessEqual(report.driver_runtime_lines, guards.DRIVER_RUNTIME_BUDGET)
-        for drv in ("driver-codex-app", "driver-claude-wire", "driver-agy-acp"):
+        for drv in (
+            "driver-codex-app",
+            "driver-claude-wire",
+            "driver-agy-acp",
+            "driver-grok-acp",
+        ):
             self.assertIn(drv, report.driver_lines)
             self.assertLessEqual(report.driver_lines[drv], guards.DRIVER_BUDGET)
 
@@ -619,6 +629,30 @@ pub fn snuck_after_tests() -> u32 { 2 }
             self.assertIn("banned term 'thread/'", joined)
             self.assertIn("banned term 'ControllerKind'", joined)
 
+        # `grok` banned-term guard (ADR-004 Decision 2): rejects word-boundary `grok` in core
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp), core_src='pub const DRIVER: &str = "grok-acp";\n'
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            joined = "\n".join(report.violations)
+            self.assertIn("banned term 'grok' in dolgorae-core", joined)
+
+        # Narrow word-boundary `\bgrok\b` (ADR-004 Decision 2) intentionally allows
+        # suffixed words and identifier-joined tokens (`_` is a word character in Python `re`)
+        for allowed_src in (
+            'pub const WORD: &str = "grokking";\n',
+            'pub const IDENT_SNAKE: &str = "grok_helper";\n',
+            'pub const IDENT_CAMEL: &str = "GrokHelper";\n',
+        ):
+            with self.subTest(allowed_src=allowed_src.strip()):
+                with tempfile.TemporaryDirectory() as tmp:
+                    manifest = _write_minimal_workspace(Path(tmp), core_src=allowed_src)
+                    report = guards.check_workspace_guards(manifest, offline=True)
+                    self.assertEqual(
+                        report.violations, [], f"unexpected violations: {report.violations}"
+                    )
+
         # Terms inside trailing #[cfg(test)] mod must not trigger false positives
         clean_prod_with_test_ref = """pub fn clean() -> u32 { 42 }
 
@@ -667,6 +701,9 @@ mod tests {
             'pub const F: (&str, &str) = ("CLAUDE_API_KEY", "claude");\n',
             'pub const G: &str = "codex";\n',
             'pub const H: &str = "app-server";\n',
+            'pub const I: &str = "grok";\n',
+            'pub const J: &str = "grok-acp";\n',
+            'pub const K: &str = "Grok";\n',
         ]
         for bad_src in bad_runtime_cases:
             with self.subTest(bad_src=bad_src.strip()):

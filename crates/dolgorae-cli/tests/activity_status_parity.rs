@@ -1,8 +1,8 @@
 //! Cross-driver `activity_status` parity verification (`EPIC-031 / TASK-121`).
 //!
 //! Runs one identical black-box scenario set through real `dolgorae serve`
-//! (HTTP JSON + SSE + CLI) against all three Tier-1 drivers (`codex-app`,
-//! `claude-wire`, `agy-acp`) and asserts identical `activity_status` sequences.
+//! (HTTP JSON + SSE + CLI) against all four Tier-1 drivers (`codex-app`,
+//! `claude-wire`, `agy-acp`, `grok-acp`) and asserts identical `activity_status` sequences.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -616,10 +616,16 @@ async fn task121_three_driver_activity_status_parity_offline() {
         "fake-agy",
         "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
     );
+    let fake_grok = make_python_wrapper(
+        bins.path(),
+        "fake-grok",
+        "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
+    );
     let envs = [
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
         ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
         ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+        ("DOLGORAE_GROK_BIN", fake_grok.as_path()),
     ];
 
     let daemon = spawn_daemon(home.path(), &sock, &envs);
@@ -627,6 +633,7 @@ async fn task121_three_driver_activity_status_parity_offline() {
     let codex = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "codex-app").await;
     let claude = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "claude-wire").await;
     let agy = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "agy-acp").await;
+    let grok = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "grok-acp").await;
 
     let expected: Vec<(&str, Vec<String>)> = vec![
         (
@@ -693,8 +700,10 @@ async fn task121_three_driver_activity_status_parity_offline() {
         "claude-wire activity_status parity mismatch"
     );
     assert_eq!(agy, expected, "agy-acp activity_status parity mismatch");
+    assert_eq!(grok, expected, "grok-acp activity_status parity mismatch");
     assert_eq!(codex, claude);
     assert_eq!(codex, agy);
+    assert_eq!(codex, grok);
 
     // Additional `blocked/question` parity across both drivers supporting UserQuestion
     let client = UdsClient::new(sock.clone());
@@ -781,7 +790,7 @@ async fn task121_three_driver_activity_status_parity_offline() {
 }
 
 /// Authorized opt-in live parity smoke test across local `codex-app`, `claude-wire`,
-/// and `agy-acp` CLIs inside isolated temporary homes.
+/// `agy-acp`, and `grok-acp` CLIs inside isolated temporary homes.
 #[tokio::test]
 #[ignore = "opt-in live provider CLI parity test; requires DOLGORAE_LIVE_SMOKE=1"]
 async fn task121_three_driver_activity_status_parity_live_opt_in() {
@@ -795,7 +804,7 @@ async fn task121_three_driver_activity_status_parity_live_opt_in() {
     let client = UdsClient::new(sock.clone());
 
     let mut sequences = Vec::new();
-    for driver in ["codex-app", "claude-wire", "agy-acp"] {
+    for driver in ["codex-app", "claude-wire", "agy-acp", "grok-acp"] {
         let s: Value = client
             .post_json(
                 "/v2/sessions",

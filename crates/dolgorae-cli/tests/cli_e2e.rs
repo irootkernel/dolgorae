@@ -2,7 +2,7 @@
 //!
 //! Spawns real `dolgorae serve`, CLI commands, and `dolgorae mcp --scoped`
 //! subprocesses against isolated TempDir homes/sockets and offline fake driver
-//! scripts (`fake_codex.py`, `fake_claude.py`, `fake_agy_acp.py`). Zero live calls.
+//! scripts (`fake_codex.py`, `fake_claude.py`, `fake_agy_acp.py`, `fake_grok_acp.py`). Zero live calls.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -152,10 +152,16 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
         "fake-agy",
         "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
     );
+    let fake_grok = make_python_wrapper(
+        bins.path(),
+        "fake-grok",
+        "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
+    );
     let driver_envs = [
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
         ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
         ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+        ("DOLGORAE_GROK_BIN", fake_grok.as_path()),
     ];
 
     // Add a workspace role for `role list`.
@@ -177,6 +183,7 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
         .env("DOLGORAE_CODEX_BIN", &fake_codex)
         .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
         .env("DOLGORAE_AGY_BIN", &fake_agy)
+        .env("DOLGORAE_GROK_BIN", &fake_grok)
         .env("FAKE_CODEX_LOG", &codex_log)
         .arg("--home")
         .arg(home.path())
@@ -200,10 +207,10 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
     // 2. CLI `driver list` & `role list` over live daemon.
     let drivers = run_cli_json(home.path(), &sock, &driver_envs, &["driver", "list"]);
     let driver_arr = drivers.as_array().expect("drivers array");
-    assert_eq!(driver_arr.len(), 3);
+    assert_eq!(driver_arr.len(), 4);
     assert!(
         driver_arr.iter().all(|d| d["available"] == json!(true)),
-        "all 3 offline fake drivers should probe available: {drivers}"
+        "all 4 offline fake drivers should probe available: {drivers}"
     );
 
     let roles = run_cli_json(
@@ -1110,10 +1117,16 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
         "fake-agy",
         "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
     );
+    let grok_wrap = make_python_wrapper(
+        fake_bin.path(),
+        "fake-grok",
+        "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
+    );
     let codex_log = home.path().join("fake_codex.jsonl");
     let codex_env_dump = home.path().join("codex_env.jsonl");
     let claude_env_dump = home.path().join("claude_env.jsonl");
     let agy_env_dump = home.path().join("agy_env.jsonl");
+    let grok_env_dump = home.path().join("grok_env.jsonl");
     let sock = home.path().join("run").join("dolgorae.sock");
 
     // Seed poisoned AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN on `dolgorae serve` itself (R3-19).
@@ -1125,10 +1138,12 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
             .env("DOLGORAE_CODEX_BIN", &codex_wrap)
             .env("DOLGORAE_CLAUDE_BIN", &claude_wrap)
             .env("DOLGORAE_AGY_BIN", &agy_wrap)
+            .env("DOLGORAE_GROK_BIN", &grok_wrap)
             .env("FAKE_CODEX_LOG", &codex_log)
             .env("FAKE_CODEX_ENV_DUMP", &codex_env_dump)
             .env("FAKE_CLAUDE_ENV_DUMP", &claude_env_dump)
             .env("FAKE_AGY_ENV_DUMP", &agy_env_dump)
+            .env("FAKE_GROK_ENV_DUMP", &grok_env_dump)
             .env(
                 "AQUARIUM_CONTEXT",
                 r#"{"v":1,"refs":["aq:daemon:poison:must-never-leak"]}"#,
@@ -1161,14 +1176,15 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // 1. `dolgorae driver list` triggers probe() across all 3 drivers; every probe must scrub
+    // 1. `dolgorae driver list` triggers probe() across all 4 drivers; every probe must scrub
     //    inherited AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN (R3-19).
     let drv_list = run_cli_json(home.path(), &sock, &[], &["driver", "list"]);
-    assert_eq!(drv_list.as_array().unwrap().len(), 3);
+    assert_eq!(drv_list.as_array().unwrap().len(), 4);
     for (label, dump_path) in [
         ("codex", &codex_env_dump),
         ("claude", &claude_env_dump),
         ("agy", &agy_env_dump),
+        ("grok", &grok_env_dump),
     ] {
         let recs: Vec<Value> = fs::read_to_string(dump_path)
             .unwrap_or_else(|e| panic!("read {label} probe dump: {e}"))
@@ -1407,10 +1423,16 @@ fn cli_session_turns_and_turn_get_json_and_human() {
         "fake-agy",
         "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
     );
+    let fake_grok = make_python_wrapper(
+        bins.path(),
+        "fake-grok",
+        "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
+    );
     let driver_envs = [
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
         ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
         ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+        ("DOLGORAE_GROK_BIN", fake_grok.as_path()),
     ];
 
     let mut serve_cmd = Command::new(dolgorae_bin());
@@ -1708,6 +1730,7 @@ sys.exit(p.wait())
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
         ("DOLGORAE_CLAUDE_BIN", no_out_claude.as_path()),
         ("DOLGORAE_AGY_BIN", post_deny_agy.as_path()),
+        ("DOLGORAE_GROK_BIN", fake_grok.as_path()),
     ];
     let mut serve_cmd2 = Command::new(dolgorae_bin());
     serve_cmd2
@@ -1717,6 +1740,7 @@ sys.exit(p.wait())
         .env("DOLGORAE_CODEX_BIN", &fake_codex)
         .env("DOLGORAE_CLAUDE_BIN", &no_out_claude)
         .env("DOLGORAE_AGY_BIN", &post_deny_agy)
+        .env("DOLGORAE_GROK_BIN", &fake_grok)
         .arg("--home")
         .arg(home2.path())
         .arg("--socket")
@@ -1838,6 +1862,48 @@ sys.exit(p.wait())
             .unwrap()
             .contains("SCENARIO:can_use_tool")
     );
+
+    // Also verify grok-acp denial-ended turn (real Grok ends with stopReason: "cancelled" without
+    // cancellationCategory) maps to `completed_after_denial` / `DENIED_INTERACTION` end-to-end.
+    let gr_sess = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "grok-acp",
+            "--approval-policy",
+            "auto-deny",
+        ],
+    );
+    let gr_sid = gr_sess["session_id"].as_str().unwrap().to_owned();
+    let gr_turn = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "turn", &gr_sid, "approval_all"],
+    );
+    let gr_tid = gr_turn["turn_id"].as_str().unwrap().to_owned();
+    let gr_waited = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "wait", &gr_sid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(gr_waited["timed_out"], json!(false));
+    let gr_single = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "turn-get", &gr_sid, &gr_tid],
+    );
+    assert_eq!(gr_single["status"], "completed_after_denial");
+    assert_eq!(gr_single["error_code"], "DENIED_INTERACTION");
+    assert_eq!(gr_single["denied_interactions_count"], 1);
 
     let pid2 = daemon2.id().to_string();
     assert!(

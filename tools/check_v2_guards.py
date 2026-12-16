@@ -4,7 +4,7 @@
 Enforces three mechanical invariants using Python 3 stdlib only:
 1. Workspace dependency boundaries over the full transitive closure of
    `cargo metadata --no-deps --format-version 1 --offline` across normal,
-   dev, and build dependencies (including exact 9-crate membership and a ban
+   dev, and build dependencies (including exact 10-crate membership and a ban
    on enabling `test-support` on non-dev workspace dependencies).
 2. Evasion-proof physical production line budgets (core+spi+api+mcp+cli <= 22,000,
    dolgorae-driver-runtime <= 2,000, each driver-* <= 2,200 per ADR-002
@@ -50,6 +50,7 @@ EXPECTED_DRIVER_CRATES = frozenset(
         "driver-codex-app",
         "driver-claude-wire",
         "driver-agy-acp",
+        "driver-grok-acp",
     }
 )
 
@@ -85,6 +86,7 @@ BANNED_TERM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("codex", re.compile(r"codex", re.IGNORECASE)),
     ("claude", re.compile(r"claude", re.IGNORECASE)),
     ("agy", re.compile(r"(?:(?<![A-Za-z0-9])agy(?![a-z])|(?<![a-z])Agy(?![a-z]))")),
+    ("grok", re.compile(r"\bgrok\b", re.IGNORECASE)),
     ("acp", re.compile(r"(?:(?<![A-Za-z0-9])acp(?![a-z])|(?<![a-z])Acp(?![a-z]))")),
     ("app-server", re.compile(r"app-server", re.IGNORECASE)),
     ("thread/", re.compile(r"thread/")),
@@ -732,7 +734,7 @@ def check_workspace_guards(
 
     violations: list[str] = []
 
-    # 0. Enforce exact 9-crate workspace membership (prevents unbudgeted/unscanned extra crates)
+    # 0. Enforce exact 10-crate workspace membership (prevents unbudgeted/unscanned extra crates)
     actual_crates = set(by_name.keys())
     extra_crates = sorted(actual_crates - EXPECTED_WORKSPACE_CRATES)
     missing_crates = sorted(EXPECTED_WORKSPACE_CRATES - actual_crates)
