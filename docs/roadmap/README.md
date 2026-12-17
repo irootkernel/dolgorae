@@ -39,9 +39,11 @@ trailers:
 7. `EPIC-036` is independent of the driver sequence. It runs alongside `EPIC-027`, which produces only documents, and completes before `EPIC-028` starts, so that the shared runtime port inherits a tested behavior. `EPIC-028` and `TASK-108` carry that dependency. Its store change therefore lands before `TASK-118` splits the store.
 8. `EPIC-037` is optional. It follows `EPIC-036` and depends on no other Epic. Master decides whether and when it runs. Its store changes land either before `TASK-118` starts or after it completes.
 9. `EPIC-038` follows `EPIC-031`. It adds the unified Grok Build CLI v2.0 driver (`driver-grok-acp`, superseding legacy `cursor-agent`) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
+10. `EPIC-039` follows `EPIC-038`. It adds the ZCode Protocol stdio app-server driver (`driver-zcode-app`, `driver_id = "zcode-app"`) targeting `zcode.cjs app-server --stdio` directly (without `herdr` or PTY scraping) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
 
-Sections below appear in delivery order, not in ID order. `EPIC-037` comes last
-because it has no fixed slot.
+Sections below appear in delivery order, not in ID order, except optional
+`EPIC-037` (which has no fixed slot and appears before the post-`EPIC-031`
+driver-expansion Epics `EPIC-038` and `EPIC-039`).
 
 Every session constraint that `EPIC-034` and `EPIC-035` add is opt-in. A session
 that requests none of them behaves as it does today, so Gul needs no change.
@@ -1625,3 +1627,253 @@ passed all 5 isolated live verification tests on `grok 2.0.21`, stayed within
 production line budgets (`dolgorae-driver-runtime: 1995/2000`,
 `driver-grok-acp: 2199/2200`, core group `20251/22000`), and passed full
 `make test`.
+
+## EPIC-039: ZCode App-Server Driver (`driver-zcode-app`)
+
+Status: `PLANNED`
+Depends on: `EPIC-038`.
+
+Goal: Add `driver-zcode-app` (`driver_id = "zcode-app"`, 11th Rust workspace
+crate, targeting the existing `<= 2,200` physical production line budget unless
+`ADR-005` records a Master-approved amendment or scope narrowing) speaking ZCode
+Protocol v1 directly over stdio NDJSON (`ELECTRON_RUN_AS_NODE=1`
+`<ZCode.app>/Contents/MacOS/ZCode` `<ZCode.app>/Contents/Resources/glm/zcode.cjs
+app-server --stdio`, with explicit `DOLGORAE_ZCODE_BIN` and
+`DOLGORAE_ZCODE_APP_BUNDLE` overrides for offline fake executables and custom
+installs; zero `herdr` or PTY coupling). Keep `dolgorae-spi`, `dolgorae-core`,
+`dolgorae-api`, and `dolgorae-mcp` completely untouched, reuse the user's
+existing Z.AI Individual Coding Plan subscription login read-only via
+`provider/updateAccountConfig` and on-demand
+`interaction/requestProviderRuntimeHeaders` (supporting plaintext,
+signed-bundle macOS Keychain `enc:v2:os:`, and the `ADR-005`-selected `enc:v1:`
+policy without mutating `~/.zcode/v2/{setting.json,credentials.json,provider_config.json}`
+or macOS Keychain items), and bring all five Tier-1 drivers (`codex-app`,
+`claude-wire`, `agy-acp`, `grok-acp`, `zcode-app`) to identical conformance and
+`activity_status` parity (including `blocked/question` parity via
+`interaction/requestUserInput`).
+
+Planning baseline (verified live on 2026-12-17 in an isolated temp workspace
+against `ZCode.app 4.2.1` / `zcode 0.18.4`):
+
+- **Launch, probe identity & catalog binding**: `zcode --version` and `zcode
+  doctor --json` both report `0.18.4`, while the Desktop bundle is `ZCode.app
+  4.2.1`. Launching `<bundle>/Contents/MacOS/ZCode` with
+  `ELECTRON_RUN_AS_NODE=1` and `<bundle>/Contents/Resources/glm/zcode.cjs
+  app-server --stdio` while binding `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` (the
+  newer of the cached Desktop catalog under
+  `~/.zcode/v2/runtime/provider/<platform>-<arch>/<appVersion>/endpoint-<sha256[:32]>/zcode-builtin.json`
+  and `<bundle>/Contents/Resources/config/provider/zcode-builtin.json`, copied
+  to a private `PrivateTempDir`) starts the stdio app-server without modifying
+  `~/.zcode` configuration or credential files. `TASK-148` defines exact
+  `probe()` command/env (`ELECTRON_RUN_AS_NODE=1`, never launching the GUI),
+  the hashed file and `start_session()` version source for conformance scenario
+  11, precedence between `DOLGORAE_ZCODE_BIN` and `DOLGORAE_ZCODE_APP_BUNDLE`,
+  whether `0.18.4` or `4.2.1` is the canonical qualified version token, and
+  whether `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` is omitted/bound to an empty
+  private temp file or copied to `PrivateTempDir` to prevent writes or
+  usage-billed personal-provider bypasses.
+- **Subscription auth overlay & trust boundary**: Verify
+  `~/.zcode/v2/setting.json` selects the Z.AI Individual Coding Plan
+  (`providerFamilyDomain == "zai"`,
+  `providerFamilyConnectionSelections.zai.kind == "individual-coding-plan"`),
+  read `~/.zcode/v2/credentials.json` read-only (for `enc:v2:os:`, verify
+  `ZCode.app` + `keyring.darwin-arm64.node` using the `ADR-005`-specified
+  `codesign --verify -R <designated-req-or-team-id>` check—or documented
+  non-trust-boundary sanity check with TOCTOU caveat—and decrypt through the
+  signed `ZCode` binary strictly over a private pipe, never via argv/env/stderr,
+  zeroizing driver-owned secret buffers on drop and redacting all emitted
+  output/logs within the realistic serialization/I/O boundary documented in
+  `ADR-005`), send `provider/updateAccountConfig` (`basedOnZCodeBuiltinRevision
+  = "zcode-builtin:<rev>:<sha256(resolved_config_path)>"`), and service
+  `interaction/requestProviderRuntimeHeaders` only for matching provider/access
+  while honoring `ADR-003` D11 (reverse-request responses for
+  `interaction/requestProviderRuntimeHeaders`, `session/requestRuntimePreferences`,
+  and `session/readReplyLanguage` carry only provider-auth or runtime-preference
+  data, never `AQUARIUM_CONTEXT`, Dolgorae session IDs, or `DOLGORAE_*` values).
+  Live smoke confirmed `GLM-5.4` (`thoughtLevel: low|high|max`),
+  `turn.completed` (`"PONG"`), `session/usage`, and `session/close: {"closed":
+  true}`.
+- **Wire protocol**: NDJSON omitting `"jsonrpc"` (already accepted by
+  `dolgorae_driver_runtime::parse_jsonrpc_line`); outbound RPCs
+  `runtime/capabilities`, `provider/updateAccountConfig`, `session/create`
+  (`workspace: {workspacePath, workspaceKey}`, `mode`, `model`, `thoughtLevel`,
+  `persistence: "immediate"|"deferred"`, `titleGenerationEnabled`,
+  `toolAllowlist`, `toolDenylist`, `additionalDirectories`, `mcpServers`,
+  `offPeakToolEnabled`, `dynamicWorkflowEnabled`), `session/resume`,
+  `session/setModel`, `session/setThoughtLevel`, `session/setMode`,
+  `session/subscribe` (`deliveryKind: "desktop-continuous"`), `session/send`,
+  `session/stop`, `session/close`, `session/usage`, `mcp/list`; independent
+  reverse requests `session/requestRuntimePreferences`,
+  `session/readReplyLanguage`, `interaction/requestProviderRuntimeHeaders`,
+  `interaction/requestPermission`, and `interaction/requestUserInput`.
+- **Guard & budget notes**: `tools/check_v2_guards.py` already includes
+  `("zcode", re.compile(r"zcode", re.IGNORECASE))` in `BANNED_TERM_PATTERNS`
+  (keep it enforced on isolated core crates and `dolgorae-driver-runtime`).
+  `dolgorae-driver-runtime` is currently `1,995 / 2,000` prod lines; keep
+  ZCode-specific API-key/auth/base-URL env scrubbing inside `driver-zcode-app`
+  via existing `ChildEnvPolicy::deny_key` (zero runtime lines, preserving the
+  `zcode` banned-term guard), and reclaim lines in `env.rs` only if `TASK-148`
+  justifies adding a genuinely cross-provider non-ZCode variable to
+  `DENIED_API_KEY_ENV_VARS` that would otherwise breach `2,000` lines.
+
+### TASK-148: Characterize `zcode 0.18.4 app-server` Across 20 Dimensions and Record ADR-005
+
+Status: `PLANNED`
+Depends on: `EPIC-038`.
+
+Complete isolated live characterization of `zcode 0.18.4` (`ZCode.app 4.2.1`,
+`app-server --stdio`) covering all 20 canonical rows of
+`docs/protocol/drivers-v2.md` §4.1–§4.4 (explicitly including row 6 structured
+output, row 9 process crash/EOF, row 10 expired auth/quota/rate limits, row 15
+access-mode read/write/network, and row 18 web tool scope/observability) plus
+ZCode-specific dimensions without mutating `~/.dolgorae`,
+`~/.zcode/v2/{setting.json,credentials.json,provider_config.json}`, or macOS
+Keychain items: verify `session/resume` (including immediate close-to-resume
+timing), `session/stop` interrupt and post-interrupt usability,
+`interaction/requestPermission` (command, file edit, MCP tool calls,
+denial-ended turn status per spec §11.2 #5) and `interaction/requestUserInput`
+(`AskUserQuestion`, `McpElicitation`), `toolAllowlist`/`toolDenylist`,
+`additionalDirectories` (`read_roots`), `persistence: "deferred"` vs
+`"immediate"` (whether `deferred` persists after turn 1), ZCode state roots and
+write targets of `provider/updateAccountConfig` and resumable sessions (noting
+any provider-managed history files per `TASK-114` Agy precedent) plus
+`ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` isolation/bypass behavior, `mcpServers`
+attach sync/async behavior and `mcp/list` tool counts, ambient user MCP/hook
+isolation (observed 9 ambient MCPs and user hook firing by default),
+approval-bypass vectors (whether ambient user hooks, workspace-local
+hooks/configs, or saved permission grants can auto-approve bypassing
+`interaction/requestPermission`), `AQUARIUM_CONTEXT` forwarding (to shell
+commands and injected stdio MCP servers), `HC_TERMINAL_ID`, and a complete
+static + live audit of all auth, base-URL, and billing env vars read by
+`zcode.cjs` (including `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `GOOGLE_GENERATIVE_AI_API_KEY`,
+and any Z.AI/GLM/Zhipu variables). Record `ADR-005` in
+`docs/architecture-decision-records/README.md`:
+- amend `ADR-001` Decisions 1 and 3, **explicitly supersede/narrow `ADR-001`
+  Rejected Alternative #3** ("Embedding `zcode` or proprietary harness runtimes"
+  and the documented-local-CLI-protocol rationale, recording Master's decision
+  for ZCode Protocol v1), and update `ADR-001`'s Status line;
+- amend `ADR-002` Amendments 1 and 4 and Decision 6 and resolve `ADR-004`
+  Rejected Alternative #3;
+- codify the daemon-side credential-handling boundary (in both `ADR-005` and
+  `docs/specs/README.md` §13.2): allowed read-only targets, pipe-only decryption
+  helper contract (zero argv/env/stderr secret exposure), `codesign --verify -R`
+  designated requirement / Team ID pinning (or explicit non-trust-boundary
+  sanity-check classification with TOCTOU caveat), fail-closed behavior on
+  verification/decryption failure, in-memory secret retention/cache lifetime,
+  realistic zeroization scope (driver-owned buffers vs `serde_json::Value`/tokio
+  I/O buffers), and `auth_mode` evidence class;
+- decide the `enc:v1:` policy explicitly: delegate decryption over the signed
+  `ZCode` Node binary pipe (`node:crypto`, zero new Rust crates), fail closed
+  (`DriverErrorKind::Auth` / `DriverError::Unsupported`), or explicitly approve
+  a specific workspace crate;
+- lock `probe()` command/env (`ELECTRON_RUN_AS_NODE=1`), hashed binary identity
+  and `start_session()` version source (scenario 11), `DOLGORAE_ZCODE_BIN` vs
+  `DOLGORAE_ZCODE_APP_BUNDLE` override precedence, and qualified version
+  identity (`0.18.4` vs `4.2.1`);
+- record a module-level production line-budget estimate against `<= 2,200` lines
+  and an explicit contingency if exceeded (Master-approved budget amendment or
+  documented scope narrowing, never moving ZCode logic into shared runtime/SPI).
+Add §3b, §4.0 5th column, §4.5 (20-dimension matrix), and §6 row in
+`docs/protocol/drivers-v2.md`, and align `docs/architecture/README.md`,
+`docs/specs/README.md`, `docs/roadmap/README.md`, `AGENTS.md`, `README.md`, and
+`skills/use-dolgorae/SKILL.md`.
+
+### TASK-149: Expand Guards to 11 Crates and Implement Base `driver-zcode-app`
+
+Status: `PLANNED`
+Depends on: `TASK-148`.
+
+Expand `tools/check_v2_guards.py` and `tools/test_check_v2_guards.py` to 11
+workspace crates (`EXPECTED_DRIVER_CRATES += "driver-zcode-app"`; keep budgets
+aligned with `ADR-005`—`22,000 / 2,000 / 2,200` unless explicitly amended by
+`ADR-005`—and preserve the existing `zcode` banned-term guard across isolated
+crates and `dolgorae-driver-runtime`). Strip all ZCode-specific auth, base-URL,
+and billing env vars inside `driver-zcode-app` via `ChildEnvPolicy::deny_key`;
+only add genuinely cross-provider non-ZCode API-key variables to
+`DENIED_API_KEY_ENV_VARS` if justified by `TASK-148`, reclaiming lines in
+`crates/drivers/dolgorae-driver-runtime/src/env.rs` only if needed to keep
+`dolgorae-driver-runtime <= 2,000` prod lines. Implement the five-module
+`driver-zcode-app` crate (`lib`, `launch`, `protocol`, `translate`, `session`;
+within the `ADR-005` budget and zero unapproved external crates) with
+`provider/updateAccountConfig`, read-only Coding Plan credential resolution
+(plaintext, signed `ZCode.app` Keychain `enc:v2:os:`, and the `ADR-005`-selected
+`enc:v1:` strategy), on-demand `interaction/requestProviderRuntimeHeaders`
+honoring `ADR-003` D11 (never sending `AQUARIUM_CONTEXT`, session IDs, or
+`DOLGORAE_*` in `requestProviderRuntimeHeaders`, `requestRuntimePreferences`, or
+`readReplyLanguage` responses), explicit secret redaction across all emission
+paths (avoiding raw unredacted `StderrTail` logging or redacting prior to stderr
+tail/debug logging, framing/RPC error messages, `Debug` impls, raw/unknown
+payloads, and decryption helper stdout, verified with canary-secret negative
+tests), and independent reverse-request dispatch. Define and implement the
+hermetic offline test fixture contract: `tests/fake_zcode_app.py` (strict argv
+and wire validation), temporary fake bundle layout for
+`DOLGORAE_ZCODE_APP_BUNDLE` alongside direct `DOLGORAE_ZCODE_BIN` override,
+isolated temp-`HOME` `~/.zcode/v2` fixtures covering subscription and
+`usage_billed` (scenario 12) variants, and a test-only codesign/Keychain seam
+that never weakens production fail-closed verification. Pass shared base
+conformance scenarios `01`–`10` plus negative controls in `tests/conformance.rs`
+and `tests/zcode_runtime_env.rs`. Add `driver-zcode-app` to root `Cargo.toml`
+(`members` and `workspace.dependencies`) and `Cargo.lock`, register
+`Arc::new(ZcodeAppDriver::new())` in `crates/dolgorae-cli/Cargo.toml` and
+`crates/dolgorae-cli/src/main.rs` (updating its 5-driver ID unit test), and
+update `crates/dolgorae-cli/tests/cli_e2e.rs` (`DOLGORAE_ZCODE_BIN` offline fake
+wiring, 5-driver `driver list`, and 5-driver probe env scrubbing) so full
+`make test` passes hermetically without touching any live ZCode install.
+
+### TASK-150: Meet the Session Constraint Contract on ZCode
+
+Status: `PLANNED`
+Depends on: `TASK-149`.
+
+Wire `EPIC-034` `SessionConstraints` (`write_scope`, `read_scope`, `read_roots`,
+`network_access`, `non_persistent_history`, `tool_surface`, `config_isolation`,
+`web_search`) and `effective_settings` in `driver-zcode-app` strictly per
+`TASK-148` empirical evidence (failing closed with `DriverError::Unsupported` on
+unenforceable `required: true` constraints and reporting `unverified` honestly
+on `required: false`, keeping affected constraints `unverified` whenever any
+unisolated hook or saved-grant approval bypass remains per spec §13.4). Enforce
+pre-creation subscription-only auth (rejecting `UsageBilled` with
+`DriverErrorKind::Auth`) and prevent usage-billed personal-provider bypasses
+(either by omitting/isolating `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` per
+`TASK-148` or by validating every `session/create.model` and `session/setModel`
+target against the active Coding Plan catalog and rejecting non-Coding-Plan
+models with `DriverErrorKind::Auth`, covered by a negative control). Implement
+truthful `supports_caller_mcp_attach_verification()` plus silent caller MCP
+`allow` and `AQUARIUM_CONTEXT` propagation into `mcpServers[].env` (preserving
+`ADR-003` D11 on reverse-request responses), hard-deny `FileChangeApproval`
+writes targeting `read_roots` across all approval policies, populate extended
+`ToolActivity` fields, and pass shared constraint conformance scenarios `11`–`18`
+plus negative controls in `tests/conformance.rs` and dedicated
+`tests/zcode_constraints.rs`.
+
+### TASK-151: Verify `zcode 0.18.4` Live and 5-Driver Activity Status Parity
+
+Status: `PLANNED`
+Depends on: `TASK-150`.
+
+Add isolated opt-in live verification (`tests/live_zcode_constraints.rs`, gated
+on `DOLGORAE_LIVE_SMOKE=1`, 5 live tests never mutating `~/.dolgorae`,
+`~/.zcode/v2/{setting.json,credentials.json,provider_config.json}`, or macOS
+Keychain items, asserted via pre/post SHA-256 digests on those `~/.zcode/v2`
+files), calibrate `driver-zcode-app` and `tests/fake_zcode_app.py` to live
+findings, and register the `ADR-005`-qualified version token (e.g. `"0.18.4"`)
+in `QUALIFIED_VERSIONS` in `crates/drivers/driver-zcode-app/src/lib.rs`. Extend
+`crates/dolgorae-cli/tests/activity_status_parity.rs` (all 5 drivers across all
+7 lifecycle scenarios plus `blocked/question` parity alongside `codex-app` and
+`claude-wire`, and opt-in live parity) and `crates/dolgorae-cli/tests/cli_e2e.rs`
+(`zcode-app` denial-ended turn E2E, building on `TASK-149`'s 5-driver fake
+wiring). Synchronize `docs/protocol/drivers-v2.md` (§5.5 fake discrepancies and
+live calibrations), `docs/specs/README.md`, `docs/roadmap/README.md`,
+`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`, and pass full `make test`.
+
+Epic acceptance: `driver-zcode-app` passes all 18 shared conformance scenarios
+plus negative controls, passes 5-driver `activity_status_parity` (including
+`blocked/question`) and `cli_e2e`, passes its isolated live verification suite
+on `zcode 0.18.4` (`ZCode.app 4.2.1`) without `herdr` (with pre/post digest
+verification on `~/.zcode/v2/{setting.json,credentials.json,provider_config.json}`
+and zero `~/.dolgorae` or Keychain mutation), keeps
+`dolgorae-spi`/`dolgorae-core`/`dolgorae-api`/`dolgorae-mcp` untouched and all
+line budgets within `ADR-005` limits (`<= 22,000` core group, `<= 2,000`
+`dolgorae-driver-runtime`, `<= 2,200` `driver-zcode-app` unless amended by
+`ADR-005`), and passes full `make test`.
