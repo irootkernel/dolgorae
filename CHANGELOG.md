@@ -21,7 +21,8 @@ development commits.
   subagents; a tool restriction that leaves more than read and search tools also
   needs `config_isolation`, because ZCode asks for no approval of a tool that its
   allowlist names; `read_scope` and `non_persistent_history` cannot be enforced; an
-  isolated session cannot be resumed; caller-supplied MCP servers are refused; and
+  isolated session cannot be resumed; caller-supplied MCP servers are refused;
+  read-only sessions have no `Write` or `Edit` tool; and
   prompts that start with `/rewind` or `/fork` are refused, because ZCode would
   change workspace files without asking for approval.
   `qualified_versions` lists `0.18.4` after live verification.

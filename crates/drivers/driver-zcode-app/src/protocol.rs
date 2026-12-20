@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use dolgorae_driver_runtime::{format_schema_guidance, json_arr, json_i64, json_str};
+use dolgorae_driver_runtime::{json_arr, json_i64, json_str};
 use dolgorae_spi::{
     AQUARIUM_CONTEXT_ENV, DriverError, DriverErrorKind, McpServerInjection, ModelDescriptor,
     SessionSpec,
@@ -128,18 +128,6 @@ fn mcp_servers(servers: &[McpServerInjection], context: Option<&str>) -> Vec<Val
             })
         })
         .collect()
-}
-
-/// Text placed before the first prompt, because the protocol has no field for role instructions
-/// or an output schema.
-pub(crate) fn first_turn_preamble(role: Option<&str>, schema: Option<&Value>) -> Option<String> {
-    let role = role.map(str::trim).filter(|r| !r.is_empty());
-    let parts: Vec<String> = role
-        .map(str::to_owned)
-        .into_iter()
-        .chain(schema.map(format_schema_guidance))
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// Answers `interaction/requestProviderRuntimeHeaders`. The key goes only to the Coding Plan

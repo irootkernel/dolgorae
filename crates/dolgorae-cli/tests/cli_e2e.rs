@@ -146,6 +146,46 @@ fn run_cli_json(home: &Path, sock: &Path, envs: &[(&str, &Path)], args: &[&str])
     serde_json::from_slice(&out.stdout).expect("cli stdout valid JSON")
 }
 
+/// Without a daemon the CLI probes the drivers itself. One unusable installation must not hide the
+/// others, so the signature check stays on here and refuses the fake ZCode bundle.
+#[test]
+fn cli_driver_list_without_daemon_reports_an_unsigned_zcode_bundle_as_unavailable() {
+    let home = TempDir::new("home");
+    let bins = TempDir::new("fake-bins");
+    let fakes = [
+        ("DOLGORAE_CODEX_BIN", "driver-codex-app/tests/fake_codex.py"),
+        (
+            "DOLGORAE_CLAUDE_BIN",
+            "driver-claude-wire/tests/fake_claude.py",
+        ),
+        ("DOLGORAE_AGY_BIN", "driver-agy-acp/tests/fake_agy_acp.py"),
+        (
+            "DOLGORAE_GROK_BIN",
+            "driver-grok-acp/tests/fake_grok_acp.py",
+        ),
+    ]
+    .map(|(name, script)| {
+        let script = format!("crates/drivers/{script}");
+        (name, make_python_wrapper(bins.path(), name, &script))
+    });
+    let bundle = make_fake_zcode(bins.path(), home.path());
+    let mut envs: Vec<(&str, &Path)> = fakes.iter().map(|(k, v)| (*k, v.as_path())).collect();
+    envs.push(("DOLGORAE_ZCODE_APP_BUNDLE", &bundle));
+
+    let sock = home.path().join("no-daemon.sock");
+    let listed = run_cli_json(home.path(), &sock, &envs, &["driver", "list"]);
+    let listed = listed.as_array().expect("drivers array");
+    assert_eq!(listed.len(), 5);
+    for driver in listed {
+        let is_zcode = driver["driver_id"] == "zcode-app";
+        assert_eq!(driver["available"], !is_zcode, "{driver}");
+        if is_zcode {
+            let reason = driver["unavailable_reason"].as_str().expect("reason");
+            assert!(reason.contains("code signature check"), "{reason}");
+        }
+    }
+}
+
 #[test]
 fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
     let home = TempDir::new("home");

@@ -17,7 +17,7 @@ use dolgorae_driver_runtime::{
 use dolgorae_spi::{
     AccessMode, ApprovalPolicy, AutoDecision, DriverError, DriverErrorKind, DriverSession,
     EffectiveSettings, EventReceiver, EventSender, ExitProof, InteractionAnswer, InteractionKind,
-    InteractionRequest, NormalizedEvent, SessionCapabilities, TurnAck, TurnInput,
+    InteractionRequest, NormalizedEvent, SessionCapabilities, SessionSpec, TurnAck, TurnInput,
     TurnTerminalStatus, evaluate_interaction, is_mcp_allow_rule_match,
 };
 use serde_json::{Value, json};
@@ -67,14 +67,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the workspace, and ZCode asks nobody for approval, not even in a read-only session.
 const FILE_COMMANDS: [&str; 2] = ["/fork", "/rewind"];
 
-fn refuse_file_command(prompt: &str) -> Result<(), DriverError> {
-    // Like `trim()` in JavaScript, this also skips U+FEFF.
+/// Like `trim()` in JavaScript, this also skips U+FEFF.
+fn first_word(prompt: &str) -> Option<&str> {
     let mut words = prompt.split(|c: char| c.is_whitespace() || c == '\u{feff}');
-    match words.find(|word| !word.is_empty()) {
+    words.find(|word| !word.is_empty())
+}
+
+fn refuse_file_command(prompt: &str) -> Result<(), DriverError> {
+    match first_word(prompt) {
         Some(command) if FILE_COMMANDS.contains(&command) => {
             Err(DriverError::Unsupported(format!(
-                "a prompt cannot start with '{command}': ZCode would run it as a command that \
-                 changes workspace files without asking for approval"
+                "a prompt or role cannot start with '{command}': ZCode would run it as a command \
+                 that changes workspace files without asking for approval"
             )))
         }
         _ => Ok(()),
@@ -91,6 +95,27 @@ pub(crate) struct EffortState {
     available: Vec<String>,
     baseline: Option<String>,
     current: Option<String>,
+}
+
+/// What the driver adds to prompts, because the protocol has no field for it.
+#[derive(Debug, Default)]
+pub(crate) struct SessionInstructions {
+    /// Sent with the first turn.
+    role: Option<String>,
+    /// Sent with every turn that has no schema of its own.
+    output_schema: Option<Value>,
+}
+
+impl SessionInstructions {
+    pub(crate) fn new(spec: &SessionSpec) -> Result<Self, DriverError> {
+        let role = spec.role_instructions.as_deref().map(str::trim);
+        let role = role.filter(|role| !role.is_empty()).map(str::to_owned);
+        refuse_file_command(role.as_deref().unwrap_or_default())?;
+        Ok(Self {
+            role,
+            output_schema: spec.output_schema.clone(),
+        })
+    }
 }
 
 struct PendingReply {
@@ -113,7 +138,9 @@ pub(crate) struct SessionShared {
     turns: Mutex<TurnSlot>,
     pending: Mutex<Pending>,
     effort: Mutex<EffortState>,
-    preamble: Mutex<Option<String>>,
+    /// Role instructions that ZCode did not get yet.
+    role: Mutex<Option<String>>,
+    output_schema: Option<Value>,
     /// The key is dropped when the provider rejected it and when the session is over.
     key: Mutex<KeyHolder>,
     credentials: CredentialSource,
@@ -142,7 +169,7 @@ impl SessionShared {
         event_tx: EventSender,
         key: PlanKey,
         credentials: CredentialSource,
-        preamble: Option<String>,
+        instructions: SessionInstructions,
         answer_limit: Duration,
         policy: SessionPolicy,
     ) -> Self {
@@ -155,7 +182,8 @@ impl SessionShared {
             turns: Mutex::new(TurnSlot::default()),
             pending: Mutex::new(Pending::default()),
             effort: Mutex::new(EffortState::default()),
-            preamble: Mutex::new(preamble),
+            role: Mutex::new(instructions.role),
+            output_schema: instructions.output_schema,
             key: Mutex::new(KeyHolder::new(key)),
             credentials,
             submitting: AtomicBool::new(false),
@@ -273,10 +301,10 @@ impl SessionShared {
         if turn.accepted {
             return;
         }
-        let undelivered = turn.preamble.take();
+        let undelivered = turn.role.take();
         turns.active = None;
         if undelivered.is_some() {
-            *lock(&self.preamble) = undelivered;
+            *lock(&self.role) = undelivered;
         }
     }
 
@@ -740,11 +768,16 @@ impl DriverSession for ZcodeSession {
         self.events.take()
     }
 
-    async fn send_turn(&self, input: TurnInput) -> Result<TurnAck, DriverError> {
+    async fn send_turn(&self, mut input: TurnInput) -> Result<TurnAck, DriverError> {
         let shared = &*self.shared;
         shared.check_open()?;
+        refuse_file_command(&input.text)?;
+        // The answer is checked against exactly one schema, so the prompt names only that one.
+        // ZCode recognizes its own command `/compact` only at the start of the text.
+        if input.output_schema_override.is_none() && first_word(&input.text) != Some("/compact") {
+            input.output_schema_override = shared.output_schema.clone();
+        }
         let prompt = build_turn_prompt_text(&input);
-        refuse_file_command(&prompt)?;
         if shared.submitting.swap(true, Ordering::SeqCst) {
             return Err(busy());
         }
@@ -756,9 +789,9 @@ impl DriverSession for ZcodeSession {
         let effort_applied = shared.apply_turn_effort(input.effort.as_deref()).await?;
 
         let turn_id = Uuid::now_v7().to_string();
-        let preamble = lock(&shared.preamble).take();
-        let content = match preamble.as_deref() {
-            Some(preamble) => format!("{preamble}\n\n{prompt}"),
+        let role = lock(&shared.role).take();
+        let content = match role.as_deref() {
+            Some(role) => format!("{role}\n\n{prompt}"),
             None => prompt,
         };
         let params = json!({
@@ -773,7 +806,7 @@ impl DriverSession for ZcodeSession {
         lock(&shared.turns).active = Some(ActiveTurn::new(
             turn_id.clone(),
             rpc_id.to_string(),
-            preamble,
+            role,
             Arc::clone(&started),
             Arc::downgrade(&caller),
         ));
@@ -995,7 +1028,7 @@ mod tests {
             event_tx,
             key,
             credentials,
-            None,
+            SessionInstructions::default(),
             Duration::from_millis(100),
             policy,
         ));

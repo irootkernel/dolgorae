@@ -840,6 +840,8 @@ class AppServer:
         return json.dumps(results)
 
     def turn_readonly_file(self, _content):
+        # As if ZCode ignored the denylist of a read-only session: the driver must refuse anyway.
+        self.denied_tools = []
         self.permission("Write", {"file_path": self.inside("a.txt"), "content": "x"})
         return "denied"
 

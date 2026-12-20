@@ -24,10 +24,11 @@ use crate::catalog::PrivateProviderFiles;
 use crate::constraints::SessionPlan;
 use crate::credentials::CredentialSource;
 use crate::protocol::{
-    MODE, SessionSnapshot, account_config, first_turn_preamble, model_ref, open_session_params,
-    requested_model,
+    MODE, SessionSnapshot, account_config, model_ref, open_session_params, requested_model,
 };
-use crate::session::{SessionPolicy, SessionShared, ZcodeSession, run_stdout_reader};
+use crate::session::{
+    SessionInstructions, SessionPolicy, SessionShared, ZcodeSession, run_stdout_reader,
+};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
@@ -38,6 +39,7 @@ pub(crate) async fn launch_session(
     spec: SessionSpec,
 ) -> Result<ZcodeSession, DriverError> {
     let requested_model = requested_model(spec.model.as_deref())?;
+    let instructions = SessionInstructions::new(&spec)?;
     validate_mcp_server_names(&spec.mcp_servers)?;
     if resume_id.is_some() && spec.constraints.isolates_config() {
         return Err(DriverError::Unsupported(
@@ -68,10 +70,6 @@ pub(crate) async fn launch_session(
     files.apply_to(&mut cmd);
     let (process, stdio) = spawn_process_group(&mut cmd)?;
     let (event_tx, event_rx) = event_channel(EVENT_CHANNEL_CAPACITY);
-    let preamble = first_turn_preamble(
-        spec.role_instructions.as_deref(),
-        spec.output_schema.as_ref(),
-    );
     let policy = SessionPolicy {
         workspace,
         access: if spec.constraints.is_read_only(spec.access) {
@@ -98,7 +96,7 @@ pub(crate) async fn launch_session(
         event_tx,
         key,
         credentials,
-        preamble,
+        instructions,
         driver.answer_limit,
         policy,
     ));

@@ -699,7 +699,7 @@ grant mappings private, and exposes only opaque `String` IDs and
 > `TASK-148` characterized the app-server directly, `TASK-149` and `TASK-150` implemented the driver against an offline fake (§5.5), and `TASK-151` verified it live and qualified `0.18.4` with the five tests of `tests/live_zcode_constraints.rs`. Facts marked "static" were read from `zcode.cjs` and not exercised.
 
 - **Invocation**: `ELECTRON_RUN_AS_NODE=1 <bundle>/Contents/MacOS/ZCode <bundle>/Contents/Resources/glm/zcode.cjs app-server --stdio`, with child `current_dir(&spec.workspace)`. The bundle defaults to `/Applications/ZCode.app`. Override precedence, `probe()`, binary identity, and the version token (`0.18.4`) are in `ADR-005` Decision 3. `runtime/capabilities` carries no version field, so the version always comes from `--version`.
-  - `probe()` runs `--version` from the bundle, so it checks the bundle's signature first. A failed check is an `auth` error of the probe; every other problem is reported as the reason why the driver is unavailable. With `DOLGORAE_ZCODE_BIN` set, the probe runs only that trusted program and needs no check.
+  - `probe()` runs `--version` from the bundle, so it checks the bundle's signature first. The probe never fails: every problem, also a failed check, is reported as the reason why the driver is unavailable. The daemon probes before it creates or resumes a session, so there a failed check is `DRIVER_UNAVAILABLE`. With `DOLGORAE_ZCODE_BIN` set, the probe runs only that trusted program and needs no check. The start of a session still checks the bundle, because its signed program decrypts the key, and then a failed check is an `auth` error.
   - The program that `DOLGORAE_ZCODE_BIN` names is located once and made absolute, and the same path is hashed, probed, and launched. Otherwise a relative `PATH` entry could name another program in the workspace, where the session runs.
 - **Framing**: NDJSON without a `"jsonrpc"` field, which `parse_jsonrpc_line` already accepts. Request schemas are strict: an unknown field fails with `-32602` (`unrecognized_keys`). Errors may carry `data.stack` with local paths; never forward `error.data`. `startup/storageState` notifications can arrive before the first response.
 - **Private files and environment**: bind `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` (copy of the bundled catalog) and `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, whose empty form is:
@@ -708,7 +708,7 @@ grant mappings private, and exposes only opaque `String` IDs and
   {"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[]},"modelConfigRules":{"providerModelRules":[],"manualProviderModelRules":[]}}}
   ```
 
-  `ADR-005` Decision 8 lists the variables to strip. Coding Plan models in the `0.18.4` catalog (revision 53) are `GLM-5.4`, `GLM-5.3`, `GLM-5.3-Flash`, `GLM-5.2`, and `GLM-5-Turbo`.
+  `ADR-005` Decision 8 lists the variables to strip. The Coding Plan models of `0.18.4` (catalog revision 53) are `GLM-5.4`, `GLM-5.3`, and `GLM-5.3-Flash`, the plan's `builtinModelIds`. The catalog also has model rules for `GLM-5.2` and `GLM-5-Turbo`, but ZCode builds the model list only from `builtinModelIds` and the user's own additions, which the driver does not pass on, so a session cannot use those two (static; live, ZCode did not offer `GLM-5-Turbo`).
 - **Credential container**: `credentials.json` is one flat JSON object that maps each entry name to a string. The wanted value is the string at the single top-level key `account-provider:coding-plan:account:zai-individual-coding-plan:account:<URL-encoded account>:api-key`.
 - **Credential format (`enc:v2:os:`)**: `enc:v2:os:<24 hex fingerprint>:<iv>.<tag>.<ciphertext>`, base64url, AES-256-GCM, 12-byte IV, 16-byte tag, no additional data. The 32-byte key is stored base64url-encoded in the Keychain item with service `ZCode Credential Encryption` and account `sha256hex(<resolved credentials.json path>)`. The fingerprint is the first 24 hex digits of `sha256(key)`. The helper reads the item through `<bundle>/Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/keyring-darwin-arm64/keyring.darwin-arm64.node`. Entry names URL-encode the account part.
 - **Handshake**:
@@ -817,9 +817,10 @@ grant mappings private, and exposes only opaque `String` IDs and
   - The role instructions are sent again only when ZCode refused the turn or the request was not written completely.
   - ZCode gets 30 s to answer `session/send` and then 30 s to end the turn. After that its state is unknown, so the driver ends the process. The session closes with that reason and can be resumed. The same happens when `session/send` gets no answer although its caller still waits.
   - Static: ZCode can end a turn that is cancelled during its preparation without any turn event. For a dropped turn, this case also ends with the 30 s limit. When the user interrupts a turn that was already reported as started, ZCode confirms the stop, and no event connects the turn within 2 s, the driver reports it as `interrupted` itself and frees the slot.
-- **Prompts that ZCode runs as commands** (static): ZCode trims the text of `session/send` and runs `/compact`, `/rewind`, and `/fork` itself. `/rewind` and `/fork` can restore or delete workspace files from a checkpoint. They never ask the host, also in a read-only session. The driver therefore refuses a prompt whose first word is `/rewind` or `/fork` with `Unsupported`, before it changes any state or sends anything. Like `trim()` in JavaScript, it skips U+FEFF. Every other text, `/compact` included, goes through unchanged.
+- **Prompts that ZCode runs as commands** (static): ZCode trims the text of `session/send` and runs `/compact`, `/rewind`, and `/fork` itself. `/rewind` and `/fork` can restore or delete workspace files from a checkpoint. They never ask the host, also in a read-only session. The driver therefore refuses a prompt whose first word is `/rewind` or `/fork` with `Unsupported`, before it changes any state or sends anything. Like `trim()` in JavaScript, it skips U+FEFF. Every other text goes through. The driver puts no session schema before `/compact`, because ZCode recognizes the command only at the start of the text. Role instructions that start with one of the two commands are refused when the session starts, because ZCode would read them and the first prompt as one command.
+- **Role instructions and output schema**: the protocol has no field for either. The role instructions come before the first prompt after a start or resume. Every turn except `/compact` names at most one schema before its prompt: its own `output_schema_override`, or else the `output_schema` of the session. It is the schema that `dolgorae-core` checks the answer against.
 - **Reasoning level**: `session/create` needs the level twice. Without `model.options.reasoningLevel` it fails with `-32603` (`Reasoning level is required for <provider>/<model>`), also when `thoughtLevel` is present (live). With the level only in the model options, the session opens, but `settings.thoughtLevel.current` is missing (live), because ZCode applies only `thoughtLevel` (static). The driver sends the same value in both fields, and ZCode then reports it as the current level (live).
-  - ZCode reports the levels of a model only after a session exists. Without a requested `effort`, the driver therefore sends `max`, which is ZCode's own default, the last level, for the three models in the plan's `builtinModelIds` (`GLM-5.4`, `GLM-5.3`, and `GLM-5.3-Flash`; static). `GLM-5-Turbo` has only `disabled` and `enabled` (static), so a session with it needs an explicit `effort`.
+  - ZCode reports the levels of a model only after a session exists. Without a requested `effort`, the driver therefore sends `max`, which is ZCode's own default, the last level, for all three Coding Plan models (static).
   - `session/resume` accepts `thoughtLevel` but never reads it (static), so the driver does not send it there. When a resume requests another level than the stored one and keeps the model, the driver sends `session/setThoughtLevel` afterwards and reports the level that ZCode confirms.
   - A requested level must belong to the model, otherwise the resume fails with `InvalidConfig`. When a resume changes the model, the session keeps its level if the new model has it and otherwise gets that model's `defaultLevel`; without a usable level it fails in the same way, before `session/setModel`. A per-turn level that the model does not have, or that ZCode refuses, does not fail the turn: the session returns to its own level, unless that is the refused one, and reports `effort_applied: false`.
 - **Interrupt, resume, teardown**: `session/stop` ends the turn with `resultType: "cancelled"`. The driver sends it before it refuses the open requests of the turn, because after a refusal alone the model would continue. `session/resume` takes `{sessionId, workspace, mcpServers, toolAllowlist, toolDenylist, additionalDirectories}`; tool lists are not remembered, so send them again. It returns the whole stored history in one line, as `session/setThoughtLevel` does (static). The driver therefore reads lines of up to 64 MiB instead of the shared 16 MiB; a longer line is dropped, and the session cannot be reopened. Change the model with `session/setModel`, which needs `options.reasoningLevel`. On close, the driver first stops approving and showing requests, refuses the open ones, and then sends `session/close`; together this may take 3 s, also when ZCode no longer reads its input. `session/close` returns `{closed: true}`; then close stdin and let `SupervisedProcess` kill the process group after the grace period, because exit took between 18 ms and 7.75 s. On macOS, `close` can report `pgid_empty: unknown` although the group is empty a moment later (`DF-V2-010`).
@@ -831,7 +832,7 @@ grant mappings private, and exposes only opaque `String` IDs and
   - Subagents inherit both lists: under `toolAllowlist: ["Agent", "Read"]` a subagent had only `Read` and its report tool, and under a denylist it had neither `Bash` nor `Write`. Under the denylist it also named an MCP tool (`mcp__web_reader__webReader`) that was never seen in a parent session; the name comes from the model and its source is unknown. So remove `Agent` whenever a constraint relies on a denylist.
   - Built-in tools on `0.18.4`: `Agent`, `AskUserQuestion`, `Bash`, `CronCreate`, `CronDelete`, `CronList`, `CronUpdate`, `Edit`, `EnterPlanMode`, `ExitPlanMode`, `Read`, `ReadTopicResource`, `SendMessage`, `Skill`, `TaskStop`, `TodoRead`, `TodoWrite`, `WaitForMcpServers`, `WebFetch`, `WebSearch`, `Write`. `Glob` and `Grep` appear only when `Bash` is removed, so a denylist must name them too when they are unwanted. Plugins add `mcp__node_repl__js` and `mcp__plugin_*` tools.
   - `session.updated` `toolCount` is a secondary check only. It arrives after the first turn has started and cannot show that one tool replaced another, so it never justifies an enforcement claim. The driver compares it only when it sent a `toolAllowlist`. If ZCode reports more tools than the list names, the driver stops the turn and ends it as failed. With a `toolDenylist` the expected number is unknown, so nothing is compared.
-  - A tool list is sent only for `tool_surface`, `network_access: false`, or a session without web search. `write_scope` and `read_roots` never remove tools by themselves, so a required one fails unless another constraint removes `Bash` and `Agent`.
+  - A tool list is sent only for `tool_surface`, `network_access: false`, a session without web search, or a read-only session. Without one of the other three, a read-only session gets only the denylist `Edit`, `Write`, which supports no enforcement claim. `write_scope` and `read_roots` never remove tools by themselves, so a required one fails unless another constraint removes `Bash` and `Agent`.
 - **Private `HOME`**: with `config_isolation`, only the app-server process gets a `HOME` inside the private directory of the session, with `.zcode/cli/config.json` and nothing else. The login files, the decryption helper, and the version probe keep the user's `HOME`, and a `HOME` in the session's own environment does not replace the private one. Closing the session removes the directory.
 - **Launch order**: the driver checks the login selection and the bundle signature, runs `--version`, decides about the constraints, reads the key, and then starts the app-server. A constraint that cannot be met therefore fails before the key is read.
 - **MCP attachment**: `mcpServers` entries are `{name, command, args, env: [{name, value}]}`. `session/create` succeeds even for a missing binary. Call `mcp/list {workspace, mcpServers}` with the same declaration to start the servers and read `statuses.<name>` (`status`, `toolCount`, `error`). **It does not report the session's connection**: `mcp/list` started its own server process, and the session's tool call went to a different one. It therefore cannot verify attachment, and it doubles the start-up side effects of a caller's server. Plan `supports_caller_mcp_attach_verification() == false`.
@@ -951,6 +952,14 @@ temporary workspaces:
   round led to three corrections of the driver: the reasoning level at
   `session/create`, no allowlist for tools that need approval, and
   `WaitForMcpServers` with injected servers (§3b).
+- **2026-12-20 authorized live round (`TASK-152`, through `driver-zcode-app`, `zcode 0.18.4`)**:
+  one run of the same five tests with two additions, both observed: a resume with
+  another `effort` reports the new level, and a read-only session without
+  constraints wrote no file under `.zcode/workflow-drafts`. Four tests passed. The
+  first one passed all its earlier checks and then failed in a new part that
+  requested `GLM-5-Turbo`, because ZCode does not offer that model on the plan
+  (§3b). That part and the code it tested were removed, and the test then passed
+  in a second run. The same three digests were equal before and after each run.
 
 Account-disturbing failure states (forcing real credential expiry, quota
 exhaustion, or live rate limiting) were not provoked and are marked
@@ -1072,7 +1081,7 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 | `non_persistent_history` | `unverified` (`features = false`; `required: true` → `501`) | `persistence: "deferred"` becomes persistent at the first turn. | Runs a normal persistent session. Promote when ZCode adds such a mode. |
 | `config_isolation` Group 2 | `unverified` (does not gate `required: true`) | The private `HOME` drops user-level instructions and skills, but loading of workspace instruction files was not characterized and the protocol does not report it. | Reported as `unverified`. Promote when ZCode reports loaded instruction sources. |
 | Resume of an isolated session | unsupported (`session_capabilities().resume = false`) | The session database lives in the private `HOME`, which is removed at close. | Start a new session. |
-| Native `output_schema` & `workspace_file_deletion` | `prompt_validated`; `workspace_file_deletion: false` | `session/send` has no schema field, and ZCode has no file-delete tool. | Prompt instructions + core validation (`dolgorae_enforced`). |
+| Native `output_schema` & `workspace_file_deletion` | `prompt_validated`; `workspace_file_deletion: false` | `session/send` has no schema field, and ZCode has no file-delete tool. | Prompt instructions in every turn + core validation (`dolgorae_enforced`). |
 
 ### 4.1 Codex (`codex-cli 0.172.0`)
 
@@ -1219,7 +1228,7 @@ Auth, base-URL, and billing variables that `zcode.cjs` reads. The audit is a str
 
 No separate billing variable was found. `ZAI_API_KEY`, `GLM_API_KEY`, `ZHIPU_API_KEY`, `ZHIPUAI_API_KEY`, `BIGMODEL_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY` are not referenced.
 
-Approval bypasses observed on `0.18.4`: a user-level `PreToolUse` hook that returns `allow` ran the tool although the host would have denied it, and a project grant saved by an earlier session let a new session run the command without a prompt. A permission setting in the project (`permission.allowedTools`, `autoApproveHighRisk`, and `mode: "yolo"` in `.zcode/config.json`, or `allowedTools` in `zcode.json`) approved nothing in a `build` session: the host was still asked for `Bash` and `Write`, and denial held. The same setting in the user-level config also had no effect. Static only: a user-level agent profile with a `permissionMode` that skips approvals (§3b, permission mode), and two exceptions that are built into ZCode and also hold with `config_isolation`: `WebFetch` for a fixed list of documentation sites, and `Write` or `Edit` of a file under `<workspace>/.zcode/workflow-drafts`.
+Approval bypasses observed on `0.18.4`: a user-level `PreToolUse` hook that returns `allow` ran the tool although the host would have denied it, and a project grant saved by an earlier session let a new session run the command without a prompt. A permission setting in the project (`permission.allowedTools`, `autoApproveHighRisk`, and `mode: "yolo"` in `.zcode/config.json`, or `allowedTools` in `zcode.json`) approved nothing in a `build` session: the host was still asked for `Bash` and `Write`, and denial held. The same setting in the user-level config also had no effect. Static only: a user-level agent profile with a `permissionMode` that skips approvals (§3b, permission mode), and two exceptions that are built into ZCode and also hold with `config_isolation`: `WebFetch` for a fixed list of documentation sites, and `Write` or `Edit` of a file under `<workspace>/.zcode/workflow-drafts`. The driver removes `Write` and `Edit` from every read-only session, so the last exception concerns only sessions that may write.
 
 ## 5. Offline Fake Discrepancies
 
@@ -1504,7 +1513,8 @@ required by `acp_conformance.rs` and `agy_runtime_env.rs` under
      `fail_before_start`, `wait_for_stop`, and `ignore_stop`;
    - messages of other turns: `late_events`, `foreign_requests`, and
      `repeat_subagent_request`;
-   - constraints: `count_tools` with a number above the real one, `write_paths` with
+   - constraints: a write request in a read-only session, whose denylist names `Write`
+     (`readonly_file`), `count_tools` with a number above the real one, `write_paths` with
      relative or missing paths, MCP calls to a server that the session does not have
      (`mcp_allow_mix`, `tool_activity_extended`), and the URL elicitation of
      `mcp_allow_form_and_url`. ZCode offers MCP servers only form elicitation (static),
@@ -1576,14 +1586,16 @@ applied:
   Passing `AQUARIUM_CONTEXT` explicitly in `config.mcp_servers.<name>.env`
   delivers the value cleanly on Codex as well as via the native explicit `env`
   config paths on Claude Code (`--mcp-config`), Agy (`session/new`
-  `mcpServers[].env`), and Grok (`session/new` `mcpServers[].env`).
+  `mcpServers[].env`), Grok (`session/new` `mcpServers[].env`), and ZCode
+  (`session/create` and `session/resume` `mcpServers[].env`).
 
 ## 7. Revised SPI Contract Surface (`TASK-110`)
 
 The provider-neutral SPI contract (`crates/dolgorae-spi/src/lib.rs`) exposes the
 following structured types with tolerant-reader defaults so all Tier-1
 drivers (`driver-codex-app`, `driver-agy-acp`, `driver-claude-wire` after
-`TASK-116`, and `driver-grok-acp` after `TASK-145`/`TASK-146`) report structured features and unobserved signals truthfully:
+`TASK-116`, `driver-grok-acp` after `TASK-145`/`TASK-146`, and `driver-zcode-app`
+after `TASK-149`/`TASK-150`) report structured features and unobserved signals truthfully:
 
 - **Structured driver features (`DriverCapabilities.features: DriverFeatures`)**:
   replaces the five stage-1 boolean fields (`supports_effort`,
@@ -1595,8 +1607,8 @@ drivers (`driver-codex-app`, `driver-agy-acp`, `driver-claude-wire` after
   `model_scope`, `effort_scope`, `interactive_approval`, `mcp_injection`,
   `resume`, `non_persistent_history`, `read_roots`, `web_tool_mode`, and
   `workspace_file_deletion`. Populated by `driver-codex-app` (`TASK-110`),
-  `driver-agy-acp` (`TASK-113`), `driver-claude-wire` (`TASK-116`), and
-  `driver-grok-acp` (`TASK-145`/`TASK-146`).
+  `driver-agy-acp` (`TASK-113`), `driver-claude-wire` (`TASK-116`),
+  `driver-grok-acp` (`TASK-145`/`TASK-146`), and `driver-zcode-app` (`TASK-149`).
 - **Session-level capabilities (`DriverSession::session_capabilities() -> SessionCapabilities`)**:
   `driver-codex-app` populates per-turn model/effort/schema scopes,
   `resume: Some(true)`, and `default_effort` captured from `thread/start` /
@@ -1605,10 +1617,13 @@ drivers (`driver-codex-app`, `driver-agy-acp`, `driver-claude-wire` after
   absent from explicit `configOptions`), `PromptValidated` output schema,
   dynamic per-session `resume: Some(true|false)` from
   `agentCapabilities.sessionCapabilities.resume`, advertised `models`/`modes`,
-  and `default_effort` from `configOptions`; and `driver-claude-wire`
+  and `default_effort` from `configOptions`; `driver-claude-wire`
   (`TASK-116`, `TASK-134`) populates session-scoped model/effort, `NativeSessionOnly` output
   schema, `resume: Some(false)` when `non_persistent_history` is active (else `Some(true)`), and launch
-  `default_effort`.
+  `default_effort`; and `driver-grok-acp` (`TASK-146`) and `driver-zcode-app`
+  (`TASK-149`) populate session-scoped model/effort, `PromptValidated` output
+  schema, and the `models`, `modes`, and `default_effort` of the session. On
+  ZCode, `resume` is `Some(false)` for a session with `config_isolation`.
 - **Error classification (`DriverErrorKind`, `DriverError::Classified`, `NormalizedEvent::Error`)**:
   normalizes failures into `auth`, `quota`, `rate_limit`, `invalid_config`,
   `protocol`, `timeout`, `process_exit`, and `provider_error_unknown` while
@@ -1616,8 +1631,8 @@ drivers (`driver-codex-app`, `driver-agy-acp`, `driver-claude-wire` after
   `provider_error_unknown` with `native_code` intact.
 - **Exit proof (`DriverSession::close(&self) -> Result<ExitProof, DriverError>`)**:
   returns `ExitProof { pgid, leader_exit, pgid_empty }`. `driver-codex-app`,
-  `driver-agy-acp` (`TASK-112`), `driver-claude-wire` (`TASK-115`), and
-  `driver-grok-acp` (`TASK-145`) return
+  `driver-agy-acp` (`TASK-112`), `driver-claude-wire` (`TASK-115`),
+  `driver-grok-acp` (`TASK-145`), and `driver-zcode-app` (`TASK-149`) return
   the proof recorded by `dolgorae-driver-runtime`
   (`SupervisedProcess::shutdown`).
 - **Per-turn effort reporting (`TurnAck.effort_applied`, `TurnAccepted.effort_applied`)**:

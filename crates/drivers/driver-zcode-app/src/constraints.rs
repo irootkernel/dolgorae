@@ -54,6 +54,10 @@ const SHELL_REPLACEMENTS: [&str; 2] = ["Glob", "Grep"];
 /// names, so an allowlist may name only these. Otherwise `Write` would skip every approval.
 const PROMPT_FREE_TOOLS: [&str; 4] = ["Glob", "Grep", "Read", "WebSearch"];
 
+/// Removed from every read-only session. Their prompts would all be denied, but ZCode asks for
+/// none when the file is under `.zcode/workflow-drafts` in the workspace.
+const WRITE_TOOLS: [&str; 2] = ["Edit", "Write"];
+
 /// Exact tool names for `session/create` and `session/resume`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolList {
@@ -82,6 +86,7 @@ impl SessionPlan {
         zcode_version: &str,
     ) -> Result<Self, DriverError> {
         let constraints = &spec.constraints;
+        let is_read_only = constraints.is_read_only(spec.access);
         let isolated = constraints.isolates_config();
         let has_list = constraints.tool_surface.is_some()
             || is_network_off(constraints)
@@ -102,14 +107,15 @@ impl SessionPlan {
             .filter(|tool| !is_removed(tool))
             .filter(|tool| is_removed("Bash") || !SHELL_REPLACEMENTS.contains(tool))
             .collect();
-        let tools = has_list.then(|| {
-            if uses_denylist {
-                let removed = BUILT_IN_TOOLS.into_iter().filter(|tool| is_removed(tool));
-                ToolList::Deny(removed.collect())
-            } else {
-                ToolList::Allow(remaining.clone())
-            }
-        });
+        let tools = if !has_list {
+            // This list supports no claim: a shell command or a user hook can still write.
+            is_read_only.then(|| ToolList::Deny(WRITE_TOOLS.to_vec()))
+        } else if uses_denylist {
+            let removed = BUILT_IN_TOOLS.into_iter().filter(|tool| is_removed(tool));
+            Some(ToolList::Deny(removed.collect()))
+        } else {
+            Some(ToolList::Allow(remaining.clone()))
+        };
 
         // Outside an isolated session a hook or saved grant can approve a write, a shell command
         // can write anywhere, and write prompts of a subagent were not observed.
@@ -203,8 +209,7 @@ fn is_excluded(spec: &SessionSpec, tool: &str) -> bool {
             .desired_web_search()
             .unwrap_or(!is_network_off(constraints)),
         "Agent" | "Bash" | "WebFetch" if is_network_off(constraints) => true,
-        // Every one of their prompts would be denied.
-        "Edit" | "Write" if constraints.is_read_only(spec.access) => true,
+        _ if WRITE_TOOLS.contains(&tool) && constraints.is_read_only(spec.access) => true,
         _ => match native_tools {
             None | Some(NativeToolGroup::Full) => false,
             Some(NativeToolGroup::None) => true,
@@ -486,6 +491,18 @@ mod tests {
             let denied = deny(surface("workspace_files"));
             assert_eq!(denied.len(), if with_mailbox { 17 } else { 18 });
             assert!(WORKSPACE_FILE_TOOLS.iter().all(|t| !denied.contains(t)));
+        }
+    }
+
+    #[test]
+    fn read_only_session_without_other_constraints_loses_only_the_write_tools() {
+        let mut spec = spec(SessionConstraints::default(), true);
+        spec.access = AccessMode::ReadOnly;
+        let plan = plan(&spec, "0.18.4").expect("plan");
+        assert_eq!(plan.tools, Some(ToolList::Deny(vec!["Edit", "Write"])));
+        let settings = serde_json::to_value(plan.settings).unwrap();
+        for name in ["write_scope", "tool_surface", "network_access"] {
+            assert_eq!(settings[name]["evidence"], UNVERIFIED, "{name}");
         }
     }
 

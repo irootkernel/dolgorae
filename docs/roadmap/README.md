@@ -1899,3 +1899,29 @@ of `~/.zcode/v2/{setting.json,credentials.json,provider_config.json}` and zero
 the whole Epic led to three more changes: the driver refuses prompts that start
 with `/rewind` or `/fork`, applies a requested effort on resume, and reads longer
 lines. These were tested offline, except for the line limit, and not live.
+`TASK-152` verified the effort on resume live.
+
+### TASK-152: Correct `driver-zcode-app` After an Outside Review
+
+Status: `COMPLETED`
+Depends on: `TASK-151`.
+
+Correct the confirmed findings of a review that arrived after the Epic was
+accepted:
+- `probe()` reports a failed signature check as the reason why the driver is
+  unavailable. As an error, it ended `dolgorae driver list` without a daemon, so
+  the other four drivers were not listed either.
+- Every read-only session starts without `Write` and `Edit`, because ZCode
+  approves their use under `.zcode/workflow-drafts` by itself.
+- Each turn names only the output schema that its answer is checked against. Role
+  instructions that start with `/rewind` or `/fork` are refused.
+- The specification, the protocol document, and `ADR-005` name ZCode where it was
+  missing and describe the real modules.
+
+Result: offline tests cover each correction, and the five live tests passed;
+`docs/protocol/drivers-v2.md` §4 records the two runs. The review also asked for
+`GLM-5-Turbo` without an explicit effort. The live run showed that the Coding Plan
+does not offer this model, so no code was added, and the model list in §3b was
+corrected. Master declined the other proposals of the review: a change of the
+shared conformance harness, moving files, tests of the decryption helper, and a
+live parity run over all five drivers.

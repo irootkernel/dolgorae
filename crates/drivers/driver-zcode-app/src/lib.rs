@@ -26,9 +26,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dolgorae_driver_runtime::split_resume_spec;
 use dolgorae_spi::{
-    AgentDriver, DriverBinaryIdentity, DriverCapabilities, DriverError, DriverErrorKind,
-    DriverFeatures, DriverSession, OutputSchemaSupport, ResumeSpec, SessionSpec, SettingScope,
-    WebToolMode,
+    AgentDriver, DriverBinaryIdentity, DriverCapabilities, DriverError, DriverFeatures,
+    DriverSession, OutputSchemaSupport, ResumeSpec, SessionSpec, SettingScope, WebToolMode,
 };
 
 use crate::install::{ProbedVersion, ResolvedInstall};
@@ -148,12 +147,11 @@ impl AgentDriver for ZcodeAppDriver {
         false
     }
 
-    /// Runs the launched program, so a bundle whose signature check fails is an `Auth` error here
-    /// too. Every other problem is reported as the reason why the driver is unavailable.
+    /// Never fails, because one error would hide the other drivers from `dolgorae driver list`. A
+    /// problem, also a failed signature check, is the reason why the driver is unavailable.
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
         let (version, unavailable_reason) = match self.probe_installed_version().await {
             Ok(version) => (Some(version), None),
-            Err(err) if err.kind() == DriverErrorKind::Auth => return Err(err),
             Err(err) => (None, Some(err.to_string())),
         };
         Ok(DriverCapabilities::from_features(

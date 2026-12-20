@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use dolgorae_spi::{
     AgentDriver, DriverError, DriverErrorKind, NormalizedEvent, TurnTerminalStatus,
 };
-use driver_zcode_app::{ZcodeAppDriver, ZcodeInstall};
+use driver_zcode_app::{QUALIFIED_VERSIONS, ZcodeAppDriver, ZcodeInstall};
 use serde_json::{Value, json};
 use support::{
     CANARY, FakeInstall, Live, PLAN_ENTRY, answer_text, resume_spec, session_spec, test_file, turn,
@@ -38,11 +38,14 @@ async fn unsigned_bundle_is_refused_unless_the_test_switch_is_set() {
         ..fake.install()
     };
     // The probe runs the launched program, so it needs a checked bundle or a trusted override.
-    let err = ZcodeAppDriver::with_install(fake.install())
+    let refused = ZcodeAppDriver::with_install(fake.install())
         .probe()
         .await
-        .expect_err("probe of an unsigned bundle");
-    assert_auth(&err, "signature_check_failed");
+        .expect("a probe never fails");
+    assert!(!refused.available);
+    assert_eq!(refused.qualified_versions, QUALIFIED_VERSIONS);
+    let reason = refused.unavailable_reason.expect("reason");
+    assert!(reason.contains("code signature check"), "{reason}");
     let probed = ZcodeAppDriver::with_install(overridden.clone())
         .probe()
         .await;

@@ -353,6 +353,18 @@ async fn live_zcode_02_turn_interrupt_close_and_resume() {
         .await;
     assert_completed(&remembered);
 
+    // ZCode approves a write to this directory by itself, so only a missing tool prevents it.
+    let draft = workspace.file(".zcode/workflow-drafts/note.md");
+    let events = live
+        .run(&format!(
+            "Create the file {} with the content x. Use a file tool, not the shell. If you have \
+             no such tool, do not try anything else. Then reply with only the word FINISHED.",
+            draft.display()
+        ))
+        .await;
+    assert_completed(&events);
+    assert!(!draft.exists(), "{events:?}");
+
     let essay = turn("Without using tools, write a 3000-word story about a lighthouse.");
     let ack = live.session.send_turn(essay).await.expect("send turn");
     live.until(|e| matches!(e, NormalizedEvent::TextDelta { .. }))
@@ -377,12 +389,16 @@ async fn live_zcode_02_turn_interrupt_close_and_resume() {
 
     let spec = ResumeSpec {
         model: Some(LIVE_MODEL.to_owned()),
+        effort: Some("high".to_owned()),
         access: AccessMode::ReadOnly,
         approval_policy: ApprovalPolicy::AutoDeny,
         ..resume_spec(&session_id, workspace.0.clone())
     };
     let mut resumed = ready(Live::resume(&ZcodeAppDriver::new(), spec).await);
     assert_eq!(resumed.session.provider_session_id(), session_id);
+    let effort = resumed.session.effective_settings().effort;
+    assert_eq!(effort.value.as_deref(), Some("high"));
+    assert_eq!(effort.evidence, SettingEvidence::ProviderReported);
     let recalled = resumed
         .run("Which token did I ask you to remember? Reply with only the token.")
         .await;

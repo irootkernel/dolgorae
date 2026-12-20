@@ -17,7 +17,7 @@ pub(crate) struct ActiveTurn {
     /// JSON-RPC id of `session/send`, as the reader sees it in the response.
     pub(crate) send_key: String,
     /// Role instructions that were sent with this turn.
-    pub(crate) preamble: Option<String>,
+    pub(crate) role: Option<String>,
     /// ZCode took the turn: it accepted `session/send`, or already sent an event of the turn.
     pub(crate) accepted: bool,
     pub(crate) cancelling: bool,
@@ -38,14 +38,14 @@ impl ActiveTurn {
     pub(crate) fn new(
         turn_id: String,
         send_key: String,
-        preamble: Option<String>,
+        role: Option<String>,
         started: Arc<AtomicBool>,
         caller: Weak<()>,
     ) -> Self {
         Self {
             progress: TurnProgress::new(turn_id),
             send_key,
-            preamble,
+            role,
             accepted: false,
             cancelling: false,
             stop_key: None,

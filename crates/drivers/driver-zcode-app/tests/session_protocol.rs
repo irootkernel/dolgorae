@@ -562,6 +562,34 @@ async fn role_instructions_are_sent_once_and_survive_a_rejected_turn() {
 }
 
 #[tokio::test]
+async fn each_turn_names_only_the_schema_that_its_answer_must_match() {
+    let fake = FakeInstall::new();
+    let mut spec = session_spec(fake.workspace());
+    spec.role_instructions = Some("You are a reviewer.".into());
+    spec.output_schema = Some(json!({"title": "session schema"}));
+    let mut live = Live::start(&fake.driver(), spec).await;
+    for (own, used, unused) in [
+        (Some("turn schema"), "turn schema", "session schema"),
+        (None, "session schema", "turn schema"),
+    ] {
+        let input = TurnInput {
+            output_schema_override: own.map(|title| json!({"title": title})),
+            ..turn("echo_prompt now")
+        };
+        live.session.send_turn(input).await.expect("send turn");
+        let sent = answer_text(&live.until_turn_end().await);
+        assert_eq!(sent.matches("JSON Schema").count(), 1, "{sent}");
+        assert!(sent.contains(used) && !sent.contains(unused), "{sent}");
+        // Only the first turn carries the role.
+        assert_eq!(sent.contains("You are a reviewer."), own.is_some());
+    }
+    live.run("/compact").await;
+    let compact = fake.requests("session/send").pop().expect("sent");
+    assert_eq!(compact["content"], "/compact");
+    live.close().await;
+}
+
+#[tokio::test]
 async fn resume_returns_to_a_coding_plan_model() {
     let fake = FakeInstall::new();
     let driver = fake.driver();
@@ -693,6 +721,14 @@ async fn prompts_that_zcode_runs_as_file_commands_are_refused() {
     let sent: Vec<&Value> = sent.iter().map(|params| &params["content"]).collect();
     assert_eq!(sent, allowed);
     live.close().await;
+
+    // ZCode would read the role and the first prompt as one command.
+    let starts = fake.records().len();
+    let mut spec = session_spec(fake.workspace());
+    spec.role_instructions = Some("/rewind code".into());
+    let err = fake.driver().start_session(spec).await.err();
+    assert!(matches!(err, Some(DriverError::Unsupported(_))), "{err:?}");
+    assert_eq!(fake.records().len(), starts, "nothing may start");
 }
 
 #[tokio::test]

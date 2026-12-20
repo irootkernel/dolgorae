@@ -325,7 +325,7 @@ flags from Stage 1:
     is bound and failing closed with `BAD_REQUEST` if it conflicts with an
     already-bound session `--json-schema` as in Section 9 (`claude-wire`,
     `TASK-116`); prompt instructions plus `dolgorae-core` validation at both
-    scopes (`agy-acp`).
+    scopes (`agy-acp`, `grok-acp`, and `zcode-app`).
   - `model_scope` and `effort_scope`: `per_turn`, `session`, `unsupported`, or
     `unknown` (the default for unobserved/unported drivers):
     - `codex-app`: `model_scope = per_turn` (also accepted at `thread/start`
@@ -337,6 +337,11 @@ flags from Stage 1:
     - `agy-acp`: `model_scope = session` (`session/set_model` /
       `session/set_config_option`), `effort_scope = session` (`thought_level`
       persists across turns in the session).
+    - `grok-acp`: `model_scope = session` (`session/set_model`),
+      `effort_scope = session` (`reasoning_effort` through
+      `session/set_config_option`).
+    - `zcode-app`: `model_scope = session` (`session/create` and
+      `session/setModel`), `effort_scope = session` (`session/setThoughtLevel`).
     When a caller requests a per-turn effort that the active driver cannot
     apply, the engine reports it as not applied without failing the turn and
     without dropping it silently (`TASK-110`, `TASK-113`, `TASK-116`).
@@ -637,7 +642,8 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
     and resume before the bundled provider catalog is used, for every credential
     format and launch override, because the catalog decides where the key is
     sent. The driver probe runs the bundled program, so it makes the same check
-    first. `enc:v1:`, `enc:v2:env:`, and unknown `enc:` formats are refused.
+    first and reports the driver as unavailable when the check fails. `enc:v1:`,
+    `enc:v2:env:`, and unknown `enc:` formats are refused.
   - A program named by `DOLGORAE_ZCODE_BIN` is launched without the signature
     check and receives the plan key when it asks for it. Setting the variable
     means trusting that program.
@@ -657,8 +663,9 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
     the text of later provider errors in that session. It keeps their
     classification, and their code unless that could contain the credential.
   - A failure of the login, the signature check, or the credential ends session
-    creation or resume with a classified `auth` error. An unusable catalog or
-    private file is an installation or I/O problem and keeps its own error kind.
+    creation or resume with a classified `auth` error. When the probe already
+    finds the failed signature, the daemon returns `DRIVER_UNAVAILABLE` instead.
+    An unusable catalog or private file is an installation or I/O problem and keeps its own error kind.
     There is no fallback credential.
   - `auth_mode` evidence is `provider_reported`. For ZCode this means the login
     selected in ZCode's own settings plus a matching stored credential, because
@@ -749,8 +756,8 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
     shell and subagents (`ADR-005` Decision 9). A prompt that starts with
     `/rewind` or `/fork` is refused with `DRIVER_UNSUPPORTED`, because ZCode would
     change workspace files without asking for approval. ZCode also approves `Write`
-    and `Edit` under `.zcode/workflow-drafts` in the workspace by itself, so only an
-    enforced `write_scope: none` rules out such writes.
+    and `Edit` under `.zcode/workflow-drafts` in the workspace by itself, so every
+    read-only session starts without these two tools.
   - Whenever remaining native tools outside the requested surface,
     prompt-bypass paths, or unverified provider boundaries (including Agy
     `1.5.25`'s prompt-free `read`/`search_web`/`invoke_subagent` and
@@ -842,8 +849,8 @@ workspace-editing verification).*
   workspace without a caller round trip, touch nothing outside the workspace
   (with attached `read_roots` kept read-only only where write blocking is
   enforced), run with the shell off, and return a structured final output
-  (native schema on Codex and Claude; appended instructions plus core
-  validation on Agy and Grok). Because `write_scope`, `network_access`, and
+  (native schema on Codex and Claude; prompt instructions plus core
+  validation on Agy, Grok, and ZCode). Because `write_scope`, `network_access`, and
   `tool_surface` evaluate the provider's built-in tools and sandbox boundaries,
   attaching a caller-declared MCP server does **not** downgrade those effective
   settings to `"evidence": "unverified"`, fail `required: true`, or invalidate
@@ -882,7 +889,7 @@ workspace-editing verification).*
   session and are not implicitly inherited by delegated child actors.
 - Enforced natively on Codex (`ephemeral: true`, noting sub-agent startup fails
   on ephemeral threads) and Claude (`--no-session-persistence`), and absent on
-  Agy and Grok (following the `required` / `"evidence": "unverified"` rule).
+  Agy, Grok, and ZCode (following the `required` / `"evidence": "unverified"` rule).
 - Resuming a session with persisted `non_persistent_history = true` fails with
   `501 DRIVER_UNSUPPORTED`. Resuming a session with an `access` override that
   contradicts its persisted `constraints.write_scope` fails with
