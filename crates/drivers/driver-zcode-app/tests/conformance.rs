@@ -169,7 +169,7 @@ impl ConformanceDriverFactory for ZcodeFactory {
                 // The usage-billed model of the fake catalog must not be listed.
                 models: vec![model("GLM-5.4"), model("GLM-5.3")],
                 modes: vec!["build".to_owned()],
-                default_effort: Some("high".to_owned()),
+                default_effort: Some("max".to_owned()),
             },
             per_turn_effort_applied: Some(true),
             expected_structured_output: None,
@@ -217,7 +217,7 @@ impl ConstraintConformanceFactory for ZcodeFactory {
             auto_approved_edits_emit_interaction: true,
             expected_caller_mcp_tool_count: 0,
             expected_workspace_edit_output: json!({"ok": true}),
-            fake_binary_qualified: false,
+            fake_binary_qualified: true,
         }
     }
 

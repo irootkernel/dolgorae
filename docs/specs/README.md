@@ -375,7 +375,8 @@ flags from Stage 1:
     (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
     `["1.5.25"]` after `TASK-114`, `claude-wire` lists `["2.1.339"]` after
     `TASK-117` / `EPIC-030` live re-verification, `grok-acp` lists
-    `["2.0.21"]` after `TASK-147`, and `zcode-app` lists none until `TASK-151`).
+    `["2.0.21"]` after `TASK-147`, and `zcode-app` lists `["0.18.4"]` after
+    `TASK-151`).
 
 ### 11.2 Driver Invariants
 
@@ -734,9 +735,12 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
     2 as all-`false` and `"evidence": "unverified"` (`required: true` stays
     fail-closed without retrying; residual saved user permission grants and
     file-backed OAuth isolation are tracked in `DF-V2-008`).
-  - On ZCode (`0.18.4`), `driver-zcode-app` sends an exact `toolAllowlist`. When
-    the mailbox server is injected it sends a `toolDenylist` instead, which is
-    enforced only with `config_isolation` on the characterized version.
+  - On ZCode (`0.18.4`), `driver-zcode-app` sends an exact `toolAllowlist` only when
+    nothing but read and search tools remains, because ZCode runs every tool that
+    an allowlist names without asking for approval. When `Write`, `Edit`, or another
+    tool that needs approval remains, or when the mailbox server is injected, it
+    sends a `toolDenylist` instead, which is enforced only with `config_isolation`
+    on the characterized version.
     `write_scope` also needs `config_isolation` and a tool surface without the
     shell and subagents (`ADR-005` Decision 9).
   - Whenever remaining native tools outside the requested surface,

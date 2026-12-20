@@ -9,6 +9,19 @@ development commits.
 
 ### Added
 
+- Add `driver-zcode-app` (`driver_id = "zcode-app"`, `ADR-005`, `EPIC-039`) as
+  the fifth Tier-1 structured CLI driver. It runs the app-server of an installed
+  ZCode Desktop (characterized on `zcode 0.18.4`) with the user's Z.AI Individual
+  Coding Plan login. It reads that login without changing it, checks the app's code
+  signature on every start and resume, and keeps the plan key in memory only.
+  Sessions support resume, interrupts, approvals, questions, MCP forms, mailbox
+  tools, and the shared session constraints, with these limits: `write_scope` and
+  `read_roots` need `config_isolation` and a tool surface without the shell and
+  subagents; a tool restriction that leaves more than read and search tools also
+  needs `config_isolation`, because ZCode asks for no approval of a tool that its
+  allowlist names; `read_scope` and `non_persistent_history` cannot be enforced; an
+  isolated session cannot be resumed; and caller-supplied MCP servers are refused.
+  `qualified_versions` lists `0.18.4` after live verification.
 - Add `driver-grok-acp` (`driver_id = "grok-acp"`, `ADR-004`, `EPIC-038`:
   `TASK-144`–`TASK-147`) as Dolgorae v2's fourth Tier-1 structured CLI driver
   targeting unified Grok Build CLI v2.0 (`grok 2.0.21 [unified]`, invoked via

@@ -9,7 +9,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use dolgorae_spi::{
-    AgentDriver, ApprovalPolicy, Constraint, DriverError, DriverErrorKind,
+    AccessMode, AgentDriver, ApprovalPolicy, Constraint, DriverError, DriverErrorKind,
     INTERNAL_MAILBOX_MCP_SERVER, McpServerInjection, NativeToolGroup, NormalizedEvent, SessionSpec,
     SettingEvidence, ToolSurfaceConstraint, TurnTerminalStatus, WriteScope,
 };
@@ -89,7 +89,12 @@ async fn tool_lists_and_directories_are_sent_on_start_and_resume() {
     ] {
         let mut start = session_spec(fake.workspace());
         start.mcp_servers = mcp_servers;
-        start.constraints.network_access = Some(Constraint::optional(false));
+        // Only prompt-free tools remain, so the session without the mailbox gets an allowlist.
+        start.constraints.write_scope = Some(Constraint::optional(WriteScope::None));
+        start.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+            native_tools: NativeToolGroup::WorkspaceFiles,
+            allowed_mcp_servers: Vec::new(),
+        }));
         start.constraints.read_roots = Some(Constraint::optional(vec![root.clone()]));
         let mut resume = resume_spec("session-1", fake.workspace());
         resume.mcp_servers = start.mcp_servers.clone();
@@ -99,7 +104,7 @@ async fn tool_lists_and_directories_are_sent_on_start_and_resume() {
             Live::resume(&driver, resume).await,
         ] {
             let settings = live.session.effective_settings();
-            assert_eq!(settings.network_access.evidence, evidence);
+            assert_eq!(settings.tool_surface.evidence, evidence);
             assert_eq!(settings.read_roots.evidence, SettingEvidence::Unverified);
             live.close().await;
         }
@@ -108,12 +113,11 @@ async fn tool_lists_and_directories_are_sent_on_start_and_resume() {
         let [alone, with_mailbox] = &fake.requests(method)[..] else {
             panic!("two sessions");
         };
-        let allowed = alone["toolAllowlist"].as_array().expect("allowlist");
-        assert_eq!(allowed.len(), 19);
-        assert!(!allowed.contains(&json!("Bash")) && allowed.contains(&json!("Glob")));
+        assert_eq!(alone["toolAllowlist"], json!(["Glob", "Grep", "Read"]));
         assert!(alone["toolDenylist"].is_null());
-        let denied = json!(["Agent", "Bash", "WebFetch", "WebSearch"]);
-        assert_eq!(with_mailbox["toolDenylist"], denied);
+        let denied = with_mailbox["toolDenylist"].as_array().expect("denylist");
+        assert_eq!(denied.len(), 19);
+        assert!(denied.contains(&json!("Write")) && !denied.contains(&json!("Read")));
         assert!(with_mailbox["toolAllowlist"].is_null());
         for params in [alone, with_mailbox] {
             assert_eq!(params["additionalDirectories"], json!([root]));
@@ -166,6 +170,11 @@ async fn writes_outside_the_allowed_directories_are_refused_under_every_policy()
         spec.constraints.write_scope = Some(Constraint::optional(WriteScope::WorkspaceOnly));
         spec.constraints.read_roots =
             Some(Constraint::optional(vec![root.to_str().unwrap().into()]));
+        // With a tool list, ZCode must still ask before it writes.
+        spec.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+            native_tools: NativeToolGroup::WorkspaceFiles,
+            allowed_mcp_servers: Vec::new(),
+        }));
         let mut live = Live::start(&fake.driver(), spec).await;
         let events = live.run(&format!("write_paths {refused}")).await;
         let answers: Value = serde_json::from_str(&answer_text(&events)).expect("answers");
@@ -188,6 +197,7 @@ async fn writes_outside_the_allowed_directories_are_refused_under_every_policy()
 async fn turn_with_more_tools_than_the_allowlist_fails() {
     let spec = |fake: &FakeInstall, mcp_servers| {
         let mut spec: SessionSpec = session_spec(fake.workspace());
+        spec.access = AccessMode::ReadOnly;
         spec.mcp_servers = mcp_servers;
         spec.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
             native_tools: NativeToolGroup::WorkspaceFiles,

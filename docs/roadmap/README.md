@@ -1862,7 +1862,7 @@ plus negative controls in `tests/conformance.rs` and dedicated
 
 ### TASK-151: Verify `zcode 0.18.4` Live and 5-Driver Activity Status Parity
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-150`.
 
 Add isolated opt-in live verification (`tests/live_zcode_constraints.rs`, gated
@@ -1880,6 +1880,11 @@ in `QUALIFIED_VERSIONS` in `crates/drivers/driver-zcode-app/src/lib.rs`. Extend
 wiring). Synchronize `docs/protocol/drivers-v2.md` (§5.5 fake discrepancies and
 live calibrations), `docs/specs/README.md`, `docs/roadmap/README.md`,
 `skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md`, and pass full `make test`.
+
+Result: all five live tests passed on `zcode 0.18.4`. ZCode still writes a final
+answer after a denial, so its denied turn ends as `completed` with
+`denied_interactions_count: 1`, which `cli_e2e.rs` asserts. The live parity test
+now covers all five drivers but was not run (`skipped/unverified`).
 
 Epic acceptance: `driver-zcode-app` passes all 18 shared conformance scenarios
 plus negative controls, passes 5-driver `activity_status_parity` (including

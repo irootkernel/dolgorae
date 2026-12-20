@@ -201,6 +201,8 @@ pub fn turn(text: &str) -> TurnInput {
 pub struct Live {
     pub session: Box<dyn DriverSession>,
     pub events: EventReceiver,
+    /// The longest pause between two events.
+    pub timeout: Duration,
 }
 
 impl Live {
@@ -214,11 +216,15 @@ impl Live {
 
     fn of(mut session: Box<dyn DriverSession>) -> Self {
         let events = session.take_events().expect("event stream");
-        Self { session, events }
+        Self {
+            session,
+            events,
+            timeout: EVENT_TIMEOUT,
+        }
     }
 
     pub async fn next(&mut self) -> NormalizedEvent {
-        tokio::time::timeout(EVENT_TIMEOUT, self.events.recv())
+        tokio::time::timeout(self.timeout, self.events.recv())
             .await
             .expect("timed out waiting for an event")
             .expect("event stream ended")

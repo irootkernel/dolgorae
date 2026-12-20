@@ -237,7 +237,7 @@ impl Handshake<'_> {
                 "session/setModel",
                 json!({
                     "sessionId": session_id,
-                    "model": model_ref(wanted, Some(level)),
+                    "model": model_ref(wanted, level),
                     "persistAsWorkspaceLastUsed": false,
                 }),
             )

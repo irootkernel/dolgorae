@@ -1791,11 +1791,13 @@ sys.exit(p.wait())
         std::fs::set_permissions(&no_out_claude, std::fs::Permissions::from_mode(0o755))
             .expect("chmod claude wrapper");
     }
+    let fake_zcode = make_fake_zcode(bins.path(), home2.path());
     let driver_envs2 = [
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
         ("DOLGORAE_CLAUDE_BIN", no_out_claude.as_path()),
         ("DOLGORAE_AGY_BIN", post_deny_agy.as_path()),
         ("DOLGORAE_GROK_BIN", fake_grok.as_path()),
+        ("DOLGORAE_ZCODE_APP_BUNDLE", fake_zcode.as_path()),
     ];
     let mut serve_cmd2 = Command::new(dolgorae_bin());
     serve_cmd2
@@ -1806,6 +1808,9 @@ sys.exit(p.wait())
         .env("DOLGORAE_CLAUDE_BIN", &no_out_claude)
         .env("DOLGORAE_AGY_BIN", &post_deny_agy)
         .env("DOLGORAE_GROK_BIN", &fake_grok)
+        .env_remove(driver_zcode_app::BIN_ENV)
+        .env("DOLGORAE_ZCODE_APP_BUNDLE", &fake_zcode)
+        .env(driver_zcode_app::ACCEPT_UNSIGNED_BUNDLE_ENV, "1")
         .arg("--home")
         .arg(home2.path())
         .arg("--socket")
@@ -1969,6 +1974,48 @@ sys.exit(p.wait())
     assert_eq!(gr_single["status"], "completed_after_denial");
     assert_eq!(gr_single["error_code"], "DENIED_INTERACTION");
     assert_eq!(gr_single["denied_interactions_count"], 1);
+
+    // After a denial, ZCode explains it in a final answer and ends the turn with `success`, so the
+    // turn is `completed` and only the count shows the denial.
+    let zc_sess = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "zcode-app",
+            "--approval-policy",
+            "auto-deny",
+        ],
+    );
+    let zc_sid = zc_sess["session_id"].as_str().unwrap().to_owned();
+    let zc_turn = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "turn", &zc_sid, "readonly_file"],
+    );
+    let zc_tid = zc_turn["turn_id"].as_str().unwrap().to_owned();
+    let zc_waited = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "wait", &zc_sid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(zc_waited["timed_out"], json!(false));
+    let zc_single = run_cli_json(
+        home2.path(),
+        &sock2,
+        &driver_envs2,
+        &["session", "turn-get", &zc_sid, &zc_tid],
+    );
+    assert_eq!(zc_single["status"], "completed");
+    assert_eq!(zc_single["error_code"], Value::Null);
+    assert_eq!(zc_single["denied_interactions_count"], 1);
 
     let pid2 = daemon2.id().to_string();
     assert!(

@@ -141,7 +141,7 @@ class Config:
         self.resume_mode = values.get("resume_mode", "build")
         self.set_mode = values.get("set_mode", "build")
         self.resume_level = values.get("resume_level", "high")
-        self.default_level = values.get("default_level", "high")
+        self.default_level = values.get("default_level", "max")
         self.refuse_level = values.get("refuse_level")
         self.slow_close = values.get("slow_close", False)
         self.version = values.get("version", "0.18.4-fake")
@@ -174,7 +174,7 @@ class AppServer:
         self.workspace = None
         self.model = None
         self.mode = None
-        self.level = "high"
+        self.level = None
         self.allowed_tools = None
         self.denied_tools = []
         self.tools = set()
@@ -328,8 +328,9 @@ class AppServer:
         self.offer_tools(params)
         if not self.account_ready or model["modelId"] not in LEVELS:
             raise RpcError(-32603, "model is not in the registry")
-        if "thoughtLevel" in params:
-            self.set_level(model["modelId"], params["thoughtLevel"])
+        # ZCode skips an unsupported level here without an error.
+        if params.get("thoughtLevel") in LEVELS[model["modelId"]]:
+            self.level = params["thoughtLevel"]
         preferences = self.ask("session/requestRuntimePreferences", {"sessionId": session_id})
         expect(preferences.get("result") == PREFERENCES, f"bad preferences: {preferences}")
         self.session_id, self.model, self.workspace = session_id, model, path
@@ -356,6 +357,12 @@ class AppServer:
         expect(params["mode"] == "build", "the mode must be build")
         expect(params.get("persistence") == "immediate", "persistence must be immediate")
         expect(params.get("titleGenerationEnabled") is False, "titles cost quota")
+        level = params["model"].get("options", {}).get("reasoningLevel")
+        if level is None:
+            raise RpcError(-32603, "Reasoning level is required")
+        self.set_level(params["model"]["modelId"], level)
+        # Like ZCode, this checks the level of the model and then uses only `thoughtLevel`.
+        self.level = None
         self.mode = self.config.create_mode
         self.open_session(params, "session-fake-1", params["model"])
         return self.snapshot()
@@ -471,7 +478,7 @@ class AppServer:
                 "thoughtLevel": {
                     "enabled": True,
                     "current": self.level,
-                    "defaultLevel": "high" if self.level else None,
+                    "defaultLevel": "max" if self.level else None,
                     "available": levels(self.model["modelId"]),
                 },
                 "mode": {"current": self.mode},
@@ -632,8 +639,8 @@ class AppServer:
         self.seq += 1
         call_id = f"call-{self.seq}"
         self.tool_call(call_id, name, tool_input)
-        if self.mode != "build":
-            # Like `yolo`: the tool runs and the host is not asked.
+        if self.mode != "build" or name in (self.allowed_tools or ()):
+            # ZCode asks for nothing in `yolo`, and never for a tool that an allowlist names.
             self.tool_result(call_id, name, "done")
             return True
         params = {
@@ -834,6 +841,22 @@ class AppServer:
     def turn_readonly_file(self, _content):
         self.permission("Write", {"file_path": self.inside("a.txt"), "content": "x"})
         return "denied"
+
+    def turn_parity_permission(self, _content):
+        self.permission("Bash", {"command": "echo parity"})
+        return "done"
+
+    def turn_parity_question(self, _content):
+        question = {
+            "question": "Proceed?",
+            "header": "Confirm",
+            "multiSelect": False,
+            "options": [{"value": "Yes", "label": "Yes"}, {"value": "No", "label": "No"}],
+        }
+        schema = {"toolName": "AskUserQuestion"}
+        answers = self.user_input("AskUserQuestion", {"questions": []}, schema, [question])
+        expect(answers == {"Proceed?": "Yes"}, f"bad answers {answers}")
+        return "done"
 
     def turn_classified_errors(self, _content):
         self.model_request_failed("rate_limited", True)

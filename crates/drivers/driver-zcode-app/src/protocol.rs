@@ -18,6 +18,9 @@ use crate::credentials::{PLAN_KIND, PROVIDER_ID, PlanKey};
 /// The only mode this driver uses. `yolo` and `guarded` skip prompts, and `edit` approves
 /// workspace writes by itself.
 pub(crate) const MODE: &str = "build";
+/// `session/create` fails without a reasoning level, and ZCode reports the levels of a model only
+/// afterwards. This is ZCode's own default, the last level, for every model in the plan's list.
+const DEFAULT_LEVEL: &str = "max";
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 
 pub(crate) fn request(id: u64, method: &str, params: &Value) -> Value {
@@ -58,12 +61,13 @@ pub(crate) fn requested_model(model: Option<&str>) -> Result<Option<String>, Dri
     }
 }
 
-pub(crate) fn model_ref(model_id: &str, reasoning_level: Option<&str>) -> Value {
-    let mut model = json!({"providerId": PROVIDER_ID, "modelId": model_id});
-    if let Some(level) = reasoning_level {
-        model["options"] = json!({"reasoningLevel": level});
-    }
-    model
+/// ZCode refuses every selection of a model without a reasoning level.
+pub(crate) fn model_ref(model_id: &str, reasoning_level: &str) -> Value {
+    json!({
+        "providerId": PROVIDER_ID,
+        "modelId": model_id,
+        "options": {"reasoningLevel": reasoning_level},
+    })
 }
 
 /// Parameters of `session/create`, or of `session/resume` when `resume_id` is set. ZCode does not
@@ -81,9 +85,6 @@ pub(crate) fn open_session_params(
         "workspace": {"workspacePath": path, "workspaceKey": path},
         "mcpServers": mcp_servers(&spec.mcp_servers, context),
     });
-    if let Some(effort) = spec.effort.as_deref() {
-        params["thoughtLevel"] = json!(effort);
-    }
     match &plan.tools {
         Some(ToolList::Allow(tools)) => params["toolAllowlist"] = json!(tools),
         Some(ToolList::Deny(tools)) => params["toolDenylist"] = json!(tools),
@@ -94,9 +95,16 @@ pub(crate) fn open_session_params(
     }
     if let Some(id) = resume_id {
         params["sessionId"] = json!(id);
+        // Without a requested level, the session keeps its stored one.
+        if let Some(effort) = &spec.effort {
+            params["thoughtLevel"] = json!(effort);
+        }
     } else {
         params["mode"] = json!(MODE);
-        params["model"] = model_ref(model_id, None);
+        // ZCode checks the level of the model but then applies only `thoughtLevel`.
+        let level = spec.effort.as_deref().unwrap_or(DEFAULT_LEVEL);
+        params["model"] = model_ref(model_id, level);
+        params["thoughtLevel"] = json!(level);
         params["persistence"] = json!("immediate");
         params["titleGenerationEnabled"] = json!(false);
     }

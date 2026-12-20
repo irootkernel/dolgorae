@@ -50,6 +50,10 @@ const WORKSPACE_FILE_TOOLS: [&str; 5] = ["Edit", "Glob", "Grep", "Read", "Write"
 /// ZCode offers these only when `Bash` is removed.
 const SHELL_REPLACEMENTS: [&str; 2] = ["Glob", "Grep"];
 
+/// Tools that ZCode runs without asking the host. It also never asks for a tool that an allowlist
+/// names, so an allowlist may name only these. Otherwise `Write` would skip every approval.
+const PROMPT_FREE_TOOLS: [&str; 4] = ["Glob", "Grep", "Read", "WebSearch"];
+
 /// Exact tool names for `session/create` and `session/resume`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolList {
@@ -79,11 +83,14 @@ impl SessionPlan {
     ) -> Result<Self, DriverError> {
         let constraints = &spec.constraints;
         let isolated = constraints.isolates_config();
-        // An allowlist would also hide the tools of an injected server, whose names are unknown.
-        let uses_denylist = !spec.mcp_servers.is_empty();
         let has_list = constraints.tool_surface.is_some()
             || is_network_off(constraints)
             || constraints.desired_web_search() == Some(false);
+        // An allowlist would also hide the tools of an injected server, whose names are unknown.
+        let uses_denylist = !spec.mcp_servers.is_empty()
+            || BUILT_IN_TOOLS
+                .iter()
+                .any(|tool| !is_excluded(spec, tool) && !PROMPT_FREE_TOOLS.contains(tool));
         // A subagent offered an unexplained MCP tool under a denylist, so `Agent` goes as well.
         let is_removed = |tool: &str| {
             has_list && (is_excluded(spec, tool) || (uses_denylist && tool == "Agent"))
@@ -188,6 +195,9 @@ fn is_excluded(spec: &SessionSpec, tool: &str) -> bool {
         .as_ref()
         .map(|c| c.value.native_tools);
     match tool {
+        // ZCode connects servers in the background. Without this tool, the model cannot wait for
+        // their tools, so they are missing in the first turn.
+        "WaitForMcpServers" if !spec.mcp_servers.is_empty() => false,
         // Its own option decides. Without one, a restricted session has no web search.
         "WebSearch" => !constraints
             .desired_web_search()
@@ -327,43 +337,49 @@ mod tests {
         let files = json!({"native_tools": "workspace_files"});
         #[derive(Clone, Copy)]
         enum Holds {
-            /// Without the mailbox, or in an isolated session of the characterized version.
-            WithList,
+            /// Every remaining tool is prompt-free, so an allowlist works without the mailbox.
+            WithAllowlist,
             /// The same, and the session is isolated.
-            IsolatedWithList,
+            IsolatedWithAllowlist,
+            /// Only in an isolated session of the characterized version.
+            WithDenylist,
             Never,
         }
         let cases = [
             (
                 "tool_surface",
                 json!({"tool_surface": files}),
-                Holds::WithList,
+                Holds::WithDenylist,
             ),
             (
                 "tool_surface",
                 json!({"tool_surface": {"native_tools": "none"}}),
-                Holds::WithList,
+                Holds::WithAllowlist,
             ),
             (
                 "network_access",
                 json!({"network_access": false}),
-                Holds::WithList,
+                Holds::WithDenylist,
             ),
-            ("web_search", json!({"web_search": false}), Holds::WithList),
+            (
+                "web_search",
+                json!({"web_search": false}),
+                Holds::WithDenylist,
+            ),
             (
                 "write_scope",
                 json!({"write_scope": "workspace_only", "network_access": false}),
-                Holds::IsolatedWithList,
+                Holds::WithDenylist,
             ),
             (
                 "write_scope",
                 json!({"write_scope": "none", "tool_surface": files}),
-                Holds::IsolatedWithList,
+                Holds::IsolatedWithAllowlist,
             ),
             (
                 "read_roots",
                 json!({"read_roots": ["/r"], "network_access": false}),
-                Holds::IsolatedWithList,
+                Holds::WithDenylist,
             ),
             // `Bash` and `Agent` are still there.
             (
@@ -398,10 +414,13 @@ mod tests {
                     for version in ["0.18.4", "0.18.5"] {
                         let setup =
                             format!("{values} isolated={isolated} {with_mailbox} {version}");
-                        let list_holds = !with_mailbox || (isolated && version == "0.18.4");
+                        let denylist_holds = isolated && version == "0.18.4";
                         let expected = match holds {
-                            Holds::WithList => list_holds,
-                            Holds::IsolatedWithList => isolated && list_holds,
+                            Holds::WithAllowlist => !with_mailbox || denylist_holds,
+                            Holds::IsolatedWithAllowlist => {
+                                isolated && (!with_mailbox || denylist_holds)
+                            }
+                            Holds::WithDenylist => denylist_holds,
                             Holds::Never => false,
                         };
                         let of = |required| {
@@ -435,7 +454,7 @@ mod tests {
             Some(ToolList::Allow(tools)) => tools,
             other => panic!("no allowlist: {other:?}"),
         };
-        let deny = |values| match list(values, true) {
+        let deny = |values, with_mailbox| match list(values, with_mailbox) {
             Some(ToolList::Deny(tools)) => tools,
             other => panic!("no denylist: {other:?}"),
         };
@@ -444,12 +463,6 @@ mod tests {
         assert_eq!(list(json!({}), false), None);
         assert_eq!(list(json!({"write_scope": "workspace_only"}), true), None);
         assert_eq!(allow(surface("none")), Vec::<&str>::new());
-        assert_eq!(allow(surface("workspace_files")), WORKSPACE_FILE_TOOLS);
-        assert_eq!(
-            allow(surface("full")).len(),
-            21,
-            "no Glob and Grep with Bash"
-        );
         let mut searching = surface("none");
         searching["web_search"] = json!(true);
         assert_eq!(allow(searching), ["WebSearch"]);
@@ -458,19 +471,22 @@ mod tests {
         });
         assert_eq!(allow(read_only), ["Glob", "Grep", "Read"]);
 
-        let offline = allow(json!({"network_access": false}));
-        for tool in ["Agent", "Bash", "WebFetch", "WebSearch"] {
-            assert!(!offline.contains(&tool), "{tool}");
+        let denied = deny(surface("none"), true);
+        assert_eq!(denied.len(), BUILT_IN_TOOLS.len() - 1);
+        assert!(!denied.contains(&"WaitForMcpServers"));
+        // These leave tools that need an approval, so they never become an allowlist.
+        for with_mailbox in [false, true] {
+            let deny = |values| deny(values, with_mailbox);
+            assert_eq!(deny(surface("full")), ["Agent"]);
+            assert_eq!(deny(json!({"web_search": false})), ["Agent", "WebSearch"]);
+            let offline = deny(json!({"network_access": false}));
+            assert_eq!(offline, ["Agent", "Bash", "WebFetch", "WebSearch"]);
+            let searching = deny(json!({"network_access": false, "web_search": true}));
+            assert_eq!(searching, ["Agent", "Bash", "WebFetch"]);
+            let denied = deny(surface("workspace_files"));
+            assert_eq!(denied.len(), if with_mailbox { 17 } else { 18 });
+            assert!(WORKSPACE_FILE_TOOLS.iter().all(|t| !denied.contains(t)));
         }
-        assert_eq!(offline.len(), 19, "Glob and Grep replace Bash");
-        let searching = allow(json!({"network_access": false, "web_search": true}));
-        assert!(searching.contains(&"WebSearch"));
-
-        assert_eq!(deny(surface("none")), BUILT_IN_TOOLS);
-        assert_eq!(deny(json!({"web_search": false})), ["Agent", "WebSearch"]);
-        let denied = deny(surface("workspace_files"));
-        assert_eq!(denied.len(), 18);
-        assert!(WORKSPACE_FILE_TOOLS.iter().all(|t| !denied.contains(t)));
     }
 
     #[test]

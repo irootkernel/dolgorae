@@ -606,9 +606,9 @@ async fn resume_takes_the_reasoning_level_from_the_target_model() {
     let driver = fake.driver();
     let usage_billed = json!({"providerId": "zai-api", "modelId": MODEL});
     for (stored, sent) in [
-        (json!(null), "high"),
-        (json!("only-in-desktop"), "high"),
-        (json!("max"), "max"),
+        (json!(null), "max"),
+        (json!("only-in-desktop"), "max"),
+        (json!("low"), "low"),
     ] {
         fake.configure(json!({"resume_model": usage_billed, "resume_level": stored}));
         let live = Live::resume(&driver, resume_spec("session-1", fake.workspace())).await;
@@ -697,7 +697,9 @@ async fn unsupported_reasoning_level_returns_to_the_level_of_the_session() {
     let fake = FakeInstall::new();
     // ZCode offers `max` but does not accept it.
     fake.configure(json!({"refuse_level": "max"}));
-    let mut live = start(&fake).await;
+    let mut spec = session_spec(fake.workspace());
+    spec.effort = Some("high".into());
+    let mut live = Live::start(&fake.driver(), spec).await;
     for (level, applied, calls) in [
         (Some("ultra"), Some(false), 0),
         (Some("high"), Some(true), 0),

@@ -114,19 +114,19 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   and `supports_caller_mcp_attach_verification() == false` remain honestly
   unverified/fail-closed on `grok 2.0.21`).
 
-- `zcode-app`: offline tests only (`TASK-149` / `TASK-150`): all 10 shared base and
-  all 8 shared constraint conformance scenarios, environment scrubbing, and Coding
-  Plan key handling. It has not been verified live, and `qualified_versions` is
-  empty until `TASK-151`. `config_isolation`, `tool_surface`,
-  `network_access: false`, and `web_search` can be enforced. `write_scope` and
-  `read_roots` need `config_isolation` and a tool surface without the shell and
-  subagents, and with mailbox tools every tool restriction also needs
-  `config_isolation`. `read_scope` and `non_persistent_history` always fail with
-  `501` when required. An isolated session cannot be resumed. The driver needs
-  ZCode Desktop with a Z.AI Individual Coding Plan login. It reads that login and
-  checks the app's code signature on every start. An `auth` error names the step
-  that failed; fix it in the ZCode app, and
-  never read or edit `~/.zcode` yourself. Set `DOLGORAE_ZCODE_BIN` only to a
+- `zcode-app`: all 10 shared base and all 8 shared constraint conformance scenarios,
+  5-driver activity status parity, and authorized live `zcode 0.18.4` verification
+  and version qualification (`qualified_versions: ["0.18.4"]`, `TASK-151` /
+  `EPIC-039`). `config_isolation`, `tool_surface`, `network_access: false`, and
+  `web_search` can be enforced. `write_scope` and `read_roots` need
+  `config_isolation` and a tool surface without the shell and subagents. Every tool
+  restriction also needs `config_isolation` when mailbox tools are injected or when
+  more than read and search tools remain, such as `Write`. `read_scope` and
+  `non_persistent_history` always fail with `501` when required. An isolated session
+  cannot be resumed. The driver needs ZCode Desktop with a Z.AI Individual Coding
+  Plan login. It reads that login and checks the app's code signature on every start.
+  An `auth` error names the step that failed; fix it in the ZCode app, and never read
+  or edit `~/.zcode` yourself. Set `DOLGORAE_ZCODE_BIN` only to a
   program that the user trusts with the plan key, because it replaces the
   signed app-server.
 

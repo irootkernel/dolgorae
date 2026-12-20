@@ -41,8 +41,8 @@ pub use signature::ACCEPT_UNSIGNED_BUNDLE_ENV;
 
 pub const DRIVER_ID: &str = "zcode-app";
 
-/// Versions verified live. Empty until `TASK-151` qualifies `0.18.4`.
-pub const QUALIFIED_VERSIONS: &[&str] = &[];
+/// Versions verified live (`TASK-151`).
+pub const QUALIFIED_VERSIONS: &[&str] = &["0.18.4"];
 
 /// Launches ZCode app-server sessions from a ZCode installation the user already has.
 #[derive(Debug, Clone)]
