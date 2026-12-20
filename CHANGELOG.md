@@ -9,6 +9,8 @@ development commits.
 
 ### Added
 
+- Add `docs/protocol/provider-differences.md`, which shows what works on each of the
+  five providers, how their behavior differs, and which one to choose.
 - Add `driver-zcode-app` (`driver_id = "zcode-app"`, `ADR-005`, `EPIC-039`) as
   the fifth Tier-1 structured CLI driver. It runs the app-server of an installed
   ZCode Desktop (characterized on `zcode 0.18.4`) with the user's Z.AI Individual
@@ -419,9 +421,6 @@ development commits.
   atomically per session generation (marking a started turn `failed` on
   post-start timeout or failing the session without fabricating `turn_completed`
   on ambiguous timeout).
-
-### Deprecated
-
 - Deprecate the five stage-1 `DriverCapabilities` boolean fields
   (`supports_effort`, `supports_interactive_approval`, `native_output_schema`,
   `supports_mcp_injection`, and `supports_resume`) in favor of

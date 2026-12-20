@@ -238,9 +238,9 @@ Artifacts are immutable, SHA-256 content-addressed, and readable in bounded byte
     natively only when the driver supports per-turn schema overrides
     (`codex-app` via `turn/start` `outputSchema`).
   - When a session or turn supplies a schema without native driver enforcement
-    at that scope (any schema on `agy-acp`, or per-turn
-    `output_schema_override` on `claude-wire` when the session launched without
-    a session-level `output_schema`), Dolgorae appends the effective schema
+    at that scope (any schema on `agy-acp`, `grok-acp`, or `zcode-app`, or
+    per-turn `output_schema_override` on `claude-wire` when the session launched
+    without a session-level `output_schema`), Dolgorae appends the effective schema
     instructions to the role or turn prompt, validates the final assistant
     output against that schema in `dolgorae-core`, reports
     `"evidence": "dolgorae_enforced"` with `native_enforcement: false` in the

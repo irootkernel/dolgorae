@@ -58,4 +58,5 @@ See [docs/README.md](docs/README.md) for the canonical authority map:
 - [docs/protocol/openapi-v2.yaml](docs/protocol/openapi-v2.yaml) — UDS HTTP/1.1 JSON + SSE OpenAPI 3.1 contract
 - [docs/protocol/mcp-v2.md](docs/protocol/mcp-v2.md) — External Host and Scoped Actor MCP contract
 - [docs/protocol/drivers-v2.md](docs/protocol/drivers-v2.md) — Tier-1 CLI protocol mappings
+- [docs/protocol/provider-differences.md](docs/protocol/provider-differences.md) — What works on which provider, and how providers differ
 - [docs/roadmap/README.md](docs/roadmap/README.md) — Stage 1–3 delivery roadmap
