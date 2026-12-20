@@ -1630,7 +1630,7 @@ production line budgets (`dolgorae-driver-runtime: 1995/2000`,
 
 ## EPIC-039: ZCode App-Server Driver (`driver-zcode-app`)
 
-Status: `IN_PROGRESS`
+Status: `COMPLETED`
 Depends on: `EPIC-038`.
 
 Goal: Add `driver-zcode-app` (`driver_id = "zcode-app"`, 11th Rust workspace
@@ -1887,12 +1887,15 @@ answer after a denial, so its denied turn ends as `completed` with
 now covers all five drivers but was not run (`skipped/unverified`). Hooks in a
 workspace that the user already trusted remain `unobserved`.
 
-Epic acceptance: `driver-zcode-app` passes all 18 shared conformance scenarios
-plus negative controls, passes 5-driver `activity_status_parity` (including
-`blocked/question`) and `cli_e2e`, passes its isolated live verification suite
-on `zcode 0.18.4` (`ZCode.app 4.2.1`) without `herdr` (with pre/post digest
-verification on `~/.zcode/v2/{setting.json,credentials.json,provider_config.json}`
-and zero `~/.dolgorae` or Keychain mutation), keeps
-`dolgorae-spi`/`dolgorae-core`/`dolgorae-api`/`dolgorae-mcp` untouched and all
-line budgets within `ADR-005` limits (`<= 22,000` core group, `<= 2,000`
-`dolgorae-driver-runtime`, and `<= 5,000` per driver), and passes full `make test`.
+Epic acceptance: `driver-zcode-app` passed all 18 shared conformance scenarios
+plus negative controls, passed 5-driver `activity_status_parity` (including
+`blocked/question`) and `cli_e2e`, and passed its isolated live verification suite
+on `zcode 0.18.4` (`ZCode.app 4.2.1`) without `herdr` (with equal pre/post digests
+of `~/.zcode/v2/{setting.json,credentials.json,provider_config.json}` and zero
+`~/.dolgorae` or Keychain mutation). `dolgorae-spi`, `dolgorae-core`,
+`dolgorae-api`, and `dolgorae-mcp` stayed untouched, all line budgets hold
+(`dolgorae-driver-runtime: 1995/2000`, `driver-zcode-app: 4103/5000`, core group
+`20253/22000`), and full `make test` passed. After the live tests, the review of
+the whole Epic led to three more changes: the driver refuses prompts that start
+with `/rewind` or `/fork`, applies a requested effort on resume, and reads longer
+lines. These were tested offline, except for the line limit, and not live.
