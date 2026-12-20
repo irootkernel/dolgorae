@@ -40,6 +40,7 @@ trailers:
 8. `EPIC-037` is optional. It follows `EPIC-036` and depends on no other Epic. Master decides whether and when it runs. Its store changes land either before `TASK-118` starts or after it completes.
 9. `EPIC-038` follows `EPIC-031`. It adds the unified Grok Build CLI v2.0 driver (`driver-grok-acp`, superseding legacy `cursor-agent`) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
 10. `EPIC-039` follows `EPIC-038`. It adds the ZCode Protocol stdio app-server driver (`driver-zcode-app`, `driver_id = "zcode-app"`) targeting `zcode.cjs app-server --stdio` directly (without `herdr` or PTY scraping) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
+11. `EPIC-040` follows `EPIC-039`. It delivers four 100% additive Phase 1 consumer-hardening improvements for Doksuri and Gul without bumping SQLite `SCHEMA_VERSION` (`8`), changing the default `~/.dolgorae` home, removing deprecated `DriverCapabilities` booleans (`EPIC-033`), or blocking `EPIC-032`, `EPIC-033`, or `EPIC-037`.
 
 Sections below appear in delivery order, not in ID order, except optional
 `EPIC-037` (which has no fixed slot and appears before the post-`EPIC-031`
@@ -1925,3 +1926,202 @@ does not offer this model, so no code was added, and the model list in §3b was
 corrected. Master declined the other proposals of the review: a change of the
 shared conformance harness, moving files, tests of the decryption helper, and a
 live parity run over all five drivers.
+
+## EPIC-040: Phase 1 Consumer Hardening for Doksuri and Gul
+
+Status: `PLANNED`
+Depends on: `EPIC-039`.
+Detailed SOT: [docs/todo/TODO-PHASE1-CONSUMER-HARDENING.md](../todo/TODO-PHASE1-CONSUMER-HARDENING.md)
+
+Goal: Deliver four 100% additive, backward-compatible Phase 1 consumer-hardening
+improvements preparing Dolgorae v2 for Doksuri and Gul adoption ahead of `Gul
+INIT-08` without bumping SQLite `SCHEMA_VERSION` (`8`), altering existing
+unconstrained `Gul` or `Haeryong` behavior, removing deprecated
+`DriverCapabilities` booleans (`EPIC-033` stays `PLANNED`), changing the fixed
+`~/.dolgorae` default home (`ADR-002` Amendment 3), or modifying `~/.local/bin/dolgorae`,
+`~/.agents/skills/use-dolgorae`, or `~/.dolgorae` during Phase 1 verification.
+
+### TASK-153: Allow Opt-In Unverified Caller MCP Forwarding Across All Five Drivers
+
+Status: `PLANNED`
+Depends on: `EPIC-039`.
+
+Update `docs/specs/README.md` (§11.1, §13.4, §13.6), `ADR-002` Decision 5
+(adding the `zcode-app` `0.18.4` `ToolList::Deny` exception—requiring
+`config_isolation` for enforced `tool_surface`/`network_access: false`/
+`web_search: false`, plus `Bash` removal for enforced `write_scope`/
+`read_roots`—and defining `evidence == "unverified"` semantics where
+`attached: true` means declared-and-forwarded and `tool_count: 0` means
+unknown), `ADR-005` Decision 9,
+`docs/protocol/{openapi-v2.yaml,mcp-v2.md,drivers-v2.md,provider-differences.md}`,
+`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md` (`v0.2.1 - Unreleased`)
+first. Add `caller_mcp_attach_verification:
+Option<bool>` to `DriverFeatures` (`Some(true)` on `codex-app` and
+`claude-wire`; `Some(false)` on `agy-acp`, `grok-acp`, and `zcode-app`, updating
+`crates/dolgorae-spi/src/lib.rs:2683`, all five drivers' `probe()` and
+`tests/conformance.rs`, `negative_controls.rs`, and
+`constraint_negative_controls.rs` (`L114` `expectations().features`, `L200` mock
+`probe()`) without changing shared conformance logic
+or deprecated `DriverCapabilities` booleans). Add `require_mcp_attach_verification:
+bool` (default `true`) on `CreateSessionRequest` (updating struct literals in
+`dolgorae-cli/src/commands.rs:324` and `dolgorae-mcp/src/tools.rs:791`) and
+External Host MCP `dolgorae_session_start` (defaulting to `true` only when
+omitted and rejecting explicit JSON `null` or any non-boolean with `400
+BAD_REQUEST` identically on both HTTP and MCP). Keep default
+behavior fail-closed (`501 DRIVER_UNSUPPORTED`), allow launch-time forwarding
+with `effective_settings.mcp_servers.evidence == "unverified"` on drivers
+without synchronous attach verification only when explicitly set to `false`,
+preserve `403 FORBIDDEN_SCOPE` / `400 BAD_REQUEST` / `tool_surface` checks, and
+keep observed attachment failures on `codex-app`, `claude-wire`, or driver RPC
+attach errors fail-closed regardless of the flag.
+
+Verification: core, API, MCP, and 5-driver conformance/offline tests verify
+default rejection, opt-in forwarding (`AQUARIUM_CONTEXT` injection, silent
+`allow` rule, `evidence: "unverified"`), strict fail-closed behavior on observed
+attach failures and explicit JSON `null` / non-boolean values on both HTTP and
+MCP, capability reporting on
+`GET /v2/capabilities`, zero banned-term leakage, and full `make test`.
+
+### TASK-154: Poll Past Transient macOS Zombie `EPERM` During `PGID` Teardown (`DF-V2-010`)
+
+Status: `PLANNED`
+Depends on: `EPIC-039`.
+
+In `crates/drivers/dolgorae-driver-runtime/src/process.rs`, keep the net
+production diff within `<= 3` lines so `dolgorae-driver-runtime` stays strictly
+at `<= 1,998 / 2,000` production lines after `cargo fmt` (`1,995 / 2,000`
+baseline, leaving `>= 2` lines under the `2,000`-line guard ceiling). Raise
+`PGID_SETTLE_TIMEOUT` from `150 ms` to `300 ms`, replace
+`wait_pgid_empty_async` in-place with a required compact probe-injection helper
+(`poll_pgid_until_empty`, dropping the redundant wrapper/`max_wait` parameter
+since both `terminate_pgid_async` call sites use `PGID_SETTLE_TIMEOUT`) that
+computes `let rem = deadline.saturating_duration_since(Instant::now());`, exits
+on `status == PgidEmptyStatus::Empty || rem.is_zero()`, and sleeps
+`PGID_POLL_INTERVAL.min(rem)` while keeping `terminate_pgid_async` `SIGKILL`
+escalation limited to `NotEmpty` and `run_reaper_loop` unchanged. Document the
+existing non-timeout `/bin/kill -0` probe-return deadline and `interpret_probe`
+`Err(_) -> Unknown` contract (deferring per-probe child-kill timeout machinery
+under the line ceiling) in `docs/protocol/drivers-v2.md` (replacing the active
+`DF-V2-010` note at `L826`, not as comments inside `process.rs`). Add unit
+tests under `#[cfg(test)] mod tests` covering `Unknown -> Empty`,
+`NotEmpty -> Unknown -> Empty`, persistent `Unknown` timeout, and delayed-probe
+deadline exit; remove the 5-second `DF-V2-010` workaround in
+`crates/drivers/driver-zcode-app/tests/live_zcode_constraints.rs`; and promote
+`DF-V2-010` to `Promoted Items` in `docs/deferred-feedback/README.md`.
+
+Verification: `process::tests` cover transient, persistent, and delayed-probe
+`Unknown` sequences, `python3 tools/check_v2_guards.py` confirms
+`dolgorae-driver-runtime <= 1,998 / 2,000` production lines after `cargo fmt`
+(under the `2,000` hard guard ceiling), and full `make test` passes.
+
+### TASK-155: Relax Interaction Answer `expected_session_revision` OCC (`DF-V2-006`)
+
+Status: `PLANNED`
+Depends on: `EPIC-039`.
+
+Update `docs/specs/README.md` (§7), `docs/protocol/{openapi-v2.yaml,mcp-v2.md}`,
+and `skills/use-dolgorae/SKILL.md` first, marking `expected_session_revision`
+optional and deprecated with all three §11.4 attributes (`deprecated_since`,
+`replacement: expected_interaction_revision`, `removal_condition: after a
+released Gul version omits expected_session_revision`) and nullable integer
+schema (`type: ["integer", "null"], minimum: 0`). Change
+`AnswerInteractionRequest.expected_session_revision` to `Option<u64>` (so both
+omission and explicit JSON `null` map identically to `None`, while negative,
+string, float, boolean, or `> u64::MAX` values fail closed with `400
+BAD_REQUEST` on both HTTP and MCP), update External Host MCP
+`dolgorae_interaction_answer` (removed from `required`, schema `type:
+["integer", "null"], minimum: 0`, parsed via `opt_deser::<u64>`) and CLI
+`dolgorae session answer` (`Option<u64>`), and update
+`validate_interaction_answer_tx` in
+`crates/dolgorae-core/src/store/interactions.rs` to keep `status == Active`,
+`interaction.status == Pending`, `turn_id`, `session_generation`, and
+`expected_interaction_revision == session.snapshot.interaction_revision` strictly
+enforced while validating `Some(expected_srev)` against
+`stored_interaction_rev <= expected_srev && expected_srev <=
+session.snapshot.revision` (returning `409 SNAPSHOT_CONFLICT` outside that
+range). Keep `ApprovalPolicy::AutoApproveScoped` (`UserQuestion -> Deny`)
+unchanged (`dolgorae-spi` and Shared Conformance Scenario 8B untouched), and
+promote `DF-V2-006` to `Promoted Items` in `docs/deferred-feedback/README.md`.
+
+Verification: core, API, MCP, and CLI tests confirm answering succeeds while
+concurrent `usage` / `tool_activity` events advance `session.revision` (for
+`Some(card_session_rev)`, `Some(card_interaction_rev)`, omitted, and explicit
+JSON `null`), rejects stale `expected_interaction_revision`, stale
+`session_generation`, `expected_session_revision < stored_interaction_rev`
+(including `0`), and `expected_session_revision > current_rev` with `409
+SNAPSHOT_CONFLICT`, rejects `-1`, `"5"`, `1.5`, `true`, and `> u64::MAX` with
+`400 BAD_REQUEST` on both HTTP and MCP, and passes full `make test`.
+
+### TASK-156: Expose Single-Turn Final Result Endpoint and Add `config.template.yaml`
+
+Status: `PLANNED`
+Depends on: `TASK-153` and `TASK-155`.
+
+Update `docs/specs/README.md` (§14.1), `docs/protocol/{openapi-v2.yaml,mcp-v2.md}`,
+and `skills/use-dolgorae/SKILL.md` first. Preserve existing status-only turn
+routes (`GET /v2/sessions/{id}/turns` and `{turn_id}`) unchanged while adding
+`TurnResult` and `TurnAssistantOutput` in `dolgorae-core`, extracting a shared
+`find_final_assistant_message_tx` helper in `crates/dolgorae-core/src/store/turns.rs`
+so post-denial filtering matches `derive_turn_completion_tx` identically,
+enforcing explicit status gating on `assistant_message` (`completed` returns the
+latest post-denial message; `failed` with `OUTPUT_SCHEMA_MISMATCH` returns the
+recorded message plus `schema_validation` when present, or `null` with errors in
+`turn.error_details.validation_errors` when absent; `running`,
+`completed_after_denial`, other `failed`, `interrupted`, `interrupted_unknown`,
+and `unknown` always return `assistant_message: null`), capping
+`structured_output` to `null` (with `structured_output_omitted: bool` set to
+`true` whenever a non-null `structured_output` was omitted, directing consumers
+to `artifact` if present or `/timeline` if `artifact` is `null`) whenever
+`artifact.is_some()` or serialized `structured_output` exceeds `256 KiB`
+(`MAX_INLINE_BYTES`) so each inline field stays within `256 KiB`, and computing
+conservative `assistant_output_pruned` under unchanged `SCHEMA_VERSION = 8`:
+`false` when `assistant_message` is present, the turn status is ineligible for
+`assistant_message` (`!(completed || (failed && error_code ==
+"OUTPUT_SCHEMA_MISMATCH"))`, covering `running`, `completed_after_denial`,
+`TURN_FINALIZE_FAILED` and other `failed`, `interrupted`,
+`interrupted_unknown`, and `unknown`),
+`earliest_retained_cursor <= 1`, `turn_started` is retained for `(session_id,
+turn_id)`, or `turn_completed` is retained for `(session_id, turn_id)` at
+`C_target` with a strictly earlier turn (`earlier.rowid < target.rowid`)
+retaining `turn_completed` at `C_earlier < C_target`; `true` otherwise (with
+duplicate `complete_turn` interleaving residuals explicitly documented). Expose
+`GET /v2/sessions/{session_id}/turns/{turn_id}/result` in `dolgorae-api` (22nd
+OpenAPI v2 path route / 27th HTTP operation; refresh stale `server.rs:1` route
+count comment and keep `UdsClient` generic), `dolgorae_turn_result` in
+`dolgorae-mcp` (19th External Host tool; update `mcp_integration.rs:362` tool
+count assertion to `19`, preserve `ADR-003` D11 `context_refs` omission, and
+document the standard `{ spilled: true, artifact, note }` MCP spill envelope
+when serialized `TurnResult` exceeds `256 KiB`), and `dolgorae session
+turn-result <session_id> <turn_id>` in `dolgorae-cli`. Add tracked root
+`/config.template.yaml` (`First Impact ADR-0018`, `schema:
+aquarium.repo-config/v1`, portable `isolation_dir` placeholder with commented
+example noting Dolgorae/tests do not read `config.yaml`) and append
+`/config.yaml` to `.gitignore`.
+
+Verification: core, API, MCP, and CLI E2E tests cover inline, spilled-artifact
+(`> 256 KiB`, `structured_output: null, structured_output_omitted: true` on HTTP
+and MCP `{ spilled: true, artifact, note }` envelope), short text paired with
+`> 256 KiB` `structured_output` (`artifact: null, structured_output: null,
+structured_output_omitted: true`), normal `structured_output`
+(`structured_output_omitted: false`), `OUTPUT_SCHEMA_MISMATCH` both
+with and without a recorded message, `running` with a persisted mid-turn
+preamble (`assistant_message: null, assistant_output_pruned: false`),
+non-`OUTPUT_SCHEMA_MISMATCH` `failed`/`interrupted` (including pruned
+`turn_started` -> `assistant_message: null, assistant_output_pruned: false`),
+`completed_after_denial`, `TURN_FINALIZE_FAILED`, recent direct-completion empty
+turn after prior pruning (bounded earlier retained `turn_completed` ->
+`assistant_output_pruned: false`), pruned-past-turn (including late duplicate
+`turn_completed` on an older turn -> `assistant_output_pruned: true`), and
+unpruned-recent-empty-turn results plus `400`/`403`/`404` authorization parity
+and D11 omission; OpenAPI contract checks and full `make test` pass.
+
+Epic acceptance: all four Tasks (`TASK-153`..`TASK-156`) are `COMPLETED` with
+synchronized specs, `ADR-002` §5, `ADR-005` §9, protocol contracts, `SKILL.md`,
+`CHANGELOG.md`, and promoted deferred-feedback entries (`DF-V2-006`,
+`DF-V2-010`); SQLite `SCHEMA_VERSION` remains `8`; deprecated
+`DriverCapabilities` booleans and `~/.dolgorae` defaults remain intact;
+`python3 tools/check_v2_guards.py` passes all line budgets
+(`dolgorae-driver-runtime <= 1,998 / 2,000` after `cargo fmt`, core group
+`<= 22,000`, each `driver-* <= 5,000`) and banned-term checks; and full
+`make test` passes inside isolated temporary homes without mutating
+`~/.dolgorae` or `~/.local/bin/dolgorae`.

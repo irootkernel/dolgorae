@@ -14,6 +14,7 @@ protocol contracts, roadmap, and deferred feedback.
 | Architecture decision records | [architecture-decision-records/README.md](architecture-decision-records/README.md) |
 | Checked protocol contracts | [protocol/](protocol/) |
 | Roadmap | [roadmap/README.md](roadmap/README.md) |
+| Work dossiers & TODO candidates | [todo/README.md](todo/README.md) |
 | Deferred feedback | [deferred-feedback/README.md](deferred-feedback/README.md) |
 
 Checked protocol artifacts in `docs/protocol/`:
@@ -40,7 +41,8 @@ Each role owner is authoritative only for its stated domain:
 3. `docs/architecture-decision-records/README.md` owns accepted architectural rationale and rejected alternatives.
 4. `docs/protocol/` derives wire, MCP, and driver-mapping contracts from the specification.
 5. `docs/roadmap/README.md` alone owns delivery identity, order, and delivery status.
-6. `docs/deferred-feedback/README.md` owns independent remaining follow-ups that do not belong to the active task.
+6. `docs/todo/README.md` indexes future epic candidates and temporary execution dossiers (`Detailed SOT`) for adopted epics without owning roadmap lifecycle status.
+7. `docs/deferred-feedback/README.md` owns independent remaining follow-ups that do not belong to the active task.
 
 If canonical documents disagree, resolve the contradiction in the owning
 document before updating derived protocol files, implementation, tests, or
