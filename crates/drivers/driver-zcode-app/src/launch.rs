@@ -1,20 +1,19 @@
 //! Starts or resumes a session: login and signature checks, launch, and handshake.
 //!
 //! The order matters. Nothing from the app bundle is read or run before its signature was
-//! checked, and every request that cannot be met fails before the key is read.
+//! checked, and every constraint that cannot be met fails before the key is read.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dolgorae_driver_runtime::{
     binary_identity_setting, canonicalize_longest_ancestor, resolve_abs_cwd, spawn_process_group,
-    validate_constraints, validate_read_roots, verify_attached_mcps_from_value,
+    validate_read_roots,
 };
 use dolgorae_spi::{
-    AccessMode, AuthMode, ConfigIsolationReport, DriverError, EffectiveAuthMode, EffectiveSetting,
-    EffectiveSettings, McpAllowEnforcer, McpServerInjection, OutputSchemaReport,
-    OutputSchemaSupport, SessionCapabilities, SessionSpec, SettingScope, event_channel,
-    mcp_allow_rule_servers,
+    AccessMode, AuthMode, DriverError, EffectiveAuthMode, EffectiveSetting, EffectiveSettings,
+    McpAllowEnforcer, McpServerInjection, OutputSchemaReport, OutputSchemaSupport,
+    SessionCapabilities, SessionSpec, SettingScope, event_channel, mcp_allow_rule_servers,
 };
 use serde_json::json;
 use tokio::process::ChildStderr;
@@ -22,6 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use crate::ZcodeAppDriver;
 use crate::catalog::PrivateProviderFiles;
+use crate::constraints::SessionPlan;
 use crate::credentials::CredentialSource;
 use crate::protocol::{
     MODE, SessionSnapshot, account_config, first_turn_preamble, model_ref, open_session_params,
@@ -39,15 +39,27 @@ pub(crate) async fn launch_session(
 ) -> Result<ZcodeSession, DriverError> {
     let requested_model = requested_model(spec.model.as_deref())?;
     validate_mcp_server_names(&spec.mcp_servers)?;
-    let mut settings = constraint_settings(&spec)?;
+    if resume_id.is_some() && spec.constraints.isolates_config() {
+        return Err(DriverError::Unsupported(
+            "a ZCode session with config_isolation cannot be resumed, because its history was \
+             removed with its private HOME"
+                .into(),
+        ));
+    }
+    let read_roots = match &spec.constraints.read_roots {
+        Some(roots) => validate_read_roots(&roots.value)?.1,
+        None => Vec::new(),
+    };
     let install = driver.install.resolve()?;
 
     let credentials = CredentialSource::new(&install, driver.signature);
     credentials.check_login()?;
     credentials.verify_bundle().await?;
-    let key = credentials.read_key().await?;
-    let files = PrivateProviderFiles::create(&install.bundle.catalog)?;
     let identity = driver.binary_identity(&install).await?;
+    let version = identity.version.as_deref().unwrap_or_default();
+    let plan = SessionPlan::new(&spec, read_roots, version)?;
+    let key = credentials.read_key().await?;
+    let files = PrivateProviderFiles::create(&install.bundle.catalog, plan.isolated)?;
 
     let workspace = canonicalize_longest_ancestor(&spec.workspace);
     let mut cmd = install
@@ -69,9 +81,12 @@ pub(crate) async fn launch_session(
         },
         approval: spec.approval_policy,
         allowed_mcp_servers: mcp_allow_rule_servers(&spec.mcp_servers),
+        writes: plan.writes.clone(),
+        tool_limit: plan.tool_limit(),
     };
     let handshake = Handshake {
         spec: &spec,
+        plan: &plan,
         workspace: policy.workspace.clone(),
         overlay_revision: files.overlay_revision.clone(),
         requested_model: requested_model.clone(),
@@ -104,11 +119,12 @@ pub(crate) async fn launch_session(
         }
     };
     shared.open(&session_id, &snapshot);
+    let mut settings = plan.settings;
     settings.driver_binary = binary_identity_setting(identity);
     report_snapshot(&mut settings, &spec, requested_model, &snapshot);
     Ok(ZcodeSession {
         session_id,
-        capabilities: session_capabilities(snapshot),
+        capabilities: session_capabilities(snapshot, !plan.isolated),
         settings,
         events: Some(event_rx),
         shared,
@@ -127,6 +143,7 @@ async fn discard_stderr(mut stderr: ChildStderr) {
 
 struct Handshake<'a> {
     spec: &'a SessionSpec,
+    plan: &'a SessionPlan,
     workspace: std::path::PathBuf,
     overlay_revision: String,
     requested_model: Option<String>,
@@ -148,7 +165,7 @@ impl Handshake<'_> {
             Some(_) => "session/resume",
             None => "session/create",
         };
-        let params = open_session_params(self.spec, &self.workspace, model, resume_id);
+        let params = open_session_params(self.spec, self.plan, &self.workspace, model, resume_id);
         let mut snapshot = SessionSnapshot::parse(&shared.call(method, params).await?);
         let session_id = snapshot
             .session_id
@@ -282,43 +299,21 @@ fn validate_mcp_server_names(servers: &[McpServerInjection]) -> Result<(), Drive
     }
 }
 
-/// Evaluates the requested constraints. `TASK-150` adds enforcement; until then a required
-/// constraint fails with `Unsupported` and an optional one is reported as `unverified`.
-fn constraint_settings(spec: &SessionSpec) -> Result<EffectiveSettings, DriverError> {
-    let constraints = &spec.constraints;
-    let mut settings = EffectiveSettings {
-        web_search: EffectiveSetting::unverified(Some(true)),
-        read_roots: match constraints.read_roots.as_ref() {
-            Some(roots) if !roots.value.is_empty() => {
-                validate_read_roots(&roots.value)?;
-                EffectiveSetting::unverified_null()
-            }
-            _ => EffectiveSetting::dolgorae_enforced(Vec::new()),
-        },
-        config_isolation: ConfigIsolationReport::build(
-            constraints.config_isolation,
-            Default::default(),
-            false,
-            Default::default(),
-            false,
-        ),
-        mcp_servers: verify_attached_mcps_from_value(None, &spec.mcp_servers)?,
-        ..EffectiveSettings::default()
-    };
-    validate_constraints(constraints, &mut settings)?;
-    Ok(settings)
-}
-
 fn report_snapshot(
     settings: &mut EffectiveSettings,
     spec: &SessionSpec,
     requested_model: Option<String>,
     snapshot: &SessionSnapshot,
 ) {
-    settings.working_directory = EffectiveSetting::reported_or_unverified(
-        snapshot.workspace_path.clone(),
-        Some(resolve_abs_cwd(&spec.workspace)),
-    );
+    // ZCode got the canonical path. The report keeps the caller's spelling of the same directory.
+    let requested_path = resolve_abs_cwd(&spec.workspace);
+    let workspace = canonicalize_longest_ancestor(&spec.workspace);
+    let reported_path = snapshot.workspace_path.as_ref().map(|path| {
+        let is_same = canonicalize_longest_ancestor(path.as_ref()) == workspace;
+        if is_same { &requested_path } else { path }.clone()
+    });
+    settings.working_directory =
+        EffectiveSetting::reported_or_unverified(reported_path, Some(requested_path));
     settings.model =
         EffectiveSetting::reported_or_unverified(snapshot.model.clone(), requested_model);
     settings.effort =
@@ -334,9 +329,9 @@ fn report_snapshot(
     settings.output_schema = OutputSchemaReport::effective(spec.output_schema.is_some(), false);
 }
 
-fn session_capabilities(snapshot: SessionSnapshot) -> SessionCapabilities {
+fn session_capabilities(snapshot: SessionSnapshot, can_resume: bool) -> SessionCapabilities {
     SessionCapabilities {
-        resume: Some(true),
+        resume: Some(can_resume),
         model_scope: SettingScope::Session,
         effort_scope: SettingScope::Session,
         output_schema: OutputSchemaSupport::PromptValidated,

@@ -348,12 +348,12 @@ flags from Stage 1:
     unsupported on `agy-acp`, `grok-acp`, and `zcode-app` (`TASK-124`, `TASK-133`, `TASK-134`,
     `TASK-146`, `TASK-149`).
   - `read_roots`: whether the driver can attach extra read-only directories
-    (`claude-wire` and `agy-acp` attach paths via `--add-dir` and rely on
+    (`claude-wire` and `agy-acp` attach paths via `--add-dir`, `zcode-app` via
+    `additionalDirectories`, and all three rely on
     driver-side denial of observed write prompts as qualified in Section 13.4;
     absent natively on `codex-app` `0.172.0` `thread/start` and `grok-acp` `2.0.21`
     `agent stdio`, following the `required` rule unless an OS-enforced mechanism
-    exists; `zcode-app` reports `false` until `TASK-150`; `TASK-135`, `TASK-133`, `TASK-134`,
-    `TASK-146`).
+    exists; `TASK-135`, `TASK-133`, `TASK-134`, `TASK-146`, `TASK-150`).
   - `web_tool_mode`: whether each provider's web tool only searches or can also
     fetch arbitrary addresses (`claude-wire` `WebSearch` is search-only while
     `WebFetch` is a separate tool removed by `--restricted` by default unless
@@ -681,7 +681,8 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
 ### 13.3 Write Scope, Temporary Directories, Tool Surface, and Web Search
 
 *Implementing Tasks: `TASK-124` (temp-dir exclusions on Codex), `TASK-125`
-(tool surface and web search on Codex), `TASK-133` (Agy), `TASK-134` (Claude).*
+(tool surface and web search on Codex), `TASK-133` (Agy), `TASK-134` (Claude),
+`TASK-150` (ZCode).*
 
 - **`write_scope` values (`"none"` and `"workspace_only"`) and temporary
   directories**: `write_scope` supports `"none"` (blocks writes via provider
@@ -733,6 +734,11 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
     2 as all-`false` and `"evidence": "unverified"` (`required: true` stays
     fail-closed without retrying; residual saved user permission grants and
     file-backed OAuth isolation are tracked in `DF-V2-008`).
+  - On ZCode (`0.18.4`), `driver-zcode-app` sends an exact `toolAllowlist`. When
+    the mailbox server is injected it sends a `toolDenylist` instead, which is
+    enforced only with `config_isolation` on the characterized version.
+    `write_scope` also needs `config_isolation` and a tool surface without the
+    shell and subagents (`ADR-005` Decision 9).
   - Whenever remaining native tools outside the requested surface,
     prompt-bypass paths, or unverified provider boundaries (including Agy
     `1.5.25`'s prompt-free `read`/`search_web`/`invoke_subagent` and
@@ -787,6 +793,9 @@ workspace-editing verification).*
     permission grants can bypass ACP prompts, so `read_roots` stays
     `features.read_roots = false` and `"evidence": "unverified"` for non-empty
     lists.
+  - On ZCode, `driver-zcode-app` attaches the directories and refuses `Write` and
+    `Edit` requests into them under every approval policy. Non-empty `read_roots`
+    are enforced only with `config_isolation` and without the shell and subagents.
   - Wherever a provider or driver cannot reliably block writes to attached
     `read_roots` (including `codex-app` `0.172.0`, which exposes no native
     read-only root attachment parameter on `thread/start`, or any unisolated
@@ -902,7 +911,7 @@ workspace-editing verification).*
   MCP servers and Dolgorae's own injected mailbox server (`"dolgorae"`) to
   execute under any approval policy without surfacing an interaction, reporting
   who enforces it in `effective_settings.approval_behavior.value.mcp_allow_enforcer`
-  (`provider` on Claude via `--allowedTools`, `dolgorae` on Codex, Agy, and Grok).
+  (`provider` on Claude via `--allowedTools`, `dolgorae` on Codex, Agy, Grok, and ZCode).
   Form-input elicitations (non-empty `properties` or `required` in
   `requested_schema`) and URL elicitations (`mode: "url"`) are not bypassed and
   continue through normal `approval_policy` evaluation. Undeclared ambient MCP
@@ -921,7 +930,7 @@ workspace-editing verification).*
 - **Secret protection**: MCP `env` values MUST NEVER appear in CLI `argv`,
   durable or ephemeral events, logs (including `Debug` output and error
   messages), SQLite tables, artifacts, or session snapshots (injected via stdin
-  JSON-RPC on Codex/Agy/Grok and via `0600` files inside `0700` private temporary
+  JSON-RPC on Codex/Agy/Grok/ZCode and via `0600` files inside `0700` private temporary
   directories on Claude).
 
 ### 13.7 Extended Tool Activity Record
@@ -940,8 +949,9 @@ Additive extension to `NormalizedEvent::ToolActivity` and durable
 - Records `query` and deduplicated returned addresses in `urls` for web search
   where the provider exposes them (Codex `webSearch` exposes `query` and result
   or page URLs across `search`, `openPage`, and `findInPage`; Claude `WebSearch`
-  exposes `input.query` and returned link titles/URLs; Agy `search_web` exposes
-  `query` only and no returned URLs).
+  exposes `input.query` and returned link titles/URLs; ZCode `WebSearch` exposes
+  `query` and the URLs in its result text; Agy `search_web` exposes `query` only
+  and no returned URLs).
 - Records what was requested in `denied` (`{ kind, title?, requested?, reason? }`)
   for denied requests (both declined native tool items and denied interactions
   resolved by a driver or external host), omitting user answers, MCP `env`

@@ -109,6 +109,14 @@ impl FakeInstall {
             .collect()
     }
 
+    /// Whether an app-server was started. The version probe also runs before a failed start.
+    pub fn has_app_server(&self) -> bool {
+        let starts = self.records_of("start");
+        starts
+            .iter()
+            .any(|start| start["argv"].to_string().contains("app-server"))
+    }
+
     pub fn records_of(&self, kind: &str) -> Vec<Value> {
         let mut records = self.records();
         records.retain(|record| record["kind"] == kind);

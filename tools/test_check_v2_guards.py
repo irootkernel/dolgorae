@@ -142,7 +142,7 @@ class TestCheckV2Guards(unittest.TestCase):
     def test_real_repository_passes_offline(self) -> None:
         self.assertEqual(guards.CORE_GROUP_BUDGET, 22_000)
         self.assertEqual(guards.DRIVER_RUNTIME_BUDGET, 2_000)
-        self.assertEqual(guards.DRIVER_BUDGET, 4_000)
+        self.assertEqual(guards.DRIVER_BUDGET, 5_000)
         self.assertEqual(len(guards.EXPECTED_WORKSPACE_CRATES), 11)
 
         report = guards.check_workspace_guards(REPO_ROOT / "Cargo.toml", offline=True)
@@ -649,17 +649,17 @@ pub fn snuck_after_tests() -> u32 { 2 }
 
     def test_rejects_line_budget_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            exact_driver = "\n".join(f"// line {i}" for i in range(4_000)) + "\n"
+            exact_driver = "\n".join(f"// line {i}" for i in range(5_000)) + "\n"
             manifest = _write_minimal_workspace(Path(tmp), driver_src=exact_driver)
             report = guards.check_workspace_guards(manifest, offline=True)
             self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
 
         with tempfile.TemporaryDirectory() as tmp:
-            oversized_driver = "\n".join(f"// line {i}" for i in range(4_001)) + "\n"
+            oversized_driver = "\n".join(f"// line {i}" for i in range(5_001)) + "\n"
             manifest = _write_minimal_workspace(Path(tmp), driver_src=oversized_driver)
             report = guards.check_workspace_guards(manifest, offline=True)
             self.assertIn(
-                "line budget exceeded: driver-codex-app = 4001 > 4000",
+                "line budget exceeded: driver-codex-app = 5001 > 5000",
                 "\n".join(report.violations),
             )
 

@@ -5,8 +5,10 @@
 
 use std::collections::HashMap;
 
-use dolgorae_driver_runtime::parse_mcp_prefixed_name;
-use dolgorae_driver_runtime::{json_bool, json_opt_bool, json_str, json_str_owned, json_u64};
+use dolgorae_driver_runtime::{
+    json_bool, json_opt_bool, json_str, json_str_owned, json_u64, parse_mcp_prefixed_name,
+    push_unique_str,
+};
 use dolgorae_spi::{
     DriverErrorKind, NormalizedEvent, ToolActivityDetails, ToolActivityOutcome, ToolActivityStatus,
     TurnTerminalStatus, UsageMetrics,
@@ -139,6 +141,8 @@ struct TrackedTool {
 #[derive(Debug, Default)]
 pub(crate) struct TurnProgress {
     pub(crate) turn_id: String,
+    /// Why the driver itself stopped the turn. It then ends as failed, whatever ZCode reports.
+    pub(crate) failure: Option<&'static str>,
     text: String,
     tools: HashMap<String, TrackedTool>,
 }
@@ -179,6 +183,9 @@ impl TurnProgress {
             "model.streaming" => Translated::Progress(self.streaming(payload)),
             "tool.updated" => Translated::Progress(self.tool_updated(payload)),
             "session.updated" => Translated::Progress(self.retry_notice(payload)),
+            "turn.completed" | "turn.failed" if let Some(reason) = self.failure => {
+                self.stopped_by_driver(reason)
+            }
             "turn.completed" => self.completed(payload),
             "turn.failed" => self.failed(payload, cancelling),
             _ => Translated::Progress(Vec::new()),
@@ -247,6 +254,11 @@ impl TurnProgress {
             _ => return Vec::new(),
         };
         let tool = self.tools.entry(call_id.to_owned()).or_default();
+        if tool.call.name == "WebSearch"
+            && let Some(content) = payload.pointer("/result/content").and_then(Value::as_str)
+        {
+            tool.call.urls = search_result_urls(content);
+        }
         let is_start = status == ToolActivityStatus::Started;
         if tool.finished || (is_start && tool.started) {
             return Vec::new();
@@ -326,6 +338,18 @@ impl TurnProgress {
         }
     }
 
+    fn stopped_by_driver(&self, reason: &str) -> Translated {
+        let turn_id = self.turn_id.clone();
+        let (kind, status) = (DriverErrorKind::Protocol, TurnTerminalStatus::Failed);
+        Translated::Ended {
+            events: vec![
+                NormalizedEvent::error(Some(turn_id.clone()), reason.into(), false, kind, None),
+                NormalizedEvent::turn_completed(turn_id, status, Some(reason.into())),
+            ],
+            auth_failed: false,
+        }
+    }
+
     fn failed(&self, payload: &Value, cancelling: bool) -> Translated {
         let null = Value::Null;
         let error = payload.get("error").unwrap_or(&null);
@@ -364,6 +388,17 @@ impl TurnProgress {
             auth_failed,
         }
     }
+}
+
+/// ZCode returns the sources of a web search only as text, one `- [title](url)` line for each.
+fn search_result_urls(content: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for line in content.lines() {
+        let link = line.trim_end().strip_suffix(')');
+        let url = link.and_then(|link| Some(link.rsplit_once("](")?.1));
+        push_unique_str(&mut urls, url.filter(|url| url.starts_with("http")));
+    }
+    urls
 }
 
 fn usage_metrics(usage: &Value) -> Option<UsageMetrics> {
@@ -463,6 +498,16 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn web_search_sources_come_from_the_result_text() {
+        let text = "Summary:\nSee [Docs](https://a.example/x)\n\nLinks:\n\
+                    - [Docs](https://a.example/x)\n- [R (lang)](https://b.example/R_(lang))\n\n\
+                    REMINDER: cite (some) sources";
+        let urls = search_result_urls(text);
+        assert_eq!(urls, ["https://a.example/x", "https://b.example/R_(lang)"]);
+        assert!(search_result_urls("Links:\n- No links found.").is_empty());
     }
 
     #[test]

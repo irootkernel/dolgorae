@@ -730,8 +730,9 @@ async fn unsupported_reasoning_level_returns_to_the_level_of_the_session() {
 }
 
 #[tokio::test]
-async fn unmet_requests_fail_before_anything_starts() {
+async fn unmet_requests_fail_before_the_key_is_read_and_the_app_server_starts() {
     let fake = FakeInstall::new();
+    fake.store_key("enc:v2:os:stored");
     let driver = fake.driver();
     let with = |change: fn(&mut SessionSpec)| {
         let mut spec = session_spec(fake.workspace());
@@ -740,9 +741,10 @@ async fn unmet_requests_fail_before_anything_starts() {
     };
     let usage_billed = with(|spec| spec.model = Some("zai-api/GLM-5.4".into()));
     let unsupported = [
-        with(|spec| spec.constraints.network_access = Some(Constraint::required(false))),
-        with(|spec| spec.constraints.web_search = Some(Constraint::required(false))),
-        with(|spec| spec.constraints.config_isolation = Some(Constraint::required(true))),
+        with(|spec| {
+            spec.constraints.network_access = Some(Constraint::required(false));
+            spec.mcp_servers = vec![mcp_server("dolgorae")];
+        }),
         with(|spec| spec.constraints.non_persistent_history = Some(Constraint::required(true))),
         with(|spec| spec.constraints.read_roots = Some(Constraint::required(vec!["/usr".into()]))),
     ];
@@ -753,6 +755,7 @@ async fn unmet_requests_fail_before_anything_starts() {
         .unwrap()
         .kind();
     assert_eq!(kind, DriverErrorKind::InvalidConfig);
+    assert!(fake.records().is_empty());
     for spec in unsupported {
         let constraints = format!("{:?}", spec.constraints);
         let err = driver.start_session(spec).await.err().expect(&constraints);
@@ -761,7 +764,9 @@ async fn unmet_requests_fail_before_anything_starts() {
             "{constraints}: {err:?}"
         );
     }
-    assert!(fake.records().is_empty());
+    let records = fake.records();
+    assert_eq!(records.len(), 1, "only the version probe runs: {records:?}");
+    assert_eq!(records[0]["argv"][1], "--version");
 }
 
 #[tokio::test]
@@ -769,7 +774,6 @@ async fn settings_claim_only_what_is_known() {
     let fake = FakeInstall::new();
     let mut spec = session_spec(fake.workspace());
     spec.constraints.network_access = Some(Constraint::optional(false));
-    spec.constraints.config_isolation = Some(Constraint::optional(true));
     spec.constraints.read_roots = Some(Constraint::optional(vec!["/usr".into()]));
     spec.mcp_servers = vec![mcp_server("caller")];
     let live = Live::start(&fake.driver(), spec).await;

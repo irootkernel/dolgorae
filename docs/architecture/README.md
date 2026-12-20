@@ -59,7 +59,7 @@ Enforced mechanically by `tools/check_v2_guards.py` (`ADR-002` Amendments 1 and 
 | --- | --- |
 | `dolgorae-spi + dolgorae-core + dolgorae-api + dolgorae-mcp + dolgorae-cli` | `<= 22,000` lines |
 | `dolgorae-driver-runtime` | `<= 2,000` lines |
-| Each individual `driver-*` crate | `<= 4,000` lines |
+| Each individual `driver-*` crate | `<= 5,000` lines |
 
 Counting rules:
 - Scans `src/**/*.rs`, `build.rs`, `examples/**/*.rs`, and `benches/**/*.rs` for each workspace crate.

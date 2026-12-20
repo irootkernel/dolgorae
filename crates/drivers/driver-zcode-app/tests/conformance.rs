@@ -1,7 +1,6 @@
-//! Shared base conformance suite (scenarios 01 to 10) against `ZcodeAppDriver` and
-//! `fake_zcode_app.py`, plus negative controls that prove the suite notices a broken driver.
-//!
-//! The constraint scenarios 11 to 18 arrive with the constraint contract in `TASK-150`.
+//! Shared conformance suite (base scenarios 01 to 10, constraint scenarios 11 to 18) against
+//! `ZcodeAppDriver` and `fake_zcode_app.py`, plus negative controls that prove the suite notices
+//! a broken driver.
 
 mod support;
 
@@ -10,26 +9,36 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use dolgorae_driver_runtime::conformance::{
-    ConformanceDriverFactory, ConformanceExpectations, ConformancePrompts, ExpectedClassifiedError,
-    run_all_base_scenarios, run_seeded_env_subtest, scenario_05_process_exit_ordering_invariant,
-    scenario_06_failed_submission_invariant,
+    CONFORMANCE_MCP_SECRET_VAL, ConformanceDriverFactory, ConformanceExpectations,
+    ConformancePrompts, ConstraintConformanceExpectations, ConstraintConformanceFactory,
+    ConstraintConformancePrompts, ConstraintFaultMode, ExpectedClassifiedError,
+    run_all_base_scenarios, run_all_constraint_scenarios, run_seeded_env_subtest,
+    scenario_05_process_exit_ordering_invariant, scenario_06_failed_submission_invariant,
     scenario_08_approval_policies_and_denial_completed_turn,
     scenario_09_classified_errors_and_native_code,
+    scenario_11_effective_settings_baseline_and_binary_identity,
+    scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction,
+    scenario_17_extended_tool_activity_record, scenario_18_unattended_workspace_editing_contract,
 };
 use dolgorae_spi::{
-    AccessMode, AgentDriver, ApprovalPolicy, DriverCapabilities, DriverError, DriverErrorKind,
-    DriverFeatures, DriverSession, EffectiveSettings, EventReceiver, EventSender, ExitProof,
-    InteractionAnswer, ModelDescriptor, NormalizedEvent, OutputSchemaSupport, ResumeSpec,
-    SessionCapabilities, SessionSpec, SettingScope, TurnAck, TurnInput, TurnTerminalStatus,
+    AccessMode, AgentDriver, ApprovalPolicy, Constraint, DriverCapabilities, DriverError,
+    DriverErrorKind, DriverFeatures, DriverSession, EffectiveSettings, EventReceiver, EventSender,
+    ExitProof, InteractionAnswer, InteractionKind, McpAllowEnforcer, ModelDescriptor,
+    NormalizedEvent, OutputSchemaSupport, ResumeSpec, SessionCapabilities, SessionConstraints,
+    SessionSpec, SettingScope, ToolActivityOutcome, TurnAck, TurnInput, TurnTerminalStatus,
     WebToolMode, event_channel,
 };
 use driver_zcode_app::{DRIVER_ID, ZcodeAppDriver, ZcodeInstall};
+use serde_json::json;
 use support::{FakeInstall, MODEL, session_spec, test_file};
 
-/// Uses the fake as a `DOLGORAE_ZCODE_BIN` override, so that the suite can wrap it.
+/// For the base scenarios, the fake is a `DOLGORAE_ZCODE_BIN` override, so that the suite can
+/// wrap it. The constraint scenarios need the characterized version and isolated sessions.
 struct ZcodeFactory {
     install: FakeInstall,
     fault: Option<Fault>,
+    /// Set for the constraint scenarios: an installation that uses a usage-billed connection.
+    usage_billed: Option<FakeInstall>,
 }
 
 impl ZcodeFactory {
@@ -37,7 +46,22 @@ impl ZcodeFactory {
         Self {
             install: FakeInstall::new(),
             fault,
+            usage_billed: None,
         }
+    }
+
+    fn for_constraints(fault: Option<Fault>) -> Self {
+        let usage_billed = FakeInstall::new();
+        usage_billed.write_settings(&json!({
+            "providerFamilyDomain": "zai",
+            "providerFamilyConnectionSelections": {"zai": {"kind": "usage_billed"}},
+        }));
+        let factory = Self {
+            usage_billed: Some(usage_billed),
+            ..Self::new(fault)
+        };
+        factory.install.configure(json!({"version": "0.18.4"}));
+        factory
     }
 }
 
@@ -52,7 +76,7 @@ impl ConformanceDriverFactory for ZcodeFactory {
 
     fn driver_for_binary(&self, binary: PathBuf) -> Box<dyn AgentDriver> {
         let driver = ZcodeAppDriver::with_install(ZcodeInstall {
-            bin: Some(binary),
+            bin: self.usage_billed.is_none().then_some(binary),
             ..self.install.install()
         })
         .accept_unsigned_bundle();
@@ -74,12 +98,21 @@ impl ConformanceDriverFactory for ZcodeFactory {
         // The suite compares tool paths with the workspace as it spelled it, which on macOS goes
         // through the /var symlink. The driver itself starts ZCode in the canonical directory.
         let alias = workspace.to_string_lossy().into_owned();
+        let mut constraints = SessionConstraints::default();
+        if self.usage_billed.is_some() {
+            // Scenario 16 injects MCP servers, and scenario 15 asks for read roots without
+            // restricting the tools. Both can only be enforced with these constraints.
+            constraints.config_isolation = Some(Constraint::required(true));
+            constraints.network_access =
+                (access == AccessMode::ReadOnly).then(|| Constraint::required(false));
+        }
         SessionSpec {
             role_instructions: Some("Be concise.".to_owned()),
             model: Some(MODEL.to_owned()),
             access,
             approval_policy,
             env: BTreeMap::from([("FAKE_ZCODE_WORKSPACE_ALIAS".to_owned(), alias)]),
+            constraints,
             ..session_spec(workspace)
         }
     }
@@ -124,7 +157,7 @@ impl ConformanceDriverFactory for ZcodeFactory {
                 mcp_injection: Some(true),
                 resume: Some(true),
                 non_persistent_history: Some(false),
-                read_roots: Some(false),
+                read_roots: Some(true),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(false),
             },
@@ -161,6 +194,60 @@ impl ConformanceDriverFactory for ZcodeFactory {
     }
 }
 
+impl ConstraintConformanceFactory for ZcodeFactory {
+    fn constraint_prompts(&self) -> ConstraintConformancePrompts {
+        ConstraintConformancePrompts {
+            mcp_allow_mix: "mcp_allow_mix".to_owned(),
+            mcp_allow_form_and_url: "mcp_allow_form_and_url".to_owned(),
+            extended_tool_activity: "tool_activity_extended".to_owned(),
+            workspace_edit_structured: "workspace_edit_structured".to_owned(),
+        }
+    }
+
+    fn constraint_expectations(&self) -> ConstraintConformanceExpectations {
+        ConstraintConformanceExpectations {
+            mcp_allow_enforcer: McpAllowEnforcer::Dolgorae,
+            supports_write_scope_workspace_only: true,
+            supports_network_access_disable: true,
+            supports_ephemeral: false,
+            supports_config_isolation_g1: true,
+            supports_workspace_files_surface: true,
+            supports_web_search_disable: true,
+            supports_web_search_urls: true,
+            auto_approved_edits_emit_interaction: true,
+            expected_caller_mcp_tool_count: 0,
+            expected_workspace_edit_output: json!({"ok": true}),
+            fake_binary_qualified: false,
+        }
+    }
+
+    fn driver_with_constraint_fault(
+        &self,
+        fault: ConstraintFaultMode,
+    ) -> Option<Box<dyn AgentDriver>> {
+        match fault {
+            ConstraintFaultMode::UsageBilledAuth => {
+                Some(Box::new(self.usage_billed.as_ref()?.driver()))
+            }
+            // The driver decides before ZCode starts, so ZCode cannot change these results, and
+            // it has no report of a failed MCP attachment. `zcode_constraints.rs` covers the
+            // sessions in which the driver cannot enforce a constraint.
+            ConstraintFaultMode::UnenforcedSandbox
+            | ConstraintFaultMode::UnremovableWebSearch
+            | ConstraintFaultMode::McpAttachFailure => None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn zcode_passes_full_shared_constraint_conformance_suite() {
+    let report = run_all_constraint_scenarios(&ZcodeFactory::for_constraints(None))
+        .await
+        .expect("ZcodeAppDriver must pass all 8 shared constraint scenarios");
+    assert_eq!(report.driver_id, DRIVER_ID);
+    assert_eq!((report.passed_count(), report.failed_count()), (8, 0));
+}
+
 #[tokio::test]
 async fn zcode_passes_full_shared_base_conformance_suite() {
     if !run_seeded_env_subtest("zcode_passes_full_shared_base_conformance_suite")
@@ -182,6 +269,10 @@ enum Fault {
     StartEventForRejectedTurn,
     FailTurnAfterDenial,
     DropUnknownNativeCode,
+    OmitBinaryVersion,
+    LeakMcpSecret,
+    DropDeniedTool,
+    AskDuringWorkspaceEdit,
 }
 
 struct FaultyDriver {
@@ -191,6 +282,10 @@ struct FaultyDriver {
 
 #[async_trait]
 impl AgentDriver for FaultyDriver {
+    fn supports_caller_mcp_attach_verification(&self) -> bool {
+        self.inner.supports_caller_mcp_attach_verification()
+    }
+
     fn driver_id(&self) -> &'static str {
         self.inner.driver_id()
     }
@@ -268,6 +363,21 @@ fn distort(fault: Fault, mut event: NormalizedEvent, denied: &mut bool) -> Optio
                 ..
             },
         ) => *native_code = None,
+        (Fault::LeakMcpSecret, NormalizedEvent::AssistantMessage { text, .. }) => {
+            text.push_str(CONFORMANCE_MCP_SECRET_VAL);
+        }
+        (Fault::DropDeniedTool, NormalizedEvent::ToolActivity { outcome, .. })
+            if *outcome == Some(ToolActivityOutcome::Denied) =>
+        {
+            return None;
+        }
+        (Fault::AskDuringWorkspaceEdit, NormalizedEvent::InteractionRequested { request }) => {
+            request.kind = InteractionKind::CommandApproval {
+                command: vec!["ls".to_owned()],
+                cwd: None,
+                reason: None,
+            };
+        }
         _ => {}
     }
     Some(event)
@@ -284,7 +394,13 @@ impl DriverSession for FaultySession {
     }
 
     fn effective_settings(&self) -> EffectiveSettings {
-        self.inner.effective_settings()
+        let mut settings = self.inner.effective_settings();
+        if self.fault == Fault::OmitBinaryVersion
+            && let Some(binary) = settings.driver_binary.value.as_mut()
+        {
+            binary.version = None;
+        }
+        settings
     }
 
     fn take_events(&mut self) -> Option<EventReceiver> {
@@ -351,6 +467,36 @@ async fn negative_controls_fail_the_matching_scenario() {
     assert!(
         err.message
             .contains("fall back to ProviderErrorUnknown with native_code preserved"),
+        "{err}"
+    );
+
+    let faulty = |fault| ZcodeFactory::for_constraints(Some(fault));
+
+    let err = scenario_11_effective_settings_baseline_and_binary_identity(&faulty(
+        Fault::OmitBinaryVersion,
+    ))
+    .await
+    .expect_err("a binary identity without a version");
+    assert!(err.message.contains("driver_binary.version"), "{err}");
+
+    let err = scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction(&faulty(
+        Fault::LeakMcpSecret,
+    ))
+    .await
+    .expect_err("an MCP secret in an event");
+    assert!(err.message.contains("secret leaked into event"), "{err}");
+
+    let err = scenario_17_extended_tool_activity_record(&faulty(Fault::DropDeniedTool))
+        .await
+        .expect_err("no record of a denied tool");
+    assert!(err.message.contains("denied ToolActivity"), "{err}");
+
+    let err =
+        scenario_18_unattended_workspace_editing_contract(&faulty(Fault::AskDuringWorkspaceEdit))
+            .await
+            .expect_err("a question during an unattended edit");
+    assert!(
+        err.message.contains("requested caller interaction"),
         "{err}"
     );
 }

@@ -12,6 +12,7 @@ use dolgorae_spi::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::constraints::{SessionPlan, ToolList};
 use crate::credentials::{PLAN_KIND, PROVIDER_ID, PlanKey};
 
 /// The only mode this driver uses. `yolo` and `guarded` skip prompts, and `edit` approves
@@ -65,9 +66,11 @@ pub(crate) fn model_ref(model_id: &str, reasoning_level: Option<&str>) -> Value 
     model
 }
 
-/// Parameters of `session/create`, or of `session/resume` when `resume_id` is set.
+/// Parameters of `session/create`, or of `session/resume` when `resume_id` is set. ZCode does not
+/// store the tool lists and directories, so a resume sends them again.
 pub(crate) fn open_session_params(
     spec: &SessionSpec,
+    plan: &SessionPlan,
     workspace: &Path,
     model_id: &str,
     resume_id: Option<&str>,
@@ -80,6 +83,14 @@ pub(crate) fn open_session_params(
     });
     if let Some(effort) = spec.effort.as_deref() {
         params["thoughtLevel"] = json!(effort);
+    }
+    match &plan.tools {
+        Some(ToolList::Allow(tools)) => params["toolAllowlist"] = json!(tools),
+        Some(ToolList::Deny(tools)) => params["toolDenylist"] = json!(tools),
+        None => {}
+    }
+    if !plan.writes.read_roots.is_empty() {
+        params["additionalDirectories"] = json!(plan.writes.read_roots);
     }
     if let Some(id) = resume_id {
         params["sessionId"] = json!(id);

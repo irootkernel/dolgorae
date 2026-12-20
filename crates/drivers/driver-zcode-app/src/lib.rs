@@ -7,6 +7,7 @@
 //! `DriverErrorKind::Auth` error, and there is no fallback.
 
 mod catalog;
+mod constraints;
 mod credentials;
 mod decrypt;
 mod install;
@@ -169,7 +170,7 @@ impl AgentDriver for ZcodeAppDriver {
                 mcp_injection: Some(true),
                 resume: Some(true),
                 non_persistent_history: Some(false),
-                read_roots: Some(false),
+                read_roots: Some(true),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(false),
             },

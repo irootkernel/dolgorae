@@ -34,7 +34,7 @@ from pathlib import Path
 CORE_GROUP_BUDGET = 22_000
 DRIVER_RUNTIME_CRATE = "dolgorae-driver-runtime"
 DRIVER_RUNTIME_BUDGET = 2_000
-DRIVER_BUDGET = 4_000
+DRIVER_BUDGET = 5_000
 TEST_SUPPORT_FEATURE = "test-support"
 
 CORE_GROUP_CRATES = frozenset(

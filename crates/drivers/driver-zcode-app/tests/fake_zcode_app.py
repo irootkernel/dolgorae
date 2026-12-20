@@ -51,6 +51,11 @@ EMPTY_PERSONAL = {
         "modelConfigRules": {"providerModelRules": [], "manualProviderModelRules": []},
     },
 }
+BUILT_IN_TOOLS = {
+    "Agent", "AskUserQuestion", "Bash", "CronCreate", "CronDelete", "CronList", "CronUpdate",
+    "Edit", "EnterPlanMode", "ExitPlanMode", "Read", "ReadTopicResource", "SendMessage", "Skill",
+    "TaskStop", "TodoRead", "TodoWrite", "WaitForMcpServers", "WebFetch", "WebSearch", "Write",
+}  # fmt: skip
 SESSION_LISTS = {"mcpServers", "toolAllowlist", "toolDenylist", "additionalDirectories"}
 # Method: (required fields, optional fields).
 REQUESTS = {
@@ -170,6 +175,9 @@ class AppServer:
         self.model = None
         self.mode = None
         self.level = "high"
+        self.allowed_tools = None
+        self.denied_tools = []
+        self.tools = set()
         self.subscribed = False
         self.turn_number = 0
         self.turn_id = None
@@ -315,6 +323,9 @@ class AppServer:
             check_fields(server, {"name", "command", "args", "env"}, set(), "mcpServers")
             for variable in server["env"]:
                 check_fields(variable, {"name", "value"}, set(), "mcpServers.env")
+        for directory in params.get("additionalDirectories", []):
+            expect(directory == os.path.realpath(directory), "directories must be canonical")
+        self.offer_tools(params)
         if not self.account_ready or model["modelId"] not in LEVELS:
             raise RpcError(-32603, "model is not in the registry")
         if "thoughtLevel" in params:
@@ -322,6 +333,22 @@ class AppServer:
         preferences = self.ask("session/requestRuntimePreferences", {"sessionId": session_id})
         expect(preferences.get("result") == PREFERENCES, f"bad preferences: {preferences}")
         self.session_id, self.model, self.workspace = session_id, model, path
+
+    def offer_tools(self, params):
+        """Applies the exact tool lists. Plugins load unless the user config disables them."""
+        self.allowed_tools = params.get("toolAllowlist")
+        self.denied_tools = params.get("toolDenylist", [])
+        names = BUILT_IN_TOOLS | {f"mcp__{s['name']}__tool" for s in params.get("mcpServers", [])}
+        if not self.has_tool("Bash"):
+            names |= {"Glob", "Grep"}
+        config = pathlib.Path(os.environ["HOME"], ".zcode", "cli", "config.json")
+        if not config.exists() or json.loads(config.read_text())["plugins"]["enabled"]:
+            names.add("mcp__node_repl__js")
+        self.tools = {name for name in names if self.has_tool(name)}
+
+    def has_tool(self, name):
+        is_allowed = self.allowed_tools is None or name in self.allowed_tools
+        return is_allowed and name not in self.denied_tools
 
     def on_session_create(self, params):
         check_fields(params["model"], {"providerId", "modelId"}, {"options"}, "model")
@@ -586,6 +613,7 @@ class AppServer:
         self.event("model.streaming", payload)
 
     def tool_call(self, call_id, name, tool_input):
+        expect(self.has_tool(name), f"the prompt uses the removed tool {name}")
         call = {"toolCallId": call_id, "toolName": name}
         streaming = {**call, "delta": "", "done": False, "assistantMessageId": "m1"}
         self.event("model.streaming", {**streaming, "kind": "tool_input_start"})
@@ -685,7 +713,7 @@ class AppServer:
         schema = {"toolName": "AskUserQuestion"}
         return self.user_input("AskUserQuestion", {"questions": []}, schema, questions)
 
-    def elicitation(self):
+    def elicitation(self, server="caller"):
         requested = {
             "type": "object",
             "properties": {"confirmed": {"type": "boolean"}, "target": {"type": "string"}},
@@ -698,11 +726,15 @@ class AppServer:
         ]
         schema = {
             "interaction": "mcp_elicitation",
-            "serverName": "caller",
+            "serverName": server,
             "requestedSchema": requested,
         }
-        tool_input = {"serverName": "caller", "message": "Deploy?", "requestedSchema": requested}
+        tool_input = {"serverName": server, "message": "Deploy?", "requestedSchema": requested}
         return self.user_input("McpElicitation", tool_input, schema, questions)
+
+    def count_tools(self, extra=0):
+        counts = {"messageCount": 3, "providerId": PLAN_PROVIDER, "iteration": 1}
+        self.event("session.updated", {**counts, "toolCount": len(self.tools) + extra})
 
     def inside(self, name):
         """Path in the workspace, spelled through a symlink when the test asks for that."""
@@ -764,8 +796,7 @@ class AppServer:
         path = self.inside("notes.txt")
         self.tool_call("call-read", "Read", {"file_path": path})
         self.tool_result("call-read", "Read", "file content")
-        counts = {"messageCount": 3, "providerId": PLAN_PROVIDER, "toolCount": 21, "iteration": 1}
-        self.event("session.updated", counts)
+        self.count_tools()
         self.event("state.updated", {"revision": 2})
         self.text('{"ok":')
         self.text(' true}')
@@ -817,6 +848,58 @@ class AppServer:
             stderr=subprocess.DEVNULL,
         )
         return f"GRANDCHILD_PID={child.pid}"
+
+    def turn_count_tools(self, content):
+        """Reports the number of tools plus the number at the end of the prompt."""
+        self.count_tools(int(content.split()[-1]))
+        self.stop.wait(0.5)
+        return "counted"
+
+    def turn_write_paths(self, content):
+        """Asks to write every path of a JSON list; `null` is a request without a path."""
+        results = []
+        for path in json.loads(content[content.index("[") :]):
+            tool_input = {"content": "x"} if path is None else {"file_path": path, "content": "x"}
+            results.append(self.permission("Write", tool_input))
+        return json.dumps(results)
+
+    def turn_mcp_allow_mix(self, _content):
+        for server in ("caller_mcp", "dolgorae", "ambient_mcp"):
+            self.permission(f"mcp__{server}__echo", {"text": "hi"})
+        return "done"
+
+    def turn_mcp_allow_form_and_url(self, _content):
+        self.permission("mcp__caller_mcp__echo", {"text": "hi"})
+        self.elicitation("caller_mcp")
+        # ZCode does not offer URL elicitation to MCP servers, so this shape is an assumption.
+        url = {"serverName": "caller_mcp", "message": "Sign in", "url": "https://example.com/login"}
+        schema = {"interaction": "mcp_elicitation", "serverName": "caller_mcp"}
+        self.user_input("McpElicitation", url, schema, [])
+        return "done"
+
+    def turn_tool_activity_extended(self, _content):
+        read = {"file_path": self.inside("notes.txt")}
+        self.tool_call("call-read", "Read", read)
+        self.tool_result("call-read", "Read", "file content")
+        self.permission("Write", {"file_path": self.inside("a.txt"), "content": "x"})
+        self.tool_call("call-mcp", "mcp__tracker__search", {"text": "bug"})
+        self.tool_result("call-mcp", "mcp__tracker__search", "found")
+        self.tool_call("call-web", "WebSearch", {"query": "rust"})
+        sources = (
+            'Web search results for query: "rust"\n\nSummary:\nSee [Docs](https://example.com/a)\n\n'
+            "Links:\n- [Docs](https://example.com/a)\n- [Wiki](https://example.com/Rust_(language))\n\n"
+            "REMINDER: You MUST include the sources above in your response."
+        )
+        self.tool_result("call-web", "WebSearch", sources)
+        self.permission("Bash", {"command": "curl https://example.com"})
+        self.tool_call("call-failed", "Read", read)
+        error = {"type": "E", "code": "C", "message": "no such file"}
+        self.event("tool.updated", {"kind": "error", "toolCallId": "call-failed", "error": error})
+        return "done"
+
+    def turn_workspace_edit_structured(self, _content):
+        self.permission("Write", {"file_path": self.inside("a.txt"), "content": "x"})
+        return '{"ok": true}'
 
     def turn_ask_once(self, _content):
         return json.dumps(self.permission("Bash", {"command": "ls"}))

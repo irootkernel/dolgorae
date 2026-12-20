@@ -97,6 +97,7 @@ async fn every_unusable_login_stops_the_session_before_the_app_server_starts() {
         fake.write_settings(&settings);
         assert_auth(&start_error(&driver, &fake).await, code);
     }
+    assert!(fake.records().is_empty(), "no ZCode process may start");
     fake.write_settings(&plan_settings);
 
     let second = PLAN_ENTRY.replace("me%40", "other%40");
@@ -127,7 +128,7 @@ async fn every_unusable_login_stops_the_session_before_the_app_server_starts() {
 
     std::fs::remove_file(fake.home().join(".zcode/v2/setting.json")).expect("log out");
     assert_auth(&start_error(&driver, &fake).await, "login_required");
-    assert!(fake.records().is_empty(), "no ZCode process may start");
+    assert!(!fake.has_app_server());
 }
 
 #[tokio::test]
@@ -156,7 +157,7 @@ async fn every_helper_failure_has_one_fixed_text() {
         &start_error(&driver, &fake).await,
         "credential_decryption_failed",
     );
-    assert!(fake.records_of("start").is_empty(), "no app-server started");
+    assert!(!fake.has_app_server());
 }
 
 /// Collects everything that the process logs, at every level.

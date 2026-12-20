@@ -1634,7 +1634,7 @@ Status: `IN_PROGRESS`
 Depends on: `EPIC-038`.
 
 Goal: Add `driver-zcode-app` (`driver_id = "zcode-app"`, 11th Rust workspace
-crate, within the per-driver line budget of `4,000` that `ADR-005` sets) speaking ZCode
+crate, within the per-driver line budget of `5,000` that `ADR-005` sets) speaking ZCode
 Protocol v1 directly over stdio NDJSON (`ELECTRON_RUN_AS_NODE=1`
 `<ZCode.app>/Contents/MacOS/ZCode` `<ZCode.app>/Contents/Resources/glm/zcode.cjs
 app-server --stdio`, with explicit `DOLGORAE_ZCODE_BIN` and
@@ -1726,7 +1726,7 @@ the baseline above or a later Task leaves a choice open or differs, `ADR-005`
 decides. The main differences are:
 - use only the catalog in the signed app bundle, not the newer of two catalogs;
 - `enc:v1:` fails closed;
-- the per-driver line budget rises to `4,000`, with seven modules instead of five;
+- the per-driver line budget rises to `4,000` (`5,000` since `TASK-150`), with seven modules instead of five;
 - enforced write constraints need `config_isolation` without the shell and
   subagents, and isolated sessions cannot be resumed;
 - caller-supplied MCP servers are refused, because `mcp/list` does not report the
@@ -1800,7 +1800,7 @@ Depends on: `TASK-148`.
 
 Expand `tools/check_v2_guards.py` and `tools/test_check_v2_guards.py` to 11
 workspace crates (`EXPECTED_DRIVER_CRATES += "driver-zcode-app"`; keep budgets
-aligned with `ADR-005`, which sets `22,000 / 2,000 / 4,000`, and preserve the existing `zcode` banned-term guard across isolated
+aligned with `ADR-005`, which then set `22,000 / 2,000 / 4,000`, and preserve the existing `zcode` banned-term guard across isolated
 crates and `dolgorae-driver-runtime`). Strip all ZCode-specific auth, base-URL,
 and billing env vars inside `driver-zcode-app` via `ChildEnvPolicy::deny_key`;
 only add genuinely cross-provider non-ZCode API-key variables to
@@ -1836,7 +1836,7 @@ wiring, 5-driver `driver list`, and 5-driver probe env scrubbing) so full
 
 ### TASK-150: Meet the Session Constraint Contract on ZCode
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-149`.
 
 Wire `EPIC-034` `SessionConstraints` (`write_scope`, `read_scope`, `read_roots`,
@@ -1889,4 +1889,4 @@ verification on `~/.zcode/v2/{setting.json,credentials.json,provider_config.json
 and zero `~/.dolgorae` or Keychain mutation), keeps
 `dolgorae-spi`/`dolgorae-core`/`dolgorae-api`/`dolgorae-mcp` untouched and all
 line budgets within `ADR-005` limits (`<= 22,000` core group, `<= 2,000`
-`dolgorae-driver-runtime`, and `<= 4,000` per driver), and passes full `make test`.
+`dolgorae-driver-runtime`, and `<= 5,000` per driver), and passes full `make test`.

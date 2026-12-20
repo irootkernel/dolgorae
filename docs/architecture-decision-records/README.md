@@ -617,7 +617,7 @@ On 2026-11-30, Cursor CLI (`cursor-agent`) and Grok CLI (`grok 1.0.x`) were unif
 
 ## ADR-005: ZCode App-Server Driver (`driver-zcode-app`), Credential Boundary, and Driver Line Budget
 
-- **Status**: Accepted (the crate does not exist yet and lands in `TASK-149`)
+- **Status**: Accepted
 - **Date**: 2026-12-20
 - **Scope**: Workspace layout and mechanical guards (`tools/check_v2_guards.py`), `driver-zcode-app`, `dolgorae-cli`, and canonical documentation. `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` need no change.
 - **Amends**: `ADR-001` Decisions 1 and 3 (and supersedes its third Rejected Alternative); `ADR-002` Amendments 1 and 4 and Decision 6; resolves `ADR-004` Rejected Alternative 3
@@ -637,7 +637,7 @@ This supersedes the `ADR-001` rejected alternative "Embedding `zcode` or proprie
 #### 2. Eleventh crate, module layout, and driver budget
 
 - Add `crates/drivers/driver-zcode-app` (`driver_id = "zcode-app"`) as the 11th workspace crate. `zcode` is already a banned term in the isolated crates and stays one. No new external crate is added.
-- Raise `DRIVER_BUDGET` from `2,200` to **`4,000`** physical production lines for every `driver-*` crate. The core group (`22,000`) and `dolgorae-driver-runtime` (`2,000`) budgets stay. Readable structure takes priority over line counts; credential and catalog handling have no counterpart in the other drivers.
+- Raise `DRIVER_BUDGET` from `2,200` to **`5,000`** physical production lines for every `driver-*` crate. The first limit of `4,000` left too little room for the constraint code of `TASK-150`, and a line count never justifies compressed code. The core group (`22,000`) and `dolgorae-driver-runtime` (`2,000`) budgets stay. Readable structure takes priority over line counts; credential and catalog handling have no counterpart in the other drivers.
 - Use the five uniform modules plus two. Sizes are rough guidance, not limits: `lib` 200, `launch` 500, `protocol` 450, `translate` 800, `session` 900, `credentials` 350, `catalog` 150.
 - Rejected: squeezing the driver into `2,200` lines, and moving ZCode logic into the shared runtime or SPI.
 
@@ -705,7 +705,7 @@ Inside `driver-zcode-app`, via `ChildEnvPolicy::deny_key` and with no shared-run
 
 ### Consequences
 
-- `TASK-149` raises the guard to 11 crates and `4,000` lines per driver, and implements Decisions 1 to 8. `TASK-150` implements Decision 9. `TASK-151` qualifies `0.18.4`.
+- `TASK-149` raises the guard to 11 crates and `4,000` lines per driver, and implements Decisions 1 to 8. `TASK-150` raises the driver budget to `5,000` and implements Decision 9. `TASK-151` qualifies `0.18.4`.
 - Dolgorae's daemon now holds one provider key in memory while a ZCode session is open. No other driver does this.
 - The driver supports macOS on Apple silicon only, because the credential helper and the app layout were characterized only there.
 - A ZCode update can change the protocol, the credential format, or the signing identity without notice. A changed credential format or signing identity fails closed. A changed protocol does not: the driver only reports the new version as unqualified, and it needs a new characterization.

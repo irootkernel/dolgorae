@@ -12,12 +12,12 @@ use async_trait::async_trait;
 use dolgorae_driver_runtime::{
     DEFAULT_MAX_LINE_BYTES, JsonRpcFrame, PendingInteractionEntry, PendingInteractionTable,
     RpcCorrelator, SharedNdjsonWriter, SupervisedProcess, build_turn_prompt_text,
-    canonicalize_interaction_paths, join_or_abort_tasks, json_str, json_str_owned,
+    canonicalize_interaction_paths, join_or_abort_tasks, json_str, json_str_owned, json_u64,
     read_jsonrpc_stream,
 };
 use dolgorae_spi::{
     AccessMode, ApprovalPolicy, AutoDecision, DriverError, DriverErrorKind, DriverSession,
-    EffectiveSettings, EventReceiver, EventSender, ExitProof, InteractionAnswer,
+    EffectiveSettings, EventReceiver, EventSender, ExitProof, InteractionAnswer, InteractionKind,
     InteractionRequest, NormalizedEvent, SessionCapabilities, TurnAck, TurnInput,
     TurnTerminalStatus, evaluate_interaction, is_mcp_allow_rule_match,
 };
@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::DRIVER_ID;
 use crate::catalog::PrivateProviderFiles;
+use crate::constraints::WriteLimits;
 use crate::credentials::{CredentialSource, PlanKey};
 use crate::interactions::{
     ParsedInteraction, ReplyShape, RequestedTool, denied_tool_event, parse_permission,
@@ -109,6 +110,9 @@ pub(crate) struct SessionPolicy {
     pub(crate) access: AccessMode,
     pub(crate) approval: ApprovalPolicy,
     pub(crate) allowed_mcp_servers: Vec<String>,
+    pub(crate) writes: WriteLimits,
+    /// The most tools that ZCode may have, if the session was started with an exact list.
+    pub(crate) tool_limit: Option<usize>,
 }
 
 impl SessionShared {
@@ -394,6 +398,13 @@ impl SessionShared {
 
     fn decide(&self, parsed: &ParsedInteraction) -> AutoDecision {
         let policy = &self.policy;
+        if let InteractionKind::FileChangeApproval { changes, .. } = &parsed.kind
+            && let Some(reason) = policy.writes.refusal(&policy.workspace, changes)
+        {
+            return AutoDecision::Deny {
+                reason: reason.to_owned(),
+            };
+        }
         let kind = canonicalize_interaction_paths(&policy.workspace, &parsed.kind);
         evaluate_interaction(
             &kind,
@@ -437,6 +448,26 @@ impl SessionShared {
         }
     }
 
+    /// Stops the turn when ZCode reports more tools than the session was started with, because the
+    /// reported tool surface is then wrong. The caller holds `emit_order`.
+    async fn check_tool_count(&self, payload: &Value) {
+        let count = json_u64(payload, &["toolCount"]).unwrap_or_default();
+        if self.policy.tool_limit.is_none_or(|l| count <= l as u64) {
+            return;
+        }
+        {
+            let mut turns = lock(&self.turns);
+            let Some(turn) = turns.active.as_mut().filter(|turn| !turn.cancelling) else {
+                return;
+            };
+            turn.cancelling = true;
+            turn.progress.failure = Some("ZCode offered more tools than this session allows");
+        }
+        let _ = self.write_stop(self.rpc.next_id()).await;
+        self.cancel_pending("", "The session has tools that it does not allow.")
+            .await;
+    }
+
     async fn handle_event(&self, mut params: Value) {
         if json_str(&params, &["sessionId"]) != Some(self.session_id()) {
             return;
@@ -453,6 +484,10 @@ impl SessionShared {
             return;
         }
         self.emit_turn_started().await;
+
+        if event_type == "session.updated" {
+            self.check_tool_count(&payload).await;
+        }
 
         lock(&self.key).withhold_text(&mut payload);
         let (events, has_ended) = {
@@ -930,6 +965,8 @@ mod tests {
             access: AccessMode::ReadOnly,
             approval: ApprovalPolicy::AutoDeny,
             allowed_mcp_servers: Vec::new(),
+            writes: WriteLimits::default(),
+            tool_limit: None,
         };
         let shared = Arc::new(SessionShared::new(
             cat.stdin.take().expect("stdin"),
