@@ -328,9 +328,6 @@ class AppServer:
         self.offer_tools(params)
         if not self.account_ready or model["modelId"] not in LEVELS:
             raise RpcError(-32603, "model is not in the registry")
-        # ZCode skips an unsupported level here without an error.
-        if params.get("thoughtLevel") in LEVELS[model["modelId"]]:
-            self.level = params["thoughtLevel"]
         preferences = self.ask("session/requestRuntimePreferences", {"sessionId": session_id})
         expect(preferences.get("result") == PREFERENCES, f"bad preferences: {preferences}")
         self.session_id, self.model, self.workspace = session_id, model, path
@@ -357,12 +354,15 @@ class AppServer:
         expect(params["mode"] == "build", "the mode must be build")
         expect(params.get("persistence") == "immediate", "persistence must be immediate")
         expect(params.get("titleGenerationEnabled") is False, "titles cost quota")
+        model_id = params["model"]["modelId"]
         level = params["model"].get("options", {}).get("reasoningLevel")
         if level is None:
             raise RpcError(-32603, "Reasoning level is required")
-        self.set_level(params["model"]["modelId"], level)
-        # Like ZCode, this checks the level of the model and then uses only `thoughtLevel`.
-        self.level = None
+        self.set_level(model_id, level)
+        # Like ZCode, this checks the level of the model and then uses only `thoughtLevel`. It skips
+        # an unsupported one without an error.
+        level = params.get("thoughtLevel")
+        self.level = level if level in LEVELS[model_id] else None
         self.mode = self.config.create_mode
         self.open_session(params, "session-fake-1", params["model"])
         return self.snapshot()
@@ -371,6 +371,7 @@ class AppServer:
         if params["sessionId"].startswith("missing"):
             raise RpcError(-32004, "session not found")
         self.mode = self.config.resume_mode
+        # Like ZCode, this accepts `thoughtLevel` but ignores it.
         self.level = self.config.resume_level
         self.open_session(params, params["sessionId"], self.config.resume_model)
         return self.snapshot()

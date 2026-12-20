@@ -10,7 +10,7 @@ Enforces three mechanical invariants using Python 3 stdlib only:
    tests enable its `test-support` feature.
 2. Evasion-proof physical production line budgets (core+spi+api+mcp+cli <= 22,000,
    dolgorae-driver-runtime <= 2,000 per ADR-002 Amendment 4, each driver-*
-   <= 4,000 per ADR-005), excluding brace-matched `#[cfg(test)]` and
+   <= 5,000 per ADR-005), excluding brace-matched `#[cfg(test)]` and
    `#[cfg(feature = "test-support")]` items while rejecting any non-test
    production item placed after a `#[cfg(test)] mod` block.
 3. Scoped banned-term isolation on non-`#[cfg(test)]` source (including

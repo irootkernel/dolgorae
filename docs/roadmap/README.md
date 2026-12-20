@@ -1884,7 +1884,8 @@ live calibrations), `docs/specs/README.md`, `docs/roadmap/README.md`,
 Result: all five live tests passed on `zcode 0.18.4`. ZCode still writes a final
 answer after a denial, so its denied turn ends as `completed` with
 `denied_interactions_count: 1`, which `cli_e2e.rs` asserts. The live parity test
-now covers all five drivers but was not run (`skipped/unverified`).
+now covers all five drivers but was not run (`skipped/unverified`). Hooks in a
+workspace that the user already trusted remain `unobserved`.
 
 Epic acceptance: `driver-zcode-app` passes all 18 shared conformance scenarios
 plus negative controls, passes 5-driver `activity_status_parity` (including

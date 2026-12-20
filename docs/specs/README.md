@@ -363,8 +363,9 @@ flags from Stage 1:
     `webSearch` is `search_and_fetch`, live-verified in `TASK-127` to perform
     both `search` and direct `openPage` fetches of arbitrary URLs; `grok-acp`
     `2.0.21` reports `unknown`; `zcode-app` `WebSearch` is search-only, and its
-    separate `WebFetch` tool asks for approval; `TASK-136`, `TASK-127`, `TASK-133`,
-    `TASK-134`, `TASK-146`, `TASK-149`).
+    separate `WebFetch` tool asks for approval, except for ZCode's built-in list of
+    documentation sites; `TASK-136`, `TASK-127`, `TASK-133`, `TASK-134`, `TASK-146`,
+    `TASK-149`).
   - `workspace_file_deletion`: whether the provider can delete workspace files
     natively (`true` on `codex-app` via `apply_patch`; `false` on `claude-wire`,
     `agy-acp`, `grok-acp`, and `zcode-app`, which have no native file-delete tool;
@@ -640,8 +641,11 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
   - A program named by `DOLGORAE_ZCODE_BIN` is launched without the signature
     check and receives the plan key when it asks for it. Setting the variable
     means trusting that program.
-  - The credential travels only over private pipes. It never appears in `argv`,
-    environment variables, files, logs, events, errors, SQLite, or artifacts.
+  - The credential travels only over private pipes. Dolgorae never writes it to
+    `argv`, environment variables, files, logs, events, errors, SQLite, or
+    artifacts. This promise does not cover ZCode's own files. ZCode keeps a log of
+    its model requests under `~/.zcode`, and an error text of the provider that
+    contained the key would be stored there (static, not observed).
   - The decryption helper gets a cleared environment without `spec.env` or
     correlation variables. Its stderr is discarded, also on failure, and each
     failing step returns a fixed error text.
@@ -742,7 +746,11 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
     sends a `toolDenylist` instead, which is enforced only with `config_isolation`
     on the characterized version.
     `write_scope` also needs `config_isolation` and a tool surface without the
-    shell and subagents (`ADR-005` Decision 9).
+    shell and subagents (`ADR-005` Decision 9). A prompt that starts with
+    `/rewind` or `/fork` is refused with `DRIVER_UNSUPPORTED`, because ZCode would
+    change workspace files without asking for approval. ZCode also approves `Write`
+    and `Edit` under `.zcode/workflow-drafts` in the workspace by itself, so only an
+    enforced `write_scope: none` rules out such writes.
   - Whenever remaining native tools outside the requested surface,
     prompt-bypass paths, or unverified provider boundaries (including Agy
     `1.5.25`'s prompt-free `read`/`search_web`/`invoke_subagent` and
@@ -840,8 +848,9 @@ workspace-editing verification).*
   attaching a caller-declared MCP server does **not** downgrade those effective
   settings to `"evidence": "unverified"`, fail `required: true`, or invalidate
   this built-in-tool workspace-editing guarantee; the fact that external MCP
-  servers execute outside the provider sandbox on all four providers is
-  reported separately as factual metadata on `mcp_servers` (Section 13.6).
+  servers execute outside the provider sandbox on every provider that accepts
+  them (`zcode-app` refuses caller-supplied servers) is reported separately as
+  factual metadata on `mcp_servers` (Section 13.6).
   Wherever attached `read_roots` writes lack an explicit enforcement mechanism
   (including Claude `--restricted` with `--add-dir` unless driver-side write
   denial covers all write paths), `read_roots` follows the `required` /
@@ -928,9 +937,10 @@ workspace-editing verification).*
   `"dolgorae"` or shares a `<server>_*` prefix remains a documented
   protocol-namespace residual and `supports_caller_mcp_attach_verification()`
   remains `false`). Because caller-supplied MCP servers execute outside the
-  provider sandbox on all four providers (`docs/protocol/drivers-v2.md` row
-  16), `allow` governs approval bypass only and makes no claim of provider
-  sandbox enforcement over external MCP server side effects.
+  provider sandbox on every provider that accepts them
+  (`docs/protocol/drivers-v2.md` row 16; `zcode-app` refuses them), `allow`
+  governs approval bypass only and makes no claim of provider sandbox enforcement
+  over external MCP server side effects.
 - **Secret protection**: MCP `env` values MUST NEVER appear in CLI `argv`,
   durable or ephemeral events, logs (including `Debug` output and error
   messages), SQLite tables, artifacts, or session snapshots (injected via stdin

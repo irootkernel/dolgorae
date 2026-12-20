@@ -95,10 +95,6 @@ pub(crate) fn open_session_params(
     }
     if let Some(id) = resume_id {
         params["sessionId"] = json!(id);
-        // Without a requested level, the session keeps its stored one.
-        if let Some(effort) = &spec.effort {
-            params["thoughtLevel"] = json!(effort);
-        }
     } else {
         params["mode"] = json!(MODE);
         // ZCode checks the level of the model but then applies only `thoughtLevel`.

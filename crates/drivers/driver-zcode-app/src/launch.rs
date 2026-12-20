@@ -181,7 +181,7 @@ impl Handshake<'_> {
             )
             .await?;
         if resume_id.is_some() {
-            self.restore_model(shared, &session_id, &mut snapshot)
+            self.restore_model_and_level(shared, &session_id, &mut snapshot)
                 .await?;
         }
         Ok((session_id, snapshot))
@@ -210,18 +210,19 @@ impl Handshake<'_> {
     }
 
     /// `session/resume` keeps the stored model, which can belong to another provider when the
-    /// session was last used in ZCode Desktop.
-    async fn restore_model(
+    /// session was last used in ZCode Desktop. It accepts a reasoning level but ignores it.
+    async fn restore_model_and_level(
         &self,
         shared: &SessionShared,
         session_id: &str,
         snapshot: &mut SessionSnapshot,
     ) -> Result<(), DriverError> {
-        let wanted = match (&self.requested_model, &snapshot.model) {
-            (Some(requested), current) if current.as_ref() != Some(requested) => requested,
-            (None, None) => &self.default_model,
-            _ => return Ok(()),
-        };
+        let requested = self.requested_model.as_ref().or(snapshot.model.as_ref());
+        let wanted = requested.unwrap_or(&self.default_model);
+        let keeps_model = snapshot.model.as_ref() == Some(wanted);
+        if keeps_model && (self.spec.effort.is_none() || self.spec.effort == snapshot.effort) {
+            return Ok(());
+        }
         let level = self.level_for(wanted, snapshot).ok_or_else(|| {
             DriverError::InvalidConfig(match &self.spec.effort {
                 Some(effort) => format!(
@@ -232,6 +233,16 @@ impl Handshake<'_> {
                 ),
             })
         })?;
+        if keeps_model {
+            let params = json!({
+                "sessionId": session_id,
+                "thoughtLevel": level,
+                "persistAsWorkspaceLastUsed": false,
+            });
+            let updated = shared.call("session/setThoughtLevel", params).await?;
+            snapshot.effort = SessionSnapshot::parse(&updated).effort;
+            return Ok(());
+        }
         let result = shared
             .call(
                 "session/setModel",
@@ -256,7 +267,7 @@ impl Handshake<'_> {
         Ok(())
     }
 
-    /// Reasoning level for a change to the model `wanted`, which `session/setModel` requires. A
+    /// Reasoning level for the model `wanted`, which `session/setModel` requires. A
     /// requested level must be one of that model. Otherwise the session keeps its level if the
     /// model has it, and gets the default of the model if not.
     fn level_for<'s>(&'s self, wanted: &str, snapshot: &'s SessionSnapshot) -> Option<&'s str> {

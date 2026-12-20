@@ -634,6 +634,68 @@ async fn resume_takes_the_reasoning_level_from_the_target_model() {
 }
 
 #[tokio::test]
+async fn resume_applies_a_requested_reasoning_level_to_the_stored_model() {
+    let fake = FakeInstall::new();
+    let driver = fake.driver();
+    fake.configure(json!({"resume_level": "high"}));
+    let spec = |effort: Option<&str>| {
+        let mut spec = resume_spec("session-1", fake.workspace());
+        spec.effort = effort.map(str::to_owned);
+        spec
+    };
+    for (requested, effective, calls) in [
+        (None, "high", 0),
+        (Some("high"), "high", 0),
+        (Some("low"), "low", 1),
+    ] {
+        let live = Live::resume(&driver, spec(requested)).await;
+        let effort = live.session.effective_settings().effort;
+        assert_eq!(effort.value.as_deref(), Some(effective), "{requested:?}");
+        live.close().await;
+        assert_eq!(fake.requests("session/setThoughtLevel").len(), calls);
+    }
+
+    let err = driver.resume_session(spec(Some("ultra"))).await.err();
+    let err = err.expect("the model does not offer this level");
+    assert!(matches!(err, DriverError::InvalidConfig(_)), "{err:?}");
+    assert!(err.to_string().contains("'ultra'"), "{err}");
+    assert_eq!(fake.requests("session/setThoughtLevel").len(), 1);
+    assert!(fake.requests("session/setModel").is_empty());
+}
+
+#[tokio::test]
+async fn prompts_that_zcode_runs_as_file_commands_are_refused() {
+    let fake = FakeInstall::new();
+    let mut live = start(&fake).await;
+    for (text, command) in [
+        ("/rewind latest", "/rewind"),
+        (" \n\u{feff}/rewind\u{feff}", "/rewind"),
+        ("/fork", "/fork"),
+        ("/fork\tsimple_ok", "/fork"),
+    ] {
+        let input = TurnInput {
+            effort: Some("low".into()),
+            ..turn(text)
+        };
+        let err = live.session.send_turn(input).await.expect_err(text);
+        assert!(matches!(err, DriverError::Unsupported(_)), "{err:?}");
+        assert!(err.to_string().contains(command), "{err}");
+    }
+    assert!(fake.requests("session/setThoughtLevel").is_empty());
+    assert!(fake.requests("session/send").is_empty());
+
+    let allowed = ["/compact", "simple_ok /rewind latest", "/rewinds"];
+    for text in allowed {
+        let events = live.run(text).await;
+        assert_eq!(end_status(&events), TurnTerminalStatus::Completed, "{text}");
+    }
+    let sent = fake.requests("session/send");
+    let sent: Vec<&Value> = sent.iter().map(|params| &params["content"]).collect();
+    assert_eq!(sent, allowed);
+    live.close().await;
+}
+
+#[tokio::test]
 async fn resume_resets_a_mode_that_skips_approvals() {
     let fake = FakeInstall::new();
     let driver = fake.driver();

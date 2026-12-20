@@ -10,10 +10,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_driver_runtime::{
-    DEFAULT_MAX_LINE_BYTES, JsonRpcFrame, PendingInteractionEntry, PendingInteractionTable,
-    RpcCorrelator, SharedNdjsonWriter, SupervisedProcess, build_turn_prompt_text,
-    canonicalize_interaction_paths, join_or_abort_tasks, json_str, json_str_owned, json_u64,
-    read_jsonrpc_stream,
+    JsonRpcFrame, PendingInteractionEntry, PendingInteractionTable, RpcCorrelator,
+    SharedNdjsonWriter, SupervisedProcess, build_turn_prompt_text, canonicalize_interaction_paths,
+    join_or_abort_tasks, json_str, json_str_owned, json_u64, read_jsonrpc_stream,
 };
 use dolgorae_spi::{
     AccessMode, ApprovalPolicy, AutoDecision, DriverError, DriverErrorKind, DriverSession,
@@ -55,9 +54,31 @@ const UNBOUND_TURN_WAIT: Duration = Duration::from_secs(2);
 /// Covers everything that `close()` does before it ends the process.
 const CLOSE_LIMIT: Duration = Duration::from_secs(3);
 const TASK_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+/// `session/resume` and `session/setThoughtLevel` return the whole stored history in one line. The
+/// reader drops a longer line, so with the shared limit of 16 MiB a long session could not be
+/// opened again.
+const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// ZCode runs these commands itself when a prompt starts with one. They restore or delete files of
+/// the workspace, and ZCode asks nobody for approval, not even in a read-only session.
+const FILE_COMMANDS: [&str; 2] = ["/fork", "/rewind"];
+
+fn refuse_file_command(prompt: &str) -> Result<(), DriverError> {
+    // Like `trim()` in JavaScript, this also skips U+FEFF.
+    let mut words = prompt.split(|c: char| c.is_whitespace() || c == '\u{feff}');
+    match words.find(|word| !word.is_empty()) {
+        Some(command) if FILE_COMMANDS.contains(&command) => {
+            Err(DriverError::Unsupported(format!(
+                "a prompt cannot start with '{command}': ZCode would run it as a command that \
+                 changes workspace files without asking for approval"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn busy() -> DriverError {
@@ -722,6 +743,8 @@ impl DriverSession for ZcodeSession {
     async fn send_turn(&self, input: TurnInput) -> Result<TurnAck, DriverError> {
         let shared = &*self.shared;
         shared.check_open()?;
+        let prompt = build_turn_prompt_text(&input);
+        refuse_file_command(&prompt)?;
         if shared.submitting.swap(true, Ordering::SeqCst) {
             return Err(busy());
         }
@@ -734,7 +757,6 @@ impl DriverSession for ZcodeSession {
 
         let turn_id = Uuid::now_v7().to_string();
         let preamble = lock(&shared.preamble).take();
-        let prompt = build_turn_prompt_text(&input);
         let content = match preamble.as_deref() {
             Some(preamble) => format!("{preamble}\n\n{prompt}"),
             None => prompt,
@@ -887,7 +909,7 @@ impl Drop for ZcodeSession {
 
 /// Reads frames until the app-server closes stdout, then ends the open turn and the session.
 pub(crate) async fn run_stdout_reader(stdout: ChildStdout, shared: Arc<SessionShared>) {
-    read_jsonrpc_stream(stdout, DEFAULT_MAX_LINE_BYTES, DRIVER_ID, |frame| {
+    read_jsonrpc_stream(stdout, MAX_LINE_BYTES, DRIVER_ID, |frame| {
         let shared = Arc::clone(&shared);
         async move { shared.handle_frame(frame).await }
     })
