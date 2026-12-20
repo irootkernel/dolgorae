@@ -1634,8 +1634,7 @@ Status: `IN_PROGRESS`
 Depends on: `EPIC-038`.
 
 Goal: Add `driver-zcode-app` (`driver_id = "zcode-app"`, 11th Rust workspace
-crate, within the per-driver line budget that `ADR-005` proposes to raise from
-`2,200` to `4,000`) speaking ZCode
+crate, within the per-driver line budget of `4,000` that `ADR-005` sets) speaking ZCode
 Protocol v1 directly over stdio NDJSON (`ELECTRON_RUN_AS_NODE=1`
 `<ZCode.app>/Contents/MacOS/ZCode` `<ZCode.app>/Contents/Resources/glm/zcode.cjs
 app-server --stdio`, with explicit `DOLGORAE_ZCODE_BIN` and
@@ -1796,7 +1795,7 @@ Add §3b, §4.0 5th column, §4.5 (20-dimension matrix), and §6 row in
 
 ### TASK-149: Expand Guards to 11 Crates and Implement Base `driver-zcode-app`
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-148`.
 
 Expand `tools/check_v2_guards.py` and `tools/test_check_v2_guards.py` to 11
@@ -1809,7 +1808,7 @@ only add genuinely cross-provider non-ZCode API-key variables to
 `crates/drivers/dolgorae-driver-runtime/src/env.rs` only if needed to keep
 `dolgorae-driver-runtime <= 2,000` prod lines. Implement the seven-module
 `driver-zcode-app` crate (`lib`, `launch`, `protocol`, `translate`, `session`,
-`credentials`, `catalog`; within the `ADR-005` budget and zero unapproved external crates) with
+`credentials`, `catalog`, split further where a file had two jobs; within the `ADR-005` budget and zero unapproved external crates) with
 `provider/updateAccountConfig`, read-only Coding Plan credential resolution
 (plaintext, signed `ZCode.app` Keychain `enc:v2:os:`, and the `ADR-005`-selected
 `enc:v1:` strategy), on-demand `interaction/requestProviderRuntimeHeaders`
@@ -1831,7 +1830,7 @@ and `tests/zcode_runtime_env.rs`. Add `driver-zcode-app` to root `Cargo.toml`
 (`members` and `workspace.dependencies`) and `Cargo.lock`, register
 `Arc::new(ZcodeAppDriver::new())` in `crates/dolgorae-cli/Cargo.toml` and
 `crates/dolgorae-cli/src/main.rs` (updating its 5-driver ID unit test), and
-update `crates/dolgorae-cli/tests/cli_e2e.rs` (`DOLGORAE_ZCODE_BIN` offline fake
+update `crates/dolgorae-cli/tests/cli_e2e.rs` (`DOLGORAE_ZCODE_APP_BUNDLE` offline fake
 wiring, 5-driver `driver list`, and 5-driver probe env scrubbing) so full
 `make test` passes hermetically without touching any live ZCode install.
 
@@ -1846,7 +1845,7 @@ Wire `EPIC-034` `SessionConstraints` (`write_scope`, `read_scope`, `read_roots`,
 `TASK-148` empirical evidence (failing closed with `DriverError::Unsupported` on
 unenforceable `required: true` constraints and reporting `unverified` honestly
 on `required: false`, keeping affected constraints `unverified` whenever any
-unisolated hook or saved-grant approval bypass remains per spec §13.4). Enforce
+unisolated hook, saved-grant, or agent-profile approval bypass remains per spec §13.4). Enforce
 pre-creation subscription-only auth (rejecting `UsageBilled` with
 `DriverErrorKind::Auth`) and prevent usage-billed personal-provider bypasses
 (either by omitting/isolating `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` per
@@ -1870,8 +1869,9 @@ Add isolated opt-in live verification (`tests/live_zcode_constraints.rs`, gated
 on `DOLGORAE_LIVE_SMOKE=1`, 5 live tests never mutating `~/.dolgorae`,
 `~/.zcode/v2/{setting.json,credentials.json,provider_config.json}`, or macOS
 Keychain items, asserted via pre/post SHA-256 digests on those `~/.zcode/v2`
-files), calibrate `driver-zcode-app` and `tests/fake_zcode_app.py` to live
-findings, and register the `ADR-005`-qualified version token (e.g. `"0.18.4"`)
+files), starting with whether ZCode repeats the `inputId` of `session/send`,
+because `TASK-149` matches turns through it; calibrate `driver-zcode-app` and
+`tests/fake_zcode_app.py` to live findings, and register the `ADR-005`-qualified version token (e.g. `"0.18.4"`)
 in `QUALIFIED_VERSIONS` in `crates/drivers/driver-zcode-app/src/lib.rs`. Extend
 `crates/dolgorae-cli/tests/activity_status_parity.rs` (all 5 drivers across all
 7 lifecycle scenarios plus `blocked/question` parity alongside `codex-app` and
@@ -1889,4 +1889,4 @@ verification on `~/.zcode/v2/{setting.json,credentials.json,provider_config.json
 and zero `~/.dolgorae` or Keychain mutation), keeps
 `dolgorae-spi`/`dolgorae-core`/`dolgorae-api`/`dolgorae-mcp` untouched and all
 line budgets within `ADR-005` limits (`<= 22,000` core group, `<= 2,000`
-`dolgorae-driver-runtime`, and the per-driver limit, proposed as `<= 4,000`), and passes full `make test`.
+`dolgorae-driver-runtime`, and `<= 4,000` per driver), and passes full `make test`.

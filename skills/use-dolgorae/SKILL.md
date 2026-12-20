@@ -7,7 +7,7 @@ description: "Use Dolgorae v2 safely through its local CLI, UDS HTTP/1.1 JSON+SS
 
 Dolgorae v2 is a local, multi-provider, durable agent actor control layer
 supporting Tier-1 structured CLI drivers (`codex-app`, `claude-wire`,
-`agy-acp`, `grok-acp`).
+`agy-acp`, `grok-acp`, `zcode-app`).
 
 > **Legacy v0.1.4 notice**: The prior Codex-only gRPC v0.1.4 CLI and protocol
 > moved to branch `legacy/v0.1.4` (`b083146`). Do not invoke removed v0.1.4
@@ -19,9 +19,9 @@ supporting Tier-1 structured CLI drivers (`codex-app`, `claude-wire`,
 Dolgorae v2 Stage 1 (`EPIC-025`: `TASK-099` through `TASK-103`) and Stage 2 Gul
 migration (`EPIC-026`: `TASK-104`) completed across the original 8 crates; the
 workspace expanded to 9 crates in `TASK-108` by adding the shared
-`dolgorae-driver-runtime` crate and to 10 crates in `EPIC-038` by adding
+`dolgorae-driver-runtime` crate, to 10 crates in `EPIC-038` by adding
 `driver-grok-acp` (unified Grok Build CLI v2.0, superseding legacy
-`cursor-agent`).
+`cursor-agent`), and to 11 crates in `TASK-149` by adding `driver-zcode-app`.
 `dolgorae serve` (independent UDS HTTP/1.1 JSON+SSE daemon with
 `LOCAL_PEERCRED` auth; fixed `~/.dolgorae` default home, with explicit
 `--home`/`--socket` selecting a separate same-user instance), `dolgorae mcp
@@ -114,8 +114,18 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   and `supports_caller_mcp_attach_verification() == false` remain honestly
   unverified/fail-closed on `grok 2.0.21`).
 
-A ZCode driver (`zcode-app`, `EPIC-039`) is planned and not available yet. Use
-only the drivers that `dolgorae driver list` reports.
+- `zcode-app`: offline tests only (`TASK-149`): all 10 shared base conformance
+  scenarios, environment scrubbing, and Coding Plan key handling. It has not been
+  verified live, and `qualified_versions` is empty until `TASK-151`. Every session
+  constraint is reported as `unverified`, or fails with `501` when it is required,
+  until `TASK-150`. The driver needs ZCode Desktop with a Z.AI Individual Coding
+  Plan login. It reads that login and checks the app's code signature on every
+  start. An `auth` error names the step that failed; fix it in the ZCode app, and
+  never read or edit `~/.zcode` yourself. Set `DOLGORAE_ZCODE_BIN` only to a
+  program that the user trusts with the plan key, because it replaces the
+  signed app-server.
+
+Use only the drivers that `dolgorae driver list` reports as available.
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

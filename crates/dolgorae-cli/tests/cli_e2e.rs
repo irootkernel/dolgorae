@@ -2,7 +2,8 @@
 //!
 //! Spawns real `dolgorae serve`, CLI commands, and `dolgorae mcp --scoped`
 //! subprocesses against isolated TempDir homes/sockets and offline fake driver
-//! scripts (`fake_codex.py`, `fake_claude.py`, `fake_agy_acp.py`, `fake_grok_acp.py`). Zero live calls.
+//! scripts (`fake_codex.py`, `fake_claude.py`, `fake_agy_acp.py`, `fake_grok_acp.py`,
+//! `fake_zcode_app.py`). Zero live calls.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -104,6 +105,21 @@ fn make_python_wrapper(dir: &Path, name: &str, script_rel: &str) -> PathBuf {
     wrapper
 }
 
+/// Creates a fake `ZCode.app` in `dir`, puts its fake Coding Plan login into `home`, and returns
+/// the path of the bundle.
+fn make_fake_zcode(dir: &Path, home: &Path) -> PathBuf {
+    let script = "crates/drivers/driver-zcode-app/tests/make_fake_install.py";
+    let made = Command::new("python3")
+        .arg(workspace_root().join(script))
+        .arg(dir)
+        .arg("fake-zcode-plan-key")
+        .status()
+        .expect("run make_fake_install.py");
+    assert!(made.success(), "make_fake_install.py failed");
+    fs::rename(dir.join("home/.zcode"), home.join(".zcode")).expect("install the fake login");
+    dir.join("ZCode.app")
+}
+
 fn run_cli_json(home: &Path, sock: &Path, envs: &[(&str, &Path)], args: &[&str]) -> Value {
     let mut cmd = Command::new(dolgorae_bin());
     cmd.env("HOME", home)
@@ -157,11 +173,13 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
         "fake-grok",
         "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
     );
+    let fake_zcode = make_fake_zcode(bins.path(), home.path());
     let driver_envs = [
         ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
         ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
         ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
         ("DOLGORAE_GROK_BIN", fake_grok.as_path()),
+        ("DOLGORAE_ZCODE_APP_BUNDLE", fake_zcode.as_path()),
     ];
 
     // Add a workspace role for `role list`.
@@ -184,6 +202,10 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
         .env("DOLGORAE_CLAUDE_BIN", &fake_claude)
         .env("DOLGORAE_AGY_BIN", &fake_agy)
         .env("DOLGORAE_GROK_BIN", &fake_grok)
+        // An inherited value would replace the fake with a real program.
+        .env_remove(driver_zcode_app::BIN_ENV)
+        .env("DOLGORAE_ZCODE_APP_BUNDLE", &fake_zcode)
+        .env(driver_zcode_app::ACCEPT_UNSIGNED_BUNDLE_ENV, "1")
         .env("FAKE_CODEX_LOG", &codex_log)
         .arg("--home")
         .arg(home.path())
@@ -207,10 +229,10 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
     // 2. CLI `driver list` & `role list` over live daemon.
     let drivers = run_cli_json(home.path(), &sock, &driver_envs, &["driver", "list"]);
     let driver_arr = drivers.as_array().expect("drivers array");
-    assert_eq!(driver_arr.len(), 4);
+    assert_eq!(driver_arr.len(), 5);
     assert!(
         driver_arr.iter().all(|d| d["available"] == json!(true)),
-        "all 4 offline fake drivers should probe available: {drivers}"
+        "all 5 offline fake drivers should probe available: {drivers}"
     );
 
     let roles = run_cli_json(
@@ -303,6 +325,32 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
         &["session", "close", &sid],
     );
     assert_eq!(closed["status"], "closed");
+
+    // 5b. The same cycle on `zcode-app`, whose login and app bundle are resolved by the daemon.
+    let zcode = |args: &[&str]| run_cli_json(home.path(), &sock, &driver_envs, args);
+    let workspace = ws.path().to_str().unwrap();
+    let started = zcode(&[
+        "session",
+        "start",
+        "--workspace",
+        workspace,
+        "--driver",
+        "zcode-app",
+        "--approval-policy",
+        "auto-deny",
+    ]);
+    let zcode_sid = started["session_id"].as_str().unwrap();
+    zcode(&["session", "turn", zcode_sid, "basic_stream"]);
+    let waited = zcode(&["session", "wait", zcode_sid, "--timeout-ms", "10000"]);
+    assert_eq!(waited["timed_out"], json!(false));
+    let timeline = zcode(&["session", "timeline", zcode_sid]);
+    let items = timeline["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|i| i["kind"] == "turn_completed"),
+        "expected turn_completed in timeline: {timeline}"
+    );
+    assert!(!timeline.to_string().contains("fake-zcode-plan-key"));
+    assert_eq!(zcode(&["session", "close", zcode_sid])["status"], "closed");
 
     // 6. Real `dolgorae mcp --scoped` subprocess:
     //    (a) fails closed when DOLGORAE_ACTOR_TOKEN is missing!
@@ -1127,6 +1175,17 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
     let claude_env_dump = home.path().join("claude_env.jsonl");
     let agy_env_dump = home.path().join("agy_env.jsonl");
     let grok_env_dump = home.path().join("grok_env.jsonl");
+    let zcode_env_dump = home.path().join("zcode_env.jsonl");
+    let zcode_bundle = make_fake_zcode(fake_bin.path(), home.path());
+    fs::write(
+        zcode_bundle.join("Contents/Resources/fake.json"),
+        json!({
+            "record": zcode_env_dump,
+            "record_env": ["AQUARIUM_CONTEXT", "DOLGORAE_ACTOR_TOKEN"],
+        })
+        .to_string(),
+    )
+    .expect("configure the fake ZCode");
     let sock = home.path().join("run").join("dolgorae.sock");
 
     // Seed poisoned AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN on `dolgorae serve` itself (R3-19).
@@ -1139,6 +1198,9 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
             .env("DOLGORAE_CLAUDE_BIN", &claude_wrap)
             .env("DOLGORAE_AGY_BIN", &agy_wrap)
             .env("DOLGORAE_GROK_BIN", &grok_wrap)
+            .env_remove(driver_zcode_app::BIN_ENV)
+            .env("DOLGORAE_ZCODE_APP_BUNDLE", &zcode_bundle)
+            .env(driver_zcode_app::ACCEPT_UNSIGNED_BUNDLE_ENV, "1")
             .env("FAKE_CODEX_LOG", &codex_log)
             .env("FAKE_CODEX_ENV_DUMP", &codex_env_dump)
             .env("FAKE_CLAUDE_ENV_DUMP", &claude_env_dump)
@@ -1176,15 +1238,16 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // 1. `dolgorae driver list` triggers probe() across all 4 drivers; every probe must scrub
+    // 1. `dolgorae driver list` triggers probe() across all 5 drivers; every probe must scrub
     //    inherited AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN (R3-19).
     let drv_list = run_cli_json(home.path(), &sock, &[], &["driver", "list"]);
-    assert_eq!(drv_list.as_array().unwrap().len(), 4);
+    assert_eq!(drv_list.as_array().unwrap().len(), 5);
     for (label, dump_path) in [
         ("codex", &codex_env_dump),
         ("claude", &claude_env_dump),
         ("agy", &agy_env_dump),
         ("grok", &grok_env_dump),
+        ("zcode", &zcode_env_dump),
     ] {
         let recs: Vec<Value> = fs::read_to_string(dump_path)
             .unwrap_or_else(|e| panic!("read {label} probe dump: {e}"))
@@ -1193,6 +1256,8 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
             .collect();
         assert!(!recs.is_empty(), "{label} probe did not dump env record");
         for r in &recs {
+            // The ZCode fake records these two variables under one key.
+            let r = r.get("env").unwrap_or(r);
             assert!(
                 r["AQUARIUM_CONTEXT"].is_null(),
                 "{label} probe leaked AQUARIUM_CONTEXT: {r}"

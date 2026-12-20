@@ -26,7 +26,7 @@ A **Role** is a named Markdown file with YAML frontmatter describing reusable
 agent behavior:
 
 - `name`: stable identifier.
-- `driver`: preferred driver ID (e.g., `codex-app`, `claude-wire`, `agy-acp`, `grok-acp`).
+- `driver`: preferred driver ID (e.g., `codex-app`, `claude-wire`, `agy-acp`, `grok-acp`, `zcode-app`).
 - `model`, `effort`: optional model and reasoning effort defaults.
 - `access`: `read_only` or `workspace_write`.
 - `approval_policy`: `interactive`, `auto_deny`, or `auto_approve_scoped`.
@@ -345,13 +345,15 @@ flags from Stage 1:
     (`TASK-110`).
   - `non_persistent_history`: native on `codex-app` (`ephemeral: true`, where
     sub-agent startup fails) and `claude-wire` (`--no-session-persistence`);
-    unsupported on `agy-acp` and `grok-acp` (`TASK-124`, `TASK-133`, `TASK-134`, `TASK-146`).
+    unsupported on `agy-acp`, `grok-acp`, and `zcode-app` (`TASK-124`, `TASK-133`, `TASK-134`,
+    `TASK-146`, `TASK-149`).
   - `read_roots`: whether the driver can attach extra read-only directories
     (`claude-wire` and `agy-acp` attach paths via `--add-dir` and rely on
     driver-side denial of observed write prompts as qualified in Section 13.4;
     absent natively on `codex-app` `0.172.0` `thread/start` and `grok-acp` `2.0.21`
     `agent stdio`, following the `required` rule unless an OS-enforced mechanism
-    exists; `TASK-135`, `TASK-133`, `TASK-134`, `TASK-146`).
+    exists; `zcode-app` reports `false` until `TASK-150`; `TASK-135`, `TASK-133`, `TASK-134`,
+    `TASK-146`).
   - `web_tool_mode`: whether each provider's web tool only searches or can also
     fetch arbitrary addresses (`claude-wire` `WebSearch` is search-only while
     `WebFetch` is a separate tool removed by `--restricted` by default unless
@@ -360,19 +362,20 @@ flags from Stage 1:
     `search_web` is search-only and cannot be removed; `codex-app` `0.172.0`
     `webSearch` is `search_and_fetch`, live-verified in `TASK-127` to perform
     both `search` and direct `openPage` fetches of arbitrary URLs; `grok-acp`
-    `2.0.21` reports `unknown`; `TASK-136`, `TASK-127`, `TASK-133`, `TASK-134`,
-    `TASK-146`).
+    `2.0.21` reports `unknown`; `zcode-app` `WebSearch` is search-only, and its
+    separate `WebFetch` tool asks for approval; `TASK-136`, `TASK-127`, `TASK-133`,
+    `TASK-134`, `TASK-146`, `TASK-149`).
   - `workspace_file_deletion`: whether the provider can delete workspace files
     natively (`true` on `codex-app` via `apply_patch`; `false` on `claude-wire`,
-    `agy-acp`, and `grok-acp`, which have no native file-delete tool; `TASK-110`,
-    `TASK-113`, `TASK-116`, `TASK-146`).
+    `agy-acp`, `grok-acp`, and `zcode-app`, which have no native file-delete tool;
+    `TASK-110`, `TASK-113`, `TASK-116`, `TASK-146`, `TASK-149`).
   - `qualified_versions`: plain list of verified provider CLI version strings
     (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
     and receives versions only after end-to-end live driver verification passes
     (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
     `["1.5.25"]` after `TASK-114`, `claude-wire` lists `["2.1.339"]` after
-    `TASK-117` / `EPIC-030` live re-verification, and `grok-acp` lists
-    `["2.0.21"]` after `TASK-147`).
+    `TASK-117` / `EPIC-030` live re-verification, `grok-acp` lists
+    `["2.0.21"]` after `TASK-147`, and `zcode-app` lists none until `TASK-151`).
 
 ### 11.2 Driver Invariants
 
@@ -603,9 +606,9 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
 
 ### 13.2 Subscription-Only Authentication
 
-*Implementing Tasks: `TASK-109` / `TASK-112` / `TASK-115` / `TASK-145` (API-key environment
-scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
-(Claude), `TASK-145` / `TASK-146` (Grok).*
+*Implementing Tasks: `TASK-109` / `TASK-112` / `TASK-115` / `TASK-145` / `TASK-149` (API-key
+environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
+(Claude), `TASK-145` / `TASK-146` (Grok), `TASK-149` (ZCode).*
 
 - Authentication mode values are `subscription`, `usage_billed`,
   `login_required`, and `unknown`.
@@ -617,10 +620,10 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   billing key override) plus
   `DOLGORAE_ACTOR_TOKEN` from the child process environment while preserving
   OS/`HOME`/`PATH`/keychain variables needed for OAuth logins.
-- **Host-supplied provider credentials (`ADR-005`; planned for
-  `TASK-149`)**: the ZCode app-server does not log itself in and asks its host
-  for the subscription key. `driver-zcode-app` is the only driver that may read a
-  provider credential, under these rules:
+- **Host-supplied provider credentials (`ADR-005`, `TASK-149`)**: the ZCode
+  app-server does not log itself in and asks its host for the subscription key.
+  `driver-zcode-app` is the only driver that may read a provider credential, under
+  these rules:
   - It reads only `~/.zcode/v2/setting.json`, `~/.zcode/v2/credentials.json`, and
     the files of the ZCode app bundle, and never writes to `~/.zcode` or to
     macOS Keychain items.
@@ -631,7 +634,8 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
     sanity check with a TOCTOU gap, not a trust boundary. It runs on every start
     and resume before the bundled provider catalog is used, for every credential
     format and launch override, because the catalog decides where the key is
-    sent. `enc:v1:`, `enc:v2:env:`, and unknown `enc:` formats are refused.
+    sent. The driver probe runs the bundled program, so it makes the same check
+    first. `enc:v1:`, `enc:v2:env:`, and unknown `enc:` formats are refused.
   - A program named by `DOLGORAE_ZCODE_BIN` is launched without the signature
     check and receives the plan key when it asks for it. Setting the variable
     means trusting that program.
@@ -643,7 +647,13 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   - The credential stays in session memory until the session closes or the
     provider rejects it. Only the driver's own buffers are overwritten on drop;
     copies in JSON and I/O buffers are not covered.
-  - Any failure ends session creation or resume with a classified `auth` error.
+  - The driver removes the credential from provider text. Once the provider has
+    rejected a credential, the driver can no longer recognize it, so it replaces
+    the text of later provider errors in that session. It keeps their
+    classification, and their code unless that could contain the credential.
+  - A failure of the login, the signature check, or the credential ends session
+    creation or resume with a classified `auth` error. An unusable catalog or
+    private file is an installation or I/O problem and keeps its own error kind.
     There is no fallback credential.
   - `auth_mode` evidence is `provider_reported`. For ZCode this means the login
     selected in ZCode's own settings plus a matching stored credential, because
@@ -652,7 +662,7 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   - Drivers determine `auth_mode` before session creation or resume returns
     (`codex` via `account/read`, `claude` via `claude auth status --json`,
     `agy` via `session/new` `_meta.antigravity.tier`, `grok` via
-    `grok whoami --format json` and `grok about --json`, and, once `TASK-149` lands,
+    `grok whoami --format json` and `grok about --json`, and
     `zcode` via the plan selected in ZCode's own settings) and fail with a classified
     `auth` error (`INTERNAL_ERROR` / HTTP `500`, `details.driver_error_kind = "auth"`)
     whenever the provider reports `usage_billed`.
@@ -1259,8 +1269,8 @@ D31, and D35).
   diagnostic in `dolgorae serve`'s log per start or resume.
 - **Set-or-remove on every provider spawn (D13, R3-19)**: Every provider
   subprocess spawn in `driver-codex-app`, `driver-claude-wire`,
-  `driver-agy-acp`, and `driver-grok-acp` (session start, session resume, and session-less version
-  probes) removes any inherited `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN`,
+  `driver-agy-acp`, `driver-grok-acp`, and `driver-zcode-app` (session start, session resume, and
+  session-less version probes) removes any inherited `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN`,
   never adds any `DOLGORAE_*` variable to the provider process environment, and
   sets `AQUARIUM_CONTEXT` only when the session or resume specification
   provides it.

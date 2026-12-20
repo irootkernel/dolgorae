@@ -14,6 +14,7 @@ use driver_agy_acp::AgyAcpDriver;
 use driver_claude_wire::ClaudeWireDriver;
 use driver_codex_app::CodexAppDriver;
 use driver_grok_acp::GrokAcpDriver;
+use driver_zcode_app::ZcodeAppDriver;
 
 const CLI_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
@@ -404,6 +405,7 @@ fn registered_drivers() -> Vec<Arc<dyn AgentDriver>> {
         Arc::new(ClaudeWireDriver::new()),
         Arc::new(AgyAcpDriver::new()),
         Arc::new(GrokAcpDriver::new()),
+        Arc::new(ZcodeAppDriver::new()),
     ]
 }
 
@@ -699,7 +701,16 @@ mod tests {
     fn composition_root_registers_all_tier1_drivers() {
         let drivers = registered_drivers();
         let ids: Vec<&str> = drivers.iter().map(|d| d.driver_id()).collect();
-        assert_eq!(ids, vec!["codex-app", "claude-wire", "agy-acp", "grok-acp"]);
+        assert_eq!(
+            ids,
+            vec![
+                "codex-app",
+                "claude-wire",
+                "agy-acp",
+                "grok-acp",
+                "zcode-app"
+            ]
+        );
     }
 
     #[test]

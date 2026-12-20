@@ -22,6 +22,7 @@ driver-agy-acp.workspace = true
 driver-claude-wire.workspace = true
 driver-codex-app.workspace = true
 driver-grok-acp.workspace = true
+driver-zcode-app.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -29,3 +30,8 @@ tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+# Compiles the switch that lets `tests/cli_e2e.rs` use an unsigned fake ZCode bundle. A normal
+# build of `dolgorae` does not contain it.
+driver-zcode-app = { workspace = true, features = ["test-support"] }

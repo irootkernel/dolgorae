@@ -43,7 +43,7 @@ def _write_minimal_workspace(
     extra_files: dict[str, str] | None = None,
     omit_crates: set[str] | None = None,
 ) -> Path:
-    """Create a self-contained offline 10-crate Cargo workspace in a temp directory."""
+    """Create a self-contained offline 11-crate Cargo workspace in a temp directory."""
     omit = omit_crates or set()
     crates: dict[str, tuple[str, str]] = {
         "crates/dolgorae-spi": (
@@ -105,6 +105,11 @@ def _write_minimal_workspace(
             '[dependencies]\ndolgorae-spi = { path = "../../dolgorae-spi" }\n',
             'pub fn id() -> &\'static str { "grok-acp" }\n',
         ),
+        "crates/drivers/driver-zcode-app": (
+            '[package]\nname = "driver-zcode-app"\nversion = "0.1.0"\nedition = "2024"\n\n'
+            '[dependencies]\ndolgorae-spi = { path = "../../dolgorae-spi" }\n',
+            'pub fn id() -> &\'static str { "zcode-app" }\n',
+        ),
     }
 
     for omitted in omit:
@@ -137,8 +142,8 @@ class TestCheckV2Guards(unittest.TestCase):
     def test_real_repository_passes_offline(self) -> None:
         self.assertEqual(guards.CORE_GROUP_BUDGET, 22_000)
         self.assertEqual(guards.DRIVER_RUNTIME_BUDGET, 2_000)
-        self.assertEqual(guards.DRIVER_BUDGET, 2_200)
-        self.assertEqual(len(guards.EXPECTED_WORKSPACE_CRATES), 10)
+        self.assertEqual(guards.DRIVER_BUDGET, 4_000)
+        self.assertEqual(len(guards.EXPECTED_WORKSPACE_CRATES), 11)
 
         report = guards.check_workspace_guards(REPO_ROOT / "Cargo.toml", offline=True)
         self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
@@ -153,6 +158,7 @@ class TestCheckV2Guards(unittest.TestCase):
             "driver-claude-wire",
             "driver-agy-acp",
             "driver-grok-acp",
+            "driver-zcode-app",
         ):
             self.assertIn(drv, report.driver_lines)
             self.assertLessEqual(report.driver_lines[drv], guards.DRIVER_BUDGET)
@@ -270,6 +276,61 @@ class TestCheckV2Guards(unittest.TestCase):
                 joined,
             )
             self.assertIn("driver-agy-acp", joined)
+
+    def test_driver_self_dependency_is_allowed_only_as_dev_dependency(self) -> None:
+        # Allowed: the crate's own integration tests enable its `test-support` feature.
+        self_dep = 'driver-codex-app = { path = ".", features = ["test-support"] }\n'
+        features = "\n[features]\ntest-support = []\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp), driver_dev_deps=self_dep + features
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+        # Normal and build self-dependencies fail, with and without the feature.
+        for label, table in (("normal", "dependencies"), ("build", "build-dependencies")):
+            for with_feature in (False, True):
+                with self.subTest(kind=label, with_feature=with_feature):
+                    dep = self_dep if with_feature else 'driver-codex-app = { path = "." }\n'
+                    if table == "dependencies":
+                        deps = {
+                            "driver_deps": 'dolgorae-spi = { path = "../../dolgorae-spi" }\n' + dep,
+                            "driver_dev_deps": features,
+                        }
+                    else:
+                        deps = {"driver_dev_deps": f"\n[{table}]\n{dep}{features}"}
+                    with tempfile.TemporaryDirectory() as tmp:
+                        manifest = _write_minimal_workspace(Path(tmp), **deps)
+                        report = guards.check_workspace_guards(manifest, offline=True)
+                        joined = "\n".join(report.violations)
+                        self.assertIn(
+                            "driver-codex-app may depend only on dolgorae-spi and "
+                            "dolgorae-driver-runtime among workspace crates, found driver-codex-app",
+                            joined,
+                        )
+                        if with_feature:
+                            self.assertIn(
+                                f"feature on non-dev ({label}) workspace dependency driver-codex-app",
+                                joined,
+                            )
+
+        # The exception covers only the crate itself, and only driver crates.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp), driver_dev_deps='driver-agy-acp = { path = "../driver-agy-acp" }\n'
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertIn("found driver-agy-acp", "\n".join(report.violations))
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp), runtime_dev_deps='dolgorae-driver-runtime = { path = "." }\n'
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertIn(
+                "dolgorae-driver-runtime may depend only on dolgorae-spi among workspace crates",
+                "\n".join(report.violations),
+            )
 
     def test_rejects_driver_runtime_illegal_ws_and_forbidden_external_deps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -588,11 +649,19 @@ pub fn snuck_after_tests() -> u32 { 2 }
 
     def test_rejects_line_budget_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            oversized_driver = "\n".join(f"// line {i}" for i in range(2_205)) + "\n"
+            exact_driver = "\n".join(f"// line {i}" for i in range(4_000)) + "\n"
+            manifest = _write_minimal_workspace(Path(tmp), driver_src=exact_driver)
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            oversized_driver = "\n".join(f"// line {i}" for i in range(4_001)) + "\n"
             manifest = _write_minimal_workspace(Path(tmp), driver_src=oversized_driver)
             report = guards.check_workspace_guards(manifest, offline=True)
-            joined = "\n".join(report.violations)
-            self.assertIn("line budget exceeded: driver-codex-app", joined)
+            self.assertIn(
+                "line budget exceeded: driver-codex-app = 4001 > 4000",
+                "\n".join(report.violations),
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             exact_runtime = "\n".join(f"// line {i}" for i in range(2_000)) + "\n"
@@ -637,6 +706,17 @@ pub fn snuck_after_tests() -> u32 { 2 }
             report = guards.check_workspace_guards(manifest, offline=True)
             joined = "\n".join(report.violations)
             self.assertIn("banned term 'grok' in dolgorae-core", joined)
+
+        # `zcode` stays banned in every isolated crate (ADR-005), in any position of a word
+        for crate_arg, crate in (("core_src", "dolgorae-core"), ("runtime_src", "dolgorae-driver-runtime")):
+            for leak in ('pub const D: &str = "zcode-app";\n', "pub fn zcode_home() {}\n"):
+                with self.subTest(crate=crate, leak=leak.strip()):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        manifest = _write_minimal_workspace(Path(tmp), **{crate_arg: leak})
+                        report = guards.check_workspace_guards(manifest, offline=True)
+                        self.assertIn(
+                            f"banned term 'zcode' in {crate}", "\n".join(report.violations)
+                        )
 
         # Narrow word-boundary `\bgrok\b` (ADR-004 Decision 2) intentionally allows
         # suffixed words and identifier-joined tokens (`_` is a word character in Python `re`)

@@ -4,11 +4,13 @@
 Enforces three mechanical invariants using Python 3 stdlib only:
 1. Workspace dependency boundaries over the full transitive closure of
    `cargo metadata --no-deps --format-version 1 --offline` across normal,
-   dev, and build dependencies (including exact 10-crate membership and a ban
-   on enabling `test-support` on non-dev workspace dependencies).
+   dev, and build dependencies (including exact 11-crate membership and a ban
+   on enabling `test-support` on non-dev workspace dependencies). A driver crate
+   may name itself only as a dev-dependency, which is how its own integration
+   tests enable its `test-support` feature.
 2. Evasion-proof physical production line budgets (core+spi+api+mcp+cli <= 22,000,
-   dolgorae-driver-runtime <= 2,000, each driver-* <= 2,200 per ADR-002
-   Amendment 4), excluding brace-matched `#[cfg(test)]` and
+   dolgorae-driver-runtime <= 2,000 per ADR-002 Amendment 4, each driver-*
+   <= 4,000 per ADR-005), excluding brace-matched `#[cfg(test)]` and
    `#[cfg(feature = "test-support")]` items while rejecting any non-test
    production item placed after a `#[cfg(test)] mod` block.
 3. Scoped banned-term isolation on non-`#[cfg(test)]` source (including
@@ -32,7 +34,7 @@ from pathlib import Path
 CORE_GROUP_BUDGET = 22_000
 DRIVER_RUNTIME_CRATE = "dolgorae-driver-runtime"
 DRIVER_RUNTIME_BUDGET = 2_000
-DRIVER_BUDGET = 2_200
+DRIVER_BUDGET = 4_000
 TEST_SUPPORT_FEATURE = "test-support"
 
 CORE_GROUP_CRATES = frozenset(
@@ -51,6 +53,7 @@ EXPECTED_DRIVER_CRATES = frozenset(
         "driver-claude-wire",
         "driver-agy-acp",
         "driver-grok-acp",
+        "driver-zcode-app",
     }
 )
 
@@ -694,6 +697,15 @@ def load_cargo_metadata(manifest_path: Path, offline: bool = True) -> dict:
     return json.loads(proc.stdout)
 
 
+def is_driver_dev_self_dependency(crate: str, target: str, dep_kind: str | None) -> bool:
+    """True for the one self-edge a driver crate may declare: a dev-dependency on itself.
+
+    It adds no reachability, and it lets the crate's integration tests enable the crate's own
+    `test-support` feature. Normal and build self-dependencies stay in the graph and fail.
+    """
+    return crate == target and dep_kind == "dev" and crate.startswith("driver-")
+
+
 def compute_transitive_closure(
     graph: dict[str, set[str]], start: str
 ) -> dict[str, list[str]]:
@@ -734,7 +746,7 @@ def check_workspace_guards(
 
     violations: list[str] = []
 
-    # 0. Enforce exact 10-crate workspace membership (prevents unbudgeted/unscanned extra crates)
+    # 0. Enforce exact 11-crate workspace membership (prevents unbudgeted/unscanned extra crates)
     actual_crates = set(by_name.keys())
     extra_crates = sorted(actual_crates - EXPECTED_WORKSPACE_CRATES)
     missing_crates = sorted(EXPECTED_WORKSPACE_CRATES - actual_crates)
@@ -765,10 +777,11 @@ def check_workspace_guards(
             if target_ws_name is None and dep_name in by_name:
                 target_ws_name = dep_name
             if target_ws_name is not None:
-                ws_graph[name].add(target_ws_name)
+                dep_kind = dep.get("kind")
+                if not is_driver_dev_self_dependency(name, target_ws_name, dep_kind):
+                    ws_graph[name].add(target_ws_name)
                 dep_alias = dep.get("rename") or dep_name
                 ws_dep_aliases.add(dep_alias)
-                dep_kind = dep.get("kind")
                 dep_features = dep.get("features") or []
                 if dep_kind != "dev" and TEST_SUPPORT_FEATURE in dep_features:
                     dep_kind_label = dep_kind or "normal"

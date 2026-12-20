@@ -26,6 +26,7 @@ crates/
     driver-claude-wire/       Tier-1 structured driver for `claude -p --verbose ... stream-json`
     driver-agy-acp/           Tier-1 structured driver for `agy acp --stdio --process-per-session`
     driver-grok-acp/          Tier-1 structured driver for `grok agent --no-leader stdio`
+    driver-zcode-app/         Tier-1 structured driver for `zcode.cjs app-server --stdio` (ZCode Desktop)
 ```
 
 ## Toolchain and Verification
