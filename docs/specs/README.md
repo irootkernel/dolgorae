@@ -617,11 +617,43 @@ scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TASK-134`
   billing key override) plus
   `DOLGORAE_ACTOR_TOKEN` from the child process environment while preserving
   OS/`HOME`/`PATH`/keychain variables needed for OAuth logins.
+- **Host-supplied provider credentials (`ADR-005`; planned for
+  `TASK-149`)**: the ZCode app-server does not log itself in and asks its host
+  for the subscription key. `driver-zcode-app` is the only driver that may read a
+  provider credential, under these rules:
+  - It reads only `~/.zcode/v2/setting.json`, `~/.zcode/v2/credentials.json`, and
+    the files of the ZCode app bundle, and never writes to `~/.zcode` or to
+    macOS Keychain items.
+  - It accepts only the Z.AI Individual Coding Plan login selected in ZCode, and
+    exactly one matching credential entry.
+  - It decrypts `enc:v2:os:` values only through the installed ZCode executable
+    after a `codesign` check that pins its identifier and Team ID. The check is a
+    sanity check with a TOCTOU gap, not a trust boundary. It runs on every start
+    and resume before the bundled provider catalog is used, for every credential
+    format and launch override, because the catalog decides where the key is
+    sent. `enc:v1:`, `enc:v2:env:`, and unknown `enc:` formats are refused.
+  - A program named by `DOLGORAE_ZCODE_BIN` is launched without the signature
+    check and receives the plan key when it asks for it. Setting the variable
+    means trusting that program.
+  - The credential travels only over private pipes. It never appears in `argv`,
+    environment variables, files, logs, events, errors, SQLite, or artifacts.
+  - The decryption helper gets a cleared environment without `spec.env` or
+    correlation variables. Its stderr is discarded, also on failure, and each
+    failing step returns a fixed error text.
+  - The credential stays in session memory until the session closes or the
+    provider rejects it. Only the driver's own buffers are overwritten on drop;
+    copies in JSON and I/O buffers are not covered.
+  - Any failure ends session creation or resume with a classified `auth` error.
+    There is no fallback credential.
+  - `auth_mode` evidence is `provider_reported`. For ZCode this means the login
+    selected in ZCode's own settings plus a matching stored credential, because
+    the protocol has no auth report.
 - **Pre-creation check vs post-creation detection**:
   - Drivers determine `auth_mode` before session creation or resume returns
     (`codex` via `account/read`, `claude` via `claude auth status --json`,
     `agy` via `session/new` `_meta.antigravity.tier`, `grok` via
-    `grok whoami --format json` and `grok about --json`) and fail with a classified
+    `grok whoami --format json` and `grok about --json`, and, once `TASK-149` lands,
+    `zcode` via the plan selected in ZCode's own settings) and fail with a classified
     `auth` error (`INTERNAL_ERROR` / HTTP `500`, `details.driver_error_kind = "auth"`)
     whenever the provider reports `usage_billed`.
   - On Claude (`TASK-134`), `system/init` arrives only after the first turn is

@@ -1630,12 +1630,12 @@ production line budgets (`dolgorae-driver-runtime: 1995/2000`,
 
 ## EPIC-039: ZCode App-Server Driver (`driver-zcode-app`)
 
-Status: `PLANNED`
+Status: `IN_PROGRESS`
 Depends on: `EPIC-038`.
 
 Goal: Add `driver-zcode-app` (`driver_id = "zcode-app"`, 11th Rust workspace
-crate, targeting the existing `<= 2,200` physical production line budget unless
-`ADR-005` records a Master-approved amendment or scope narrowing) speaking ZCode
+crate, within the per-driver line budget that `ADR-005` proposes to raise from
+`2,200` to `4,000`) speaking ZCode
 Protocol v1 directly over stdio NDJSON (`ELECTRON_RUN_AS_NODE=1`
 `<ZCode.app>/Contents/MacOS/ZCode` `<ZCode.app>/Contents/Resources/glm/zcode.cjs
 app-server --stdio`, with explicit `DOLGORAE_ZCODE_BIN` and
@@ -1718,8 +1718,23 @@ against `ZCode.app 4.2.1` / `zcode 0.18.4`):
 
 ### TASK-148: Characterize `zcode 0.18.4 app-server` Across 20 Dimensions and Record ADR-005
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-038`.
+
+Result (2026-12-20): characterization is recorded in
+`docs/protocol/drivers-v2.md` §3b and §4.5, and Master accepted `ADR-005`. Where
+the baseline above or a later Task leaves a choice open or differs, `ADR-005`
+decides. The main differences are:
+- use only the catalog in the signed app bundle, not the newer of two catalogs;
+- `enc:v1:` fails closed;
+- the per-driver line budget rises to `4,000`, with seven modules instead of five;
+- enforced write constraints need `config_isolation` without the shell and
+  subagents, and isolated sessions cannot be resumed;
+- caller-supplied MCP servers are refused, because `mcp/list` does not report the
+  session's own connection.
+
+Not observed and owned by `TASK-151`: a session with the real `HOME`, including
+its writes under `~/.zcode`, and hooks in a workspace the user already trusted.
 
 Complete isolated live characterization of `zcode 0.18.4` (`ZCode.app 4.2.1`,
 `app-server --stdio`) covering all 20 canonical rows of
@@ -1786,16 +1801,15 @@ Depends on: `TASK-148`.
 
 Expand `tools/check_v2_guards.py` and `tools/test_check_v2_guards.py` to 11
 workspace crates (`EXPECTED_DRIVER_CRATES += "driver-zcode-app"`; keep budgets
-aligned with `ADR-005`—`22,000 / 2,000 / 2,200` unless explicitly amended by
-`ADR-005`—and preserve the existing `zcode` banned-term guard across isolated
+aligned with `ADR-005`, which sets `22,000 / 2,000 / 4,000`, and preserve the existing `zcode` banned-term guard across isolated
 crates and `dolgorae-driver-runtime`). Strip all ZCode-specific auth, base-URL,
 and billing env vars inside `driver-zcode-app` via `ChildEnvPolicy::deny_key`;
 only add genuinely cross-provider non-ZCode API-key variables to
 `DENIED_API_KEY_ENV_VARS` if justified by `TASK-148`, reclaiming lines in
 `crates/drivers/dolgorae-driver-runtime/src/env.rs` only if needed to keep
-`dolgorae-driver-runtime <= 2,000` prod lines. Implement the five-module
-`driver-zcode-app` crate (`lib`, `launch`, `protocol`, `translate`, `session`;
-within the `ADR-005` budget and zero unapproved external crates) with
+`dolgorae-driver-runtime <= 2,000` prod lines. Implement the seven-module
+`driver-zcode-app` crate (`lib`, `launch`, `protocol`, `translate`, `session`,
+`credentials`, `catalog`; within the `ADR-005` budget and zero unapproved external crates) with
 `provider/updateAccountConfig`, read-only Coding Plan credential resolution
 (plaintext, signed `ZCode.app` Keychain `enc:v2:os:`, and the `ADR-005`-selected
 `enc:v1:` strategy), on-demand `interaction/requestProviderRuntimeHeaders`
@@ -1875,5 +1889,4 @@ verification on `~/.zcode/v2/{setting.json,credentials.json,provider_config.json
 and zero `~/.dolgorae` or Keychain mutation), keeps
 `dolgorae-spi`/`dolgorae-core`/`dolgorae-api`/`dolgorae-mcp` untouched and all
 line budgets within `ADR-005` limits (`<= 22,000` core group, `<= 2,000`
-`dolgorae-driver-runtime`, `<= 2,200` `driver-zcode-app` unless amended by
-`ADR-005`), and passes full `make test`.
+`dolgorae-driver-runtime`, and the per-driver limit, proposed as `<= 4,000`), and passes full `make test`.

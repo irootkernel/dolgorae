@@ -5,7 +5,7 @@ rejected alternatives for Dolgorae v2.
 
 ## ADR-001: Dolgorae v2 Clean-Break Multi-Provider Actor Architecture
 
-- **Status**: Accepted (Decisions 1, 3, and 5 amended by `ADR-002`; Decisions 1 and 3 amended by `ADR-004`)
+- **Status**: Accepted (Decisions 1, 3, and 5 amended by `ADR-002`; Decisions 1 and 3 amended by `ADR-004` and `ADR-005`; Rejected Alternative 3 superseded by `ADR-005`)
 - **Date**: 2026-11-26
 - **Scope**: Entire Dolgorae v2 repository (`feat/v2-actor-core`; v0.1.4 preserved on `legacy/v0.1.4` at `b083146`)
 
@@ -35,7 +35,7 @@ complexity and lock every consumer to Codex-specific assumptions.
 
 - **Incremental migration of v0.1.4 monolith**: Rejected. Retaining 316k LOC of Codex-specific profile/carrier/ledger/gRPC state machines would violate the 15k LOC maintainability budget and leak v0.1 vocabulary across providers.
 - **Hybrid `herdr-core` / PTY scraping fallback**: Rejected. PTY screen parsing is brittle for structured approvals, tool calls, and deterministic `output_schema` extraction; Tier-1 structured stdio protocols exist for Codex, Claude, and Agy.
-- **Embedding `zcode` or proprietary harness runtimes**: Rejected. Dolgorae must remain provider-neutral and depend only on documented local CLI protocols.
+- **Embedding `zcode` or proprietary harness runtimes**: Rejected. Dolgorae must remain provider-neutral and depend only on documented local CLI protocols. (`ADR-005` narrows this: embedding stays rejected, while launching the user's installed ZCode `app-server` is allowed.)
 - **Gul wrapper daemon**: Rejected. Making Gul own Dolgorae's daemon lifecycle would couple CLI, Aquarium, and MCP users to a desktop host and leak Gul concepts (`Carrier`, `ControllerKind`, `Profile`) into the core control layer.
 - **Retaining gRPC / Buf / Go toolchain**: Rejected. Local UDS HTTP/1.1 JSON + SSE removes Buf/protoc/Go build dependencies, simplifies debugging and SSE replay (`Last-Event-ID`), and keeps the toolchain to Rust 1.97.1 + Python 3 stdlib.
 
@@ -47,7 +47,7 @@ complexity and lock every consumer to Codex-specific assumptions.
 
 ## ADR-002: Driver Runtime Crate, Unified Driver Contract, Session Constraints, and Activity Status
 
-- **Status**: Accepted (Amendments 1 and 4 and Decision 6 amended by `ADR-004`)
+- **Status**: Accepted (Amendments 1 and 4 and Decision 6 amended by `ADR-004` and `ADR-005`)
 - **Date**: 2026-11-30
 - **Scope**: Workspace layout and mechanical guards, all three Tier-1 drivers (`driver-codex-app`, `driver-claude-wire`, `driver-agy-acp`), `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, `dolgorae-cli`, and consumer daemon topology
 - **Amends**: `ADR-001` Decisions 1, 3, and 5
@@ -608,10 +608,104 @@ On 2026-11-30, Cursor CLI (`cursor-agent`) and Grok CLI (`grok 1.0.x`) were unif
 
 1. **Separate `driver-cursor-acp` crate for legacy `cursor-agent`**: Rejected. Legacy `cursor-agent` is merged into and superseded by unified `grok 2.0.21`; maintaining a separate crate for a deprecated CLI adds permanent guard and testing overhead with no forward path.
 2. **Shared ACP helper crate between `driver-agy-acp` and `driver-grok-acp`**: Rejected. Extracting an ACP crate would violate `ADR-002`'s strict 2-layer driver dependency rule (`driver-*` may depend only on `dolgorae-spi` and `dolgorae-driver-runtime`), would leak `acp` into `dolgorae-driver-runtime` (which stays protocol-neutral at `1,995 / 2,000` lines), and would conflate Agy-specific quirks (`thought_level`, flat `mcp_<server>_<tool>`, `--gemini-dir`) with Grok-specific quirks (`reasoning_effort`, `MCPTool`/`<server>__<tool>`, `stopReason: "cancelled"` without `cancellationCategory` on permission denial, `grok whoami`/`about`).
-3. **Embedding `zcode` or bundling `driver-zcode-app` in this ADR**: Deferred. `zcode` (`zcode app-server`) is an independent provider decision and remains out of scope for `ADR-004` / `EPIC-038`.
+3. **Embedding `zcode` or bundling `driver-zcode-app` in this ADR**: Deferred. `zcode` (`zcode app-server`) is an independent provider decision and remains out of scope for `ADR-004` / `EPIC-038`. (Resolved by `ADR-005`.)
 
 ### Consequences
 
 - `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` require zero production changes.
 - All four Tier-1 drivers (`codex-app`, `claude-wire`, `agy-acp`, `grok-acp`) share one `dolgorae-driver-runtime`, one 18-scenario conformance suite, and one 4-driver black-box `activity_status` parity suite.
 
+## ADR-005: ZCode App-Server Driver (`driver-zcode-app`), Credential Boundary, and Driver Line Budget
+
+- **Status**: Accepted (the crate does not exist yet and lands in `TASK-149`)
+- **Date**: 2026-12-20
+- **Scope**: Workspace layout and mechanical guards (`tools/check_v2_guards.py`), `driver-zcode-app`, `dolgorae-cli`, and canonical documentation. `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` need no change.
+- **Amends**: `ADR-001` Decisions 1 and 3 (and supersedes its third Rejected Alternative); `ADR-002` Amendments 1 and 4 and Decision 6; resolves `ADR-004` Rejected Alternative 3
+
+### Context
+
+ZCode Desktop ships a local agent runtime, `zcode.cjs`, whose `app-server --stdio` mode speaks ZCode Protocol v1: newline-delimited JSON requests, responses, and notifications over stdio. `TASK-148` characterized `zcode 0.18.4` inside `ZCode.app 4.2.1` (`docs/protocol/drivers-v2.md` §3b and §4.5). The protocol covers sessions, streaming, approvals, questions, interrupts, resume, and MCP injection without a PTY.
+
+It differs from the other four providers in one important way. The app-server does not log itself in. The host must supply the Z.AI Individual Coding Plan key on request, and ZCode Desktop stores that key encrypted under a macOS Keychain item. Dolgorae therefore has to handle a provider credential for the first time, so this ADR fixes that boundary before any code is written.
+
+### Decision
+
+#### 1. Accept ZCode Protocol v1 as a Tier-1 protocol
+
+This supersedes the `ADR-001` rejected alternative "Embedding `zcode` or proprietary harness runtimes" for one case: Dolgorae may launch the `app-server` of a ZCode installation that the user already has. Dolgorae still embeds, bundles, patches, and redistributes no provider runtime. The protocol is not publicly documented, so `docs/protocol/drivers-v2.md` is its checked description, only exact versions are qualified, and an unqualified version is reported as such. `ADR-004` Rejected Alternative 3 deferred this decision and is resolved here.
+
+#### 2. Eleventh crate, module layout, and driver budget
+
+- Add `crates/drivers/driver-zcode-app` (`driver_id = "zcode-app"`) as the 11th workspace crate. `zcode` is already a banned term in the isolated crates and stays one. No new external crate is added.
+- Raise `DRIVER_BUDGET` from `2,200` to **`4,000`** physical production lines for every `driver-*` crate. The core group (`22,000`) and `dolgorae-driver-runtime` (`2,000`) budgets stay. Readable structure takes priority over line counts; credential and catalog handling have no counterpart in the other drivers.
+- Use the five uniform modules plus two. Sizes are rough guidance, not limits: `lib` 200, `launch` 500, `protocol` 450, `translate` 800, `session` 900, `credentials` 350, `catalog` 150.
+- Rejected: squeezing the driver into `2,200` lines, and moving ZCode logic into the shared runtime or SPI.
+
+#### 3. Launch, probe, and binary identity
+
+- **Command**: `<bundle>/Contents/MacOS/ZCode <bundle>/Contents/Resources/glm/zcode.cjs app-server --stdio` with `ELECTRON_RUN_AS_NODE=1`. The variable is mandatory on every spawn, because without it the same executable opens the Desktop GUI.
+- **Precedence**: `DOLGORAE_ZCODE_BIN`, then `DOLGORAE_ZCODE_APP_BUNDLE`, then `/Applications/ZCode.app`. `DOLGORAE_ZCODE_BIN` names one executable run as `<bin> app-server --stdio` and `<bin> --version`; it replaces only the launched command. The catalog and the decryption helper always come from the bundle. **Setting `DOLGORAE_ZCODE_BIN` means trusting that program**: it is launched without the signature check and receives the Coding Plan key when it asks for it. A variable that is set but unusable is an error and never falls through to the next choice.
+- **Probe**: run the same command with `--version` in place of `app-server --stdio`, under the Decision 8 environment. It prints `0.18.4`, takes about 0.6 s, writes no files, and opens no window.
+- **Identity**: the hashed `driver_binary` file is `zcode.cjs` (or the `DOLGORAE_ZCODE_BIN` file), because it holds the agent behavior; `Contents/MacOS/ZCode` is a small Electron launcher. `start_session()` uses the same `--version` result as `probe()`, cached by that SHA-256, so an app update in place forces a new version check.
+- **Qualified version token**: `0.18.4`, the `zcode.cjs` version. `4.2.1` is recorded in documentation only. `QUALIFIED_VERSIONS` stays empty until `TASK-151` passes. Rejected: `4.2.1` as the token, because it names the Desktop shell and the app-server protocol never reports it.
+
+#### 4. Private provider configuration
+
+Both provider files are always set, as `0600` files in a `0700` private temporary directory that lives as long as the process. With only one of them set, ZCode either fails or writes a refreshed catalog of its own.
+
+- **Catalog** (`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`): copy the catalog inside the bundle and ignore the Desktop cache. The bundle must pass the Decision 5 signature check before the copy, on every start and resume, whatever the launch override or credential format. The catalog decides which host receives the Coding Plan key, and the bundled file is covered by the app signature while the cache is an unsigned user-writable file. On 4.2.1 both copies have revision 53, and ZCode's own rule then also picks the bundled one. The cost is that models published only to the cache appear after the next app update.
+  Rejected alternative, kept as the fallback if Master wants cached catalogs: consider only the cache directory named after the installed app version (never `0.0.0-dev` or older versions), take the highest integer `revision`, and let the bundle win ties.
+- **Personal providers** (`ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`): an empty private file. Live, `zai-api/GLM-5.4` was then rejected at both `session/create` and `session/setModel`, so a usage-billed provider cannot be selected. The driver also rejects any requested model whose provider is not `account:zai-individual-coding-plan`. Rejected: copying the user's file, which brings API-key providers back.
+
+#### 5. Credential boundary
+
+- **Read-only targets**: `~/.zcode/v2/setting.json` and `~/.zcode/v2/credentials.json`, plus the files of the app bundle. The driver never writes under `~/.zcode`, never writes a Keychain item or changes its access list, and never copies `credentials.json`.
+- **Selection**: `setting.json` must select `providerFamilyDomain == "zai"` and `providerFamilyConnectionSelections.zai.kind == "individual-coding-plan"`. Exactly one credential entry must match `account-provider:coding-plan:account:zai-individual-coding-plan:account:<account>:api-key`. Zero or several matches fail. The driver never reads the other entries' values into its own types.
+- **Encrypted value (`enc:v2:os:`)**: decrypt with the ZCode executable itself (`ELECTRON_RUN_AS_NODE=1`, `-e <fixed script>`), because the Keychain item trusts that signed application. The script in `argv` contains no secret. The request goes in on stdin and the key comes back on stdout, both private pipes. The helper gets a cleared environment holding only `ELECTRON_RUN_AS_NODE`, the real `HOME`, and `PATH`; `spec.env` and correlation variables never reach it. Its stderr is discarded, also on failure, and is never logged or returned; each failing step has one fixed error text. It must not use the shared `drain_stderr_stream`, which logs stderr text at debug level. It checks the key fingerprint stored in the value before decrypting. Live, it took 70 to 115 ms, showed no macOS prompt, and wrote nothing to stderr.
+- **Other formats**: a value without an `enc:` prefix is used as plaintext, as ZCode does. **`enc:v1:` fails closed**, and so do `enc:v2:env:` and any unknown `enc:` form. No `enc:v1:` entry exists on the characterized install, so support could not be verified, and its key is derived from public machine facts. Rejected: decrypting `enc:v1:` through the same pipe with `node:crypto`. It is possible without a new crate, but it would ship an untested credential path.
+- **Signature check**: on every start and resume, before the driver copies the catalog, runs the helper, or launches from the bundle, it runs `/usr/bin/codesign --verify --strict -R <requirement> <bundle>`, where the requirement pins `identifier "dev.zcode.app"`, the Apple Developer ID chain, and Team ID `8A5X4JJ39T`. A wrong Team ID and a one-byte change to `zcode.cjs` both failed live. `--ignore-resources` must not be used, because it accepted the modified copy. The check takes about 0.2 s.
+  This check is mandatory and fails closed, but it is **a sanity check, not a trust boundary**: the app can be replaced between the check and the launch (TOCTOU), and a process running as the same user can already read what the user can read. A program named by `DOLGORAE_ZCODE_BIN` is launched without this check and then receives the plan key on request, so whoever sets the variable decides who gets the key. The bundle is still checked in that case, also for a plaintext credential, because its catalog decides where the key is sent.
+  Offline tests use fake bundles that cannot pass this check. They need a replaceable check that is compiled only with a `test-support` feature enabled only through dev-dependencies. Cargo also puts that feature into the `dolgorae` binary it builds for the CLI end-to-end tests, so even there the real check stays the default and only an explicit test switch replaces it. A normal build contains no such switch, so no environment variable or option can turn the check off. `TASK-149` builds this and proves that a normal build rejects a fake bundle.
+- **Failure**: a missing file, unselected plan, missing or ambiguous entry, failed signature check, helper error, helper timeout (10 s, for example a locked Keychain or an unanswered prompt), fingerprint mismatch, or unsupported format fails session creation or resume with `DriverErrorKind::Auth`. There is no fallback to another credential, provider, or environment variable. Error text names the failed step and never includes file contents or helper output.
+
+#### 6. Secret lifetime and what zeroization covers
+
+- The key is resolved once per session start or resume and kept only in that session's memory, because ZCode asks for it before every model request. It is dropped on close and after a turn fails with reason `auth_failed`; the next turn then resolves it again. There is no process-wide or on-disk cache.
+- The driver holds the key in a type whose `Debug` output is redacted, and overwrites its own buffer on drop. This is best effort: `unsafe_code` is denied, so volatile writes are unavailable. Copies inside `serde_json::Value`, tokio and pipe buffers, the allocator, and the ZCode process are not covered, and the documentation must not claim otherwise.
+- The raw `interaction/requestProviderRuntimeHeaders` reply, helper stdout, and provider `error.data` (which contains local paths) never reach logs, events, errors, or raw payloads. `TASK-149` proves this with a canary secret.
+
+#### 7. Auth evidence and reverse requests
+
+- `auth_mode` is `subscription` with evidence `provider_reported`. Here that means the login selected in ZCode's own settings plus a matching stored credential, because the protocol has no auth report. It does not prove that the plan is still valid. An invalid key appeared only on the first turn, as HTTP 401 with reason `auth_failed`; real key expiry is `unobserved`. A missing login fails as `login_required`, and any other connection kind is rejected before spawn.
+- `provider/updateAccountConfig` answers `received` even for a wrong catalog revision or an unentitled account. The driver treats only a successful `session/create` as confirmation.
+- The key is sent only when `providerId` is `account:zai-individual-coding-plan` and `accountAccess.mode` is `individual-coding-plan`. Anything else gets `headersApplied: false`.
+- Reverse-request replies carry provider auth or preference data only, never `AQUARIUM_CONTEXT`, Dolgorae IDs, or `DOLGORAE_*` values (`ADR-003` D11). `askUserQuestionAutoResolutionEnabled` is always answered `false`; otherwise ZCode answers questions by itself. Unknown reverse requests get `-32601`.
+
+#### 8. Environment hygiene
+
+Inside `driver-zcode-app`, via `ChildEnvPolicy::deny_key` and with no shared-runtime change, strip the shared denylist plus `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GENERATIVE_AI_API_KEY`, `AI_GATEWAY_API_KEY`, `VERCEL_OIDC_TOKEN`, `NODE_OPTIONS`, and every inherited variable that starts with `ZCODE_`, `ZAI_`, `BIGMODEL_`, or `GLM_`. Live, bogus values for seven of these did not override the Coding Plan login, but they did reach shell commands. The prefix rule matters because `ZCODE_RUNTIME_ENV` and `ZCODE_CREDENTIAL_SECRET` change where ZCode reads configuration and credentials. `docs/protocol/drivers-v2.md` §4.5 lists every audited variable and its evidence.
+
+#### 9. Approval gate, isolation, and constraints
+
+- The driver always uses mode `build` and never answers with a lasting grant or echoes `permissionUpdates`. `yolo` and `guarded` skip prompts, and `edit` approves workspace writes by itself.
+- Two things approve a tool call without asking Dolgorae: a user-level `PreToolUse` hook, and a project grant saved in the session database. Both live under `HOME`, and `HOME` is the only control that excludes them. A permission setting in the project config did not approve anything; the same setting at user level had no effect either, so there was no positive control. In the private `HOME`, workspace hooks did not run and workspace MCP servers stayed untrusted; a workspace the user already trusted in ZCode was not tested.
+- **A default session, without `config_isolation`, starts the user's own MCP servers and hooks, and such a hook can approve a call that Dolgorae would have denied.**
+- `config_isolation` therefore starts ZCode with a private `HOME` and bundled plugins disabled. Two costs follow. Shell commands also see the private `HOME`, and the session cannot be resumed after close because its database is removed, so the driver reports `resume = false` for it. Sessions that do not request isolation keep the real `HOME`, where history and resume are expected to work as in ZCode. `TASK-148` did not run that setup; `TASK-151` verifies it.
+- Constraints that rely on the approval prompt (`write_scope`, `read_roots`) are enforced only together with `config_isolation` and with `Bash` and `Agent` removed under the tool-removal rule below. `Write` and `Edit` both asked the host inside the workspace, in a read root, and outside, and denial held; write prompts from a subagent were not observed. Otherwise they follow the normal rule: `required: true` fails, `required: false` reports `unverified`.
+- Constraints that rely on tool removal (`tool_surface`, `network_access: false`) need an exact allowlist, or a denylist together with `config_isolation` on the characterized version `0.18.4`. They are decided before the session is created: an allowlist also excludes tools that a later version adds, and a denylist does not, so on any other version a denylist means `Unsupported` when required and `unverified` when optional. This is separate from `QUALIFIED_VERSIONS`. `toolCount` is only a secondary check. An empty allowlist leaves no tools. `WebSearch` stays when `web_search: true` is requested.
+- `supports_caller_mcp_attach_verification()` is `false`, so caller-supplied MCP servers are refused as on Agy and Grok. `mcp/list` looked like a way to verify them, but it opens its own connection and says nothing about the session's. The internal mailbox server still works.
+- Rejected: a private `HOME` for every session, because it would break resume and change `git`, `ssh`, and toolchain behavior in shell commands. Also rejected: linking the real session database into the private `HOME`, because saved grants would return with it.
+
+### Rejected Alternatives
+
+1. **Drive ZCode through Herdr or a PTY**: Rejected. The structured protocol covers every lifecycle event.
+2. **Ask the user for a separate Z.AI API key**: Rejected. It is usage-billed, and Dolgorae supports subscription logins only.
+3. **Read the Keychain item from Dolgorae directly**: Rejected. It needs a new crate or the `security` tool, and it would trigger an access prompt or an access-list change for a new application.
+4. **Let the app-server use its own stored login**: Rejected. The app-server requests auth from its host, and refusing that request failed the turn.
+
+### Consequences
+
+- `TASK-149` raises the guard to 11 crates and `4,000` lines per driver, and implements Decisions 1 to 8. `TASK-150` implements Decision 9. `TASK-151` qualifies `0.18.4`.
+- Dolgorae's daemon now holds one provider key in memory while a ZCode session is open. No other driver does this.
+- The driver supports macOS on Apple silicon only, because the credential helper and the app layout were characterized only there.
+- A ZCode update can change the protocol, the credential format, or the signing identity without notice. A changed credential format or signing identity fails closed. A changed protocol does not: the driver only reports the new version as unqualified, and it needs a new characterization.

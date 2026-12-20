@@ -24,6 +24,9 @@ crates/
     driver-grok-acp/          Tier-1 structured driver for `grok agent --no-leader stdio`
 ```
 
+`ADR-005` adds an 11th crate, `driver-zcode-app`, for ZCode Protocol v1
+(`zcode.cjs app-server --stdio`). It does not exist yet and lands in `TASK-149`.
+
 ## 2. Mechanical Dependency Rules
 
 Enforced mechanically on every gate run by `tools/check_v2_guards.py` over the
@@ -58,7 +61,7 @@ Enforced mechanically by `tools/check_v2_guards.py` (`ADR-002` Amendments 1 and 
 | --- | --- |
 | `dolgorae-spi + dolgorae-core + dolgorae-api + dolgorae-mcp + dolgorae-cli` | `<= 22,000` lines |
 | `dolgorae-driver-runtime` | `<= 2,000` lines |
-| Each individual `driver-*` crate | `<= 2,200` lines |
+| Each individual `driver-*` crate | `<= 2,200` lines (`<= 4,000` once `TASK-149` applies `ADR-005`) |
 
 Counting rules:
 - Scans `src/**/*.rs`, `build.rs`, `examples/**/*.rs`, and `benches/**/*.rs` for each workspace crate.
@@ -90,6 +93,7 @@ dolgorae serve (standalone same-user daemon; default `~/.dolgorae` or explicit `
 - SQLite (`rusqlite` bundled, WAL mode) under `<home>/state.db` (default `~/.dolgorae/state.db`) is the single durable authority for sessions, actors, revisions, event logs, pending interactions, mailbox messages, persisted `exit_proof` snapshots on closed/failed sessions until purge, artifact metadata and per-session `session_artifacts` ownership links, and indexed session correlation references (`session_context_refs`, `ADR-003`).
 - **Provider process environment (`ADR-003`)**: On every provider subprocess spawn (session start, session resume, and session-less version probes), each driver strips inherited `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN`, never adds any `DOLGORAE_*` variable, and sets `AQUARIUM_CONTEXT` only from the session specification composed by `dolgorae-core` (following Gul repository `irootkernel/gul`, `docs/aquarium-interfaces/README.md`, "Aquarium interface set v1" rev `1.0.0`, commit `a53dd0f35e14e687559f7a7f0cc8e32e719ea712`). Every `McpServerInjection` that Dolgorae builds (including caller-supplied MCP entries) also receives the composed `AQUARIUM_CONTEXT` in its `env`, overwriting any caller-supplied `AQUARIUM_CONTEXT` key, while `dolgorae serve` and `dolgorae mcp` never read `AQUARIUM_CONTEXT` from their own environment.
 - Artifact blobs live under `<home>/artifacts/<sha256[0..2]>/<sha256>` (default `~/.dolgorae/artifacts/<sha256[0..2]>/<sha256>`). Purging a closed or failed session deletes its SQLite rows (including `session_artifacts` links) in one transaction and deletes orphaned unshared blobs under the daemon artifact GC write lock after commit while preserving blobs still referenced by any other session.
+- **ZCode credential handling (`ADR-005`; planned for `TASK-149`)**: ZCode's app-server asks its host for the Coding Plan key, so `driver-zcode-app` will be the only component that holds a provider credential. It reads ZCode's own files read-only, decrypts through the signed ZCode executable over private pipes, and keeps the key in session memory only. The key never reaches `dolgorae-core`, SQLite, artifacts, events, or logs. ZCode Desktop stays the owner of the login.
 - No gRPC (`tonic`/`prost`/`buf`), no `unsafe` Rust (`tokio::net::UnixStream::peer_cred()` handles macOS `LOCAL_PEERCRED` safely), and no `libproc` FFI.
 
 ## 5. Responsibility Transfer and Explicit Non-Goals

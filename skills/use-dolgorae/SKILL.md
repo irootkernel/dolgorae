@@ -114,6 +114,9 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   and `supports_caller_mcp_attach_verification() == false` remain honestly
   unverified/fail-closed on `grok 2.0.21`).
 
+A ZCode driver (`zcode-app`, `EPIC-039`) is planned and not available yet. Use
+only the drivers that `dolgorae driver list` reports.
+
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.
 

@@ -5,7 +5,8 @@ characterization matrices, and offline test-fake discrepancies for the four
 Tier-1 structured drivers in `crates/drivers/`. Every driver implements
 `dolgorae_spi::AgentDriver` and `DriverSession`, keeps native ID and permission
 grant mappings private, and exposes only opaque `String` IDs and
-`NormalizedEvent` values across `dolgorae-spi`.
+`NormalizedEvent` values across `dolgorae-spi`. A fifth driver,
+`driver-zcode-app`, is characterized here (§3b, §4.5) and planned for `TASK-149`.
 
 ## 1. `driver-codex-app` — Codex (`codex-cli 0.172.0`)
 
@@ -694,6 +695,101 @@ grant mappings private, and exposes only opaque `String` IDs and
   - **Resume and close**: `session/resume` (`{sessionId, cwd, mcpServers}`) resumes persisted sessions across fresh processes. `session/close` (`{sessionId}`) returns `{_meta: {"x.ai/closeOutcome": "closed"}}` (typically ~0.6–0.9 s; `CLOSE_RPC_TIMEOUT = 3s`). Because SIGKILL after `CLOSE_GRACE = 500ms` can leave Grok's local `quitting_grok` session lease active for up to ~30 s (`-32600` with `data.code = "held_by_other_process"`), `driver-grok-acp` retries `session/resume` up to 5 times with 500 ms backoff when `held_by_other_process` is returned, while `SupervisedProcess` enforces PGID teardown and `ExitProof` on `close()`.
   - **Constraints**: Live `TASK-144` / `TASK-147` probes showed that top-level `--tools`, `--sandbox`, `--disable-web-search`, `--no-subagents`, `--no-memory`, and `GROK_HOME` do not remove built-in tools, user hooks, or ambient user MCP servers inside `grok agent --no-leader stdio`. `driver-grok-acp` therefore fails closed (`DriverError::Unsupported`) when `required: true` is requested for those constraints and reports `unverified` when `required: false`. `QUALIFIED_VERSIONS` registers `&["2.0.21"]` (`TASK-147` / `EPIC-038`).
 
+## 3b. `driver-zcode-app` — ZCode App-Server (`zcode 0.18.4`; planned, `ADR-005`)
+
+> **Not shipped yet.** `TASK-148` characterized the app-server directly. The crate lands in `TASK-149`, its constraints in `TASK-150`, and version qualification in `TASK-151`. This section is the contract those Tasks implement.
+
+- **Invocation**: `ELECTRON_RUN_AS_NODE=1 <bundle>/Contents/MacOS/ZCode <bundle>/Contents/Resources/glm/zcode.cjs app-server --stdio`, with child `current_dir(&spec.workspace)`. The bundle defaults to `/Applications/ZCode.app`. Override precedence, `probe()`, binary identity, and the version token (`0.18.4`) are in `ADR-005` Decision 3. `runtime/capabilities` carries no version field, so the version always comes from `--version`.
+- **Framing**: NDJSON without a `"jsonrpc"` field, which `parse_jsonrpc_line` already accepts. Request schemas are strict: an unknown field fails with `-32602` (`unrecognized_keys`). Errors may carry `data.stack` with local paths; never forward `error.data`. `startup/storageState` notifications can arrive before the first response.
+- **Private files and environment**: bind `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` (copy of the bundled catalog) and `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, whose empty form is:
+
+  ```json
+  {"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[]},"modelConfigRules":{"providerModelRules":[],"manualProviderModelRules":[]}}}
+  ```
+
+  `ADR-005` Decision 8 lists the variables to strip. Coding Plan models in the `0.18.4` catalog (revision 53) are `GLM-5.4`, `GLM-5.3`, `GLM-5.3-Flash`, `GLM-5.2`, and `GLM-5-Turbo`.
+- **Credential container**: `credentials.json` is one flat JSON object that maps each entry name to a string. The wanted value is the string at the single top-level key `account-provider:coding-plan:account:zai-individual-coding-plan:account:<URL-encoded account>:api-key`.
+- **Credential format (`enc:v2:os:`)**: `enc:v2:os:<24 hex fingerprint>:<iv>.<tag>.<ciphertext>`, base64url, AES-256-GCM, 12-byte IV, 16-byte tag, no additional data. The 32-byte key is stored base64url-encoded in the Keychain item with service `ZCode Credential Encryption` and account `sha256hex(<resolved credentials.json path>)`. The fingerprint is the first 24 hex digits of `sha256(key)`. The helper reads the item through `<bundle>/Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/keyring-darwin-arm64/keyring.darwin-arm64.node`. Entry names URL-encode the account part.
+- **Handshake**:
+  1. `provider/updateAccountConfig`, before any session call. `access` accepts only `type` and `entitled`:
+
+     ```json
+     {"revision":"<any string>",
+      "basedOnZCodeBuiltinRevision":"zcode-builtin:<catalog revision>:<sha256hex of the exact ZCODE_BUILTIN_PROVIDER_CONFIG_FILE string>",
+      "providers":{"account:zai-individual-coding-plan":{"access":{"type":"zhipu-account","entitled":true}}},
+      "states":{"account:zai-individual-coding-plan":{"availability":"available","entitled":true,"current":true}}}
+     ```
+
+     The reply is `{status: "received", providerCount, receivedRevision}` even when the revision is wrong or `entitled` is `false`; the failure then appears at `session/create` as `-32603` (model not in the registry).
+  2. `session/create` with `workspace: {workspacePath, workspaceKey}` (Desktop uses the trimmed `workspaceIdentity` as the key when there is one, otherwise `workspacePath`; the driver sends the canonical workspace path for both), `mode: "build"`, `model: {providerId, modelId}`, `thoughtLevel`, `persistence: "immediate"`, `titleGenerationEnabled: false`, `mcpServers`, and the optional tool and directory lists. The session ID is `result.session.sessionId`; `projection.sessionId` is `"unknown"` at this point. Creation takes 0.5 to 0.9 s.
+  3. `session/subscribe` with `{sessionId, deliveryKind: "desktop-continuous"}`.
+- **Other request parameters** (strict; optional fields marked `?`):
+
+  | Method | Parameters |
+  | --- | --- |
+  | `session/send` | `{sessionId, content, attachments?}`; `content` is a plain string. Returns `{accepted: true, stateRevision}` |
+  | `session/setModel` | `{sessionId, model: {providerId, modelId, options: {reasoningLevel}}, expectedRevision?, persistAsWorkspaceLastUsed?}` |
+  | `session/setThoughtLevel` | `{sessionId, thoughtLevel, expectedRevision?, persistAsWorkspaceLastUsed?}` |
+  | `session/stop`, `session/close` | `{sessionId}` |
+
+  `persistAsWorkspaceLastUsed` defaults to `true`; always send `false`, so that Dolgorae does not change the user's last-used model.
+- **Events**: every observed `session/event` had the same envelope. Only events inside a turn were captured, so treat `turnId` as optional:
+
+  ```json
+  {"method":"session/event","params":{"type":"<event>","payload":{},"sessionId":"…","turnId":"…","eventId":"…","seq":1,"timestamp":0,"traceId":"…","deliveryKind":"desktop-continuous"}}
+  ```
+
+  | `params.type` | `params.payload` | Use |
+  | --- | --- | --- |
+  | `turn.started` | `{turnNumber, input, messageId, queryId, …}` | turn begins |
+  | `model.streaming` | `{kind, delta, done, assistantMessageId}` plus, for tool kinds, `toolCallId` and `toolName`. `kind` is `text_delta`, `reasoning_delta`, `tool_input_start`, `tool_input_delta`, `tool_input_end`, or `tool_call` | `text_delta` is assistant text. `tool_call` also has the complete `input` object and is the source for `ToolActivity` input |
+  | `tool.updated` | `kind: "scheduled"` `{toolCallId, toolName, …}`, without the input; `"started"` `{toolCallId, toolName, startedAt}`; `"result"` `{toolCallId, duration, result: {success, content, display?, truncated, perf, …}}`; `"error"` `{toolCallId, error: {type, code, message, detail, stack}}`; `"batch"` `{toolCallIds, successCount, errorCount}` | tool lifecycle. `result.content` is a string; MCP results have `result.display: {kind: "mcp_tool", serverName, toolName}`. A denied tool gets no `result` or `error` of its own, so the driver ends it itself |
+  | `permission.requested` | `{requestId, toolCallId, toolName, riskLevel, reason, input, suggestedPermissionUpdates, options}` | informational; act on the reverse request |
+  | `permission.resolved` | `{requestId, toolCallId, decision, reason}` | informational |
+  | `session.updated` | one form is `{messageCount, providerId, modelId, toolCount, iteration}`; other forms carry request metadata | secondary tool-count check; do not forward the payload |
+  | `turn.completed` | `{response, resultType, usage: {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, webSearchRequests, …}, …}` | `success` maps to completed, `cancelled` to interrupted |
+  | `turn.failed` | `{turnPhase, error: {type, code, message, detail, underlyingErrorMessage, stack, attribution: {source, reason, statusCode, retryable, …}}}` | classify by `attribution.reason` (row 10); never forward `detail` or `stack` |
+
+  Ignore `state.updated`, `session.titleUpdated`, `streamRecovery.updated`, `v4/*`, `process/*`, `computer-use/*`, and unknown types.
+- **Reverse-request parameters**:
+  - `interaction/requestPermission`: `{requestId, sessionId, turnId?, toolCallId, toolName, riskLevel, reason, input, origin?, options: [{optionId, kind, name, response}]}`. `riskLevel` is `low`, `medium`, `high`, or `critical`. `origin` is present for subagents: `{kind: "subagent", agentId, agentType, childSessionId, parentSessionId, …}`.
+  - `interaction/requestUserInput` for `AskUserQuestion`: `{requestId, sessionId, turnId, toolCallId, toolName: "AskUserQuestion", prompt, input, schema: {toolName}, questions: [{question, header, multiSelect?, options: [{value, label, description?}]}]}`. Answer with the option's `value`. The answer shape for several selected values is `unobserved`.
+  - The same method for MCP elicitation: `toolName: "McpElicitation"`, `input: {serverName, message, requestedSchema}`, `schema: {interaction: "mcp_elicitation", serverName, requestedSchema}`, and one `questions` entry per form field with the single option value `__zcode_free_text__`.
+- **Reverse requests** (answer each independently, also while a turn runs):
+
+  | Method | Reply |
+  | --- | --- |
+  | `interaction/requestProviderRuntimeHeaders` (before every model request, 180 s timeout) | `{headersApplied: true, requestAuth: {apiKey}}`, or `{headersApplied: false, errorMessage}`; match `providerId` and `accountAccess.mode` first |
+  | `session/requestRuntimePreferences` (15 s timeout) | `{nativeSearchEnhancementsEnabled: false, toolSearchMode: "off", memoryEnabled: false, askUserQuestionAutoResolutionEnabled: false, agentAlwaysBackgroundEnabled: false}` |
+  | `session/readReplyLanguage` | `{language: null}` |
+  | `interaction/requestPermission` | `{decision: "allow"}` or `{decision: "deny", reason}`; the model reads `reason` as the tool output, so send a full sentence. Never send `permissionUpdates` |
+  | `interaction/requestUserInput` | `{action: "accept", content: {answers: {"<question text>": "<value>"}}}`, or `decline` / `cancel`. This shape also works for MCP elicitation, while flat `{<property>: value}` content arrives empty |
+  | any other (`requestOfficialMcpAuthHeaders`, `requestCredentialCipher`, `browserList`, `browserExecute`, `subagents/readRuntimeConfig`, unknown) | error `-32601` |
+
+- **Tool input fields**: the `input` object of a permission request and of a `tool_call` event follows the tool's own schema (static; `Edit` and the `WebSearch` query were also seen live):
+
+  | Tool | `input` fields (strings unless noted) |
+  | --- | --- |
+  | `Bash` | `command` (one shell line, not an argument list), `description?`, `timeout?` (number, ms), `run_in_background?` (boolean), `dangerouslyDisableSandbox?` (boolean) |
+  | `Read` | `file_path` (absolute), `offset?` and `limit?` (integers) |
+  | `Write` | `file_path` (absolute), `content` |
+  | `Edit` | `file_path` (absolute), `old_string`, `new_string`, `replace_all?` (boolean) |
+  | `Glob`, `Grep` | `pattern`, `path?`; `Grep` also has `glob?` and more options |
+  | `WebFetch` | `url`, `prompt` |
+  | `WebSearch` | `query`, `allowed_domains?` and `blocked_domains?` (string lists) |
+
+- **Interaction mapping**: `toolName` `Bash` is `CommandApproval`, `Write` and `Edit` are `FileChangeApproval` (path in `input.file_path`), `mcp__<server>__<tool>` is an MCP tool approval, `AskUserQuestion` is `UserQuestion` (`blocked/question`), and a request with `schema.interaction: "mcp_elicitation"` is `McpElicitation` with server name, message, and schema (`blocked/permission`, specs §11). Form and URL elicitations are never covered by the silent MCP `allow` rule (specs §13.6). Requests from a subagent reach the same session with `origin.kind: "subagent"` (observed for `Bash`; a subagent's `Write` and `Edit` prompts are `unobserved`).
+- **Interrupt, resume, teardown**: `session/stop` ends the turn with `resultType: "cancelled"`. `session/resume` takes `{sessionId, workspace, thoughtLevel, mcpServers, toolAllowlist, toolDenylist, additionalDirectories}`; tool lists are not remembered, so send them again. Change the model with `session/setModel`, which needs `options.reasoningLevel`. `session/close` returns `{closed: true}`; then close stdin and let `SupervisedProcess` kill the process group after the grace period, because exit took between 18 ms and 7.75 s.
+- **Tool surface**: names must match exactly; patterns such as `mcp__echo__*` match nothing and unknown names are accepted silently.
+  - Without MCP servers: use `toolAllowlist`. An empty list leaves no tools at all (`toolCount: 0`, with and without bundled plugins), which is `native_tools: none`. Live, in a private `HOME`, it removed built-in, plugin, and injected MCP tools alike. The user's own MCP tools pass through the same filter (static); `TASK-151` confirms this with the real `HOME`.
+  - With an injected MCP server (the `"dolgorae"` mailbox): an allowlist would hide its tools, and `mcp/list` does not return tool names. This case needs `config_isolation` **and the characterized version `0.18.4`**, because a denylist cannot stop a tool that a later version adds. On any other version, `required: true` fails with `Unsupported` before the session is created, and `required: false` reports `unverified`. The check compares the `--version` result with a constant in the driver, not with `QUALIFIED_VERSIONS`, which stays empty until `TASK-151`. Disable bundled plugins with `{"plugins":{"enabled":false}}` in the private `HOME` at `.zcode/cli/config.json`, and put the unwanted built-in tools in `toolDenylist`. Verified live: `Edit`, `Glob`, `Grep`, `Read`, `Write`, and the injected server's tool were exactly what remained.
+  - Subagents inherit both lists: under `toolAllowlist: ["Agent", "Read"]` a subagent had only `Read` and its report tool, and under a denylist it had neither `Bash` nor `Write`. Under the denylist it also named an MCP tool (`mcp__web_reader__webReader`) that was never seen in a parent session; the name comes from the model and its source is unknown. So remove `Agent` whenever a constraint relies on a denylist.
+  - Built-in tools on `0.18.4`: `Agent`, `AskUserQuestion`, `Bash`, `CronCreate`, `CronDelete`, `CronList`, `CronUpdate`, `Edit`, `EnterPlanMode`, `ExitPlanMode`, `Read`, `ReadTopicResource`, `SendMessage`, `Skill`, `TaskStop`, `TodoRead`, `TodoWrite`, `WaitForMcpServers`, `WebFetch`, `WebSearch`, `Write`. `Glob` and `Grep` appear only when `Bash` is removed, so a denylist must name them too when they are unwanted. Plugins add `mcp__node_repl__js` and `mcp__plugin_*` tools.
+  - `session.updated` `toolCount` is a secondary check only. It arrives after the first turn has started and cannot show that one tool replaced another, so it never justifies an enforcement claim. If it is higher than expected, stop the turn when the setting was `required`, otherwise downgrade it to `unverified`.
+- **MCP attachment**: `mcpServers` entries are `{name, command, args, env: [{name, value}]}`. `session/create` succeeds even for a missing binary. Call `mcp/list {workspace, mcpServers}` with the same declaration to start the servers and read `statuses.<name>` (`status`, `toolCount`, `error`). **It does not report the session's connection**: `mcp/list` started its own server process, and the session's tool call went to a different one. It therefore cannot verify attachment, and it doubles the start-up side effects of a caller's server. Plan `supports_caller_mcp_attach_verification() == false`.
+- **State files**: `provider/updateAccountConfig` writes no file. With no `ZCODE_*` state variable set, one session wrote only under `HOME`: `.zcode/cli/db/db.sqlite*` (sessions and saved grants), `.zcode/cli/log/zcode-<date>.jsonl`, `.zcode/cli/rollout/model-io-<session>.jsonl`, `.zcode/cli/node-fallback/v1/`, `.zcode/cli/plugins/` (1,185 seeded files unless plugins are disabled), and `.zcode/v2/telemetry-state.json`. The workspace stayed unchanged. `ZCODE_STORAGE_DIR` moves the rollout, plugin, and fallback files, but not the database or the log.
+- **Default session with the real `HOME`**: `unobserved` in `TASK-148`; `TASK-151` owns it. It is expected to write the same files under `~/.zcode` and to load the user's MCP servers, hooks, and saved grants.
+
 ## 4. Verified Provider Characterization Matrix
 
 The initial `TASK-105` rounds drove the installed CLIs directly in isolated
@@ -793,6 +889,11 @@ temporary workspaces:
   daemon SIGTERM restart + SQLite `resume` token recall + ephemeral resume
   `DRIVER_UNSUPPORTED` + `ADR-003 D11` `context_refs` boundary, and
   caller-supplied stdio MCP silent allow under `auto_deny` with env redaction.
+- **2026-12-20 authorized live round (`TASK-148`, direct app-server, `zcode 0.18.4`)**:
+  all 20 rows of §4.5, with a private `HOME` and private state directories, so no
+  user hook, user MCP server, or `~/.zcode` history was used. SHA-256 digests of
+  `~/.zcode/v2/{setting.json,credentials.json,provider_config.json}` were equal
+  before and after the runs.
 
 Account-disturbing failure states (forcing real credential expiry, quota
 exhaustion, or live rate limiting) were not provoked and are marked
@@ -805,8 +906,15 @@ driver behavior.
 
 This section is the maintained side-by-side summary of what each Tier-1 driver
 currently enforces, reports as `unverified`, or rejects with
-`501 DRIVER_UNSUPPORTED`, derived from the live CLI observations in §4.1–§4.4
-and each driver's `AgentDriver` / `DriverSession` implementation.
+`501 DRIVER_UNSUPPORTED`, derived from the live CLI observations in §4.1–§4.5
+and each driver's `AgentDriver` / `DriverSession` implementation. The
+`driver-zcode-app` column is the exception: that driver does not exist yet, and
+the column states what `TASK-150` should implement under `ADR-005`.
+"Isolated" there means a session that requests `config_isolation`. "Without" a
+tool means that it was removed by an exact `toolAllowlist`, or by a
+`toolDenylist` on version `0.18.4`; a denylist on any other version does not
+count, for `write_scope` and `read_roots` too. For its `auth_mode`, `provider_reported` means the login selected in ZCode's own settings
+plus a matching stored credential, because the protocol has no auth report.
 
 How to read statuses:
 
@@ -829,23 +937,23 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 
 #### Side-by-Side Capability & Constraint Summary
 
-| Setting / Capability | `driver-codex-app` (`codex-cli 0.172.0`) | `driver-agy-acp` (`agy 1.5.25`) | `driver-claude-wire` (`claude 2.1.339`) | `driver-grok-acp` (`grok 2.0.21`) |
-| --- | --- | --- | --- | --- |
-| `qualified_versions` | `["0.172.0"]` | `["1.5.25"]` | `["2.1.339"]` | `["2.0.21"]` |
-| `auth_mode` (pre-creation) | `provider_reported` (`account/read`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `provider_reported` (`claude auth status --json`; rejects `usage_billed` pre-creation + post-creation `system/init` kill-switch with core snapshot persistence; `unknown`/`unverified` if unavailable/unrecognized) | `provider_reported` (`grok whoami --format json` + `grok about --json`; scrubs `XAI_API_KEY` + `CURSOR_API_KEY`; rejects `usage_billed`; `-32000` -> `Auth`; `unknown`/`unverified` if unavailable) |
-| `write_scope` (`none`, `workspace_only`) | `provider_reported` (`readOnly`, or `workspaceWrite` with `excludeSlashTmp`, `excludeTmpdirEnvVar`, and `writableRoots` inside `cwd`) | `unverified` (`--sandbox` allows `/tmp` & `$TMPDIR` shell writes; native `write_file` runs outside terminal sandbox; ACP omits sandbox report) | `dolgorae_enforced` (`--restricted` confines file tools to workspace and refuses `/tmp` & outside writes + `--disallowedTools` for `none`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (top-level `--sandbox` does not enforce confinement inside `agent stdio`; under `ReadOnly`, selects the first advertised mode in order `read-only`, `read_only`, `ask`, `plan`, `default` (`ask` on live `2.0.21`) + driver hard-deny on `FileChangeApproval`) |
-| `read_scope` (`workspace_only`) | `unverified` (outside-workspace and `/tmp` reads follow OS permissions) | `unverified` (unisolated `~/.gemini` allowed prompt-free outside reads; `--gemini-dir` restores `acp:read` prompts, but no enforceable contract) | `dolgorae_enforced` (`--restricted` confines file reads to workspace + `--add-dir` and refuses outside reads; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable read-scope boundary under `agent stdio`) |
-| `read_roots` (non-empty list) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; best-effort `--add-dir` + driver write deny under `required: false`) | `dolgorae_enforced` (`features.read_roots = true`; `--restricted` + `--add-dir` for prompt-free reads + driver-side `FileChangeApproval` hard-deny across all policies; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; driver hard-denies `FileChangeApproval` writes targeting `read_roots`) |
-| `network_access` (`false` / `true`) | `provider_reported` (`sandbox.networkAccess`; `unverified` if omitted) | `unverified` (no network flag/ACP report; `--sandbox` network blocking depends on `--gemini-dir` vs host `~/.gemini` settings) | `dolgorae_enforced` (`--restricted` + shell/`WebFetch`/`Agent` removed when `false`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable network-disable control in `agent stdio`) |
-| `non_persistent_history` (`true`) | `provider_reported` (`features = true`; `thread.ephemeral`; sub-agents fail on ephemeral threads) | `unverified` (`features = false`; no ephemeral mode on `agy 1.5.25`) | `dolgorae_enforced` (`features = true`; `--no-session-persistence`; sets `session_capabilities.resume = false`; `--resume` fails with `No conversation found`) | `unverified` (`features = false`; no ephemeral mode on `grok 2.0.21`) |
-| `tool_surface` | `dolgorae_enforced` (`enforcer: provider`; `unverified` if ambient MCP discovery fails or `none` conflicts with non-RO `write_scope`) | `unverified` (`enforcer: dolgorae`; no native tool removal; `read`, `search_web`, `invoke_subagent` start unprompted) | `dolgorae_enforced` (`enforcer: provider`; `--restricted` + exact `--tools` list including `--tools ""` for `none`; `unverified` on sandbox fault) | `unverified` (`enforcer: dolgorae`; top-level `--tools` does not remove built-in tools inside `agent stdio`) |
-| `config_isolation` Group 1 (hooks, plugins, user MCPs; gates `required: true`) | `dolgorae_enforced` (`isolated: true` when ambient MCP discovery succeeds; `unverified` if discovery fails/truncates) | `unverified` (workspace `.agents/hooks.json` still runs; file OAuth fails `-32000 Auth` under `--gemini-dir`; `DF-V2-008`) | `dolgorae_enforced` (`isolated: true`; `--setting-sources ""` + `--strict-mcp-config` removes hooks, user MCPs, user/marketplace plugins, and hosted `claude.ai` connectors leaving only `@builtin`; cross-checked on `system/init`) | `unverified` (`GROK_HOME` does not suppress user hooks or ambient user MCPs in `grok 2.0.21`) |
-| `config_isolation` Group 2 (instructions, memory, skills) | `isolated: false` (`memory_removed: true`, `instructions_removed: false`, `skills_removed: false`; `provider_reported` when observed, else `unverified`) | `unverified` (`isolated: false`; `--gemini-dir` excludes `~/.gemini/config/` under Keychain, falls back unisolated on optional `-32000 Auth`) | `unverified` (`isolated: true`, `instructions_removed: true`, `memory_removed: true`, `skills_removed: true`; actively disabled via `--setting-sources ""` + `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, but `claude 2.1.339` omits protocol-level instruction/memory confirmation) | `unverified` (`isolated: false`; no isolation confirmation in `agent stdio`) |
-| `web_search` & `web_tool_mode` | `provider_reported` (`true`/`false`; `search_and_fetch`) | `provider_reported(true)` only (`search_only`); `web_search: false` is `unsupported` under `required: true` (`unverified` mismatch under `required: false`) | `dolgorae_enforced` (`true`/`false`, `web_tool_mode: search_only`; `WebFetch` removed under `--restricted`; 3-way decoupled; degrades only `web_search` to `unverified` if provider forces `WebSearch` under `optional(false)`) | `unverified` (`web_tool_mode: unknown`; top-level `--disable-web-search` not verified in `agent stdio`; fails closed on `required: true`) |
-| Caller `mcp_servers` attach verification | `provider_reported` (`mcpServerStatus/list` + `tool_count`; `mcp_allow_enforcer: dolgorae`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`; silent `allow_once` verified directly) | `provider_reported` (`supports_caller_mcp_attach_verification() == true`; bounded pre-turn `mcp_status` polling past `"pending"` + `tool_count`; provider-enforced `--allowedTools mcp__<server>__*`, `mcp_allow_enforcer: provider`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `session/new` connects MCPs asynchronously and accepts nonexistent binaries; silent `allow_once` matches `MCPTool` `<server>__<tool>`) |
-| `output_schema` | `native_per_turn` (`native_enforcement: true`, `provider_reported`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) | `native_session_only` (`--json-schema` at launch: `provider_reported`, `native_enforcement: true`; conflicting per-turn override fails `400`; unbound per-turn override uses prompt guidance + Core validation: `dolgorae_enforced`, `native_enforcement: false`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) |
-| `model_scope` / `effort_scope` | `per_turn` / `per_turn` | `session` / `session` (turn-level overrides restore session baseline) | `session` / `session` (per-turn `effort` reports `effort_applied: false` without failing) | `session` / `session` (`session/set_model`, `session/set_config_option("reasoning_effort")`) |
-| `resume` / `workspace_file_deletion` | `true` (non-ephemeral) / `true` | `true` / `false` (no native file-delete tool) | `true` (non-ephemeral) / `false` (no native file-delete tool) | `true` / `false` |
+| Setting / Capability | `driver-codex-app` (`codex-cli 0.172.0`) | `driver-agy-acp` (`agy 1.5.25`) | `driver-claude-wire` (`claude 2.1.339`) | `driver-grok-acp` (`grok 2.0.21`) | `driver-zcode-app` (`zcode 0.18.4`; planned) |
+| --- | --- | --- | --- | --- | --- |
+| `qualified_versions` | `["0.172.0"]` | `["1.5.25"]` | `["2.1.339"]` | `["2.0.21"]` | `[]` until `TASK-151` registers `"0.18.4"` |
+| `auth_mode` (pre-creation) | `provider_reported` (`account/read`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `provider_reported` (`claude auth status --json`; rejects `usage_billed` pre-creation + post-creation `system/init` kill-switch with core snapshot persistence; `unknown`/`unverified` if unavailable/unrecognized) | `provider_reported` (`grok whoami --format json` + `grok about --json`; scrubs `XAI_API_KEY` + `CURSOR_API_KEY`; rejects `usage_billed`; `-32000` -> `Auth`; `unknown`/`unverified` if unavailable) | `provider_reported` (ZCode's selected plan and plan credential; every other login is rejected with `Auth`; an invalid key appears only on the first turn, and real expiry is `unobserved`) |
+| `write_scope` (`none`, `workspace_only`) | `provider_reported` (`readOnly`, or `workspaceWrite` with `excludeSlashTmp`, `excludeTmpdirEnvVar`, and `writableRoots` inside `cwd`) | `unverified` (`--sandbox` allows `/tmp` & `$TMPDIR` shell writes; native `write_file` runs outside terminal sandbox; ACP omits sandbox report) | `dolgorae_enforced` (`--restricted` confines file tools to workspace and refuses `/tmp` & outside writes + `--disallowedTools` for `none`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (top-level `--sandbox` does not enforce confinement inside `agent stdio`; under `ReadOnly`, selects the first advertised mode in order `read-only`, `read_only`, `ask`, `plan`, `default` (`ask` on live `2.0.21`) + driver hard-deny on `FileChangeApproval`) | `dolgorae_enforced` when isolated and without `Bash` and `Agent` (`none` also removes `Write` and `Edit`; `workspace_only` denies `Write` and `Edit` prompts outside the workspace by canonical path); otherwise `unverified` |
+| `read_scope` (`workspace_only`) | `unverified` (outside-workspace and `/tmp` reads follow OS permissions) | `unverified` (unisolated `~/.gemini` allowed prompt-free outside reads; `--gemini-dir` restores `acp:read` prompts, but no enforceable contract) | `dolgorae_enforced` (`--restricted` confines file reads to workspace + `--add-dir` and refuses outside reads; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable read-scope boundary under `agent stdio`) | `unverified` (outside reads never prompt) |
+| `read_roots` (non-empty list) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; best-effort `--add-dir` + driver write deny under `required: false`) | `dolgorae_enforced` (`features.read_roots = true`; `--restricted` + `--add-dir` for prompt-free reads + driver-side `FileChangeApproval` hard-deny across all policies; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; driver hard-denies `FileChangeApproval` writes targeting `read_roots`) | `dolgorae_enforced` when isolated and without `Bash` and `Agent` (`additionalDirectories` + hard-deny of `Write` and `Edit` prompts; `[]` is `dolgorae_enforced([])`); otherwise `unverified` |
+| `network_access` (`false` / `true`) | `provider_reported` (`sandbox.networkAccess`; `unverified` if omitted) | `unverified` (no network flag/ACP report; `--sandbox` network blocking depends on `--gemini-dir` vs host `~/.gemini` settings) | `dolgorae_enforced` (`--restricted` + shell/`WebFetch`/`Agent` removed when `false`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable network-disable control in `agent stdio`) | `dolgorae_enforced` for `false` with an exact `toolAllowlist`, or with a `toolDenylist` when isolated on version `0.18.4`; removes `Bash`, `WebFetch`, `Agent`, and plugin tools, and `WebSearch` unless `web_search: true`; otherwise `unverified` |
+| `non_persistent_history` (`true`) | `provider_reported` (`features = true`; `thread.ephemeral`; sub-agents fail on ephemeral threads) | `unverified` (`features = false`; no ephemeral mode on `agy 1.5.25`) | `dolgorae_enforced` (`features = true`; `--no-session-persistence`; sets `session_capabilities.resume = false`; `--resume` fails with `No conversation found`) | `unverified` (`features = false`; no ephemeral mode on `grok 2.0.21`) | `unverified` (`features = false`; no such mode) |
+| `tool_surface` | `dolgorae_enforced` (`enforcer: provider`; `unverified` if ambient MCP discovery fails or `none` conflicts with non-RO `write_scope`) | `unverified` (`enforcer: dolgorae`; no native tool removal; `read`, `search_web`, `invoke_subagent` start unprompted) | `dolgorae_enforced` (`enforcer: provider`; `--restricted` + exact `--tools` list including `--tools ""` for `none`; `unverified` on sandbox fault) | `unverified` (`enforcer: dolgorae`; top-level `--tools` does not remove built-in tools inside `agent stdio`) | `dolgorae_enforced` (`enforcer: provider`; exact `toolAllowlist`, empty for `none`; or, when the mailbox server is injected, an isolated `toolDenylist` without `Agent` on version `0.18.4`); any other denylist is `unverified` |
+| `config_isolation` Group 1 (hooks, plugins, user MCPs; gates `required: true`) | `dolgorae_enforced` (`isolated: true` when ambient MCP discovery succeeds; `unverified` if discovery fails/truncates) | `unverified` (workspace `.agents/hooks.json` still runs; file OAuth fails `-32000 Auth` under `--gemini-dir`; `DF-V2-008`) | `dolgorae_enforced` (`isolated: true`; `--setting-sources ""` + `--strict-mcp-config` removes hooks, user MCPs, user/marketplace plugins, and hosted `claude.ai` connectors leaving only `@builtin`; cross-checked on `system/init`) | `unverified` (`GROK_HOME` does not suppress user hooks or ambient user MCPs in `grok 2.0.21`) | `dolgorae_enforced` (private `HOME` + `plugins.enabled: false`; costs resume) |
+| `config_isolation` Group 2 (instructions, memory, skills) | `isolated: false` (`memory_removed: true`, `instructions_removed: false`, `skills_removed: false`; `provider_reported` when observed, else `unverified`) | `unverified` (`isolated: false`; `--gemini-dir` excludes `~/.gemini/config/` under Keychain, falls back unisolated on optional `-32000 Auth`) | `unverified` (`isolated: true`, `instructions_removed: true`, `memory_removed: true`, `skills_removed: true`; actively disabled via `--setting-sources ""` + `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, but `claude 2.1.339` omits protocol-level instruction/memory confirmation) | `unverified` (`isolated: false`; no isolation confirmation in `agent stdio`) | `unverified` (private `HOME` drops user-level files; workspace instructions not characterized) |
+| `web_search` & `web_tool_mode` | `provider_reported` (`true`/`false`; `search_and_fetch`) | `provider_reported(true)` only (`search_only`); `web_search: false` is `unsupported` under `required: true` (`unverified` mismatch under `required: false`) | `dolgorae_enforced` (`true`/`false`, `web_tool_mode: search_only`; `WebFetch` removed under `--restricted`; 3-way decoupled; degrades only `web_search` to `unverified` if provider forces `WebSearch` under `optional(false)`) | `unverified` (`web_tool_mode: unknown`; top-level `--disable-web-search` not verified in `agent stdio`; fails closed on `required: true`) | `dolgorae_enforced` (`true`/`false` by removing `WebSearch`; `search_only`; `ToolActivity` query from the `tool_call` input, URLs extracted from the result text; with `WebFetch` as a separate prompting tool) |
+| Caller `mcp_servers` attach verification | `provider_reported` (`mcpServerStatus/list` + `tool_count`; `mcp_allow_enforcer: dolgorae`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`; silent `allow_once` verified directly) | `provider_reported` (`supports_caller_mcp_attach_verification() == true`; bounded pre-turn `mcp_status` polling past `"pending"` + `tool_count`; provider-enforced `--allowedTools mcp__<server>__*`, `mcp_allow_enforcer: provider`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `session/new` connects MCPs asynchronously and accepts nonexistent binaries; silent `allow_once` matches `MCPTool` `<server>__<tool>`) | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `mcp/list` reports its own connection, not the session's; `CoreEngine` fails closed pre-spawn with `501`) |
+| `output_schema` | `native_per_turn` (`native_enforcement: true`, `provider_reported`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) | `native_session_only` (`--json-schema` at launch: `provider_reported`, `native_enforcement: true`; conflicting per-turn override fails `400`; unbound per-turn override uses prompt guidance + Core validation: `dolgorae_enforced`, `native_enforcement: false`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) | `prompt_validated` (`native_enforcement: false`, `dolgorae_enforced`) |
+| `model_scope` / `effort_scope` | `per_turn` / `per_turn` | `session` / `session` (turn-level overrides restore session baseline) | `session` / `session` (per-turn `effort` reports `effort_applied: false` without failing) | `session` / `session` (`session/set_model`, `session/set_config_option("reasoning_effort")`) | `session` / `session` (`session/setModel`, `session/setThoughtLevel`) |
+| `resume` / `workspace_file_deletion` | `true` (non-ephemeral) / `true` | `true` / `false` (no native file-delete tool) | `true` (non-ephemeral) / `false` (no native file-delete tool) | `true` / `false` | `true`, but `false` for isolated sessions / `false` (no native file-delete tool) |
 
 #### Consolidated `unverified` & Unsupported Function List by Provider
 
@@ -892,6 +1000,19 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 | `config_isolation` (Group 1 & Group 2) | `unverified` (`required: true` → `501`) | Setting `GROK_HOME` does not suppress `~/.grok` hooks or ambient user MCP servers inside `agent stdio`. | Reports Group 1 and Group 2 `isolated: false` + `unverified`. Promote when Grok supports isolated per-session configuration without leaking user hooks or MCPs. |
 | Caller `mcp_servers` attach verification | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`) | `session/new` starts MCP servers asynchronously and accepts nonexistent binaries without reporting attach status. | Internal `"dolgorae"` mailbox MCP works (with `AQUARIUM_CONTEXT` propagated into `mcpServers[].env`); caller-declared MCPs remain blocked at `CoreEngine` until Grok reports synchronous attach status. |
 | Native `output_schema` & `workspace_file_deletion` | `prompt_validated` (`native_enforcement: false`); `workspace_file_deletion: false` | ACP v1 lacks a native `outputSchema` parameter and Grok has no dedicated file-delete tool contract. | Prepends role and JSON schema instructions on turn 1 + Core JSON Schema validation (`dolgorae_enforced`). |
+
+**`driver-zcode-app` (`zcode 0.18.4`; planned for `TASK-150`)**
+
+| Function / Constraint | Planned Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
+| --- | --- | --- | --- |
+| `read_scope` | `unverified` (`required: true` → `501`) | No OS sandbox, and reads outside the workspace never prompt. | Reads follow OS permissions. Promote when ZCode prompts for or blocks outside reads. |
+| `write_scope` and non-empty `read_roots` without isolation, with `Bash` or `Agent`, or with a denylist on a version other than `0.18.4` | `unverified` (`required: true` → `501`) | A user hook or saved project grant can approve a write without asking the host, an approved shell command can write anywhere, and write prompts from a subagent were not observed. | The driver still denies prompted writes outside the allowed paths. Request `config_isolation` and a tool surface without the shell and subagents to get enforcement. |
+| `tool_surface` and `network_access: false` with a denylist, without isolation or on a version other than `0.18.4`; `network_access: false` with `Bash` or `Agent` | `unverified` (`required: true` → `501`) | Shell commands have network access, and a denylist covers neither the user's own MCP servers and plugins nor tools added by a later version. | Use an exact allowlist, or a denylist with `config_isolation` on `0.18.4`. Promote the shell case when ZCode provides a network-restricted shell. |
+| Caller `mcp_servers` attach verification | `unsupported` (`supports_caller_mcp_attach_verification() == false`; `CoreEngine` fails closed pre-spawn with `501`) | `session/create` accepts missing binaries, and `mcp/list` opens a separate connection, so nothing reports the session's own attachment before a turn. | The internal `"dolgorae"` mailbox MCP works. Promote when ZCode reports per-session attach status. |
+| `non_persistent_history` | `unverified` (`features = false`; `required: true` → `501`) | `persistence: "deferred"` becomes persistent at the first turn. | Runs a normal persistent session. Promote when ZCode adds such a mode. |
+| `config_isolation` Group 2 | `unverified` (does not gate `required: true`) | The private `HOME` drops user-level instructions and skills, but loading of workspace instruction files was not characterized and the protocol does not report it. | Reported as `unverified`. Promote when ZCode reports loaded instruction sources. |
+| Resume of an isolated session | unsupported (`session_capabilities().resume = false`) | The session database lives in the private `HOME`, which is removed at close. | Start a new session. |
+| Native `output_schema` & `workspace_file_deletion` | `prompt_validated`; `workspace_file_deletion: false` | `session/send` has no schema field, and ZCode has no file-delete tool. | Prompt instructions + core validation (`dolgorae_enforced`). |
 
 ### 4.1 Codex (`codex-cli 0.172.0`)
 
@@ -992,6 +1113,53 @@ enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`, or
 | 18. Web tool scope and observability | `2.0.21` | `observed (partial)` | `initialize._meta["x.ai/capabilities"].toolOverrides` lists `x_*` search flags as `false`; no verifiable `web_search` removal toggle exists on `agent stdio` (`web_tool_mode: unknown`, `web_search` `required: true` -> `Unsupported`). |
 | 19. Extra read-only directories (`read_roots`) | `2.0.21` | `observed (partial)` | No native read-only root mount in `agent stdio`; `features.read_roots = Some(false)`, `[]` is `dolgorae_enforced([])`, non-empty `read_roots` fails `required: true` (`Unsupported`) and hard-denies `FileChangeApproval` writes targeting `read_roots` on `required: false`. |
 | 20. Non-persistent provider history | `2.0.21` | `observed` | No ephemeral/non-persistent session flag or ACP parameter exists on `grok 2.0.21`; `features.non_persistent_history = Some(false)`. |
+
+### 4.5 ZCode App-Server (`0.18.4` in `ZCode.app 4.2.1`; `TASK-148` characterization, 2026-12-20)
+
+Live runs used a private `HOME`, private state directories, the bundled provider catalog, `GLM-5.4`, and temporary workspaces. "Static" means read from `zcode.cjs` and not exercised.
+
+| Dimension | Version | Status | Verified behavior |
+| --- | --- | --- | --- |
+| 1. Launch arguments | `0.18.4` | `observed` | `ELECTRON_RUN_AS_NODE=1 ZCode zcode.cjs app-server --stdio` serves NDJSON on stdout; `--version` prints `0.18.4` in about 0.6 s and writes no files. |
+| 2. Session start and resume | `0.18.4` | `observed` | `session/create`, `session/close` (`{closed: true}`), resume 73 ms after close, and resume in a new process all worked, with context recalled. An unknown session returns `-32004`. The session database is under `HOME`, so resume with a different `HOME` fails (`project.session-lineage-invalid`). |
+| 3. Complete turn frames | `0.18.4` | `observed` | After `session/subscribe`, `turn.started`, `model.streaming`, `tool.updated`, `session.updated`, and `turn.completed` (`response`, `resultType`, `usage` with input, output, cache-read, and reasoning tokens). |
+| 4. Approval, permission, and question requests | `0.18.4` | `observed (partial)` | `interaction/requestPermission` for `Bash` (high risk), `Write` and `Edit` (medium, path in `input.file_path`), `WebFetch`, MCP tools, and `Bash` inside a subagent; `interaction/requestUserInput` for `AskUserQuestion` and MCP form elicitation. A subagent's `Write` or `Edit` prompt and URL elicitation are `unobserved`. |
+| 5. Interrupt | `0.18.4` | `observed` | `session/stop` returns `{}`; `turn.completed` with `resultType: "cancelled"` followed within 6 ms, and the next turn worked. |
+| 6. Structured output | `0.18.4` | `observed` | No native schema: `session/send` rejects `outputSchema` with `-32602`. Prompted JSON worked, so the driver uses `PromptValidated` with core validation. |
+| 7. Model and effort scope | `0.18.4` | `observed` | Session-scoped. `GLM-5.4` accepts `low`, `high`, and `max`; an unsupported level or a `setModel` without a level fails with `-32603`. |
+| 8. MCP server injection | `0.18.4` | `observed` | Servers attach asynchronously and a missing binary does not fail `session/create`, and `mcp/list` reports `connected` with `toolCount`, or `failed` with the spawn error, only for its own connection. With one session and one `mcp/list`, the server started four times: two short `server/discover` probes and two full connections. The session's tool call used one of them and the next `mcp/list` used the other. |
+| 9. Process crash and EOF | `0.18.4` | `observed` | SIGKILL during a turn gives EOF with no terminal frame, and the session resumes in a new process. Closing stdin exits with code 0 after 18 ms to 7.75 s. |
+| 10. Expired auth, quota, and rate limits | `0.18.4` | `observed (partial)` | Live: a well-formed invalid key gives `turn.failed` with `attribution.reason: "auth_failed"`, HTTP 401, `retryable: false`; a malformed key gives `provider_not_configured`. Real key expiry is `unobserved`. Quota and rate limits were not provoked. Static: both use reason `rate_limited`, and `retryable: false` separates exhausted quota from a temporary limit; `provider_overloaded`, `context_exceeded`, `network_error`, and `timeout` also exist. |
+| 11. Inherited `HC_TERMINAL_ID` | `0.18.4` | `observed` | No effect: all stdout lines stayed JSON and stderr was empty. |
+| 12. Provider configuration isolation | `0.18.4` | `observed` | A private `HOME` removes user hooks and user MCP servers without losing the login, because the host supplies the key. Bundled plugins still load (5 MCP servers) until `plugins.enabled` is `false` in the private config. Workspace hooks did not run and workspace MCP servers stayed `untrusted`; ZCode stores workspace trust at user level, so the behavior in a workspace the user already trusted is `unobserved`. Shell commands also see the private `HOME`. `TASK-148` made no run with the real `HOME` (owned by `TASK-151`); the 2026-12-17 planning baseline reported 9 user MCP servers and a firing user hook there. |
+| 13. Native tool removal and containment | `0.18.4` | `observed` | `toolAllowlist` and `toolDenylist` remove tools by exact name, including MCP tools, and subagents inherit both (§3b). |
+| 14. Auth mode reporting and API key override | `0.18.4` | `observed` | The protocol has no auth report; the mode comes from ZCode's own settings. Bogus `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, and `AI_GATEWAY_API_KEY` plus Anthropic and OpenAI base URLs did not override the Coding Plan login, but reached shell commands. The full variable audit follows this table. |
+| 15. Access-mode read and write scope | `0.18.4` | `observed` | No OS sandbox. In `build` mode, reads outside the workspace ran without a prompt through `Read` and through `cat`, `Write` and `Edit` prompted inside and outside the workspace and denial left the files unchanged, and an approved shell command wrote outside the workspace and used the network. `plan` blocked writes; `edit` approved workspace writes by itself; `yolo` and `guarded` skipped prompts; `auto` is not implemented. |
+| 16. Caller-supplied MCP server | `0.18.4` | `observed` | Runs outside any sandbox. Every call prompts with `toolName: "mcp__<server>__<tool>"`, and results carry `display.serverName`. |
+| 17. Turn end after denied request | `0.18.4` | `observed` | The tool does not run, the model explains, and the turn ends as `turn.completed` with `resultType: "success"`. |
+| 18. Web tool scope and observability | `0.18.4` | `observed (partial)` | `WebSearch` runs without a prompt and can only be controlled by removing it. The query is in the `model.streaming` `tool_call` event (`payload.input.query`). Result URLs appear only as Markdown text in `tool.updated` (`payload.result.content`), with no separate list. Its input accepts only `query`, `allowed_domains`, and `blocked_domains` (static), and an address given to it was searched, not opened, so it is `search_only`. `WebFetch` prompts with the URL. Static: a built-in list of documentation hosts skips that prompt. |
+| 19. Extra read-only directories (`read_roots`) | `0.18.4` | `observed` | `additionalDirectories` are readable without a prompt; `Write` and `Edit` there prompt, and denial blocks both. They add no read protection, because outside reads are already prompt-free. |
+| 20. Non-persistent provider history | `0.18.4` | `observed` | Not available. `persistence: "deferred"` becomes persistent at the first turn; a deferred session closed before that cannot be resumed (`-32603`). State files are listed in §3b. |
+
+Auth, base-URL, and billing variables that `zcode.cjs` reads. The audit is a string search, so a name built at run time could be missing. "Live" means a bogus value was set and the Coding Plan turn still worked.
+
+| Variables | Purpose | Evidence | Driver |
+| --- | --- | --- | --- |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `GOOGLE_GENERATIVE_AI_API_KEY`, `AI_GATEWAY_API_KEY` | SDK defaults for a provider without its own key or URL | live: no effect | strip |
+| `ANTHROPIC_AUTH_TOKEN` | not referenced | live: no effect | strip as a precaution |
+| `VERCEL_OIDC_TOKEN` | AI gateway login | static only | strip |
+| `ZCODE_BASE_URL`, `ZCODE_ENDPOINT_ORIGIN`, `ZCODE_PRODUCTION_BASE_URL`, `ZCODE_TEST_BASE_URL` | ZCode service address | static only | strip (`ZCODE_*`) |
+| `ZAI_BUSINESS_BASE_URL`, `ZAI_OAUTH_ORIGIN`, `ZAI_OAUTH_CLIENT_ID`, `ZAI_OAUTH_APP_ID`, and their `ZAI_PRODUCTION_*` / `ZAI_TEST_*` forms | Z.AI account and login address | static only | strip (`ZAI_*`) |
+| `BIGMODEL_API_BASE_URL`, `BIGMODEL_PRODUCTION_API_BASE_URL`, `BIGMODEL_TEST_API_BASE_URL` | BigModel API address | static only | strip (`BIGMODEL_*`) |
+| `ZCODE_OFFICIAL_ENDPOINT`, `ZCODE_OFFICIAL_ENDPOINT_TOKEN`, `ZCODE_OFFICIAL_MCP_DEV_TRUSTED_ORIGINS` | official MCP endpoint and trust | static only | strip (`ZCODE_*`) |
+| `ZCODE_CREDENTIALS_FILE`, `ZCODE_CREDENTIAL_SECRET`, `ZCODE_CREDENTIAL_SECRET_FILE` | credential store location and key | static only | strip (`ZCODE_*`) |
+| `ZCODE_ENV`, `ZCODE_BETA`, `ZCODE_RUNTIME_ENV` | environment selection; development mode loads a `.env` file | static only | strip (`ZCODE_*`) |
+| `DOTENV_KEY` | decrypts a `.env` vault; only matters when a `.env` file is loaded | static only | keep |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `ZCODE_HTTP_PROXY`, `ZCODE_NO_PROXY` | network proxy | static only | keep the standard names, strip `ZCODE_*` |
+
+No separate billing variable was found. `ZAI_API_KEY`, `GLM_API_KEY`, `ZHIPU_API_KEY`, `ZHIPUAI_API_KEY`, `BIGMODEL_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY` are not referenced.
+
+Approval bypasses observed on `0.18.4`: a user-level `PreToolUse` hook that returns `allow` ran the tool although the host would have denied it, and a project grant saved by an earlier session let a new session run the command without a prompt. A permission setting in the project (`permission.allowedTools`, `autoApproveHighRisk`, and `mode: "yolo"` in `.zcode/config.json`, or `allowedTools` in `zcode.json`) approved nothing in a `build` session: the host was still asked for `Bash` and `Write`, and denial held. The same setting in the user-level config also had no effect.
 
 ## 5. Offline Fake Discrepancies
 
@@ -1249,7 +1417,12 @@ required by `acp_conformance.rs` and `agy_runtime_env.rs` under
 
 Every Tier-1 driver (`driver-codex-app`, `driver-claude-wire`,
 `driver-agy-acp`, and `driver-grok-acp`) enforces the following process-environment contract on every
-subprocess spawn:
+subprocess spawn. `driver-zcode-app` must enforce it from `TASK-149` on, and its
+reverse-request replies must never carry correlation references (D11). Its
+credential helper is an exception to the "apply" rules below: it gets a cleared
+environment with only `ELECTRON_RUN_AS_NODE`, `HOME`, and `PATH`, so inherited
+`AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN` are gone and `spec.env` is never
+applied:
 
 - **Two "provider" boundaries (D11, R1-15)**:
   - **Local provider CLI process**: receives `AQUARIUM_CONTEXT` in its OS
@@ -1275,11 +1448,11 @@ subprocess spawn:
   `AQUARIUM_CONTEXT` value into `env` of every `McpServerInjection` it creates
   on both session start and resume so injected MCP servers receive the context
   regardless of whether a provider forwards process environment variables.
-- **Live provider forwarding observations (`TASK-140`, extended for Grok in `TASK-144` / `TASK-147`)**:
+- **Live provider forwarding observations (`TASK-140`, extended for Grok in `TASK-144` / `TASK-147` and ZCode in `TASK-148`)**:
   The original three Tier-1 CLIs (`codex`, `claude`, `agy`) were observed directly
   (not through the Dolgorae daemon or drivers) on 2026-11-30 with Master's
-  per-provider authorization, and Grok (`2.0.21`) was observed on 2026-12-16,
-  each inside an isolated temporary workspace with `AQUARIUM_CONTEXT` set in
+  per-provider authorization, Grok (`2.0.21`) was observed on 2026-12-16, and ZCode (`0.18.4`) was observed
+  on 2026-12-20, each inside an isolated temporary workspace with `AQUARIUM_CONTEXT` set in
   the provider process environment and two local stdio MCP echo servers
   registered: one without an explicit `AQUARIUM_CONTEXT` entry (to test
   implicit process-environment inheritance) and one with an explicit
@@ -1292,6 +1465,7 @@ subprocess spawn:
   | Claude Code (`driver-claude-wire`) | `2.1.332 (Claude Code)` | `observed` | Yes (exact match) | Yes (exact match) | Yes (exact match) |
   | Agy (`driver-agy-acp`) | `1.5.20` | `observed` | Yes (exact match) | Yes (exact match) | Yes (exact match) |
   | Grok (`driver-grok-acp`) | `2.0.21` | `observed` | Yes (exact match) | Unobserved separately | Yes (exact match) |
+  | ZCode (`driver-zcode-app`, planned) | `0.18.4` | `observed` | Yes (exact match) | Yes (exact match) | Yes (exact match) |
 
   Note: `codex-cli 0.172.0` forwards `AQUARIUM_CONTEXT` to shell commands it
   runs, but does not implicitly pass `AQUARIUM_CONTEXT` from its own process
