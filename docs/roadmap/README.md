@@ -1929,9 +1929,9 @@ live parity run over all five drivers.
 
 ## EPIC-040: Phase 1 Consumer Hardening for Doksuri and Gul
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-039`.
-Detailed SOT: [docs/todo/TODO-PHASE1-CONSUMER-HARDENING.md](../todo/TODO-PHASE1-CONSUMER-HARDENING.md)
+Canonical Outcomes: [docs/specs/README.md](../specs/README.md) (§7, §11.1, §11.4, §13.3, §13.4, §13.6, §14.1), [docs/architecture-decision-records/README.md](../architecture-decision-records/README.md) (`ADR-002` §5, `ADR-005` §9), [docs/protocol/openapi-v2.yaml](../protocol/openapi-v2.yaml), [docs/protocol/mcp-v2.md](../protocol/mcp-v2.md), [docs/protocol/drivers-v2.md](../protocol/drivers-v2.md), [docs/protocol/provider-differences.md](../protocol/provider-differences.md), [docs/deferred-feedback/README.md](../deferred-feedback/README.md) (`DF-V2-006`, `DF-V2-010`), [skills/use-dolgorae/SKILL.md](../../skills/use-dolgorae/SKILL.md), [config.template.yaml](../../config.template.yaml), [CHANGELOG.md](../../CHANGELOG.md).
 
 Goal: Deliver four 100% additive, backward-compatible Phase 1 consumer-hardening
 improvements preparing Dolgorae v2 for Doksuri and Gul adoption ahead of `Gul
@@ -2038,3 +2038,16 @@ synchronized specs, `ADR-002` §5, `ADR-005` §9, protocol contracts, `SKILL.md`
 `<= 22,000`, each `driver-* <= 5,000`) and banned-term checks; and full
 `make test` passes inside isolated temporary homes without mutating
 `~/.dolgorae` or `~/.local/bin/dolgorae`.
+
+Result: accepted by Master after exact-HEAD `make test` (`e94dffa`, `0`
+failures, `CORE GROUP 20,710 / 22,000`, `dolgorae-driver-runtime 1,998 / 2,000`,
+`driver-zcode-app 4,126 / 5,000`, `SCHEMA_VERSION = 8`), whole-Epic
+`herdr-review(claude, opus, xhigh)` `APPROVE`, and isolated live macOS
+verification across all five Tier-1 providers (`live_zcode_01` passing in
+`20.63 s` within the `300 ms` `PGID` settle window without the 5-second
+workaround; opt-in `require_mcp_attach_verification: false` caller stdio MCP
+execution with `AQUARIUM_CONTEXT` injection on `zcode-app`, `grok-acp`, and
+`agy-acp`; fail-closed broken MCP rejection on `claude-wire`; live interactive
+approval answer omitting `--expected-session-revision` under `irev < srev` on
+`claude-wire`; native `structured_output` `turn-result` on `codex-app`; and
+`exit_proof.pgid_empty == "empty"` across all five providers).

@@ -296,8 +296,9 @@ development commits.
   (ignoring model-controlled `rawInput`/`args`, subject to the documented
   flat-prefix ambient collision residual in `specs` §13.6, and keeping
   `supports_caller_mcp_attach_verification() == false` so `CoreEngine` continues
-  failing caller `mcp_servers` pre-spawn with `501 DRIVER_UNSUPPORTED` until
-  live verification), truthful `unverified` reporting for unverified
+  failing caller `mcp_servers` pre-spawn with `501 DRIVER_UNSUPPORTED` by
+  default (unless `require_mcp_attach_verification` is `false`, `TASK-153`)
+  until live verification), truthful `unverified` reporting for unverified
   write/read/network/ephemeral/surface/isolation boundaries and unremovable
   `search_web` decoupling, extended `ToolActivity` fields, and shared constraint
   conformance suite coverage (scenarios `11`–`18` and negative controls,
