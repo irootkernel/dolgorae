@@ -430,6 +430,10 @@ development commits.
   removal in `EPIC-033` (`TASK-123`) after a released Gul version reads
   `features`.
 
+### Fixed
+
+- Poll past transient macOS zombie `EPERM` (`PgidEmptyStatus::Unknown`) during `PGID` teardown within a `300 ms` settle window in `dolgorae-driver-runtime` (`TASK-154`, resolving `DF-V2-010`).
+
 ## v0.2.0 - 2026-11-28
 
 ### Added

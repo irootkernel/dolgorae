@@ -1965,35 +1965,22 @@ and verified with core, API, MCP, and 5-driver offline tests plus
 
 ### TASK-154: Poll Past Transient macOS Zombie `EPERM` During `PGID` Teardown (`DF-V2-010`)
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-039`.
 
-In `crates/drivers/dolgorae-driver-runtime/src/process.rs`, keep the net
-production diff within `<= 3` lines so `dolgorae-driver-runtime` stays strictly
-at `<= 1,998 / 2,000` production lines after `cargo fmt` (`1,995 / 2,000`
-baseline, leaving `>= 2` lines under the `2,000`-line guard ceiling). Raise
-`PGID_SETTLE_TIMEOUT` from `150 ms` to `300 ms`, replace
-`wait_pgid_empty_async` in-place with a required compact probe-injection helper
-(`poll_pgid_until_empty`, dropping the redundant wrapper/`max_wait` parameter
-since both `terminate_pgid_async` call sites use `PGID_SETTLE_TIMEOUT`) that
-computes `let rem = deadline.saturating_duration_since(Instant::now());`, exits
-on `status == PgidEmptyStatus::Empty || rem.is_zero()`, and sleeps
-`PGID_POLL_INTERVAL.min(rem)` while keeping `terminate_pgid_async` `SIGKILL`
-escalation limited to `NotEmpty` and `run_reaper_loop` unchanged. Document the
-existing non-timeout `/bin/kill -0` probe-return deadline and `interpret_probe`
-`Err(_) -> Unknown` contract (deferring per-probe child-kill timeout machinery
-under the line ceiling) in `docs/protocol/drivers-v2.md` (replacing the active
-`DF-V2-010` note at `L826`, not as comments inside `process.rs`). Add unit
-tests under `#[cfg(test)] mod tests` covering `Unknown -> Empty`,
-`NotEmpty -> Unknown -> Empty`, persistent `Unknown` timeout, and delayed-probe
-deadline exit; remove the 5-second `DF-V2-010` workaround in
-`crates/drivers/driver-zcode-app/tests/live_zcode_constraints.rs`; and promote
-`DF-V2-010` to `Promoted Items` in `docs/deferred-feedback/README.md`.
-
-Verification: `process::tests` cover transient, persistent, and delayed-probe
-`Unknown` sequences, `python3 tools/check_v2_guards.py` confirms
-`dolgorae-driver-runtime <= 1,998 / 2,000` production lines after `cargo fmt`
-(under the `2,000` hard guard ceiling), and full `make test` passes.
+Result: Raised `PGID_SETTLE_TIMEOUT` from `150 ms` to `300 ms` and replaced
+`wait_pgid_empty_async` in-place with compact probe-injection helper
+`poll_pgid_until_empty` in `crates/drivers/dolgorae-driver-runtime/src/process.rs`
+(`dolgorae-driver-runtime` at `1,998 / 2,000` production lines after
+`cargo fmt`, strictly within the `<= 1,998 / 2,000` budget), keeping
+`terminate_pgid_async` `SIGKILL` escalation limited to `NotEmpty` and
+`run_reaper_loop` unchanged; added 4 unit tests under `process::tests` covering
+transient `Unknown -> Empty`, `NotEmpty -> Unknown -> Empty`, persistent
+`Unknown` timeout, and delayed-probe deadline exit; removed the 5-second
+`DF-V2-010` workaround in `crates/drivers/driver-zcode-app/tests/live_zcode_constraints.rs`;
+updated `docs/protocol/drivers-v2.md` (§3b and §7), promoted `DF-V2-010` to
+`Promoted Items` in `docs/deferred-feedback/README.md`, added the `CHANGELOG.md`
+`Fixed` entry, and verified with `check_v2_guards.py` and full `make test`.
 
 ### TASK-155: Relax Interaction Answer `expected_session_revision` OCC (`DF-V2-006`)
 

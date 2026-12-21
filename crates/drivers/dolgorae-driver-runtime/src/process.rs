@@ -20,7 +20,7 @@ use crate::framing::{DEFAULT_MAX_LINE_BYTES, NdjsonReader};
 pub const DEFAULT_DROP_GRACE: Duration = Duration::from_millis(300);
 
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const PGID_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
+const PGID_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
 const PGID_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const REAPER_TICK: Duration = Duration::from_millis(25);
 
@@ -260,14 +260,17 @@ async fn check_pgid_empty_async(pgid: u32) -> PgidEmptyStatus {
     interpret_probe(Command::from(kill_cmd("-0", pgid, true)).output().await)
 }
 
-async fn wait_pgid_empty_async(pgid: u32, max_wait: Duration) -> PgidEmptyStatus {
-    let deadline = Instant::now() + max_wait;
+async fn poll_pgid_until_empty<Fut: Future<Output = PgidEmptyStatus>>(
+    mut probe: impl FnMut() -> Fut,
+) -> PgidEmptyStatus {
+    let deadline = Instant::now() + PGID_SETTLE_TIMEOUT;
     loop {
-        let status = check_pgid_empty_async(pgid).await;
-        if status != PgidEmptyStatus::NotEmpty || Instant::now() >= deadline {
+        let status = probe().await;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if status == PgidEmptyStatus::Empty || rem.is_zero() {
             return status;
         }
-        tokio::time::sleep(PGID_POLL_INTERVAL).await;
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(rem)).await;
     }
 }
 
@@ -316,10 +319,10 @@ async fn terminate_pgid_async(
 
     let pgid_empty = match pgid {
         Some(id) => {
-            let st = wait_pgid_empty_async(id, PGID_SETTLE_TIMEOUT).await;
+            let st = poll_pgid_until_empty(|| check_pgid_empty_async(id)).await;
             if st == PgidEmptyStatus::NotEmpty && !escalated {
                 let _ = Command::from(kill_cmd("-KILL", id, false)).status().await;
-                wait_pgid_empty_async(id, PGID_SETTLE_TIMEOUT).await
+                poll_pgid_until_empty(|| check_pgid_empty_async(id)).await
             } else {
                 st
             }
@@ -577,5 +580,87 @@ mod tests {
         let tail = StderrTail::new();
         drain_stderr_stream(&data[..], &tail.last, "test-driver", 12).await;
         assert_eq!(tail.last_line().as_deref(), Some("final-ok"));
+    }
+
+    #[tokio::test]
+    async fn poll_pgid_retries_transient_unknown_until_empty() {
+        let mut seq = [
+            PgidEmptyStatus::Unknown,
+            PgidEmptyStatus::Unknown,
+            PgidEmptyStatus::Empty,
+        ]
+        .into_iter();
+        let mut calls = 0usize;
+        let status = poll_pgid_until_empty(|| {
+            calls += 1;
+            let next = seq.next().expect("probe result");
+            async move { next }
+        })
+        .await;
+        assert_eq!(status, PgidEmptyStatus::Empty);
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn poll_pgid_transitions_not_empty_through_unknown_to_empty() {
+        let mut seq = [
+            PgidEmptyStatus::NotEmpty,
+            PgidEmptyStatus::Unknown,
+            PgidEmptyStatus::Empty,
+        ]
+        .into_iter();
+        let mut calls = 0usize;
+        let status = poll_pgid_until_empty(|| {
+            calls += 1;
+            let next = seq.next().expect("probe result");
+            async move { next }
+        })
+        .await;
+        assert_eq!(status, PgidEmptyStatus::Empty);
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn poll_pgid_returns_unknown_when_persistent_past_deadline() {
+        let start = Instant::now();
+        let mut calls = 0usize;
+        let status = poll_pgid_until_empty(|| {
+            calls += 1;
+            async { PgidEmptyStatus::Unknown }
+        })
+        .await;
+        assert_eq!(status, PgidEmptyStatus::Unknown);
+        assert!(calls >= 2, "expected multiple polls before deadline");
+        assert!(start.elapsed() >= PGID_SETTLE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn poll_pgid_exits_immediately_when_delayed_probe_crosses_deadline() {
+        let delay = PGID_SETTLE_TIMEOUT + Duration::from_millis(20);
+        let returned_at = Arc::new(StdMutex::new(None));
+        let start = Instant::now();
+        let mut calls = 0usize;
+        let status = poll_pgid_until_empty(|| {
+            calls += 1;
+            let returned_at = Arc::clone(&returned_at);
+            async move {
+                tokio::time::sleep(delay).await;
+                *returned_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                PgidEmptyStatus::Unknown
+            }
+        })
+        .await;
+        let post_probe = returned_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("probe completed")
+            .elapsed();
+        assert_eq!(status, PgidEmptyStatus::Unknown);
+        assert_eq!(calls, 1);
+        assert!(start.elapsed() >= delay);
+        assert!(
+            post_probe < PGID_POLL_INTERVAL,
+            "expected immediate return after delayed probe, took {post_probe:?}"
+        );
     }
 }

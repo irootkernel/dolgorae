@@ -17,7 +17,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dolgorae_driver_runtime::sha256_file;
 use dolgorae_spi::{
@@ -239,29 +239,11 @@ fn write_decision(events: &[NormalizedEvent], path: &Path) -> Option<String> {
 async fn close(live: OpenSession) {
     let proof = live.session.close().await.expect("close");
     let pgid = proof.pgid.expect("process group");
-    match proof.pgid_empty {
-        PgidEmptyStatus::Empty => {}
-        // macOS also reports this for a group with only dead processes (`DF-V2-010`).
-        PgidEmptyStatus::Unknown => wait_until_gone(pgid).await,
-        PgidEmptyStatus::NotEmpty => panic!("process group {pgid} is still running"),
-    }
-}
-
-async fn wait_until_gone(pgid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let output = Command::new("/bin/kill")
-            .env("LC_ALL", "C")
-            .args(["-0", "--", &format!("-{pgid}")])
-            .output()
-            .expect("check the process group");
-        let message = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if !output.status.success() && message.contains("no such process") {
-            return;
-        }
-        assert!(Instant::now() < deadline, "process group {pgid}: {message}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert_eq!(
+        proof.pgid_empty,
+        PgidEmptyStatus::Empty,
+        "process group {pgid} did not settle to empty"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
