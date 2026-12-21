@@ -688,6 +688,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
                 context_refs: Vec::new(),
                 constraints: Default::default(),
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -2368,6 +2369,7 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
                 context_refs: Vec::new(),
                 constraints: Default::default(),
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -2926,6 +2928,249 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
     assert!(!cle);
     assert_eq!(clv["status"], "closed");
     assert_eq!(clv["activity_status"]["state"], "done");
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding() {
+    use dolgorae_core::DriverFeatures;
+
+    struct UnverifiedMcpDriver {
+        seq: AtomicU64,
+        started: Mutex<Vec<SessionSpec>>,
+    }
+
+    impl AgentDriver for UnverifiedMcpDriver {
+        fn driver_id(&self) -> &'static str {
+            "unverified-drv"
+        }
+
+        fn supports_caller_mcp_attach_verification(&self) -> bool {
+            false
+        }
+
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Ok(DriverCapabilities::from_features(
+                    "unverified-drv",
+                    Some("1.0.0".to_owned()),
+                    true,
+                    None,
+                    &["1.0.0"],
+                    DriverFeatures {
+                        mcp_injection: Some(true),
+                        caller_mcp_attach_verification: Some(false),
+                        ..DriverFeatures::default()
+                    },
+                ))
+            })
+        }
+
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.started.lock().unwrap().push(spec);
+            let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            Box::pin(async move {
+                let (tx, rx) = event_channel(16);
+                let ctrl = Arc::new(MockCtrl {
+                    tx,
+                    answers: Mutex::new(Vec::new()),
+                    prompts: Mutex::new(Vec::new()),
+                });
+                Ok(Box::new(MockSession {
+                    prov_id: format!("prov-unv-{n}"),
+                    rx: Mutex::new(Some(rx)),
+                    ctrl,
+                    turn_seq: AtomicU64::new(0),
+                }) as Box<dyn DriverSession>)
+            })
+        }
+
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(DriverError::Unsupported("not needed".into())) })
+        }
+    }
+
+    let home = TempDir::new("mcp-t153-home");
+    let ws = TempDir::new("mcp-t153-ws");
+    let drv = Arc::new(UnverifiedMcpDriver {
+        seq: AtomicU64::new(0),
+        started: Mutex::new(Vec::new()),
+    });
+    let lock = DaemonLock::acquire(home.path()).expect("acquire lock");
+    let sock = home.path().join("run").join("mcp-t153.sock");
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.socket_path = Some(sock.clone());
+    let engine = Arc::new(
+        CoreEngine::new(cfg, vec![Arc::clone(&drv) as Arc<dyn AgentDriver>])
+            .await
+            .expect("engine"),
+    );
+    let server = BoundUdsServer::bind(lock, Arc::clone(&engine), ServerConfig::new(sock.clone()))
+        .await
+        .expect("bind");
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server
+            .serve_until(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let mut ext = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+            socket_path: sock,
+            actor_token: None,
+            self_session_id: None,
+        })
+        .unwrap(),
+    );
+    ext.rpc(
+        "initialize",
+        json!({ "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "t153", "version": "1" } }),
+    )
+    .await;
+
+    // 1. tools/list advertises require_mcp_attach_verification schema with default: true.
+    let tools_list = ext.rpc("tools/list", json!({})).await;
+    let start_tool = tools_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "dolgorae_session_start")
+        .expect("dolgorae_session_start");
+    assert_eq!(
+        start_tool["inputSchema"]["properties"]["require_mcp_attach_verification"],
+        json!({ "type": "boolean", "default": true })
+    );
+
+    // 2. Explicit JSON null and non-boolean values fail with BAD_REQUEST (400).
+    for bad_val in [json!(null), json!("false"), json!(1), json!([])] {
+        let (is_err, resp) = ext
+            .call_tool(
+                "dolgorae_session_start",
+                json!({
+                    "workspace": ws.path().to_str().unwrap(),
+                    "driver": "unverified-drv",
+                    "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+                    "require_mcp_attach_verification": bad_val
+                }),
+            )
+            .await;
+        assert!(
+            is_err && resp["error"]["code"] == "BAD_REQUEST",
+            "bad_val={bad_val} must fail BAD_REQUEST: {resp}"
+        );
+    }
+
+    // 3. Omitted and explicit true fail with DRIVER_UNSUPPORTED (501) pre-spawn.
+    for args in [
+        json!({
+            "workspace": ws.path().to_str().unwrap(),
+            "driver": "unverified-drv",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }]
+        }),
+        json!({
+            "workspace": ws.path().to_str().unwrap(),
+            "driver": "unverified-drv",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": true
+        }),
+    ] {
+        let (is_err, resp) = ext.call_tool("dolgorae_session_start", args).await;
+        assert!(
+            is_err && resp["error"]["code"] == "DRIVER_UNSUPPORTED",
+            "default/true must fail DRIVER_UNSUPPORTED: {resp}"
+        );
+    }
+    assert!(drv.started.lock().unwrap().is_empty());
+
+    // 4. Explicit false forwards on unverified-drv, injects AQUARIUM_CONTEXT, reports
+    //    evidence="unverified", hides env secrets, and omits context_refs (D11).
+    let secret = "MCP_T153_SECRET_CANARY_42";
+    let (is_err, snap) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "unverified-drv",
+                "context_refs": ["aq:doksuri:task:t153"],
+                "mcp_servers": [{
+                    "name": "docs",
+                    "command": "/bin/echo",
+                    "env": { "TOK": secret }
+                }],
+                "require_mcp_attach_verification": false
+            }),
+        )
+        .await;
+    assert!(!is_err, "opt-in MCP forwarding failed: {snap}");
+    assert_eq!(
+        snap["effective_settings"]["mcp_servers"],
+        json!({
+            "value": [{
+                "name": "docs",
+                "attached": true,
+                "tool_count": 0,
+                "runs_outside_provider_sandbox": true
+            }],
+            "evidence": "unverified"
+        })
+    );
+    assert!(snap.get("context_refs").is_none());
+    assert!(!serde_json::to_string(&snap).unwrap().contains(secret));
+    let specs = drv.started.lock().unwrap().clone();
+    assert_eq!(specs.len(), 1);
+    let injected = specs[0]
+        .mcp_servers
+        .iter()
+        .find(|s| s.name == "docs")
+        .expect("docs forwarded");
+    assert_eq!(injected.env.get("TOK").map(String::as_str), Some(secret));
+    assert!(
+        injected
+            .env
+            .get("AQUARIUM_CONTEXT")
+            .is_some_and(|v| v.contains("aq:doksuri:task:t153"))
+    );
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

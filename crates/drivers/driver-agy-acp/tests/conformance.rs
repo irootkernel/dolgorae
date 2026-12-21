@@ -148,6 +148,7 @@ impl ConformanceDriverFactory for AgyConformanceFactory {
                 read_roots: Some(false),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(false),
+                caller_mcp_attach_verification: Some(false),
             },
             session_capabilities: SessionCapabilities {
                 resume: Some(true),

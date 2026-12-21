@@ -264,6 +264,7 @@ fn create_req(ws: &Path, driver: &str) -> CreateSessionRequest {
         approval_policy: Some(ApprovalPolicy::Interactive),
         output_schema: None,
         mcp_servers: Vec::new(),
+        require_mcp_attach_verification: true,
         allow_delegation: false,
         mailbox_tools: None,
         policy: None,

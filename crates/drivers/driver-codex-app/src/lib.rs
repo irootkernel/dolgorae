@@ -90,6 +90,7 @@ impl AgentDriver for CodexAppDriver {
                 read_roots: Some(false),
                 web_tool_mode: WebToolMode::SearchAndFetch,
                 workspace_file_deletion: Some(true),
+                caller_mcp_attach_verification: Some(true),
             },
         ))
     }

@@ -9,6 +9,7 @@ development commits.
 
 ### Added
 
+- Add `DriverFeatures.caller_mcp_attach_verification` and opt-in `require_mcp_attach_verification` (default `true`, strict boolean) on `POST /v2/sessions` and `dolgorae_session_start` so `agy-acp`, `grok-acp`, and `zcode-app` can forward caller `mcp_servers` at launch with `evidence = "unverified"` while keeping default fail-closed rejection and observed attach failures fail-closed (`TASK-153`).
 - Add `docs/protocol/provider-differences.md`, which shows what works on each of the
   five providers, how their behavior differs, and which one to choose.
 - Add `driver-zcode-app` (`driver_id = "zcode-app"`, `ADR-005`, `EPIC-039`) as
@@ -23,7 +24,8 @@ development commits.
   subagents; a tool restriction that leaves more than read and search tools also
   needs `config_isolation`, because ZCode asks for no approval of a tool that its
   allowlist names; `read_scope` and `non_persistent_history` cannot be enforced; an
-  isolated session cannot be resumed; caller-supplied MCP servers are refused;
+  isolated session cannot be resumed; caller-supplied MCP servers are refused by
+  default unless `require_mcp_attach_verification` is `false`;
   read-only sessions have no `Write` or `Edit` tool; and
   prompts that start with `/rewind` or `/fork` are refused, because ZCode would
   change workspace files without asking for approval.

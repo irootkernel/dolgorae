@@ -59,8 +59,11 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   caller-supplied stdio `mcp_servers` (launch-time only; never persisted or
   replayed across `resume`, which retains only Dolgorae's internal `"dolgorae"`
   mailbox server and reports `effective_settings.mcp_servers.value = []`) with
-  pre-turn attach verification, tool count and sandbox-boundary reporting, the
-  MCP `allow` rule, and `env` secret redaction (`TASK-126`), `read_roots`
+  pre-turn attach verification (`features.caller_mcp_attach_verification = true`;
+  `require_mcp_attach_verification` defaults to `true`, and passing `false`
+  still fails closed on observed attach failures), tool count and
+  sandbox-boundary reporting, the MCP `allow` rule, and `env` secret redaction
+  (`TASK-126`, `TASK-153`), `read_roots`
   validation, canonicalization, effective reporting, and `required`/`optional`
   handling (`TASK-135`), extended durable `tool_activity` records (`TASK-136`),
   and shared constraint conformance plus isolated live `codex-cli 0.172.0`
@@ -75,8 +78,12 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `non_persistent_history`, `config_isolation` — with optional `-32000 Auth`
   unisolated fallback reporting all-`false`/`unverified` — `tool_surface`, and
   `supports_caller_mcp_attach_verification() == false` remain honestly
-  unverified/fail-closed on `agy 1.5.25`; residual saved permission grants and
-  file-backed OAuth isolation are tracked in `DF-V2-008`).
+  unverified/fail-closed on `agy 1.5.25` by default — pass
+  `require_mcp_attach_verification: false` on `POST /v2/sessions` or
+  `dolgorae_session_start` (strict boolean; explicit `null`/non-boolean fails
+  `400`) to forward caller `mcp_servers` at launch with
+  `effective_settings.mcp_servers.evidence = "unverified"`; residual saved
+  permission grants and file-backed OAuth isolation are tracked in `DF-V2-008`).
 - `claude-wire`: offline fake-stdio tests, direct live CLI protocol
   characterization (`TASK-105`), shared runtime port (`TASK-115`), base
   contract conformance (`TASK-116`, structured `DriverFeatures` and
@@ -112,7 +119,9 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `EPIC-038`; `write_scope`, `read_scope`, `read_roots`, `network_access`,
   `non_persistent_history`, `config_isolation`, `tool_surface`, `web_search`,
   and `supports_caller_mcp_attach_verification() == false` remain honestly
-  unverified/fail-closed on `grok 2.0.21`).
+  unverified/fail-closed on `grok 2.0.21` by default — pass
+  `require_mcp_attach_verification: false` to forward caller `mcp_servers` at
+  launch with `effective_settings.mcp_servers.evidence = "unverified"`).
 
 - `zcode-app`: all 10 shared base and all 8 shared constraint conformance scenarios,
   5-driver activity status parity, and authorized live `zcode 0.18.4` verification
@@ -120,8 +129,11 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `EPIC-039`). `config_isolation`, `tool_surface`, `network_access: false`, and
   `web_search` can be enforced. `write_scope` and `read_roots` need
   `config_isolation` and a tool surface without the shell and subagents. Every tool
-  restriction also needs `config_isolation` when mailbox tools are injected or when
-  more than read and search tools remain, such as `Write`. `read_scope` and
+  restriction also needs `config_isolation` when mailbox tools or caller-supplied
+  `mcp_servers` (forwarded via `require_mcp_attach_verification: false` with
+  `evidence = "unverified"`, requiring `[A-Za-z0-9_-]+` names without `__` or
+  leading/trailing `_`) are injected or when more than read and search tools
+  remain, such as `Write`. `read_scope` and
   `non_persistent_history` always fail with `501` when required. An isolated session
   cannot be resumed. The driver needs ZCode Desktop with a Z.AI Individual Coding
   Plan login. It reads that login and checks the app's code signature on every start.

@@ -366,6 +366,7 @@ async fn active_session_resume_failure_rolls_back_to_idle_and_allows_retry() {
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -540,6 +541,7 @@ async fn idle_and_failed_session_resume_failure_preserves_status_without_spuriou
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -596,6 +598,7 @@ async fn idle_and_failed_session_resume_failure_preserves_status_without_spuriou
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -667,6 +670,7 @@ async fn concurrent_close_during_resume_closes_new_driver_and_preserves_closed_s
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -742,6 +746,7 @@ async fn turn_placeholder_clearing_is_exact_across_fast_complete_and_duplicate_e
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -987,6 +992,7 @@ async fn finalize_turn_start_error_releases_placeholder_and_unblocks_next_turn()
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await

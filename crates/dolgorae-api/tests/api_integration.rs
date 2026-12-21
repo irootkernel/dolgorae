@@ -349,6 +349,7 @@ fn create_req(ws: &Path) -> CreateSessionRequest {
         context_refs: Vec::new(),
         constraints: Default::default(),
         mcp_servers: Vec::new(),
+        require_mcp_attach_verification: true,
     }
 }
 
@@ -3913,4 +3914,308 @@ async fn task120_http_snapshot_sse_activity_status_and_pre_close_ordering() {
 
     let _ = stop_tx.send(());
     handle.await.expect("join").expect("stop");
+}
+
+#[tokio::test]
+async fn task153_http_require_mcp_attach_verification_and_capabilities() {
+    use dolgorae_core::{
+        AttachedMcpServer, AuthMode, DriverFeatures, EffectiveAuthMode, EffectiveSetting,
+        EffectiveSettings,
+    };
+
+    struct VerificationToggleDriver {
+        id: &'static str,
+        verifies_mcp_attach: bool,
+        seq: AtomicU64,
+        effective: Mutex<EffectiveSettings>,
+        txs: Mutex<Vec<MockCtrl>>,
+    }
+
+    impl AgentDriver for VerificationToggleDriver {
+        fn driver_id(&self) -> &'static str {
+            self.id
+        }
+
+        fn supports_caller_mcp_attach_verification(&self) -> bool {
+            self.verifies_mcp_attach
+        }
+
+        fn probe<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let id = self.id.to_owned();
+            let verifies = self.verifies_mcp_attach;
+            Box::pin(async move {
+                Ok(DriverCapabilities::from_features(
+                    id,
+                    Some("1.0.0".to_owned()),
+                    true,
+                    None,
+                    &["1.0.0"],
+                    DriverFeatures {
+                        mcp_injection: Some(true),
+                        caller_mcp_attach_verification: Some(verifies),
+                        ..DriverFeatures::default()
+                    },
+                ))
+            })
+        }
+
+        fn start_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: SessionSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let eff = self.effective.lock().unwrap().clone();
+            let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let (tx, rx) = event_channel(16);
+            self.txs.lock().unwrap().push(MockCtrl { tx });
+            Box::pin(async move {
+                Ok(Box::new(MockSession {
+                    prov_id: format!("prov-t153-{n}"),
+                    rx: Mutex::new(Some(rx)),
+                    turn_seq: AtomicU64::new(0),
+                    effective: eff,
+                }) as Box<dyn DriverSession>)
+            })
+        }
+
+        fn resume_session<'life0, 'async_trait>(
+            &'life0 self,
+            _spec: ResumeSpec,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(DriverError::Unsupported("not needed".into())) })
+        }
+    }
+
+    let home = TempDir::new("api-t153-home");
+    let ws = TempDir::new("api-t153-ws");
+    let drv_verified_fail = Arc::new(VerificationToggleDriver {
+        id: "drv-verified",
+        verifies_mcp_attach: true,
+        seq: AtomicU64::new(0),
+        effective: Mutex::new(EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            mcp_servers: EffectiveSetting::provider_reported(vec![AttachedMcpServer {
+                name: "docs".into(),
+                attached: false,
+                tool_count: 0,
+                runs_outside_provider_sandbox: true,
+            }]),
+            ..EffectiveSettings::default()
+        }),
+        txs: Mutex::new(Vec::new()),
+    });
+    let drv_unverified = Arc::new(VerificationToggleDriver {
+        id: "drv-unverified",
+        verifies_mcp_attach: false,
+        seq: AtomicU64::new(0),
+        effective: Mutex::new(EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            mcp_servers: EffectiveSetting::unverified(Some(vec![AttachedMcpServer {
+                name: "docs".into(),
+                attached: true,
+                tool_count: 0,
+                runs_outside_provider_sandbox: true,
+            }])),
+            ..EffectiveSettings::default()
+        }),
+        txs: Mutex::new(Vec::new()),
+    });
+
+    let srv = RunningServer::start_with_drivers(
+        home.path(),
+        vec![
+            drv_verified_fail as Arc<dyn AgentDriver>,
+            drv_unverified as Arc<dyn AgentDriver>,
+        ],
+        64,
+        500,
+        Duration::from_secs(15),
+    )
+    .await;
+    let sock = srv.socket_path.clone();
+    let engine = Arc::clone(&srv.engine);
+
+    // 1. GET /v2/capabilities reports features.caller_mcp_attach_verification accurately.
+    let (st_caps, caps) = raw_http(
+        &sock,
+        "GET /v2/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_caps, 200);
+    let drivers = caps["drivers"].as_array().expect("drivers array");
+    let cap_verified = drivers
+        .iter()
+        .find(|d| d["driver_id"] == "drv-verified")
+        .expect("drv-verified");
+    let cap_unverified = drivers
+        .iter()
+        .find(|d| d["driver_id"] == "drv-unverified")
+        .expect("drv-unverified");
+    assert_eq!(
+        cap_verified["features"]["caller_mcp_attach_verification"],
+        json!(true)
+    );
+    assert_eq!(
+        cap_unverified["features"]["caller_mcp_attach_verification"],
+        json!(false)
+    );
+
+    // 2. Explicit JSON null and non-boolean values fail closed with 400 BAD_REQUEST.
+    for bad_val in [json!(null), json!("false"), json!(0), json!({})] {
+        let payload = serde_json::to_string(&json!({
+            "workspace": ws.path(),
+            "driver": "drv-unverified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": bad_val
+        }))
+        .unwrap();
+        let (st, body) = raw_http(
+            &sock,
+            &format!(
+                "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(st, 400, "bad_val={bad_val} body={body}");
+        assert_eq!(body["error"]["code"], "BAD_REQUEST");
+    }
+
+    // 3. Omitted and explicit true fail with 501 DRIVER_UNSUPPORTED on drv-unverified.
+    for req_body in [
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-unverified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }]
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-unverified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": true
+        }),
+    ] {
+        let payload = serde_json::to_string(&req_body).unwrap();
+        let (st, body) = raw_http(
+            &sock,
+            &format!(
+                "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(st, 501, "body={body}");
+        assert_eq!(body["error"]["code"], "DRIVER_UNSUPPORTED");
+    }
+
+    // 4. Explicit false forwards on drv-unverified and reports evidence="unverified".
+    let ok_payload = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "drv-unverified",
+        "allow_delegation": true,
+        "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+        "require_mcp_attach_verification": false
+    }))
+    .unwrap();
+    let (st_ok, snap_ok) = raw_http(
+        &sock,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_payload.len(),
+            ok_payload
+        ),
+    )
+    .await;
+    assert_eq!(st_ok, 201, "snap_ok={snap_ok}");
+    assert_eq!(
+        snap_ok["effective_settings"]["mcp_servers"]["evidence"],
+        "unverified"
+    );
+    assert_eq!(
+        snap_ok["effective_settings"]["mcp_servers"]["value"][0],
+        json!({
+            "name": "docs",
+            "attached": true,
+            "tool_count": 0,
+            "runs_outside_provider_sandbox": true
+        })
+    );
+
+    // 5. Scoped actor with require_mcp_attach_verification: false still gets 403 FORBIDDEN_SCOPE.
+    let parent_sid = snap_ok["session_id"].as_str().unwrap().to_owned();
+    let actor_tok = engine
+        .mint_actor_token(&CallerContext::ExternalHost, &parent_sid)
+        .await
+        .unwrap();
+    let scoped_payload = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "drv-unverified",
+        "parent_session_id": parent_sid,
+        "mcp_servers": [{ "name": "evil", "command": "/bin/sh" }],
+        "require_mcp_attach_verification": false
+    }))
+    .unwrap();
+    let (st_scoped, body_scoped) = raw_http(
+        &sock,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            actor_tok.as_str(),
+            scoped_payload.len(),
+            scoped_payload
+        ),
+    )
+    .await;
+    assert_eq!(st_scoped, 403);
+    assert_eq!(body_scoped["error"]["code"], "FORBIDDEN_SCOPE");
+
+    // 6. Observed attach failure on verifying driver STILL returns 501 with flag=false.
+    let fail_payload = serde_json::to_string(&json!({
+        "workspace": ws.path(),
+        "driver": "drv-verified",
+        "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+        "require_mcp_attach_verification": false
+    }))
+    .unwrap();
+    let (st_fail, body_fail) = raw_http(
+        &sock,
+        &format!(
+            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            fail_payload.len(),
+            fail_payload
+        ),
+    )
+    .await;
+    assert_eq!(st_fail, 501, "body_fail={body_fail}");
+    assert_eq!(body_fail["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    srv.stop().await;
 }

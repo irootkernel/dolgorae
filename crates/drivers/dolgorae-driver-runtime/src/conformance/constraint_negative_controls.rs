@@ -122,6 +122,7 @@ impl ConformanceDriverFactory for ConstraintMockFactory {
                 read_roots: Some(false),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(true),
+                caller_mcp_attach_verification: Some(true),
             },
             session_capabilities: SessionCapabilities::per_turn_native(true, None),
             per_turn_effort_applied: Some(true),
@@ -208,6 +209,7 @@ impl AgentDriver for ConstraintMockDriver {
                 read_roots: Some(false),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(true),
+                caller_mcp_attach_verification: Some(true),
             },
         ))
     }

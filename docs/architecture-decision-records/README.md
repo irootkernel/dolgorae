@@ -388,11 +388,26 @@ classes:
   `network_access`, and `tool_surface` evaluate the provider's built-in tools
   and sandbox boundaries, so attaching a caller-declared MCP server does not
   downgrade those effective settings to `"evidence": "unverified"` or fail
-  `required: true`. Because `TASK-105` verified across all three providers that
-  caller-supplied MCP servers execute outside the provider sandbox, `mcp_servers`
-  carries separate factual metadata noting that external MCP servers run
-  outside the provider sandbox, and `allow` makes no claim of provider sandbox
-  enforcement over external MCP server side effects.
+  `required: true` — **except** on `zcode-app` `0.18.4` (`TASK-153` amendment),
+  where non-empty `mcp_servers` switches tool filtering from `ToolList::Allow`
+  to `ToolList::Deny`, so enforced (`required: true`) `tool_surface`,
+  `network_access: false`, or `web_search: false` requires
+  `config_isolation: { value: true, required: true }`, and enforced
+  `write_scope` or `read_roots` requires both
+  `config_isolation: { value: true, required: true }` and a constraint that
+  removes `Bash` (`Agent` is removed automatically under `ToolList::Deny`).
+  Because `TASK-105` verified across providers that caller-supplied MCP servers
+  execute outside the provider sandbox, `mcp_servers` carries separate factual
+  metadata noting that external MCP servers run outside the provider sandbox,
+  and `allow` makes no claim of provider sandbox enforcement over external MCP
+  server side effects. When a caller opts in via
+  `require_mcp_attach_verification: false` (`TASK-153`) on a driver without
+  synchronous attach verification (`agy-acp`, `grok-acp`, `zcode-app`),
+  `effective_settings.mcp_servers` reports `evidence: "unverified"` with the
+  unchanged `AttachedMcpServer` wire shape where `attached: true` means
+  *"declared and forwarded at launch (attachment not synchronously verified)"*,
+  `tool_count: 0` means *"unknown (not synchronously observable)"*, and
+  `runs_outside_provider_sandbox: true`.
 
 #### 6. Subscription-Only Auth, Child Environment Hygiene, and Qualified Versions
 
@@ -693,7 +708,7 @@ Inside `driver-zcode-app`, via `ChildEnvPolicy::deny_key` and with no shared-run
 - `config_isolation` therefore starts ZCode with a private `HOME` and bundled plugins disabled. Two costs follow. Shell commands also see the private `HOME`, and the session cannot be resumed after close because its database is removed, so the driver reports `resume = false` for it. Sessions that do not request isolation keep the real `HOME`, where history and resume work as in ZCode (live, `TASK-151`).
 - Constraints that rely on the approval prompt (`write_scope`, `read_roots`) are enforced only together with `config_isolation` and with `Bash` and `Agent` removed under the tool-removal rule below. `Write` and `Edit` both asked the host inside the workspace, in a read root, and outside, and denial held; write prompts from a subagent were not observed. Otherwise they follow the normal rule: `required: true` fails, `required: false` reports `unverified`.
 - Constraints that rely on tool removal (`tool_surface`, `network_access: false`) need an exact allowlist, or a denylist together with `config_isolation` on the characterized version `0.18.4`. ZCode never asks the host about a tool that an allowlist names (live, `TASK-151`). An allowlist may therefore name only tools that need no approval anyway: `Glob`, `Grep`, `Read`, and `WebSearch`. Every other tool restriction uses a denylist and so needs `config_isolation`. These constraints are decided before the session is created: an allowlist also excludes tools that a later version adds, and a denylist does not, so on any other version a denylist means `Unsupported` when required and `unverified` when optional. This is separate from `QUALIFIED_VERSIONS`. `toolCount` is only a secondary check. An empty allowlist leaves no tools. `WebSearch` stays when `web_search: true` is requested.
-- `supports_caller_mcp_attach_verification()` is `false`, so caller-supplied MCP servers are refused as on Agy and Grok. `mcp/list` looked like a way to verify them, but it opens its own connection and says nothing about the session's. The internal mailbox server still works.
+- `supports_caller_mcp_attach_verification()` remains `false` (advertised as `features.caller_mcp_attach_verification: false`, `TASK-153`), so caller-supplied MCP servers are refused by default (`require_mcp_attach_verification: true`) as on Agy and Grok. `mcp/list` looked like a way to verify them, but it opens its own connection and says nothing about the session's. When a caller explicitly opts in with `require_mcp_attach_verification: false`, `driver-zcode-app` forwards caller `mcp_servers` (including `AQUARIUM_CONTEXT`, enforcing `validate_mcp_server_names` so `mcp__<server>__<tool>` parsing stays unambiguous, preserving `WaitForMcpServers`, and applying the silent `allow` rule) and reports `effective_settings.mcp_servers.evidence = "unverified"` (`attached: true` meaning declared-and-forwarded, `tool_count: 0` meaning unknown, `runs_outside_provider_sandbox: true`). Because non-empty `mcp_servers` switches tool filtering from `ToolList::Allow` to `ToolList::Deny`, enforced (`required: true`) `tool_surface`, `network_access: false`, or `web_search: false` requires `config_isolation: { value: true, required: true }` on `0.18.4`, and enforced `write_scope` or `read_roots` requires both `config_isolation: { value: true, required: true }` and `Bash` removal (`Agent` is removed automatically under `ToolList::Deny`). The internal mailbox server still works under default settings.
 - Rejected: a private `HOME` for every session, because it would break resume and change `git`, `ssh`, and toolchain behavior in shell commands. Also rejected: linking the real session database into the private `HOME`, because saved grants would return with it.
 
 ### Rejected Alternatives

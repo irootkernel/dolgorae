@@ -171,10 +171,19 @@ paths:
         than `allowed_mcp_servers`.
         External-host callers may also declare launch-time stdio `mcp_servers`
         (unknown fields, empty/padded/duplicate names, reserved `"dolgorae"`,
-        empty commands, or invalid `env` keys fail with `400 BAD_REQUEST`; scoped
-        actors fail with `403 FORBIDDEN_SCOPE`; attachment failure before the
-        first turn fails with `501 DRIVER_UNSUPPORTED`). MCP `env` values are
-        never persisted in SQLite or returned in snapshots, events, or logs.
+        empty commands, invalid `env` keys, or explicit `null`/non-boolean
+        `require_mcp_attach_verification` fail with `400 BAD_REQUEST`; scoped
+        actors fail with `403 FORBIDDEN_SCOPE`; missing MCP injection support,
+        unverified attachment when `require_mcp_attach_verification` is omitted
+        or `true`, or any observed attachment failure before the first turn
+        fails with `501 DRIVER_UNSUPPORTED`). Setting
+        `require_mcp_attach_verification: false` permits best-effort launch-time
+        forwarding on drivers without synchronous attach verification, reporting
+        `effective_settings.mcp_servers.evidence = "unverified"` (where
+        `attached: true` means declared-and-forwarded and `tool_count: 0` means
+        unknown) while still failing closed on observed attach failures. MCP
+        `env` values are never persisted in SQLite or returned in snapshots,
+        events, or logs.
         Attached servers, tool counts, and `runs_outside_provider_sandbox` are
         reported in `effective_settings.mcp_servers`, and the MCP `allow` rule
         enforcer (`provider` or `dolgorae`) is reported in
@@ -924,6 +933,9 @@ components:
         read_roots: { type: [boolean, "null"] }
         web_tool_mode: { $ref: "#/components/schemas/WebToolMode" }
         workspace_file_deletion: { type: [boolean, "null"] }
+        caller_mcp_attach_verification:
+          type: [boolean, "null"]
+          description: Whether the driver synchronously verifies caller-declared MCP server attachment before a turn runs.
 
     SessionCapabilities:
       type: object
@@ -1262,6 +1274,12 @@ components:
     AttachedMcpServer:
       type: object
       required: [name, attached, tool_count, runs_outside_provider_sandbox]
+      description: >
+        Metadata for a caller-declared MCP server. When the enclosing
+        `effective_settings.mcp_servers.evidence` is `"unverified"`,
+        `attached: true` means declared and forwarded at launch (attachment not
+        synchronously verified) and `tool_count: 0` means unknown (not
+        synchronously observable).
       properties:
         name: { type: string }
         attached: { type: boolean }
@@ -1424,6 +1442,12 @@ components:
     EffectiveSettingMcpServers:
       type: object
       required: [value, evidence]
+      description: >
+        Effective caller-declared MCP server attachment report. Under
+        `evidence: "unverified"` (when the caller opts in with
+        `require_mcp_attach_verification: false` on a driver without synchronous
+        attach verification), `attached: true` indicates declared-and-forwarded
+        at launch and `tool_count: 0` indicates unknown tool count.
       properties:
         value:
           oneOf:
@@ -1529,6 +1553,17 @@ components:
           description: Launch-time caller-supplied stdio MCP servers; env values are never persisted or echoed.
           items:
             $ref: "#/components/schemas/McpServerInjection"
+        require_mcp_attach_verification:
+          type: boolean
+          default: true
+          description: >
+            When true (default), reject caller-supplied `mcp_servers` with
+            `501 DRIVER_UNSUPPORTED` if the selected driver cannot synchronously
+            verify attachment before the first turn. When explicitly false,
+            allow launch-time forwarding with
+            `effective_settings.mcp_servers.evidence = "unverified"` while still
+            failing closed on observed attach failures. Strict boolean: explicit
+            `null` or non-boolean values fail with `400 BAD_REQUEST`.
 
     SessionSnapshot:
       type: object

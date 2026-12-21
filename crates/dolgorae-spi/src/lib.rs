@@ -1039,6 +1039,8 @@ pub struct DriverFeatures {
     pub web_tool_mode: WebToolMode,
     #[serde(default)]
     pub workspace_file_deletion: Option<bool>,
+    #[serde(default)]
+    pub caller_mcp_attach_verification: Option<bool>,
 }
 
 /// Session-level capabilities observed dynamically during handshake, start, or resume.
@@ -2691,6 +2693,7 @@ mod tests {
                 read_roots: Some(true),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(false),
+                caller_mcp_attach_verification: Some(true),
             },
             supports_effort: true,
             supports_interactive_approval: true,

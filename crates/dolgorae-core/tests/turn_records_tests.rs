@@ -407,6 +407,7 @@ async fn turn_records_denial_and_core_output_schema_precedence() {
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -1121,6 +1122,7 @@ async fn turn_records_scope_auth_and_native_session_only_override() {
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -1203,6 +1205,7 @@ async fn turn_records_scope_auth_and_native_session_only_override() {
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -1330,6 +1333,7 @@ async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_c
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -1669,6 +1673,7 @@ async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_c
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await
@@ -2093,6 +2098,7 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
                     constraints: Default::default(),
                     mailbox_tools: None,
                     mcp_servers: Vec::new(),
+                    require_mcp_attach_verification: true,
                 },
             )
             .await
@@ -2181,6 +2187,7 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
                 constraints: Default::default(),
                 mailbox_tools: None,
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             },
         )
         .await

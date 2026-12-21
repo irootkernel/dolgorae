@@ -1943,44 +1943,25 @@ unconstrained `Gul` or `Haeryong` behavior, removing deprecated
 
 ### TASK-153: Allow Opt-In Unverified Caller MCP Forwarding Across All Five Drivers
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-039`.
 
-Update `docs/specs/README.md` (§11.1, §13.4, §13.6), `ADR-002` Decision 5
-(adding the `zcode-app` `0.18.4` `ToolList::Deny` exception—requiring
-`config_isolation` for enforced `tool_surface`/`network_access: false`/
-`web_search: false`, plus `Bash` removal for enforced `write_scope`/
-`read_roots`—and defining `evidence == "unverified"` semantics where
-`attached: true` means declared-and-forwarded and `tool_count: 0` means
-unknown), `ADR-005` Decision 9,
+Result: Synchronized `docs/specs/README.md` (§11.1, §13.3, §13.4, §13.6),
+`ADR-002` §5, `ADR-005` §9,
 `docs/protocol/{openapi-v2.yaml,mcp-v2.md,drivers-v2.md,provider-differences.md}`,
-`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md` (`v0.2.1 - Unreleased`)
-first. Add `caller_mcp_attach_verification:
-Option<bool>` to `DriverFeatures` (`Some(true)` on `codex-app` and
-`claude-wire`; `Some(false)` on `agy-acp`, `grok-acp`, and `zcode-app`, updating
-`crates/dolgorae-spi/src/lib.rs:2683`, all five drivers' `probe()` and
-`tests/conformance.rs`, `negative_controls.rs`, and
-`constraint_negative_controls.rs` (`L114` `expectations().features`, `L200` mock
-`probe()`) without changing shared conformance logic
-or deprecated `DriverCapabilities` booleans). Add `require_mcp_attach_verification:
-bool` (default `true`) on `CreateSessionRequest` (updating struct literals in
-`dolgorae-cli/src/commands.rs:324` and `dolgorae-mcp/src/tools.rs:791`) and
-External Host MCP `dolgorae_session_start` (defaulting to `true` only when
-omitted and rejecting explicit JSON `null` or any non-boolean with `400
-BAD_REQUEST` identically on both HTTP and MCP). Keep default
-behavior fail-closed (`501 DRIVER_UNSUPPORTED`), allow launch-time forwarding
-with `effective_settings.mcp_servers.evidence == "unverified"` on drivers
-without synchronous attach verification only when explicitly set to `false`,
-preserve `403 FORBIDDEN_SCOPE` / `400 BAD_REQUEST` / `tool_surface` checks, and
-keep observed attachment failures on `codex-app`, `claude-wire`, or driver RPC
-attach errors fail-closed regardless of the flag.
-
-Verification: core, API, MCP, and 5-driver conformance/offline tests verify
-default rejection, opt-in forwarding (`AQUARIUM_CONTEXT` injection, silent
-`allow` rule, `evidence: "unverified"`), strict fail-closed behavior on observed
-attach failures and explicit JSON `null` / non-boolean values on both HTTP and
-MCP, capability reporting on
-`GET /v2/capabilities`, zero banned-term leakage, and full `make test`.
+`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md` (`v0.2.1 - Unreleased`);
+added `DriverFeatures.caller_mcp_attach_verification` (`Some(true)` on
+`codex-app` and `claude-wire`, `Some(false)` on `agy-acp`, `grok-acp`, and
+`zcode-app`, leaving deprecated `DriverCapabilities` booleans and shared
+conformance logic untouched); added strict-boolean
+`CreateSessionRequest.require_mcp_attach_verification` (default `true`;
+omitted -> `true`, explicit JSON `null` or non-boolean -> `400 BAD_REQUEST` on
+both HTTP and External Host MCP `dolgorae_session_start`); gated pre-spawn and
+post-handshake `Unverified` rejection on `require_mcp_attach_verification`
+while keeping `!caps.mcp_injection_supported()`, `403 FORBIDDEN_SCOPE`,
+`400 BAD_REQUEST`, `tool_surface`, and observed attach failures fail-closed;
+and verified with core, API, MCP, and 5-driver offline tests plus
+`check_v2_guards.py` and full `make test`.
 
 ### TASK-154: Poll Past Transient macOS Zombie `EPERM` During `PGID` Teardown (`DF-V2-010`)
 

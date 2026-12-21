@@ -354,6 +354,7 @@ fn base_req(ws: &Path, driver: &str, access: AccessMode) -> CreateSessionRequest
         context_refs: Vec::new(),
         constraints: SessionConstraints::default(),
         mcp_servers: Vec::new(),
+        require_mcp_attach_verification: true,
     }
 }
 
@@ -3263,4 +3264,309 @@ async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
         closed.effective_settings.model.value.as_deref(),
         Some("claude-sonnet-closed")
     );
+}
+
+#[tokio::test]
+async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invariants() {
+    use dolgorae_spi::{
+        NativeToolGroup, ToolSurfaceConstraint, ToolSurfaceEnforcer, ToolSurfaceForm,
+        ToolSurfaceReport,
+    };
+    let home = TempDir::new("core-t153-home");
+    let ws = TempDir::new("core-t153-ws");
+    let secret = "CORE_T153_SECRET_SENTINEL_7e1c9d";
+
+    // Serde strict-bool validation on CreateSessionRequest: omitted -> true, false -> false,
+    // explicit null or non-boolean -> error.
+    let omitted: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+        "workspace": ws.path(),
+        "driver": "drv-noattach"
+    }))
+    .expect("omitted require_mcp_attach_verification defaults to true");
+    assert!(omitted.require_mcp_attach_verification);
+    let explicit_false: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+        "workspace": ws.path(),
+        "driver": "drv-noattach",
+        "require_mcp_attach_verification": false
+    }))
+    .expect("explicit false deserializes");
+    assert!(!explicit_false.require_mcp_attach_verification);
+    for bad in [
+        serde_json::Value::Null,
+        serde_json::json!("false"),
+        serde_json::json!(1),
+        serde_json::json!([]),
+    ] {
+        let res = serde_json::from_value::<CreateSessionRequest>(serde_json::json!({
+            "workspace": ws.path(),
+            "driver": "drv-noattach",
+            "require_mcp_attach_verification": bad
+        }));
+        assert!(
+            res.is_err(),
+            "non-boolean require_mcp_attach_verification must fail deserialization"
+        );
+    }
+
+    let unverified_list_eff = EffectiveSettings {
+        auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+        mcp_servers: EffectiveSetting::unverified(Some(vec![AttachedMcpServer {
+            name: "docs".into(),
+            attached: true,
+            tool_count: 0,
+            runs_outside_provider_sandbox: true,
+        }])),
+        approval_behavior: EffectiveSetting::for_approval_with_mcp(
+            ApprovalPolicy::AutoDeny,
+            None,
+            McpAllowEnforcer::Dolgorae,
+        ),
+        tool_surface: EffectiveSetting::dolgorae_enforced(ToolSurfaceReport {
+            native_tools: Some(NativeToolGroup::WorkspaceFiles),
+            allowed_mcp_servers: vec!["docs".into()],
+            form: ToolSurfaceForm::Removed,
+            enforcer: ToolSurfaceEnforcer::Provider,
+            remaining_native_tools: vec!["Read".into()],
+        }),
+        ..EffectiveSettings::default()
+    };
+    let drv_noattach = ConfigurableDriver::without_caller_mcp_attach_verification(
+        "drv-noattach",
+        true,
+        unverified_list_eff,
+    );
+    let drv_unv_null = ConfigurableDriver::without_caller_mcp_attach_verification(
+        "drv-unv-null",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+    let drv_nomcp = ConfigurableDriver::without_mcp_injection(
+        "drv-nomcp",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            ..EffectiveSettings::default()
+        },
+    );
+    // Verifying driver that observes an explicit attach failure (`attached: false`).
+    let drv_reported_fail = ConfigurableDriver::new(
+        "drv-reported-fail",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            mcp_servers: EffectiveSetting::provider_reported(vec![AttachedMcpServer {
+                name: "docs".into(),
+                attached: false,
+                tool_count: 0,
+                runs_outside_provider_sandbox: true,
+            }]),
+            ..EffectiveSettings::default()
+        },
+    );
+    // Verifying driver that reports an empty list for a declared server.
+    let drv_reported_missing = ConfigurableDriver::new(
+        "drv-reported-missing",
+        true,
+        EffectiveSettings {
+            auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
+            mcp_servers: EffectiveSetting::provider_reported(Vec::new()),
+            ..EffectiveSettings::default()
+        },
+    );
+
+    let engine = CoreEngine::new(
+        CoreConfig::new(home.path().to_path_buf()),
+        vec![
+            Arc::clone(&drv_noattach) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_unv_null) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_nomcp) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_reported_fail) as Arc<dyn AgentDriver>,
+            Arc::clone(&drv_reported_missing) as Arc<dyn AgentDriver>,
+        ],
+    )
+    .await
+    .expect("engine");
+
+    let entry = McpServerInjection {
+        name: "docs".into(),
+        command: PathBuf::from("/usr/local/bin/mcp-docs"),
+        args: vec!["--stdio".into()],
+        env: BTreeMap::from([
+            ("SECRET_KEY".into(), secret.into()),
+            (
+                dolgorae_core::AQUARIUM_CONTEXT_ENV.into(),
+                "caller-spoofed".into(),
+            ),
+        ]),
+    };
+
+    // 1. Default require_mcp_attach_verification=true still fails pre-spawn with 501.
+    {
+        let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
+        r.mcp_servers = vec![entry.clone()];
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("default fail-closed");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported);
+        assert_eq!(drv_noattach.starts.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Opt-in require_mcp_attach_verification=false forwards on drv-noattach and preserves
+    //    SettingEvidence::Unverified + AQUARIUM_CONTEXT overwrite + zero secret leak.
+    let snap = {
+        let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
+        r.approval_policy = Some(ApprovalPolicy::AutoDeny);
+        r.context_refs = vec!["aq:doksuri:task:t153".into()];
+        r.mcp_servers = vec![entry.clone()];
+        r.require_mcp_attach_verification = false;
+        engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect("opt-in unverified forward succeeds")
+    };
+    assert_eq!(drv_noattach.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        snap.effective_settings.mcp_servers,
+        EffectiveSetting::unverified(Some(vec![AttachedMcpServer {
+            name: "docs".into(),
+            attached: true,
+            tool_count: 0,
+            runs_outside_provider_sandbox: true,
+        }]))
+    );
+    let launched = drv_noattach
+        .last_spec
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("spec");
+    let launched_docs = launched
+        .mcp_servers
+        .iter()
+        .find(|s| s.name == "docs")
+        .expect("docs forwarded");
+    assert_eq!(
+        launched_docs.env.get("SECRET_KEY").map(String::as_str),
+        Some(secret)
+    );
+    let injected_ctx = launched_docs
+        .env
+        .get(dolgorae_core::AQUARIUM_CONTEXT_ENV)
+        .expect("AQUARIUM_CONTEXT injected");
+    assert!(
+        injected_ctx.contains("aq:doksuri:task:t153"),
+        "expected composed AQUARIUM_CONTEXT, got {injected_ctx}"
+    );
+    assert!(!injected_ctx.contains("caller-spoofed"));
+    assert!(!serde_json::to_string(&snap).unwrap().contains(secret));
+
+    // 3. Unverified driver returning value=None still produces truthful unverified AttachedMcpServer
+    //    metadata with runs_outside_provider_sandbox=true.
+    {
+        let mut r = base_req(ws.path(), "drv-unv-null", AccessMode::ReadOnly);
+        r.mcp_servers = vec![entry.clone()];
+        r.require_mcp_attach_verification = false;
+        let s = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect("unverified null populates metadata");
+        assert_eq!(
+            s.effective_settings.mcp_servers,
+            EffectiveSetting::unverified(Some(vec![AttachedMcpServer {
+                name: "docs".into(),
+                attached: true,
+                tool_count: 0,
+                runs_outside_provider_sandbox: true,
+            }]))
+        );
+    }
+
+    // 4. Observed attach failures on verifying drivers STAY fail-closed (501) even when
+    //    require_mcp_attach_verification=false.
+    for (drv_id, drv) in [
+        ("drv-reported-fail", &drv_reported_fail),
+        ("drv-reported-missing", &drv_reported_missing),
+    ] {
+        let mut r = base_req(ws.path(), drv_id, AccessMode::ReadOnly);
+        r.mcp_servers = vec![entry.clone()];
+        r.require_mcp_attach_verification = false;
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("observed attach failure must stay fail-closed");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported, "driver={drv_id}");
+        assert_eq!(drv.closes.load(Ordering::SeqCst), 1, "driver={drv_id}");
+    }
+
+    // 5. Unconditional guards remain enforced when require_mcp_attach_verification=false:
+    //    - !caps.mcp_injection_supported() -> 501 before spawn
+    //    - invalid mcp_servers (reserved "dolgorae") -> 400
+    //    - ScopedActor -> 403
+    //    - tool_surface.allowed_mcp_servers mismatch (required: true) -> 501
+    {
+        let mut r = base_req(ws.path(), "drv-nomcp", AccessMode::ReadOnly);
+        r.mcp_servers = vec![entry.clone()];
+        r.require_mcp_attach_verification = false;
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("no mcp injection still rejected");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported);
+        assert_eq!(drv_nomcp.starts.load(Ordering::SeqCst), 0);
+    }
+    {
+        let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
+        let mut bad = entry.clone();
+        bad.name = INTERNAL_MAILBOX_MCP_SERVER.into();
+        r.mcp_servers = vec![bad];
+        r.require_mcp_attach_verification = false;
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("reserved name still rejected");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+    {
+        let mut parent_req = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
+        parent_req.allow_delegation = true;
+        let parent = engine
+            .create_session(&CallerContext::ExternalHost, parent_req)
+            .await
+            .expect("parent");
+        let tok = engine
+            .mint_actor_token(&CallerContext::ExternalHost, &parent.session_id)
+            .await
+            .expect("mint");
+        let scope = engine.authenticate_actor_token(&tok).await.expect("auth");
+        let mut scoped_req = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
+        scoped_req.parent_session_id = Some(parent.session_id);
+        scoped_req.mcp_servers = vec![entry.clone()];
+        scoped_req.require_mcp_attach_verification = false;
+        let err = engine
+            .create_session(&CallerContext::ScopedActor(scope), scoped_req)
+            .await
+            .expect_err("scoped actor still forbidden");
+        assert_eq!(err.code, ErrorCode::ForbiddenScope);
+    }
+    {
+        let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
+        r.mcp_servers = vec![entry];
+        r.require_mcp_attach_verification = false;
+        r.constraints.tool_surface = Some(Constraint {
+            value: ToolSurfaceConstraint {
+                native_tools: NativeToolGroup::WorkspaceFiles,
+                allowed_mcp_servers: Vec::new(),
+            },
+            required: true,
+        });
+        let err = engine
+            .create_session(&CallerContext::ExternalHost, r)
+            .await
+            .expect_err("tool_surface.allowed_mcp_servers still enforced");
+        assert_eq!(err.code, ErrorCode::DriverUnsupported);
+    }
 }

@@ -171,6 +171,7 @@ impl AgentDriver for ZcodeAppDriver {
                 read_roots: Some(true),
                 web_tool_mode: WebToolMode::SearchOnly,
                 workspace_file_deletion: Some(false),
+                caller_mcp_attach_verification: Some(false),
             },
         ))
     }

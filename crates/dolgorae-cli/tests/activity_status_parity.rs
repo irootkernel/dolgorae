@@ -891,3 +891,319 @@ async fn five_driver_activity_status_parity_live_opt_in() {
     daemon.stop_sigterm();
     zcode_daemon.stop_sigterm();
 }
+
+/// Offline 5-driver end-to-end verification for `TASK-153`:
+/// - `GET /v2/capabilities` advertises `features.caller_mcp_attach_verification` accurately
+///   across all five drivers (`true` on `codex-app` & `claude-wire`, `false` on `agy-acp`,
+///   `grok-acp`, and `zcode-app`).
+/// - Default / `true` rejects caller `mcp_servers` with `501 DRIVER_UNSUPPORTED` on
+///   `agy-acp`, `grok-acp`, and `zcode-app`.
+/// - Explicit `require_mcp_attach_verification: false` launches, forwards `AQUARIUM_CONTEXT`
+///   into `mcpServers[].env`, applies the silent `allow` rule under `auto_deny`, and reports
+///   `effective_settings.mcp_servers.evidence == "unverified"` (`attached: true, tool_count: 0,
+///   runs_outside_provider_sandbox: true`).
+/// - `zcode-app` rejects invalid MCP server names (`400`) and enforces the `ToolList::Deny`
+///   `config_isolation` requirement when caller `mcp_servers` are present.
+#[tokio::test]
+async fn task153_five_driver_caller_mcp_forwarding_and_capabilities_offline() {
+    let home = TempDir::new("t153-home");
+    let ws = TempDir::new("t153-ws");
+    let bins = TempDir::new("t153-bins");
+    let logs = TempDir::new("t153-logs");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let agy_log = logs.path().join("agy.jsonl");
+    let grok_log = logs.path().join("grok.jsonl");
+    let zcode_log = logs.path().join("zcode.jsonl");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let fake_claude = make_python_wrapper(
+        bins.path(),
+        "fake-claude",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let fake_agy = make_python_wrapper(
+        bins.path(),
+        "fake-agy",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+    let fake_grok = make_python_wrapper(
+        bins.path(),
+        "fake-grok",
+        "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
+    );
+    let fake_zcode = make_fake_zcode(bins.path(), home.path());
+    // Enable JSONL frame recording on fake_zcode_app.py via bundle fake.json.
+    let fake_zcode_cfg_path = fake_zcode.join("Contents/Resources/fake.json");
+    let zcfg = json!({
+        "record": zcode_log.to_str().unwrap(),
+        "expected_key": "fake-zcode-plan-key",
+        "version": "0.18.4",
+    });
+    fs::write(&fake_zcode_cfg_path, serde_json::to_string(&zcfg).unwrap())
+        .expect("write zcode fake.json");
+
+    let envs = [
+        ("DOLGORAE_CODEX_BIN", fake_codex.as_path()),
+        ("DOLGORAE_CLAUDE_BIN", fake_claude.as_path()),
+        ("DOLGORAE_AGY_BIN", fake_agy.as_path()),
+        ("DOLGORAE_GROK_BIN", fake_grok.as_path()),
+        ("DOLGORAE_ZCODE_APP_BUNDLE", fake_zcode.as_path()),
+        (driver_zcode_app::ACCEPT_UNSIGNED_BUNDLE_ENV, Path::new("1")),
+        ("FAKE_AGY_LOG", agy_log.as_path()),
+        ("FAKE_GROK_LOG", grok_log.as_path()),
+        ("HOME", home.path()),
+    ];
+    let daemon = spawn_daemon(home.path(), &sock, &envs);
+    let client = UdsClient::new(sock.clone());
+
+    // 1. Verify GET /v2/capabilities advertises caller_mcp_attach_verification for all 5 drivers.
+    let caps: Value = client
+        .get_json("/v2/capabilities")
+        .await
+        .expect("get capabilities");
+    let drivers = caps["drivers"].as_array().expect("drivers array");
+    for (driver_id, expected_flag) in [
+        ("codex-app", true),
+        ("claude-wire", true),
+        ("agy-acp", false),
+        ("grok-acp", false),
+        ("zcode-app", false),
+    ] {
+        let entry = drivers
+            .iter()
+            .find(|d| d["driver_id"] == driver_id)
+            .unwrap_or_else(|| panic!("missing driver {driver_id} in capabilities: {caps}"));
+        assert_eq!(
+            entry["features"]["caller_mcp_attach_verification"],
+            json!(expected_flag),
+            "driver={driver_id} capabilities mismatch: {entry}"
+        );
+    }
+
+    // 2. Verify all 3 unverified drivers: default/true -> 501; false -> launch + AQUARIUM_CONTEXT
+    //    forwarding + silent allow rule + evidence == "unverified".
+    let canary_secret = "T153_E2E_SECRET_CANARY_991";
+    for (driver_id, log_path) in [
+        ("agy-acp", &agy_log),
+        ("grok-acp", &grok_log),
+        ("zcode-app", &zcode_log),
+    ] {
+        // Default (omitted) and explicit true must fail with 501 DRIVER_UNSUPPORTED.
+        for body in [
+            json!({
+                "workspace": ws.path(),
+                "driver": driver_id,
+                "mcp_servers": [{ "name": "caller_mcp", "command": "/bin/echo" }]
+            }),
+            json!({
+                "workspace": ws.path(),
+                "driver": driver_id,
+                "mcp_servers": [{ "name": "caller_mcp", "command": "/bin/echo" }],
+                "require_mcp_attach_verification": true
+            }),
+        ] {
+            let err = client
+                .post_json::<_, Value>("/v2/sessions", &body)
+                .await
+                .expect_err("default/true must fail closed");
+            assert_eq!(
+                err.code,
+                dolgorae_core::ErrorCode::DriverUnsupported,
+                "driver={driver_id} err={err:?}"
+            );
+        }
+
+        // Opt-in require_mcp_attach_verification: false succeeds.
+        let snap: Value = client
+            .post_json(
+                "/v2/sessions",
+                &json!({
+                    "workspace": ws.path(),
+                    "driver": driver_id,
+                    "access": "read_only",
+                    "approval_policy": "auto_deny",
+                    "mailbox_tools": "self_only",
+                    "context_refs": ["aq:doksuri:task:t153"],
+                    "mcp_servers": [{
+                        "name": "caller_mcp",
+                        "command": "/bin/echo",
+                        "args": ["--stdio"],
+                        "env": { "API_TOKEN": canary_secret }
+                    }],
+                    "require_mcp_attach_verification": false
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("driver={driver_id} opt-in forward failed: {e:?}"));
+        let sid = snap["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            snap["effective_settings"]["mcp_servers"],
+            json!({
+                "value": [{
+                    "name": "caller_mcp",
+                    "attached": true,
+                    "tool_count": 0,
+                    "runs_outside_provider_sandbox": true
+                }],
+                "evidence": "unverified"
+            }),
+            "driver={driver_id} effective_settings.mcp_servers mismatch"
+        );
+        assert_eq!(
+            snap["effective_settings"]["approval_behavior"]["value"]["mcp_allow_enforcer"],
+            "dolgorae",
+            "driver={driver_id} mcp_allow_enforcer mismatch"
+        );
+        assert!(
+            !serde_json::to_string(&snap)
+                .unwrap()
+                .contains(canary_secret),
+            "driver={driver_id} leaked secret in snapshot"
+        );
+
+        // Submit `mcp_allow_mix` turn under `auto_deny`: caller_mcp + dolgorae are silently
+        // allowed while ambient_mcp is denied (exactly 1 denied interaction).
+        let _: Value = client
+            .post_json(
+                &format!("/v2/sessions/{sid}/turns"),
+                &json!({ "text": "mcp_allow_mix" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("driver={driver_id} turn failed: {e:?}"));
+        wait_activity_equals(&client, &sid, &format!("{driver_id}:t153-mcp"), "done").await;
+        let after: Value = client
+            .get_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("get session after turn");
+        assert_eq!(
+            after["effective_settings"]["approval_behavior"]["value"]["denied_interactions_count"],
+            json!(1),
+            "driver={driver_id} expected exactly 1 denied ambient_mcp interaction: {after}"
+        );
+        let _: Value = client
+            .delete_json(&format!("/v2/sessions/{sid}"))
+            .await
+            .expect("close session");
+
+        // Verify the driver wire log received `caller_mcp` with composed AQUARIUM_CONTEXT in env.
+        let raw_log = fs::read_to_string(log_path).unwrap_or_else(|e| {
+            panic!("driver={driver_id} missing log {}: {e}", log_path.display())
+        });
+        let mut saw_caller_mcp_ctx = false;
+        for line in raw_log.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let params = v
+                .pointer("/msg/params")
+                .or_else(|| v.pointer("/frame/params"));
+            if let Some(servers) = params.and_then(|p| p["mcpServers"].as_array()) {
+                for srv in servers {
+                    if srv["name"] == "caller_mcp"
+                        && let Some(env_arr) = srv["env"].as_array()
+                    {
+                        let has_ctx = env_arr.iter().any(|kv| {
+                            kv["name"] == "AQUARIUM_CONTEXT"
+                                && kv["value"]
+                                    .as_str()
+                                    .is_some_and(|s| s.contains("aq:doksuri:task:t153"))
+                        });
+                        if has_ctx {
+                            saw_caller_mcp_ctx = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_caller_mcp_ctx,
+            "driver={driver_id} wire log did not show caller_mcp with AQUARIUM_CONTEXT"
+        );
+    }
+
+    // 3. ZCode-specific invariants with opt-in caller MCP forwarding:
+    //    a) Invalid server name (`__`) rejected with 400 BAD_REQUEST.
+    let bad_zcode_name = client
+        .post_json::<_, Value>(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "zcode-app",
+                "mcp_servers": [{ "name": "bad__name", "command": "/bin/echo" }],
+                "require_mcp_attach_verification": false
+            }),
+        )
+        .await
+        .expect_err("zcode double-underscore server name must fail");
+    assert_eq!(bad_zcode_name.code, dolgorae_core::ErrorCode::BadRequest);
+
+    //    b) Enforced `tool_surface` with non-empty caller `mcp_servers` switches ZCode to
+    //       `ToolList::Deny`, so omitting `config_isolation` fails 501 while enabling
+    //       `config_isolation: { value: true, required: true }` succeeds.
+    let zcode_no_iso = client
+        .post_json::<_, Value>(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "zcode-app",
+                "access": "read_only",
+                "constraints": {
+                    "tool_surface": {
+                        "value": { "native_tools": "workspace_files", "allowed_mcp_servers": ["caller_mcp"] },
+                        "required": true
+                    }
+                },
+                "mcp_servers": [{ "name": "caller_mcp", "command": "/bin/echo" }],
+                "require_mcp_attach_verification": false
+            }),
+        )
+        .await
+        .expect_err("zcode required tool_surface with caller mcp without config_isolation must fail");
+    assert_eq!(
+        zcode_no_iso.code,
+        dolgorae_core::ErrorCode::DriverUnsupported
+    );
+
+    let zcode_with_iso: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "zcode-app",
+                "access": "read_only",
+                "constraints": {
+                    "config_isolation": { "value": true, "required": true },
+                    "tool_surface": {
+                        "value": { "native_tools": "workspace_files", "allowed_mcp_servers": ["caller_mcp"] },
+                        "required": true
+                    }
+                },
+                "mcp_servers": [{ "name": "caller_mcp", "command": "/bin/echo" }],
+                "require_mcp_attach_verification": false
+            }),
+        )
+        .await
+        .expect("zcode required tool_surface with config_isolation + caller mcp succeeds");
+    assert_eq!(
+        zcode_with_iso["effective_settings"]["tool_surface"]["evidence"],
+        "dolgorae_enforced"
+    );
+    assert_eq!(
+        zcode_with_iso["effective_settings"]["mcp_servers"]["evidence"],
+        "unverified"
+    );
+    let _: Value = client
+        .delete_json(&format!(
+            "/v2/sessions/{}",
+            zcode_with_iso["session_id"].as_str().unwrap()
+        ))
+        .await
+        .expect("close isolated zcode session");
+
+    daemon.stop_sigterm();
+}

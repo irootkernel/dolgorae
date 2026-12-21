@@ -155,6 +155,10 @@ fn external_host_tools() -> Vec<Value> {
                                 }
                             }
                         }
+                    },
+                    "require_mcp_attach_verification": {
+                        "type": "boolean",
+                        "default": true
                     }
                 }
             }),
@@ -565,6 +569,11 @@ async fn dispatch_external_tool(
                     "mcp_servers",
                 )?
                 .unwrap_or_default(),
+                require_mcp_attach_verification: opt_strict_bool(
+                    &args,
+                    "require_mcp_attach_verification",
+                    true,
+                )?,
             };
             let snap: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
             snapshot_to_mcp_val(snap)
@@ -805,6 +814,7 @@ async fn dispatch_scoped_tool(
                 context_refs: Vec::new(),
                 constraints: Default::default(),
                 mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
             };
             let child: SessionSnapshot = client.post_json("/v2/sessions", &req).await?;
             let turn_req = SubmitTurnRequest {
@@ -1065,6 +1075,14 @@ fn opt_deser<T: serde::de::DeserializeOwned>(
         None | Some(Value::Null) => Ok(None),
         Some(v) => serde_json::from_value(v.clone())
             .map(Some)
+            .map_err(|e| CoreError::bad_request(format!("invalid field '{key}': {e}"))),
+    }
+}
+
+fn opt_strict_bool(args: &Value, key: &str, default: bool) -> Result<bool, CoreError> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => serde_json::from_value::<bool>(v.clone())
             .map_err(|e| CoreError::bad_request(format!("invalid field '{key}': {e}"))),
     }
 }

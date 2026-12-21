@@ -74,6 +74,7 @@ fn mock_features() -> DriverFeatures {
         read_roots: Some(false),
         web_tool_mode: WebToolMode::Unknown,
         workspace_file_deletion: Some(true),
+        caller_mcp_attach_verification: Some(true),
     }
 }
 

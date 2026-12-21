@@ -143,6 +143,7 @@ impl ConformanceDriverFactory for CodexConformanceFactory {
                 read_roots: Some(false),
                 web_tool_mode: WebToolMode::SearchAndFetch,
                 workspace_file_deletion: Some(true),
+                caller_mcp_attach_verification: Some(true),
             },
             session_capabilities: SessionCapabilities {
                 resume: Some(true),

@@ -101,6 +101,7 @@ impl AgentDriver for GrokAcpDriver {
                 read_roots: Some(false),
                 web_tool_mode: WebToolMode::Unknown,
                 workspace_file_deletion: Some(false),
+                caller_mcp_attach_verification: Some(false),
             },
         ))
     }

@@ -279,7 +279,7 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints`, `mcp_servers`, or `inline_instructions` fields, supplying both `role` and `inline_instructions` (or invalid `inline_instructions` name, empty/whitespace text, `> 64 KiB` text, or missing `driver`), disallowed `mailbox_tools` profile combinations (`none`/`self_only` on a delegating root or child, or `full` on a non-delegating root), External Host mailbox `from_session_id == session_id` spoofing, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints`, `mcp_servers`, or `inline_instructions` fields, explicit `null` or non-boolean `require_mcp_attach_verification`, supplying both `role` and `inline_instructions` (or invalid `inline_instructions` name, empty/whitespace text, `> 64 KiB` text, or missing `driver`), disallowed `mailbox_tools` profile combinations (`none`/`self_only` on a delegating root or child, or `full` on a non-delegating root), External Host mailbox `from_session_id == session_id` spoofing, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, `self_only` actor calling any non-mailbox route/tool or another session's mailbox, or scoped actor attempting to purge sessions or attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
@@ -375,6 +375,12 @@ flags from Stage 1:
     natively (`true` on `codex-app` via `apply_patch`; `false` on `claude-wire`,
     `agy-acp`, `grok-acp`, and `zcode-app`, which have no native file-delete tool;
     `TASK-110`, `TASK-113`, `TASK-116`, `TASK-146`, `TASK-149`).
+  - `caller_mcp_attach_verification`: whether the driver synchronously verifies
+    caller-declared `mcp_servers` attachment before a turn runs (`true` on
+    `codex-app` and `claude-wire`; `false` on `agy-acp`, `grok-acp`, and
+    `zcode-app`, which accept launch-time forwarding only when the caller
+    explicitly sets `require_mcp_attach_verification: false` per Section 13.6;
+    `TASK-153`).
   - `qualified_versions`: plain list of verified provider CLI version strings
     (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
     and receives versions only after end-to-end live driver verification passes
@@ -719,7 +725,8 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
   `mcp_servers` must be named in `tool_surface.allowed_mcp_servers`; once
   permitted there (or when `tool_surface` is omitted), attaching a
   caller-declared MCP server does not downgrade `tool_surface`, `write_scope`,
-  or `network_access` (Section 13.6). Dolgorae's auto-injected internal
+  or `network_access` (Section 13.6; except the `zcode-app` `0.18.4`
+  `toolDenylist` case below and in Sections 13.4 and 13.6). Dolgorae's auto-injected internal
   `"dolgorae"` mailbox MCP server is governed by delegation policy and
   `mailbox_tools` profile (`allow_delegation`, `parent_session_id`,
   `mailbox_tools`) rather than `tool_surface.allowed_mcp_servers`, so a
@@ -747,17 +754,22 @@ environment scrubbing on every spawn), `TASK-124` (Codex), `TASK-133` (Agy), `TA
     fail-closed without retrying; residual saved user permission grants and
     file-backed OAuth isolation are tracked in `DF-V2-008`).
   - On ZCode (`0.18.4`), `driver-zcode-app` sends an exact `toolAllowlist` only when
-    nothing but read and search tools remains, because ZCode runs every tool that
-    an allowlist names without asking for approval. When `Write`, `Edit`, or another
-    tool that needs approval remains, or when the mailbox server is injected, it
-    sends a `toolDenylist` instead, which is enforced only with `config_isolation`
-    on the characterized version.
-    `write_scope` also needs `config_isolation` and a tool surface without the
-    shell and subagents (`ADR-005` Decision 9). A prompt that starts with
-    `/rewind` or `/fork` is refused with `DRIVER_UNSUPPORTED`, because ZCode would
-    change workspace files without asking for approval. ZCode also approves `Write`
-    and `Edit` under `.zcode/workflow-drafts` in the workspace by itself, so every
-    read-only session starts without these two tools.
+    nothing but read and search tools remains and no MCP server is injected, because
+    ZCode runs every tool that an allowlist names without asking for approval. When
+    `Write`, `Edit`, or another tool that needs approval remains, or when the mailbox
+    server or any caller-declared `mcp_servers` entry is injected, it sends a
+    `toolDenylist` instead, which is enforced only with `config_isolation` on the
+    characterized version (`0.18.4`). Consequently, on `zcode-app` `0.18.4` with
+    non-empty `mcp_servers`, enforced (`required: true`) `tool_surface`,
+    `network_access: false`, or `web_search: false` requires
+    `config_isolation: { value: true, required: true }`, and enforced `write_scope`
+    or `read_roots` requires both `config_isolation: { value: true, required: true }`
+    and a constraint that removes `Bash` (`Agent` is removed automatically under
+    `toolDenylist`, `ADR-002` Decision 5 and `ADR-005` Decision 9). A prompt that
+    starts with `/rewind` or `/fork` is refused with `DRIVER_UNSUPPORTED`, because
+    ZCode would change workspace files without asking for approval. ZCode also
+    approves `Write` and `Edit` under `.zcode/workflow-drafts` in the workspace by
+    itself, so every read-only session starts without these two tools.
   - Whenever remaining native tools outside the requested surface,
     prompt-bypass paths, or unverified provider boundaries (including Agy
     `1.5.25`'s prompt-free `read`/`search_web`/`invoke_subagent` and
@@ -854,10 +866,14 @@ workspace-editing verification).*
   `tool_surface` evaluate the provider's built-in tools and sandbox boundaries,
   attaching a caller-declared MCP server does **not** downgrade those effective
   settings to `"evidence": "unverified"`, fail `required: true`, or invalidate
-  this built-in-tool workspace-editing guarantee; the fact that external MCP
-  servers execute outside the provider sandbox on every provider that accepts
-  them (`zcode-app` refuses caller-supplied servers) is reported separately as
-  factual metadata on `mcp_servers` (Section 13.6).
+  this built-in-tool workspace-editing guarantee (subject to the `zcode-app`
+  `0.18.4` `ToolList::Deny` exception in Section 13.3/13.6 where non-empty
+  `mcp_servers` requires `config_isolation: { value: true, required: true }`
+  for enforced `tool_surface`/`network_access: false`/`web_search: false`, plus
+  `Bash` removal for enforced `write_scope`/`read_roots`); the fact that
+  external MCP servers execute outside the provider sandbox on every provider
+  that accepts them is reported separately as factual metadata on `mcp_servers`
+  (Section 13.6).
   Wherever attached `read_roots` writes lack an explicit enforcement mechanism
   (including Claude `--restricted` with `--add-dir` unless driver-side write
   denial covers all write paths), `read_roots` follows the `required` /
@@ -898,27 +914,59 @@ workspace-editing verification).*
 ### 13.6 Caller-Supplied MCP Servers, `allow` Rule, and Secret Protection
 
 *Implementing Tasks: `TASK-126` (SPI/core/API/MCP/Codex), `TASK-133` (Agy),
-`TASK-134` (Claude).*
+`TASK-134` (Claude), `TASK-153` (opt-in unverified forwarding and
+`DriverFeatures.caller_mcp_attach_verification`).*
 
 - External-host callers may declare stdio `mcp_servers` (`name`, `command`,
   optional `args`, optional `env`, rejecting unknown fields) at session
-  creation. Invalid entries (empty or surrounding-whitespace `name`, reserved
-  `"dolgorae"`, duplicate `name`, empty `command`, or invalid `env` keys) fail
-  with `400 BAD_REQUEST`. Scoped actors (`DOLGORAE_ACTOR_TOKEN`) cannot attach
-  caller-supplied `mcp_servers` (`403 FORBIDDEN_SCOPE`). Caller-supplied
-  `mcp_servers` are launch-time only and are never persisted to SQLite;
-  `ResumeSessionRequest` does not replay them, so a resumed session retains
-  only Dolgorae's internal `"dolgorae"` mailbox injection (when applicable) and
-  reports `effective_settings.mcp_servers.value = []`. Dolgorae injects the
-  session's composed `AQUARIUM_CONTEXT` into every `McpServerInjection.env`
-  entry (overwriting any caller-supplied `AQUARIUM_CONTEXT` key).
-- **Attachment failure and sandbox metadata**: If the driver does not support
-  MCP injection or any caller-declared MCP server fails to attach, session
-  creation fails before a turn runs (`501 DRIVER_UNSUPPORTED`). Attached
-  caller-declared servers, their tool counts (`tool_count`), and separate
-  factual metadata (`runs_outside_provider_sandbox: true`) recording that
-  caller-declared external MCP servers execute outside the provider sandbox are
-  reported in effective settings (`mcp_servers`).
+  creation, together with optional boolean `require_mcp_attach_verification`
+  (default `true`; strict boolean on both HTTP `POST /v2/sessions` and External
+  Host MCP `dolgorae_session_start`, where omitting the key defaults to `true`
+  and passing explicit JSON `null` or any non-boolean fails with
+  `400 BAD_REQUEST`). Invalid entries (empty or surrounding-whitespace `name`,
+  reserved `"dolgorae"`, duplicate `name`, empty `command`, or invalid `env`
+  keys; plus on `zcode-app`, names outside `[A-Za-z0-9_-]+`, containing `__`,
+  or starting/ending with `_` so `mcp__<server>__<tool>` parsing stays
+  unambiguous) fail with `400 BAD_REQUEST`. Scoped actors
+  (`DOLGORAE_ACTOR_TOKEN`) cannot attach caller-supplied `mcp_servers`
+  (`403 FORBIDDEN_SCOPE`), regardless of `require_mcp_attach_verification`.
+  Caller-supplied `mcp_servers` are launch-time only and are never persisted to
+  SQLite; `ResumeSessionRequest` does not replay them, so a resumed session
+  retains only Dolgorae's internal `"dolgorae"` mailbox injection (when
+  applicable) and reports `effective_settings.mcp_servers.value = []`. Dolgorae
+  injects the session's composed `AQUARIUM_CONTEXT` into every
+  `McpServerInjection.env` entry (overwriting any caller-supplied
+  `AQUARIUM_CONTEXT` key).
+- **Attachment verification, opt-in unverified forwarding, and sandbox
+  metadata**:
+  - If the driver does not support MCP injection (`!mcp_injection_supported()`),
+    session creation always fails pre-spawn with `501 DRIVER_UNSUPPORTED`,
+    regardless of `require_mcp_attach_verification`.
+  - When `require_mcp_attach_verification` is omitted or `true` (default),
+    drivers with `supports_caller_mcp_attach_verification() == false`
+    (`agy-acp`, `grok-acp`, `zcode-app`) fail closed pre-spawn with
+    `501 DRIVER_UNSUPPORTED`, and any session whose post-handshake
+    `effective_settings.mcp_servers.evidence` is `"unverified"` fails with
+    `501 DRIVER_UNSUPPORTED` before a turn runs.
+  - When the caller explicitly passes `require_mcp_attach_verification: false`,
+    drivers that support MCP injection without synchronous attach verification
+    (`agy-acp`, `grok-acp`, `zcode-app`) launch and forward `mcp_servers`
+    (including injected `AQUARIUM_CONTEXT`) onto their session-open wire
+    request, reporting `effective_settings.mcp_servers.evidence = "unverified"`.
+    Under `evidence == "unverified"`, the existing `AttachedMcpServer` wire
+    shape (`attached: true, tool_count: 0, runs_outside_provider_sandbox: true`)
+    is preserved with explicit semantics: `attached: true` means *"declared and
+    forwarded at launch (attachment not synchronously verified)"*,
+    `tool_count: 0` means *"unknown (not synchronously observable)"*, and
+    `runs_outside_provider_sandbox: true` records that external MCP servers run
+    outside the provider sandbox.
+  - Observed attachment failures always remain fail-closed
+    (`501 DRIVER_UNSUPPORTED`) regardless of `require_mcp_attach_verification`:
+    if the driver rejects attachment during launch (`DriverError::Unsupported`)
+    or returns `evidence != "unverified"` (`provider_reported` /
+    `dolgorae_enforced`) where any caller-declared server is missing or reports
+    `attached: false` (for example on `codex-app` or `claude-wire`), session
+    creation fails before a turn runs.
 - **Provider-boundary constraint independence**: `write_scope`,
   `network_access`, and `tool_surface` evaluate the provider's built-in tools
   and sandbox boundaries. When `tool_surface` is requested, caller-declared
@@ -926,7 +974,15 @@ workspace-editing verification).*
   Dolgorae's internal `"dolgorae"` mailbox server is excluded); once permitted
   there (or when `tool_surface` is omitted), attaching a caller-declared MCP
   server does **not** downgrade `write_scope`, `network_access`, or
-  `tool_surface` to `"evidence": "unverified"` or fail `required: true`.
+  `tool_surface` to `"evidence": "unverified"` or fail `required: true`, with
+  one characterized exception on `zcode-app` `0.18.4` (`ADR-002` Decision 5,
+  `ADR-005` Decision 9): non-empty `mcp_servers` switches ZCode tool filtering
+  from `ToolList::Allow` to `ToolList::Deny`, so enforced (`required: true`)
+  `tool_surface`, `network_access: false`, or `web_search: false` requires
+  `config_isolation: { value: true, required: true }`, and enforced
+  `write_scope` or `read_roots` requires both
+  `config_isolation: { value: true, required: true }` and a constraint that
+  removes `Bash` (`Agent` is removed automatically under `ToolList::Deny`).
 - **`allow` rule**: Allows approval-only tool-call requests to caller-declared
   MCP servers and Dolgorae's own injected mailbox server (`"dolgorae"`) to
   execute under any approval policy without surfacing an interaction, reporting
@@ -942,10 +998,10 @@ workspace-editing verification).*
   `session/new` silently accepts missing MCP binaries without attach status, an
   unremoved ambient server whose name collides with a declared server or
   `"dolgorae"` or shares a `<server>_*` prefix remains a documented
-  protocol-namespace residual and `supports_caller_mcp_attach_verification()`
-  remains `false`). Because caller-supplied MCP servers execute outside the
-  provider sandbox on every provider that accepts them
-  (`docs/protocol/drivers-v2.md` row 16; `zcode-app` refuses them), `allow`
+  protocol-namespace residual when Group 1 `config_isolation` is not active and
+  `supports_caller_mcp_attach_verification()` remains `false`). Because
+  caller-supplied MCP servers execute outside the provider sandbox on every
+  provider that accepts them (`docs/protocol/drivers-v2.md` row 16), `allow`
   governs approval bypass only and makes no claim of provider sandbox enforcement
   over external MCP server side effects.
 - **Secret protection**: MCP `env` values MUST NEVER appear in CLI `argv`,
