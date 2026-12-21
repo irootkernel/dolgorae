@@ -1,0 +1,8 @@
+# Dolgorae Repository-Local Isolation & Scratch Configuration Template (First Impact ADR-0018)
+# Copy to `config.yaml` (gitignored) to record a machine-local scratch path convention.
+# Never store secrets, credentials, or delivery/roadmap SOT here.
+# Note: Dolgorae and its tests do not read `config.yaml`; tests always use `std::env::temp_dir()`.
+# Transient Unix domain sockets (.sock) must always bind under short (<103-byte) temp paths on macOS.
+schema: aquarium.repo-config/v1
+# Example (local workstation): /path/to/root/_scratch/dolgorae
+isolation_dir: /path/to/_scratch/dolgorae

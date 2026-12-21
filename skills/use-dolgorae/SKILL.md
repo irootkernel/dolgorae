@@ -25,12 +25,14 @@ workspace expanded to 9 crates in `TASK-108` by adding the shared
 `dolgorae serve` (independent UDS HTTP/1.1 JSON+SSE daemon with
 `LOCAL_PEERCRED` auth; fixed `~/.dolgorae` default home, with explicit
 `--home`/`--socket` selecting a separate same-user instance), `dolgorae mcp
-[--scoped [--mailbox-profile full|self-only]]` (External Host 18-tool mode
-including `dolgorae_turn_list` / `dolgorae_turn_get` and
-`dolgorae_session_purge`, Scoped Actor 7-tool `full` mode, and 2-tool
+[--scoped [--mailbox-profile full|self-only]]` (External Host 19-tool mode
+including `dolgorae_turn_list` / `dolgorae_turn_get` / `dolgorae_turn_result`
+and `dolgorae_session_purge`, Scoped Actor 7-tool `full` mode, and 2-tool
 `self-only` mailbox mode), and human-readable or `--json` CLI subcommands
 (`version`, `driver list|doctor` with top-level `drivers` alias for `driver
-list`, `role list|show`, `session ...` including `activity`, `turns` / `turn-get`,
+list`, `role list|show`, `session ...` including `activity`, `turns` / `turn-get`
+/ `turn-result <session_id> <turn_id>` backed by
+`GET /v2/sessions/{id}/turns/{turn_id}/result`,
 `purge`, additive `activity_status` on snapshots and durable
 `activity_status_changed` SSE/timeline events, persisted `exit_proof` on
 `get`/`close`, paired

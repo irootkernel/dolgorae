@@ -43,8 +43,8 @@ use crate::types::{
     PostMailboxRequest, PurgeSessionResponse, ReplayResult, ResumeSessionRequest, RoleDetail,
     RoleSummary, SchemaValidationResult, SessionEffectiveSettings, SessionEvent, SessionFilter,
     SessionSnapshot, SessionStatus, SizeBounds, SubmitTurnRequest, TimelinePage, TurnAccepted,
-    TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest, WaitSessionsResponse, WriterLease,
-    is_valid_rfc3339, now_rfc3339,
+    TurnListResponse, TurnRecord, TurnResult, WaitMode, WaitSessionsRequest, WaitSessionsResponse,
+    WriterLease, is_valid_rfc3339, now_rfc3339,
 };
 
 const MIN_BROADCAST_CAPACITY: usize = 4;
@@ -1785,6 +1785,21 @@ impl CoreEngine {
         let rec = self.inner.store.get_session_record(session_id).await?;
         authorize_self_or_direct_child(caller, &rec.snapshot)?;
         self.inner.store.get_turn(session_id, turn_id).await
+    }
+
+    /// Returns a single turn record with its bounded final post-denial assistant output.
+    pub async fn get_turn_result(
+        &self,
+        caller: &CallerContext,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnResult, CoreError> {
+        if turn_id.trim().is_empty() {
+            return Err(CoreError::bad_request("turn_id must not be empty"));
+        }
+        let rec = self.inner.store.get_session_record(session_id).await?;
+        authorize_self_or_direct_child(caller, &rec.snapshot)?;
+        self.inner.store.get_turn_result(session_id, turn_id).await
     }
 
     /// Returns a bounded (`<= 4 MiB`) timeline page with distinct `highest_cursor`

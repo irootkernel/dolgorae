@@ -9,6 +9,7 @@ development commits.
 
 ### Added
 
+- Add `GET /v2/sessions/{session_id}/turns/{turn_id}/result`, External Host MCP `dolgorae_turn_result`, CLI `dolgorae session turn-result`, and tracked `/config.template.yaml` (gitignoring `/config.yaml`) while keeping status-only turn routes and `SCHEMA_VERSION = 8` unchanged (`TASK-156`).
 - Add `DriverFeatures.caller_mcp_attach_verification` and opt-in `require_mcp_attach_verification` (default `true`, strict boolean) on `POST /v2/sessions` and `dolgorae_session_start` so `agy-acp`, `grok-acp`, and `zcode-app` can forward caller `mcp_servers` at launch with `evidence = "unverified"` while keeping default fail-closed rejection and observed attach failures fail-closed (`TASK-153`).
 - Add `docs/protocol/provider-differences.md`, which shows what works on each of the
   five providers, how their behavior differs, and which one to choose.

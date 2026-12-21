@@ -306,6 +306,10 @@ enum SessionCmd {
         session_id: String,
         turn_id: String,
     },
+    TurnResult {
+        session_id: String,
+        turn_id: String,
+    },
     Interrupt {
         session_id: String,
         turn_id: String,
@@ -592,6 +596,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 session_id,
                 turn_id,
             } => commands::run_session_turn_get(cli.json, &client, &session_id, &turn_id).await,
+            SessionCmd::TurnResult {
+                session_id,
+                turn_id,
+            } => commands::run_session_turn_result(cli.json, &client, &session_id, &turn_id).await,
             SessionCmd::Interrupt {
                 session_id,
                 turn_id,

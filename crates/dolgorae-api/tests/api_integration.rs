@@ -4486,3 +4486,256 @@ async fn api_interaction_answer_relaxed_expected_session_revision_occ_and_valida
 
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn task156_http_turn_result_and_openapi_contract() {
+    use dolgorae_core::{MAX_INLINE_BYTES, TurnRecordStatus, TurnResult};
+
+    // 1. OpenAPI contract & $ref integrity check on docs/protocol/openapi-v2.yaml.
+    let openapi_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/protocol/openapi-v2.yaml");
+    let openapi_src = fs::read_to_string(&openapi_path).expect("read openapi-v2.yaml");
+    let mut paths_count = 0usize;
+    let mut ops_count = 0usize;
+    let mut in_paths = false;
+    let mut in_components = false;
+    let mut cur_comp_section: Option<String> = None;
+    let mut defined_components: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut referenced_components: Vec<(String, String)> = Vec::new();
+    let mut has_turn_result_route = false;
+
+    for line in openapi_src.lines() {
+        if line == "paths:" {
+            in_paths = true;
+            in_components = false;
+            continue;
+        }
+        if line == "components:" {
+            in_paths = false;
+            in_components = true;
+            continue;
+        }
+        if in_paths {
+            if line.starts_with("  /v2/") && line.ends_with(':') {
+                paths_count += 1;
+                if line.trim() == "/v2/sessions/{session_id}/turns/{turn_id}/result:" {
+                    has_turn_result_route = true;
+                }
+            } else if matches!(
+                line,
+                "    get:" | "    post:" | "    delete:" | "    put:" | "    patch:"
+            ) {
+                ops_count += 1;
+            }
+        }
+        if in_components {
+            if line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':') {
+                cur_comp_section = Some(line.trim().trim_end_matches(':').to_owned());
+            } else if line.starts_with("    ")
+                && !line.starts_with("     ")
+                && line.ends_with(':')
+                && let Some(ref sec) = cur_comp_section
+            {
+                defined_components
+                    .insert((sec.clone(), line.trim().trim_end_matches(':').to_owned()));
+            }
+        }
+        if line.contains("$ref:")
+            && let Some(pos) = line.find("#/components/")
+        {
+            let tail = &line[pos + "#/components/".len()..];
+            let ref_part: String = tail
+                .chars()
+                .take_while(|c| !matches!(c, '"' | '\'' | ' ' | '}'))
+                .collect();
+            if let Some((sec, name)) = ref_part.split_once('/') {
+                referenced_components.push((sec.to_owned(), name.to_owned()));
+            }
+        }
+    }
+    assert!(
+        has_turn_result_route,
+        "missing turn result path in openapi-v2.yaml"
+    );
+    assert!(openapi_src.contains("operationId: getTurnResult"));
+    assert_eq!(paths_count, 22, "expected 22 OpenAPI v2 path routes");
+    assert_eq!(ops_count, 27, "expected 27 OpenAPI v2 HTTP operations");
+    for (sec, name) in referenced_components {
+        assert!(
+            defined_components.contains(&(sec.clone(), name.clone())),
+            "unresolved OpenAPI $ref #/components/{sec}/{name}"
+        );
+    }
+
+    // 2. Live HTTP UDS tests for GET /v2/sessions/{session_id}/turns/{turn_id}/result.
+    let home = TempDir::new("t156-http-home");
+    let ws = TempDir::new("t156-ws");
+    let drv = MockDriver::new();
+    let srv =
+        RunningServer::start(home.path(), drv.clone(), 64, 1000, Duration::from_secs(30)).await;
+    let client = UdsClient::new(srv.socket_path.clone());
+
+    let created: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "context_refs": ["aq:gul:item:t156"]
+            }),
+        )
+        .await
+        .expect("create session");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let ctrl = drv.last_ctrl();
+
+    // Turn 1: inline + structured_output.
+    let t1: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "t1" }),
+        )
+        .await
+        .expect("submit t1");
+    let tid1 = t1["turn_id"].as_str().unwrap().to_owned();
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: tid1.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: tid1.clone(),
+        item_id: Some("m1".to_owned()),
+        text: "hello result".to_owned(),
+        structured_output: Some(json!({"answer": 42})),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: tid1.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+
+    let mut res1: Option<TurnResult> = None;
+    for _ in 0..80 {
+        let r: TurnResult = client
+            .get_json(&format!("/v2/sessions/{sid}/turns/{tid1}/result"))
+            .await
+            .expect("get turn result");
+        if r.turn.status == TurnRecordStatus::Completed {
+            res1 = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let res1 = res1.expect("t1 completed");
+    assert!(!res1.assistant_output_pruned);
+    let msg1 = res1.assistant_message.as_ref().expect("msg1");
+    assert_eq!(msg1.inline_text.as_deref(), Some("hello result"));
+    assert_eq!(msg1.structured_output, Some(json!({"answer": 42})));
+    assert!(!msg1.structured_output_omitted);
+    let raw_res1: Value = client
+        .get_json(&format!("/v2/sessions/{sid}/turns/{tid1}/result"))
+        .await
+        .expect("raw res1");
+    assert!(raw_res1.get("context_refs").is_none());
+
+    // Turn 2: spilled > 256 KiB with structured_output -> artifact readable, structured_output=null, omitted=true.
+    let t2: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "t2" }),
+        )
+        .await
+        .expect("submit t2");
+    let tid2 = t2["turn_id"].as_str().unwrap().to_owned();
+    let huge = "z".repeat(MAX_INLINE_BYTES + 256);
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: tid2.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: tid2.clone(),
+        item_id: Some("m2".to_owned()),
+        text: huge.clone(),
+        structured_output: Some(json!({"ok": true})),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: tid2.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    let mut res2: Option<TurnResult> = None;
+    for _ in 0..80 {
+        let r: TurnResult = client
+            .get_json(&format!("/v2/sessions/{sid}/turns/{tid2}/result"))
+            .await
+            .expect("get t2 result");
+        if r.turn.status == TurnRecordStatus::Completed {
+            res2 = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let res2 = res2.expect("t2 completed");
+    let msg2 = res2.assistant_message.as_ref().expect("msg2");
+    assert!(msg2.inline_text.is_none());
+    assert!(msg2.structured_output.is_none());
+    assert!(msg2.structured_output_omitted);
+    let art2 = msg2.artifact.as_ref().expect("artifact");
+    let fetched = client
+        .get_artifact_slice(&art2.artifact_id, 0, MAX_INLINE_BYTES + 1024)
+        .await
+        .expect("read artifact");
+    assert_eq!(fetched, huge.as_bytes());
+
+    // 400/404 parity on HTTP route.
+    let (st_ws, body_ws) = raw_http(
+        &srv.socket_path,
+        &format!("GET /v2/sessions/{sid}/turns/%20%20/result HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_ws, 400, "body={body_ws}");
+    assert_eq!(body_ws["error"]["code"], "BAD_REQUEST");
+
+    let (st_404, body_404) = raw_http(
+        &srv.socket_path,
+        &format!("GET /v2/sessions/{sid}/turns/no-such-turn/result HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_404, 404, "body={body_404}");
+    assert_eq!(body_404["error"]["code"], "NOT_FOUND");
+
+    // 403 FORBIDDEN_SCOPE for unrelated scoped actor.
+    let other_sess: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv"
+            }),
+        )
+        .await
+        .expect("create other root");
+    let other_sid = other_sess["session_id"].as_str().unwrap().to_owned();
+    let other_tok = srv
+        .engine
+        .mint_actor_token(&CallerContext::ExternalHost, &other_sid)
+        .await
+        .expect("mint token");
+    let (st_403, body_403) = raw_http(
+        &srv.socket_path,
+        &format!(
+            "GET /v2/sessions/{sid}/turns/{tid1}/result HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            other_tok.as_str()
+        ),
+    )
+    .await;
+    assert_eq!(st_403, 403, "body={body_403}");
+    assert_eq!(body_403["error"]["code"], "FORBIDDEN_SCOPE");
+
+    srv.stop().await;
+}

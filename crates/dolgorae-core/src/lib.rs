@@ -56,8 +56,8 @@ pub use types::{
     ResumeSessionRequest, RoleDetail, RoleSource, RoleSummary, SchemaValidationResult,
     SessionEffectiveSettings, SessionEvent, SessionFilter, SessionPolicy, SessionSnapshot,
     SessionStatus, SizeBounds, SubmitTurnRequest, TimelineItem, TimelinePage, TurnAccepted,
-    TurnListResponse, TurnRecord, TurnRecordStatus, WaitMode, WaitSessionsRequest,
-    WaitSessionsResponse, WriterLease, now_rfc3339,
+    TurnAssistantOutput, TurnListResponse, TurnRecord, TurnRecordStatus, TurnResult, WaitMode,
+    WaitSessionsRequest, WaitSessionsResponse, WriterLease, now_rfc3339,
 };
 
 /// Canonical inline payload ceiling (256 KiB).

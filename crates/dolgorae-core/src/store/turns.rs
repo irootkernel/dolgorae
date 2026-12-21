@@ -4,12 +4,13 @@ use dolgorae_spi::TurnTerminalStatus;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
+use crate::MAX_INLINE_BYTES;
 use crate::error::CoreError;
 use crate::schema::validate_json_schema;
 use crate::types::{
     ArtifactRef, Cursor, MailboxMessage, MailboxMessageKind, MailboxSenderKind,
-    SchemaValidationResult, SessionEvent, SessionStatus, TurnListResponse, TurnRecord,
-    TurnRecordStatus, now_rfc3339,
+    SchemaValidationResult, SessionEvent, SessionStatus, TurnAssistantOutput, TurnListResponse,
+    TurnRecord, TurnRecordStatus, TurnResult, now_rfc3339,
 };
 
 use super::events::append_event_tx;
@@ -749,6 +750,120 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn get_turn_result(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnResult, CoreError> {
+        if turn_id.trim().is_empty() {
+            return Err(CoreError::bad_request("turn_id must not be empty"));
+        }
+        let sid = session_id.to_owned();
+        let tid = turn_id.to_owned();
+        self.with_read_tx(move |tx| {
+            let rec = load_session_record_tx(tx, &sid)?;
+            let row = tx
+                .query_row(
+                    "SELECT t.rowid, t.turn_id, t.session_id, t.session_generation, t.status,
+                            t.created_at, t.completed_at, t.error_code, t.error_message,
+                            t.error_details_json, t.delivered_mailbox_message_ids_json,
+                            (SELECT COUNT(*) FROM interactions i
+                             WHERE i.session_id = t.session_id
+                               AND i.turn_id = t.turn_id
+                               AND i.is_denied = 1) AS denied_count
+                     FROM turns t
+                     WHERE t.session_id = ?1 AND t.turn_id = ?2 AND t.status != 'reserved'",
+                    params![sid, tid],
+                    |r| Ok((r.get::<_, i64>(0)?, row_to_raw_turn_offset(r, 1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((target_rowid, raw)) = row else {
+                return Err(CoreError::not_found(format!(
+                    "turn '{tid}' not found on session '{sid}'"
+                )));
+            };
+            let turn = parse_raw_turn(raw)?;
+
+            let output_eligible = turn.status == TurnRecordStatus::Completed
+                || (turn.status == TurnRecordStatus::Failed
+                    && turn.error_code.as_deref() == Some("OUTPUT_SCHEMA_MISMATCH"));
+
+            let assistant_message = if output_eligible {
+                find_final_assistant_message_tx(tx, &sid, &tid, turn.denied_interactions_count)?
+                    .map(build_turn_assistant_output)
+                    .transpose()?
+            } else {
+                None
+            };
+
+            let assistant_output_pruned = if assistant_message.is_some()
+                || !output_eligible
+                || rec.earliest_retained_cursor <= 1
+            {
+                false
+            } else {
+                let has_turn_started = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM session_events
+                            WHERE session_id = ?1 AND turn_id = ?2 AND event_type = 'turn_started'
+                         )",
+                        params![sid, tid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(db_err)?
+                    != 0;
+                if has_turn_started {
+                    false
+                } else {
+                    let target_completed_cursor: Option<i64> = tx
+                        .query_row(
+                            "SELECT MIN(cursor) FROM session_events
+                             WHERE session_id = ?1 AND turn_id = ?2 AND event_type = 'turn_completed'",
+                            params![sid, tid],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_err)?;
+                    let bounded_earlier = match target_completed_cursor {
+                        Some(c_target) => {
+                            tx.query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1
+                                    FROM turns earlier
+                                    INNER JOIN session_events se
+                                        ON se.session_id = earlier.session_id
+                                       AND se.turn_id = earlier.turn_id
+                                       AND se.event_type = 'turn_completed'
+                                    WHERE earlier.session_id = ?1
+                                      AND earlier.status != 'reserved'
+                                      AND earlier.rowid < ?2
+                                      AND se.cursor < ?3
+                                 )",
+                                params![sid, target_rowid, c_target],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .map_err(db_err)?
+                                != 0
+                        }
+                        None => false,
+                    };
+                    !bounded_earlier
+                }
+            };
+
+            Ok(TurnResult {
+                session_id: sid,
+                revision: rec.snapshot.revision,
+                head_cursor: rec.snapshot.head_cursor,
+                turn,
+                assistant_message,
+                assistant_output_pruned,
+            })
+        })
+        .await
+    }
+
     /// Marks `turn_id` terminal and clears `sessions.active_turn_id` ONLY when
     /// it matches `turn_id` or (for direct completion without a prior
     /// `TurnStarted`) the exact reserved `placeholder_turn_id` bound to this
@@ -1007,18 +1122,176 @@ struct RawTurnRow {
 }
 
 fn row_to_raw_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTurnRow> {
+    row_to_raw_turn_offset(r, 0)
+}
+
+fn row_to_raw_turn_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<RawTurnRow> {
     Ok(RawTurnRow {
-        turn_id: r.get(0)?,
-        session_id: r.get(1)?,
-        session_generation: r.get(2)?,
-        status: r.get(3)?,
-        created_at: r.get(4)?,
-        completed_at: r.get(5)?,
-        error_code: r.get(6)?,
-        error_message: r.get(7)?,
-        error_details_json: r.get(8)?,
-        delivered_mailbox_message_ids_json: r.get(9)?,
-        denied_count: r.get(10)?,
+        turn_id: r.get(off)?,
+        session_id: r.get(off + 1)?,
+        session_generation: r.get(off + 2)?,
+        status: r.get(off + 3)?,
+        created_at: r.get(off + 4)?,
+        completed_at: r.get(off + 5)?,
+        error_code: r.get(off + 6)?,
+        error_message: r.get(off + 7)?,
+        error_details_json: r.get(off + 8)?,
+        delivered_mailbox_message_ids_json: r.get(off + 9)?,
+        denied_count: r.get(off + 10)?,
+    })
+}
+
+struct FinalAssistantMessage {
+    cursor: Cursor,
+    created_at: String,
+    inline_text: Option<String>,
+    artifact: Option<ArtifactRef>,
+    payload: Value,
+}
+
+struct RawAssistantRow {
+    cursor: i64,
+    created_at: String,
+    inline_text: Option<String>,
+    artifact_json: Option<String>,
+    payload_json: String,
+}
+
+fn find_final_assistant_message_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    turn_id: &str,
+    denied_count: u64,
+) -> Result<Option<FinalAssistantMessage>, CoreError> {
+    let latest_assistant: Option<RawAssistantRow> = tx
+        .query_row(
+            "SELECT cursor, created_at, inline_text, artifact_json, payload_json
+             FROM session_events
+             WHERE session_id = ?1 AND turn_id = ?2 AND event_type = 'assistant_message'
+             ORDER BY cursor DESC LIMIT 1",
+            params![session_id, turn_id],
+            |r| {
+                Ok(RawAssistantRow {
+                    cursor: r.get(0)?,
+                    created_at: r.get(1)?,
+                    inline_text: r.get(2)?,
+                    artifact_json: r.get(3)?,
+                    payload_json: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)?;
+
+    let Some(RawAssistantRow {
+        cursor: assistant_cursor,
+        created_at,
+        inline_text,
+        artifact_json,
+        payload_json,
+    }) = latest_assistant
+    else {
+        return Ok(None);
+    };
+
+    let payload: Value = serde_json::from_str(&payload_json).map_err(de_err)?;
+    let non_empty = inline_text.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || artifact_json.is_some()
+        || payload
+            .get("structured_output")
+            .is_some_and(|v| !v.is_null());
+    if !non_empty {
+        return Ok(None);
+    }
+
+    if denied_count > 0 {
+        // Compare against the interaction_requested / denied tool_activity cursor so
+        // resolution timing never overtakes a post-denial assistant_message.
+        let max_denied_cursor: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(c) FROM (
+                    SELECT session_revision AS c
+                    FROM interactions
+                    WHERE session_id = ?1 AND turn_id = ?2 AND is_denied = 1
+                    UNION ALL
+                    SELECT cursor AS c
+                    FROM session_events
+                    WHERE session_id = ?1
+                      AND turn_id = ?2
+                      AND event_type = 'tool_activity'
+                      AND COALESCE(json_extract(payload_json, '$.item_id'), '') NOT LIKE 'interaction:%'
+                      AND (json_extract(payload_json, '$.outcome') = 'denied'
+                           OR json_extract(payload_json, '$.denied') IS NOT NULL)
+                )",
+                params![session_id, turn_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(db_err)?;
+
+        let pre_denial_message =
+            max_denied_cursor.is_some_and(|denied_cursor| assistant_cursor < denied_cursor);
+        let buffered_pre_denial_only = payload
+            .get("buffered_pre_denial_only")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if pre_denial_message || buffered_pre_denial_only {
+            return Ok(None);
+        }
+    }
+
+    let artifact: Option<ArtifactRef> = artifact_json
+        .map(|s| serde_json::from_str(&s).map_err(de_err))
+        .transpose()?;
+
+    Ok(Some(FinalAssistantMessage {
+        cursor: Cursor(assistant_cursor as u64),
+        created_at,
+        inline_text,
+        artifact,
+        payload,
+    }))
+}
+
+fn build_turn_assistant_output(
+    msg: FinalAssistantMessage,
+) -> Result<TurnAssistantOutput, CoreError> {
+    let item_id = msg
+        .payload
+        .get("item_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let raw_structured = msg
+        .payload
+        .get("structured_output")
+        .filter(|v| !v.is_null())
+        .cloned();
+    let (structured_output, structured_output_omitted) = match raw_structured {
+        Some(val) => {
+            let exceeds_cap = msg.artifact.is_some()
+                || serde_json::to_vec(&val).map_err(ser_err)?.len() > MAX_INLINE_BYTES;
+            if exceeds_cap {
+                (None, true)
+            } else {
+                (Some(val), false)
+            }
+        }
+        None => (None, false),
+    };
+    let schema_validation = msg
+        .payload
+        .get("schema_validation")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<SchemaValidationResult>(v.clone()).ok());
+
+    Ok(TurnAssistantOutput {
+        cursor: msg.cursor,
+        created_at: msg.created_at,
+        item_id,
+        inline_text: msg.inline_text,
+        artifact: msg.artifact,
+        structured_output,
+        structured_output_omitted,
+        schema_validation,
     })
 }
 
@@ -1087,82 +1360,25 @@ fn derive_turn_completion_tx(
             error_details: None,
         }),
         TurnTerminalStatus::Completed => {
-            let latest_assistant: Option<(i64, Option<String>, Option<String>, String)> = tx
-                .query_row(
-                    "SELECT cursor, inline_text, artifact_json, payload_json
-                     FROM session_events
-                     WHERE session_id = ?1 AND turn_id = ?2 AND event_type = 'assistant_message'
-                     ORDER BY cursor DESC LIMIT 1",
-                    params![session_id, turn_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(db_err)?;
+            let final_assistant =
+                find_final_assistant_message_tx(tx, session_id, turn_id, denied_count)?;
 
-            let max_denied_cursor: Option<i64> = if denied_count > 0 {
-                // Compare against the interaction_requested / denied tool_activity cursor so
-                // resolution timing never overtakes a post-denial assistant_message.
-                tx.query_row(
-                    "SELECT MAX(c) FROM (
-                        SELECT session_revision AS c
-                        FROM interactions
-                        WHERE session_id = ?1 AND turn_id = ?2 AND is_denied = 1
-                        UNION ALL
-                        SELECT cursor AS c
-                        FROM session_events
-                        WHERE session_id = ?1
-                          AND turn_id = ?2
-                          AND event_type = 'tool_activity'
-                          AND COALESCE(json_extract(payload_json, '$.item_id'), '') NOT LIKE 'interaction:%'
-                          AND (json_extract(payload_json, '$.outcome') = 'denied'
-                               OR json_extract(payload_json, '$.denied') IS NOT NULL)
-                    )",
-                    params![session_id, turn_id],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .map_err(db_err)?
-            } else {
-                None
-            };
-
-            let (has_answer, parsed_payload, inline_text) = match latest_assistant {
-                Some((assistant_cursor, inline_text, artifact_json, payload_json)) => {
-                    let payload: Value = serde_json::from_str(&payload_json).map_err(de_err)?;
-                    let non_empty = inline_text.as_deref().is_some_and(|s| !s.trim().is_empty())
-                        || artifact_json.is_some()
-                        || payload
-                            .get("structured_output")
-                            .is_some_and(|v| !v.is_null());
-                    let pre_denial_message = max_denied_cursor
-                        .is_some_and(|denied_cursor| assistant_cursor < denied_cursor);
-                    let buffered_pre_denial_only = payload
-                        .get("buffered_pre_denial_only")
-                        .and_then(Value::as_bool)
-                        == Some(true);
-                    let has_post_denial_answer = non_empty
-                        && (denied_count == 0
-                            || (!pre_denial_message && !buffered_pre_denial_only));
-                    (has_post_denial_answer, Some(payload), inline_text)
-                }
-                None => (false, None, None),
-            };
-
-            if has_answer {
+            if let Some(msg) = final_assistant {
                 if requires_core_validation && let Some(schema) = effective_schema {
-                    let validation = parsed_payload
-                        .as_ref()
-                        .and_then(|p| p.get("schema_validation"))
+                    let validation = msg
+                        .payload
+                        .get("schema_validation")
                         .and_then(|v| {
                             serde_json::from_value::<SchemaValidationResult>(v.clone()).ok()
                         })
                         .or_else(|| {
-                            let structured = parsed_payload
-                                .as_ref()
-                                .and_then(|p| p.get("structured_output"))
+                            let structured = msg
+                                .payload
+                                .get("structured_output")
                                 .filter(|v| !v.is_null())
                                 .cloned();
                             let candidate = structured.or_else(|| {
-                                inline_text
+                                msg.inline_text
                                     .as_deref()
                                     .and_then(|t| serde_json::from_str::<Value>(t).ok())
                             });
@@ -1737,5 +1953,348 @@ mod tests {
             mb.messages[0].delivered_in_turn_id.as_deref(),
             Some("pending-idle")
         );
+    }
+
+    #[tokio::test]
+    async fn get_turn_result_status_gating_and_pruned_predicates() {
+        // Small retention window (`max_retained_events = 6`) exercises pruning deterministically.
+        let home = TestHome::new("turn-result-pruning");
+        let store = Store::open(&home.0, 6).expect("open store");
+        let sid = "sess-pruning-test".to_owned();
+        let _ = store
+            .insert_session(NewSessionRow {
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                parent_session_id: None,
+                depth: 0,
+                policy: SessionPolicy::default(),
+                allow_delegation: false,
+                mailbox_tool_profile: crate::types::MailboxToolProfile::None,
+                role: None,
+                instruction_name: None,
+                role_snapshot_sha256: None,
+                role_instructions: None,
+                driver: "mock".to_owned(),
+                provider_session_id: "prov-1".to_owned(),
+                model: None,
+                effort: None,
+                workspace: home.0.to_string_lossy().into_owned(),
+                access: AccessMode::ReadOnly,
+                approval_policy: ApprovalPolicy::Interactive,
+                output_schema: None,
+                actor_token_hash: None,
+                context_refs: Vec::new(),
+                constraints: dolgorae_spi::SessionConstraints::default(),
+                effective_settings: crate::types::SessionEffectiveSettings::default(),
+            })
+            .await
+            .expect("insert session");
+
+        // 0. Empty/whitespace turn_id -> 400 BAD_REQUEST; missing/reserved -> 404 NOT_FOUND.
+        assert_eq!(
+            store
+                .get_turn_result(&sid, "   ")
+                .await
+                .expect_err("whitespace turn_id")
+                .code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            store
+                .get_turn_result(&sid, "missing-turn")
+                .await
+                .expect_err("missing turn")
+                .code,
+            ErrorCode::NotFound
+        );
+        store
+            .reserve_active_turn(&sid, "pending-hidden", None, None, Vec::new(), None)
+            .await
+            .expect("reserve");
+        assert_eq!(
+            store
+                .get_turn_result(&sid, "pending-hidden")
+                .await
+                .expect_err("reserved turn hidden")
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // 1. Unpruned empty completed turn (`earliest_retained_cursor <= 1`) -> pruned=false.
+        let _ = store
+            .finalize_turn_start(
+                &sid,
+                "t-empty-unpruned",
+                Some("pending-hidden"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start t-empty-unpruned");
+        let _ = store
+            .complete_turn(
+                &sid,
+                "t-empty-unpruned",
+                None,
+                TurnTerminalStatus::Completed,
+                None,
+                false,
+            )
+            .await
+            .expect("complete t-empty-unpruned");
+        let r0 = store
+            .get_turn_result(&sid, "t-empty-unpruned")
+            .await
+            .expect("result t-empty-unpruned");
+        assert_eq!(r0.turn.status, TurnRecordStatus::Completed);
+        assert!(r0.assistant_message.is_none());
+        assert!(!r0.assistant_output_pruned);
+
+        // 2. TURN_FINALIZE_FAILED -> assistant_message=None, pruned=false (even after pruning).
+        store
+            .reserve_active_turn(&sid, "pending-fin-fail", None, None, Vec::new(), None)
+            .await
+            .expect("reserve fin-fail");
+        let _ = store
+            .abandon_post_send_turn_reservation(
+                &sid,
+                "pending-fin-fail",
+                "TURN_FINALIZE_FAILED",
+                "finalize failed",
+            )
+            .await
+            .expect("abandon fin-fail");
+
+        // 3. Interrupted turn whose `turn_started` will be pruned -> assistant_message=None, pruned=false.
+        store
+            .reserve_active_turn(&sid, "pending-int", None, None, Vec::new(), None)
+            .await
+            .expect("reserve int");
+        let _ = store
+            .finalize_turn_start(
+                &sid,
+                "t-interrupted",
+                Some("pending-int"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start t-interrupted");
+        let _ = store
+            .complete_turn(
+                &sid,
+                "t-interrupted",
+                None,
+                TurnTerminalStatus::Interrupted,
+                Some("cancelled".to_owned()),
+                false,
+            )
+            .await
+            .expect("interrupt t-interrupted");
+
+        // 4. Older completed turn (`t-old-dup`) that will be pruned and later receive a late duplicate `turn_completed`.
+        store
+            .reserve_active_turn(&sid, "pending-old", None, None, Vec::new(), None)
+            .await
+            .expect("reserve old");
+        let _ = store
+            .finalize_turn_start(
+                &sid,
+                "t-old-dup",
+                Some("pending-old"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start t-old-dup");
+        let _ = store
+            .complete_turn(
+                &sid,
+                "t-old-dup",
+                None,
+                TurnTerminalStatus::Completed,
+                None,
+                false,
+            )
+            .await
+            .expect("complete t-old-dup");
+
+        // 5. Target pruned-past turn (`t-pruned-past`) whose assistant_message and turn_started get pruned,
+        //    while its `turn_completed` stays right at the edge or gets pruned.
+        store
+            .reserve_active_turn(&sid, "pending-past", None, None, Vec::new(), None)
+            .await
+            .expect("reserve past");
+        let _ = store
+            .finalize_turn_start(
+                &sid,
+                "t-pruned-past",
+                Some("pending-past"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start t-pruned-past");
+        let _ = store
+            .append_durable_event(NewDurableEvent {
+                session_id: sid.clone(),
+                event_type: "assistant_message".to_owned(),
+                turn_id: Some("t-pruned-past".to_owned()),
+                inline_text: Some("will be pruned".to_owned()),
+                payload: json!({ "item_id": "m-past", "structured_output": null }),
+                artifact: None,
+                bump_interaction_revision: false,
+            })
+            .await
+            .expect("append past assistant");
+        // Push 4 filler events so `t-pruned-past`'s `turn_started` and `assistant_message` are evicted,
+        // while `t-pruned-past`'s `turn_completed` is still retained.
+        for i in 0..4 {
+            let _ = store
+                .append_durable_event(NewDurableEvent {
+                    session_id: sid.clone(),
+                    event_type: "usage".to_owned(),
+                    turn_id: Some("t-pruned-past".to_owned()),
+                    inline_text: None,
+                    payload: json!({ "seq": i }),
+                    artifact: None,
+                    bump_interaction_revision: false,
+                })
+                .await
+                .expect("append usage");
+        }
+        let _ = store
+            .complete_turn(
+                &sid,
+                "t-pruned-past",
+                None,
+                TurnTerminalStatus::Completed,
+                None,
+                false,
+            )
+            .await
+            .expect("complete t-pruned-past");
+
+        // Late duplicate `turn_completed` on strictly earlier `t-old-dup` at a NEWER cursor (`C_earlier > C_target`).
+        // Must NOT mask `t-pruned-past` as unpruned!
+        let _ = store
+            .complete_turn(
+                &sid,
+                "t-old-dup",
+                None,
+                TurnTerminalStatus::Completed,
+                None,
+                false,
+            )
+            .await
+            .expect("late dup complete t-old-dup");
+
+        let r_past = store
+            .get_turn_result(&sid, "t-pruned-past")
+            .await
+            .expect("result t-pruned-past");
+        assert_eq!(r_past.turn.status, TurnRecordStatus::Completed);
+        assert!(r_past.assistant_message.is_none());
+        assert!(
+            r_past.assistant_output_pruned,
+            "pruned past turn must report assistant_output_pruned=true even when older turn got late duplicate turn_completed at newer cursor"
+        );
+
+        // Verify `TURN_FINALIZE_FAILED` and pruned `t-interrupted` both report `assistant_output_pruned: false`.
+        let r_fin_fail = store
+            .get_turn_result(&sid, "pending-fin-fail")
+            .await
+            .expect("result pending-fin-fail");
+        assert_eq!(r_fin_fail.turn.status, TurnRecordStatus::Failed);
+        assert_eq!(
+            r_fin_fail.turn.error_code.as_deref(),
+            Some("TURN_FINALIZE_FAILED")
+        );
+        assert!(r_fin_fail.assistant_message.is_none());
+        assert!(!r_fin_fail.assistant_output_pruned);
+
+        let r_int = store
+            .get_turn_result(&sid, "t-interrupted")
+            .await
+            .expect("result t-interrupted");
+        assert_eq!(r_int.turn.status, TurnRecordStatus::Interrupted);
+        assert!(r_int.assistant_message.is_none());
+        assert!(!r_int.assistant_output_pruned);
+
+        // 6. Recent direct-completion empty turn (no `turn_started`) after prior pruning, bounded by
+        //    earlier retained `turn_completed` (`t-pruned-past` at `C_earlier < C_target`) -> pruned=false!
+        store
+            .reserve_active_turn(&sid, "pending-direct", None, None, Vec::new(), None)
+            .await
+            .expect("reserve direct");
+        let _ = store
+            .complete_turn(
+                &sid,
+                "t-direct-empty",
+                Some("pending-direct"),
+                TurnTerminalStatus::Completed,
+                None,
+                false,
+            )
+            .await
+            .expect("direct complete t-direct-empty");
+        let r_direct = store
+            .get_turn_result(&sid, "t-direct-empty")
+            .await
+            .expect("result t-direct-empty");
+        assert_eq!(r_direct.turn.status, TurnRecordStatus::Completed);
+        assert!(r_direct.assistant_message.is_none());
+        assert!(
+            !r_direct.assistant_output_pruned,
+            "recent direct-completion empty turn bounded by earlier retained turn_completed must report assistant_output_pruned=false"
+        );
+
+        // 7. Recent empty turn with retained `turn_started` after prior pruning -> pruned=false!
+        store
+            .reserve_active_turn(&sid, "pending-started-empty", None, None, Vec::new(), None)
+            .await
+            .expect("reserve started empty");
+        let _ = store
+            .finalize_turn_start(
+                &sid,
+                "t-started-empty",
+                Some("pending-started-empty"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start t-started-empty");
+        let _ = store
+            .complete_turn(
+                &sid,
+                "t-started-empty",
+                None,
+                TurnTerminalStatus::Completed,
+                None,
+                false,
+            )
+            .await
+            .expect("complete t-started-empty");
+        let r_started_empty = store
+            .get_turn_result(&sid, "t-started-empty")
+            .await
+            .expect("result t-started-empty");
+        assert!(r_started_empty.assistant_message.is_none());
+        assert!(!r_started_empty.assistant_output_pruned);
     }
 }

@@ -2715,3 +2715,716 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
         ErrorCode::NotFound
     );
 }
+
+#[tokio::test]
+async fn task156_core_get_turn_result_comprehensive() {
+    let home = TempDir::new("t156-core-home");
+    let ws = TempDir::new("t156-core-ws");
+    let drv = TurnTestDriver::new(
+        "prompt-val-t156",
+        false,
+        OutputSchemaSupport::PromptValidated,
+        OutputSchemaSupport::PromptValidated,
+    );
+    let mut cfg = CoreConfig::new(home.path().to_path_buf());
+    cfg.mcp_bin_path = Some(PathBuf::from("/bin/echo"));
+    cfg.socket_path = Some(home.path().join("dolgorae.sock"));
+    let engine = CoreEngine::new(cfg, vec![drv.clone()])
+        .await
+        .expect("engine");
+
+    let schema = json!({
+        "type": "object",
+        "required": ["ok"],
+        "properties": { "ok": { "type": "boolean" } }
+    });
+
+    // Session 1: with context_refs (for D11 check) and output_schema (PromptValidated).
+    let snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            CreateSessionRequest {
+                workspace: ws.path().to_path_buf(),
+                driver: Some("prompt-val-t156".to_owned()),
+                role: None,
+                inline_instructions: None,
+                parent_session_id: None,
+                model: None,
+                effort: None,
+                access: Some(AccessMode::ReadOnly),
+                approval_policy: Some(ApprovalPolicy::Interactive),
+                output_schema: Some(schema.clone()),
+                allow_delegation: false,
+                mailbox_tools: None,
+                policy: None,
+                context_refs: vec!["aq:doksuri:task:TASK-156".to_owned()],
+                constraints: Default::default(),
+                mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
+            },
+        )
+        .await
+        .expect("create session");
+    let ctrl = drv.last_ctrl();
+
+    // Turn 1: inline + normal structured_output (structured_output_omitted == false),
+    // while get_turn and list_turns remain strictly status-only, and D11 omits context_refs.
+    let t1 = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "inline json".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit t1");
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: t1.turn_id.clone(),
+    })
+    .await;
+    // Mid-turn preamble while running: get_turn_result MUST gate assistant_message to None!
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t1.turn_id.clone(),
+        item_id: Some("preamble-1".to_owned()),
+        text: "thinking before finishing".to_owned(),
+        structured_output: None,
+    })
+    .await;
+    poll_until("t1 preamble persisted while running", || async {
+        engine
+            .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 50)
+            .await
+            .map(|p| {
+                p.items.iter().any(|it| {
+                    it.kind == "assistant_message" && it.turn_id.as_deref() == Some(&t1.turn_id)
+                })
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    let running_res = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t1.turn_id)
+        .await
+        .expect("running result");
+    assert_eq!(running_res.turn.status, TurnRecordStatus::Running);
+    assert!(running_res.assistant_message.is_none());
+    assert!(!running_res.assistant_output_pruned);
+
+    // Final valid JSON answer completes t1.
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t1.turn_id.clone(),
+        item_id: Some("final-1".to_owned()),
+        text: r#"{"ok":true,"note":"done"}"#.to_owned(),
+        structured_output: None,
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t1.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    poll_until("t1 completed", || async {
+        engine
+            .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t1.turn_id)
+            .await
+            .map(|r| r.status == TurnRecordStatus::Completed)
+            .unwrap_or(false)
+    })
+    .await;
+
+    let res1 = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t1.turn_id)
+        .await
+        .expect("res1");
+    assert_eq!(res1.session_id, snap.session_id);
+    assert_eq!(res1.turn.status, TurnRecordStatus::Completed);
+    assert!(!res1.assistant_output_pruned);
+    let msg1 = res1.assistant_message.as_ref().expect("msg1");
+    assert_eq!(msg1.item_id.as_deref(), Some("final-1"));
+    assert_eq!(
+        msg1.inline_text.as_deref(),
+        Some(r#"{"ok":true,"note":"done"}"#)
+    );
+    assert!(msg1.artifact.is_none());
+    assert_eq!(
+        msg1.structured_output,
+        Some(json!({"ok": true, "note": "done"}))
+    );
+    assert!(!msg1.structured_output_omitted);
+    assert!(msg1.schema_validation.as_ref().is_some_and(|v| v.validated));
+
+    // D11: TurnResult carries no context_refs; status-only get_turn carries no assistant body.
+    let res1_val = serde_json::to_value(&res1).expect("serialize res1");
+    assert!(res1_val.get("context_refs").is_none());
+    let turn1_only = engine
+        .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t1.turn_id)
+        .await
+        .expect("get_turn");
+    let turn1_val = serde_json::to_value(&turn1_only).expect("serialize turn1");
+    assert!(turn1_val.get("assistant_message").is_none());
+    assert!(turn1_val.get("inline_text").is_none());
+
+    // Turn 2: spilled artifact > 256 KiB with structured_output -> artifact=Some, structured_output=None, structured_output_omitted=true.
+    let t2 = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "spilled json".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit t2");
+    let big_pad = "a".repeat(dolgorae_core::MAX_INLINE_BYTES + 1024);
+    let big_json = format!(r#"{{"ok":true,"pad":"{big_pad}"}}"#);
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: t2.turn_id.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t2.turn_id.clone(),
+        item_id: Some("big-2".to_owned()),
+        text: big_json,
+        structured_output: None,
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t2.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    poll_until("t2 completed", || async {
+        engine
+            .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t2.turn_id)
+            .await
+            .map(|r| r.status == TurnRecordStatus::Completed)
+            .unwrap_or(false)
+    })
+    .await;
+    let res2 = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t2.turn_id)
+        .await
+        .expect("res2");
+    let msg2 = res2.assistant_message.as_ref().expect("msg2");
+    assert!(msg2.inline_text.is_none());
+    assert!(msg2.artifact.is_some());
+    assert!(msg2.structured_output.is_none());
+    assert!(msg2.structured_output_omitted);
+    assert!(!res2.assistant_output_pruned);
+
+    // Turn 3: short inline text paired with > 256 KiB provider-supplied structured_output ->
+    // inline_text=Some, artifact=None, structured_output=None, structured_output_omitted=true.
+    let t3 = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "short text oversized structured".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit t3");
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: t3.turn_id.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t3.turn_id.clone(),
+        item_id: Some("oversized-so-3".to_owned()),
+        text: "short summary".to_owned(),
+        structured_output: Some(json!({ "ok": true, "blob": big_pad })),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t3.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    poll_until("t3 completed", || async {
+        engine
+            .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t3.turn_id)
+            .await
+            .map(|r| r.status == TurnRecordStatus::Completed)
+            .unwrap_or(false)
+    })
+    .await;
+    let res3 = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t3.turn_id)
+        .await
+        .expect("res3");
+    let msg3 = res3.assistant_message.as_ref().expect("msg3");
+    assert_eq!(msg3.inline_text.as_deref(), Some("short summary"));
+    assert!(msg3.artifact.is_none());
+    assert!(msg3.structured_output.is_none());
+    assert!(msg3.structured_output_omitted);
+
+    // Turn 4: OUTPUT_SCHEMA_MISMATCH WITH a recorded message -> returns message + schema_validation.validated == false.
+    let t4 = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "bad json".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit t4");
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: t4.turn_id.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t4.turn_id.clone(),
+        item_id: Some("bad-4".to_owned()),
+        text: r#"{"ok":"not-a-bool"}"#.to_owned(),
+        structured_output: None,
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t4.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    poll_until("t4 schema mismatch", || async {
+        engine
+            .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t4.turn_id)
+            .await
+            .map(|r| r.status == TurnRecordStatus::Failed)
+            .unwrap_or(false)
+    })
+    .await;
+    let res4 = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t4.turn_id)
+        .await
+        .expect("res4");
+    assert_eq!(res4.turn.status, TurnRecordStatus::Failed);
+    assert_eq!(
+        res4.turn.error_code.as_deref(),
+        Some("OUTPUT_SCHEMA_MISMATCH")
+    );
+    assert!(!res4.assistant_output_pruned);
+    let msg4 = res4.assistant_message.as_ref().expect("msg4");
+    assert_eq!(msg4.inline_text.as_deref(), Some(r#"{"ok":"not-a-bool"}"#));
+    assert_eq!(
+        msg4.schema_validation.as_ref().map(|v| v.validated),
+        Some(false)
+    );
+
+    // Turn 5: OUTPUT_SCHEMA_MISMATCH WITHOUT a recorded message -> assistant_message=None, errors in error_details.validation_errors.
+    let t5 = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "empty schema fail".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit t5");
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: t5.turn_id.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t5.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    poll_until("t5 empty schema mismatch", || async {
+        engine
+            .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t5.turn_id)
+            .await
+            .map(|r| r.status == TurnRecordStatus::Failed)
+            .unwrap_or(false)
+    })
+    .await;
+    let res5 = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t5.turn_id)
+        .await
+        .expect("res5");
+    assert_eq!(
+        res5.turn.error_code.as_deref(),
+        Some("OUTPUT_SCHEMA_MISMATCH")
+    );
+    assert!(res5.assistant_message.is_none());
+    assert!(!res5.assistant_output_pruned);
+    assert!(
+        res5.turn
+            .error_details
+            .as_ref()
+            .and_then(|d| d.get("validation_errors"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    // Turn 6: completed_after_denial with pre-denial message -> assistant_message=None, pruned=false.
+    let t6 = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "denied turn".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit t6");
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: t6.turn_id.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t6.turn_id.clone(),
+        item_id: Some("pre-denial-6".to_owned()),
+        text: r#"{"ok":true}"#.to_owned(),
+        structured_output: None,
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::InteractionRequested {
+        request: deny_request("int-t156-6", &t6.turn_id),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::InteractionResolved {
+        interaction_id: "int-t156-6".to_owned(),
+        turn_id: t6.turn_id.clone(),
+        decision_id: Some("deny_once".to_owned()),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t6.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    poll_until("t6 completed_after_denial", || async {
+        engine
+            .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t6.turn_id)
+            .await
+            .map(|r| r.status == TurnRecordStatus::CompletedAfterDenial)
+            .unwrap_or(false)
+    })
+    .await;
+    let res6 = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t6.turn_id)
+        .await
+        .expect("res6");
+    assert_eq!(res6.turn.status, TurnRecordStatus::CompletedAfterDenial);
+    assert!(res6.assistant_message.is_none());
+    assert!(!res6.assistant_output_pruned);
+
+    // Turn 7 & Turn 8: non-OUTPUT_SCHEMA_MISMATCH failed & interrupted with emitted text -> assistant_message=None, pruned=false.
+    for (idx, (term_status, expected_status)) in [
+        (TurnTerminalStatus::Failed, TurnRecordStatus::Failed),
+        (
+            TurnTerminalStatus::Interrupted,
+            TurnRecordStatus::Interrupted,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = engine
+            .submit_turn(
+                &CallerContext::ExternalHost,
+                &snap.session_id,
+                SubmitTurnRequest {
+                    text: format!("terminal {idx}"),
+                    effort: None,
+                    attachments: Vec::new(),
+                    output_schema_override: None,
+                },
+            )
+            .await
+            .expect("submit terminal");
+        ctrl.emit(NormalizedEvent::TurnStarted {
+            turn_id: t.turn_id.clone(),
+        })
+        .await;
+        ctrl.emit(NormalizedEvent::AssistantMessage {
+            turn_id: t.turn_id.clone(),
+            item_id: Some(format!("partial-{idx}")),
+            text: r#"{"ok":true}"#.to_owned(),
+            structured_output: None,
+        })
+        .await;
+        ctrl.emit(NormalizedEvent::TurnCompleted {
+            turn_id: t.turn_id.clone(),
+            status: term_status,
+            error: Some("aborted".to_owned()),
+        })
+        .await;
+        poll_until("terminal turn settled", || async {
+            engine
+                .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t.turn_id)
+                .await
+                .map(|r| r.status == expected_status)
+                .unwrap_or(false)
+        })
+        .await;
+        let res = engine
+            .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t.turn_id)
+            .await
+            .expect("terminal result");
+        assert_eq!(res.turn.status, expected_status);
+        assert!(res.assistant_message.is_none());
+        assert!(!res.assistant_output_pruned);
+    }
+
+    // Authorization parity: 400 empty/whitespace turn_id, 404 unknown session/turn,
+    // 403 self_only actor and unrelated scoped actor, 200 self/direct child.
+    assert_eq!(
+        engine
+            .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, "")
+            .await
+            .expect_err("empty turn_id")
+            .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        engine
+            .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, "   ")
+            .await
+            .expect_err("ws turn_id")
+            .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        engine
+            .get_turn_result(&CallerContext::ExternalHost, "no-such-session", &t1.turn_id)
+            .await
+            .expect_err("unknown session")
+            .code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        engine
+            .get_turn_result(
+                &CallerContext::ExternalHost,
+                &snap.session_id,
+                "no-such-turn"
+            )
+            .await
+            .expect_err("unknown turn")
+            .code,
+        ErrorCode::NotFound
+    );
+
+    let self_only_caller = CallerContext::ScopedActor(dolgorae_core::ActorScope {
+        session_id: snap.session_id.clone(),
+        root_session_id: snap.root_session_id.clone(),
+        access: AccessMode::ReadOnly,
+        workspace: ws.path().to_path_buf(),
+        mailbox_tool_profile: dolgorae_core::MailboxToolProfile::SelfOnly,
+    });
+    assert_eq!(
+        engine
+            .get_turn_result(&self_only_caller, &snap.session_id, &t1.turn_id)
+            .await
+            .expect_err("self_only forbidden")
+            .code,
+        ErrorCode::ForbiddenScope
+    );
+
+    let unrelated_caller = CallerContext::ScopedActor(dolgorae_core::ActorScope {
+        session_id: "unrelated-sess".to_owned(),
+        root_session_id: "unrelated-root".to_owned(),
+        access: AccessMode::ReadOnly,
+        workspace: ws.path().to_path_buf(),
+        mailbox_tool_profile: dolgorae_core::MailboxToolProfile::Full,
+    });
+    assert_eq!(
+        engine
+            .get_turn_result(&unrelated_caller, &snap.session_id, &t1.turn_id)
+            .await
+            .expect_err("unrelated forbidden")
+            .code,
+        ErrorCode::ForbiddenScope
+    );
+
+    let self_full_caller = CallerContext::ScopedActor(dolgorae_core::ActorScope {
+        session_id: snap.session_id.clone(),
+        root_session_id: snap.root_session_id.clone(),
+        access: AccessMode::ReadOnly,
+        workspace: ws.path().to_path_buf(),
+        mailbox_tool_profile: dolgorae_core::MailboxToolProfile::Full,
+    });
+    let self_res = engine
+        .get_turn_result(&self_full_caller, &snap.session_id, &t1.turn_id)
+        .await
+        .expect("self full allowed");
+    assert_eq!(self_res.turn.turn_id, t1.turn_id);
+
+    // Post-denial answer on a completed turn returns ONLY the post-denial message (not pre-denial).
+    let t9 = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "post-denial answer".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit t9");
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: t9.turn_id.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t9.turn_id.clone(),
+        item_id: Some("pre-9".to_owned()),
+        text: r#"{"ok":false}"#.to_owned(),
+        structured_output: None,
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::InteractionRequested {
+        request: deny_request("int-t156-9", &t9.turn_id),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::InteractionResolved {
+        interaction_id: "int-t156-9".to_owned(),
+        turn_id: t9.turn_id.clone(),
+        decision_id: Some("deny_once".to_owned()),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: t9.turn_id.clone(),
+        item_id: Some("post-9".to_owned()),
+        text: r#"{"ok":true}"#.to_owned(),
+        structured_output: None,
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: t9.turn_id.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    poll_until("t9 completed with post-denial answer", || async {
+        engine
+            .get_turn(&CallerContext::ExternalHost, &snap.session_id, &t9.turn_id)
+            .await
+            .map(|r| r.status == TurnRecordStatus::Completed && r.denied_interactions_count == 1)
+            .unwrap_or(false)
+    })
+    .await;
+    let res9 = engine
+        .get_turn_result(&CallerContext::ExternalHost, &snap.session_id, &t9.turn_id)
+        .await
+        .expect("res9");
+    let msg9 = res9.assistant_message.as_ref().expect("msg9");
+    assert_eq!(msg9.item_id.as_deref(), Some("post-9"));
+    assert_eq!(msg9.inline_text.as_deref(), Some(r#"{"ok":true}"#));
+    assert!(!msg9.structured_output_omitted);
+
+    // Spilled plain text without structured_output -> artifact=Some, structured_output=None, structured_output_omitted=false.
+    let plain_snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            CreateSessionRequest {
+                workspace: ws.path().to_path_buf(),
+                driver: Some("prompt-val-t156".to_owned()),
+                role: None,
+                inline_instructions: None,
+                parent_session_id: None,
+                model: None,
+                effort: None,
+                access: Some(AccessMode::ReadOnly),
+                approval_policy: Some(ApprovalPolicy::Interactive),
+                output_schema: None,
+                allow_delegation: false,
+                mailbox_tools: None,
+                policy: None,
+                context_refs: Vec::new(),
+                constraints: Default::default(),
+                mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
+            },
+        )
+        .await
+        .expect("create plain session");
+    let plain_ctrl = drv.last_ctrl();
+    let tp = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &plain_snap.session_id,
+            SubmitTurnRequest {
+                text: "spilled plain text".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit tp");
+    plain_ctrl
+        .emit(NormalizedEvent::TurnStarted {
+            turn_id: tp.turn_id.clone(),
+        })
+        .await;
+    plain_ctrl
+        .emit(NormalizedEvent::AssistantMessage {
+            turn_id: tp.turn_id.clone(),
+            item_id: Some("plain-big".to_owned()),
+            text: "p".repeat(dolgorae_core::MAX_INLINE_BYTES + 256),
+            structured_output: None,
+        })
+        .await;
+    plain_ctrl
+        .emit(NormalizedEvent::TurnCompleted {
+            turn_id: tp.turn_id.clone(),
+            status: TurnTerminalStatus::Completed,
+            error: None,
+        })
+        .await;
+    poll_until("tp completed", || async {
+        engine
+            .get_turn(
+                &CallerContext::ExternalHost,
+                &plain_snap.session_id,
+                &tp.turn_id,
+            )
+            .await
+            .map(|r| r.status == TurnRecordStatus::Completed)
+            .unwrap_or(false)
+    })
+    .await;
+    let res_plain = engine
+        .get_turn_result(
+            &CallerContext::ExternalHost,
+            &plain_snap.session_id,
+            &tp.turn_id,
+        )
+        .await
+        .expect("res_plain");
+    let msg_plain = res_plain.assistant_message.as_ref().expect("msg_plain");
+    assert!(msg_plain.inline_text.is_none());
+    assert!(msg_plain.artifact.is_some());
+    assert!(msg_plain.structured_output.is_none());
+    assert!(!msg_plain.structured_output_omitted);
+}

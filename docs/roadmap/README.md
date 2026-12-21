@@ -2006,66 +2006,27 @@ and full `make test`.
 
 ### TASK-156: Expose Single-Turn Final Result Endpoint and Add `config.template.yaml`
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-153` and `TASK-155`.
 
-Update `docs/specs/README.md` (§14.1), `docs/protocol/{openapi-v2.yaml,mcp-v2.md}`,
-and `skills/use-dolgorae/SKILL.md` first. Preserve existing status-only turn
-routes (`GET /v2/sessions/{id}/turns` and `{turn_id}`) unchanged while adding
-`TurnResult` and `TurnAssistantOutput` in `dolgorae-core`, extracting a shared
-`find_final_assistant_message_tx` helper in `crates/dolgorae-core/src/store/turns.rs`
-so post-denial filtering matches `derive_turn_completion_tx` identically,
-enforcing explicit status gating on `assistant_message` (`completed` returns the
-latest post-denial message; `failed` with `OUTPUT_SCHEMA_MISMATCH` returns the
-recorded message plus `schema_validation` when present, or `null` with errors in
-`turn.error_details.validation_errors` when absent; `running`,
-`completed_after_denial`, other `failed`, `interrupted`, `interrupted_unknown`,
-and `unknown` always return `assistant_message: null`), capping
-`structured_output` to `null` (with `structured_output_omitted: bool` set to
-`true` whenever a non-null `structured_output` was omitted, directing consumers
-to `artifact` if present or `/timeline` if `artifact` is `null`) whenever
-`artifact.is_some()` or serialized `structured_output` exceeds `256 KiB`
-(`MAX_INLINE_BYTES`) so each inline field stays within `256 KiB`, and computing
-conservative `assistant_output_pruned` under unchanged `SCHEMA_VERSION = 8`:
-`false` when `assistant_message` is present, the turn status is ineligible for
-`assistant_message` (`!(completed || (failed && error_code ==
-"OUTPUT_SCHEMA_MISMATCH"))`, covering `running`, `completed_after_denial`,
-`TURN_FINALIZE_FAILED` and other `failed`, `interrupted`,
-`interrupted_unknown`, and `unknown`),
-`earliest_retained_cursor <= 1`, `turn_started` is retained for `(session_id,
-turn_id)`, or `turn_completed` is retained for `(session_id, turn_id)` at
-`C_target` with a strictly earlier turn (`earlier.rowid < target.rowid`)
-retaining `turn_completed` at `C_earlier < C_target`; `true` otherwise (with
-duplicate `complete_turn` interleaving residuals explicitly documented). Expose
-`GET /v2/sessions/{session_id}/turns/{turn_id}/result` in `dolgorae-api` (22nd
-OpenAPI v2 path route / 27th HTTP operation; refresh stale `server.rs:1` route
-count comment and keep `UdsClient` generic), `dolgorae_turn_result` in
-`dolgorae-mcp` (19th External Host tool; update `mcp_integration.rs:362` tool
-count assertion to `19`, preserve `ADR-003` D11 `context_refs` omission, and
-document the standard `{ spilled: true, artifact, note }` MCP spill envelope
-when serialized `TurnResult` exceeds `256 KiB`), and `dolgorae session
-turn-result <session_id> <turn_id>` in `dolgorae-cli`. Add tracked root
-`/config.template.yaml` (`First Impact ADR-0018`, `schema:
-aquarium.repo-config/v1`, portable `isolation_dir` placeholder with commented
-example noting Dolgorae/tests do not read `config.yaml`) and append
-`/config.yaml` to `.gitignore`.
-
-Verification: core, API, MCP, and CLI E2E tests cover inline, spilled-artifact
-(`> 256 KiB`, `structured_output: null, structured_output_omitted: true` on HTTP
-and MCP `{ spilled: true, artifact, note }` envelope), short text paired with
-`> 256 KiB` `structured_output` (`artifact: null, structured_output: null,
-structured_output_omitted: true`), normal `structured_output`
-(`structured_output_omitted: false`), `OUTPUT_SCHEMA_MISMATCH` both
-with and without a recorded message, `running` with a persisted mid-turn
-preamble (`assistant_message: null, assistant_output_pruned: false`),
-non-`OUTPUT_SCHEMA_MISMATCH` `failed`/`interrupted` (including pruned
-`turn_started` -> `assistant_message: null, assistant_output_pruned: false`),
-`completed_after_denial`, `TURN_FINALIZE_FAILED`, recent direct-completion empty
-turn after prior pruning (bounded earlier retained `turn_completed` ->
-`assistant_output_pruned: false`), pruned-past-turn (including late duplicate
-`turn_completed` on an older turn -> `assistant_output_pruned: true`), and
-unpruned-recent-empty-turn results plus `400`/`403`/`404` authorization parity
-and D11 omission; OpenAPI contract checks and full `make test` pass.
+Result: Synchronized `docs/specs/README.md` (§14.1),
+`docs/protocol/{openapi-v2.yaml,mcp-v2.md}`, `skills/use-dolgorae/SKILL.md`,
+and `CHANGELOG.md` (`Added` entry); preserved existing status-only turn routes
+unchanged under SQLite `SCHEMA_VERSION = 8`; added `TurnResult` and
+`TurnAssistantOutput` in `dolgorae-core`, extracted shared
+`find_final_assistant_message_tx` in `crates/dolgorae-core/src/store/turns.rs`,
+enforced explicit status gating (`completed` and `failed` with
+`OUTPUT_SCHEMA_MISMATCH`), capped `structured_output` at `256 KiB` with
+`structured_output_omitted`, and implemented conservative
+`assistant_output_pruned`; exposed
+`GET /v2/sessions/{session_id}/turns/{turn_id}/result` (22nd OpenAPI path /
+27th HTTP op), External Host MCP `dolgorae_turn_result` (19th tool, preserving
+`ADR-003` D11 omission and `{ spilled: true, artifact, note }` `> 256 KiB`
+spill envelope), and CLI `dolgorae session turn-result`; added tracked root
+`/config.template.yaml` (`aquarium.repo-config/v1`, portable `isolation_dir`
+placeholder) and gitignored `/config.yaml`; and verified with comprehensive
+core, API, MCP, CLI E2E, OpenAPI contract, `check_v2_guards.py`, and full
+`make test`.
 
 Epic acceptance: all four Tasks (`TASK-153`..`TASK-156`) are `COMPLETED` with
 synchronized specs, `ADR-002` §5, `ADR-005` §9, protocol contracts, `SKILL.md`,

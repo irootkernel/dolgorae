@@ -12,8 +12,8 @@ use dolgorae_core::{
     LeaderExitStatus, MAX_PAGE_BYTES, MailboxMessage, MailboxMessageKind, MailboxPage,
     MailboxToolProfile, PgidEmptyStatus, PostMailboxRequest, PurgeSessionResponse,
     ResumeSessionRequest, RoleDetail, SessionPolicy, SessionSnapshot, SubmitTurnRequest,
-    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
-    WaitSessionsResponse, WriterLease,
+    TimelinePage, TurnAccepted, TurnListResponse, TurnRecord, TurnResult, WaitMode,
+    WaitSessionsRequest, WaitSessionsResponse, WriterLease,
 };
 use dolgorae_mcp::{McpMailboxProfile, McpMode, McpServer, McpServerConfig};
 use dolgorae_spi::AgentDriver;
@@ -629,6 +629,24 @@ pub async fn run_session_turn_get(
     Ok(())
 }
 
+pub async fn run_session_turn_result(
+    json_mode: bool,
+    client: &UdsClient,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<(), String> {
+    let result: TurnResult = client
+        .get_json(&format!(
+            "/v2/sessions/{}/turns/{}/result",
+            url_encode(session_id),
+            url_encode(turn_id)
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    print_value(json_mode, &result, || format_turn_result_human(&result));
+    Ok(())
+}
+
 pub async fn run_session_interrupt(
     json_mode: bool,
     client: &UdsClient,
@@ -1050,6 +1068,38 @@ fn format_turn_human(turn: &TurnRecord) -> String {
         ));
     }
     line
+}
+
+fn format_turn_result_human(result: &TurnResult) -> String {
+    let mut lines = vec![format!(
+        "{} rev={} head={} pruned={}",
+        format_turn_human(&result.turn),
+        result.revision,
+        result.head_cursor,
+        result.assistant_output_pruned,
+    )];
+    if let Some(ref msg) = result.assistant_message {
+        let mut meta = format!("assistant cursor={}", msg.cursor);
+        if let Some(ref art) = msg.artifact {
+            meta.push_str(&format!(
+                " artifact={} ({} bytes)",
+                art.artifact_id, art.byte_len
+            ));
+        }
+        if msg.structured_output_omitted {
+            meta.push_str(" structured_output_omitted=true");
+        } else if msg.structured_output.is_some() {
+            meta.push_str(" structured_output=present");
+        }
+        if let Some(ref val) = msg.schema_validation {
+            meta.push_str(&format!(" validated={}", val.validated));
+        }
+        lines.push(meta);
+        if let Some(ref text) = msg.inline_text {
+            lines.push(text.clone());
+        }
+    }
+    lines.join("\n")
 }
 
 fn format_exit_proof_human(proof: &ExitProof) -> String {

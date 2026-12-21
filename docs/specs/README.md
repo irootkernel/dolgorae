@@ -1039,15 +1039,78 @@ Additive extension to `NormalizedEvent::ToolActivity` and durable
 
 ## 14. Unattended Session Records, Purge, Exit Proof, Inline Instructions, and Reinforced Mailbox
 
-### 14.1 Turn Records and Denial-Ended Turns
+### 14.1 Turn Records, Denial-Ended Turns, and Single-Turn Final Result
 
-*Implementing Task: `TASK-128` (core, API, MCP, CLI).*
+*Implementing Tasks: `TASK-128` (status-only turn records across core, API, MCP, CLI) and `TASK-156` (single-turn final result endpoint across core, API, MCP, CLI).*
 
-- Expose status-only turn records in single and list form through the API, MCP,
-  and CLI. Both single and list turn records **omit assistant output bodies**
-  so callers can reconcile turn status without loading assistant payloads
-  (consumers read assistant text or structured payloads from timeline events or
-  artifacts when needed).
+- Expose status-only turn records in single and list form through the API
+  (`GET /v2/sessions/{session_id}/turns` and
+  `GET /v2/sessions/{session_id}/turns/{turn_id}`), MCP (`dolgorae_turn_list`,
+  `dolgorae_turn_get`), and CLI (`dolgorae session turns`, `dolgorae session turn-get`).
+  Both single and list turn records **omit assistant output bodies** and remain
+  strictly status-only so callers can reconcile turn status without loading
+  assistant payloads.
+- **Additive single-turn final result endpoint (`TASK-156`)**: Expose
+  `GET /v2/sessions/{session_id}/turns/{turn_id}/result` (External Host MCP
+  `dolgorae_turn_result`, CLI `dolgorae session turn-result <session_id> <turn_id>`)
+  returning `TurnResult { session_id, revision, head_cursor, turn, assistant_message, assistant_output_pruned }`
+  with `TurnAssistantOutput { cursor, created_at, item_id, inline_text, artifact, structured_output, structured_output_omitted, schema_validation }`
+  in a single read transaction under unchanged SQLite `SCHEMA_VERSION = 8`:
+  - **Post-denial filtering parity**: Resolves `assistant_message` via the
+    shared `find_final_assistant_message_tx` helper used by
+    `derive_turn_completion_tx`, so pre-denial messages
+    (`assistant_cursor < max_denied_cursor`) and
+    `buffered_pre_denial_only == true` messages are never returned when a
+    subsequent interaction on the same turn was denied.
+  - **Explicit status gating on `assistant_message`**:
+    - `completed`: returns the latest post-denial `assistant_message` (or `null`
+      if none was recorded).
+    - `failed` with `error_code == "OUTPUT_SCHEMA_MISMATCH"`: returns the
+      recorded post-denial `assistant_message` together with
+      `schema_validation` (`validated: false`) when present, or `null` when no
+      post-denial assistant message was recorded (validation errors appear in
+      `turn.error_details.validation_errors`).
+    - `running`, `completed_after_denial`, other `failed` turns (including
+      `TURN_FINALIZE_FAILED`), `interrupted`, `interrupted_unknown`, and
+      `unknown`: **always return `assistant_message: null`** so mid-turn
+      preambles or partial/aborted text are never returned as a final answer
+      (consumers needing partial or mid-turn messages read `/timeline`).
+  - **`256 KiB` inline cap and `structured_output_omitted`**: Whenever
+    `artifact.is_some()` OR the serialized JSON byte length of
+    `structured_output` exceeds `MAX_INLINE_BYTES` (`256 KiB`),
+    `structured_output` is set to `null` and `structured_output_omitted` is set
+    to `true` when a non-null `structured_output` existed (`false` otherwise),
+    keeping each inline field strictly within `256 KiB`. When
+    `structured_output_omitted` is `true`, consumers read `artifact` via
+    `GET /v2/artifacts/{artifact_id}` if present or fall back to `/timeline`
+    when `artifact` is `null` (for example, a short text reply paired with an
+    oversized provider-supplied `structured_output`). On MCP
+    `dolgorae_turn_result`, if the total serialized `TurnResult` exceeds
+    `256 KiB`, the standard `{ spilled: true, artifact, note }` MCP spill
+    envelope is returned (readable via `dolgorae_artifact_read`).
+  - **Conservative `assistant_output_pruned` predicate (`SCHEMA_VERSION = 8`)**:
+    Returns `false` if any of the following holds: (1) `assistant_message` is
+    present; (2) the turn status is ineligible to return `assistant_message`
+    (`!(completed || (failed && error_code == "OUTPUT_SCHEMA_MISMATCH"))`);
+    (3) `earliest_retained_cursor <= 1` (no event pruning has occurred on the
+    session); (4) `session_events` retains `event_type = 'turn_started'` for
+    `(session_id, turn_id)`; or (5) `session_events` retains
+    `event_type = 'turn_completed'` for `(session_id, turn_id)` at cursor
+    `C_target` AND a strictly earlier non-reserved turn
+    (`earlier.rowid < target.rowid` in the same session) retains
+    `event_type = 'turn_completed'` at cursor `C_earlier < C_target`. Returns
+    `true` otherwise as a conservative indicator that an assistant output may
+    have been pruned from the bounded event ring. Turns lacking both retained
+    `turn_started` and a bounded earlier `turn_completed` conservatively report
+    `true`; late duplicate `complete_turn` interleaving remains a documented
+    residual unless `complete_turn` is made idempotent in a future change.
+  - **Authorization parity and D11 `context_refs` omission**: Matches
+    `GET /v2/sessions/{session_id}/turns/{turn_id}` (`authorize_self_or_direct_child`):
+    rejects empty/whitespace `turn_id` with `400 BAD_REQUEST`, missing sessions
+    and missing or `'reserved'` turns with `404 NOT_FOUND`, and `self_only`
+    mailbox actors or unrelated scoped actors with `403 FORBIDDEN_SCOPE`.
+    `TurnResult` carries no `context_refs`, preserving `ADR-003` D11
+    automatically.
 - Each turn record carries stored terminal status, timestamps, error details,
   `denied_interactions_count`, and `delivered_mailbox_message_ids` (Section
   14.4; ordered IDs of pending mailbox messages framed into that session's

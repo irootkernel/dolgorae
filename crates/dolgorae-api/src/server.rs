@@ -1,5 +1,5 @@
 //! Exclusive daemon locking, safe Unix domain socket binding, and the 22-route
-//! Axum HTTP/1.1 JSON + SSE router.
+//! (27-operation) Axum HTTP/1.1 JSON + SSE router.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -269,6 +269,10 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/v2/sessions/{session_id}/turns/{turn_id}", get(get_turn))
         .route(
+            "/v2/sessions/{session_id}/turns/{turn_id}/result",
+            get(get_turn_result),
+        )
+        .route(
             "/v2/sessions/{session_id}/turns/{turn_id}/interrupt",
             post(interrupt_turn),
         )
@@ -372,7 +376,7 @@ fn parse_opt_bool(params: &HashMap<String, String>, key: &str) -> Result<Option<
 }
 
 // ---------------------------------------------------------------------------
-// Route handlers (all 22 OpenAPI v2 routes)
+// Route handlers (all 22 OpenAPI v2 path routes / 27 HTTP operations)
 // ---------------------------------------------------------------------------
 
 async fn get_health() -> Response {
@@ -624,6 +628,25 @@ async fn get_turn(
     };
     match state.engine.get_turn(&caller, &session_id, &turn_id).await {
         Ok(record) => Json(record).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn get_turn_result(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((session_id, turn_id)): AxumPath<(String, String)>,
+) -> Response {
+    let caller = match resolve_caller(&state.engine, &headers).await {
+        Ok(c) => c,
+        Err(err) => return error_response(err),
+    };
+    match state
+        .engine
+        .get_turn_result(&caller, &session_id, &turn_id)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
         Err(err) => error_response(err),
     }
 }

@@ -1,4 +1,4 @@
-//! Tool schemas and UDS dispatch for External Host Mode (18 tools) and
+//! Tool schemas and UDS dispatch for External Host Mode (19 tools) and
 //! Scoped Actor Mode (7 tools).
 
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use dolgorae_core::{
     CoreError, CreateSessionRequest, InlineInstructions, InteractionList, MAX_INLINE_BYTES,
     MailboxMessage, MailboxMessageKind, MailboxPage, MailboxToolProfile, PostMailboxRequest,
     PurgeSessionResponse, SessionPolicy, SessionSnapshot, SubmitTurnRequest, TimelinePage,
-    TurnAccepted, TurnListResponse, TurnRecord, WaitMode, WaitSessionsRequest,
+    TurnAccepted, TurnListResponse, TurnRecord, TurnResult, WaitMode, WaitSessionsRequest,
     WaitSessionsResponse, WriterLease,
 };
 use serde_json::{Value, json};
@@ -259,6 +259,18 @@ fn external_host_tools() -> Vec<Value> {
         tool(
             "dolgorae_turn_get",
             "Get a single status-only turn record for a session (omitting prompt and assistant bodies).",
+            json!({
+                "type": "object",
+                "required": ["session_id", "turn_id"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "turn_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "dolgorae_turn_result",
+            "Get a single turn record with its bounded final post-denial assistant output.",
             json!({
                 "type": "object",
                 "required": ["session_id", "turn_id"],
@@ -686,6 +698,18 @@ async fn dispatch_external_tool(
                 ))
                 .await?;
             to_val(record)
+        }
+        "dolgorae_turn_result" => {
+            let sid = req_str(&args, "session_id")?;
+            let tid = req_str(&args, "turn_id")?;
+            let result: TurnResult = client
+                .get_json(&format!(
+                    "/v2/sessions/{}/turns/{}/result",
+                    url_encode(sid),
+                    url_encode(tid)
+                ))
+                .await?;
+            to_val(result)
         }
         "dolgorae_turn_interrupt" => {
             let sid = req_str(&args, "session_id")?;

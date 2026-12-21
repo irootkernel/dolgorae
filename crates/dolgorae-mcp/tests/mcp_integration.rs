@@ -372,7 +372,7 @@ async fn external_host_mode_epic_squad_workflow() {
     .unwrap();
     let mut h = McpTestHarness::spawn(mcp);
 
-    // Initialize + tools/list (exact 18 external tools with inputSchema).
+    // Initialize + tools/list (exact 19 external tools with inputSchema).
     let init = h
         .rpc("initialize", json!({ "protocolVersion": "2025-06-18" }))
         .await;
@@ -381,7 +381,7 @@ async fn external_host_mode_epic_squad_workflow() {
 
     let list = h.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     assert!(tools.iter().all(|t| t.get("inputSchema").is_some()));
 
     // Start two WorkspaceWrite workers (epic-squad pattern).
@@ -3501,6 +3501,212 @@ async fn mcp_interaction_answer_relaxed_expected_session_revision_occ_and_valida
         .await;
     assert!(!is_err, "ans4={ans4}");
     assert_eq!(ans4["status"], "resolved");
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn task156_mcp_turn_result_and_spill_envelope() {
+    let home = TempDir::new("t156-mcp-home");
+    let ws = TempDir::new("t156-mcp-ws");
+    let drv = MockDriver::new();
+    let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
+
+    let mcp = McpServer::new(McpServerConfig {
+        mode: McpMode::ExternalHost,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+        socket_path: sock,
+        actor_token: None,
+        self_session_id: None,
+    })
+    .unwrap();
+    let mut ext = McpTestHarness::spawn(mcp);
+
+    // 1. tools/list has exact 19 External Host tools including dolgorae_turn_result.
+    let list = ext.rpc("tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 19);
+    assert!(tools.iter().any(|t| t["name"] == "dolgorae_turn_result"));
+
+    // Start session with context_refs to verify D11 omission on dolgorae_turn_result.
+    let (is_err, s) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "context_refs": ["aq:doksuri:task:TASK-156"]
+            }),
+        )
+        .await;
+    assert!(!is_err, "start failed: {s}");
+    let sid = s["session_id"].as_str().unwrap().to_owned();
+    let ctrl = drv.last_ctrl();
+
+    // 2. Normal inline + structured_output turn result.
+    let (is_err, t1) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": sid, "text": "inline" }),
+        )
+        .await;
+    assert!(!is_err);
+    let tid1 = t1["turn_id"].as_str().unwrap().to_owned();
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: tid1.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: tid1.clone(),
+        item_id: Some("mcp-m1".to_owned()),
+        text: "mcp inline answer".to_owned(),
+        structured_output: Some(json!({"status": "ok"})),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: tid1.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+
+    let mut r1 = Value::Null;
+    for _ in 0..80 {
+        let (err, val) = ext
+            .call_tool(
+                "dolgorae_turn_result",
+                json!({ "session_id": sid, "turn_id": tid1 }),
+            )
+            .await;
+        assert!(!err, "turn_result failed: {val}");
+        if val["turn"]["status"] == "completed" {
+            r1 = val;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(r1["turn"]["status"], "completed");
+    assert_eq!(r1["assistant_message"]["inline_text"], "mcp inline answer");
+    assert_eq!(
+        r1["assistant_message"]["structured_output"],
+        json!({"status": "ok"})
+    );
+    assert_eq!(r1["assistant_message"]["structured_output_omitted"], false);
+    assert_eq!(r1["assistant_output_pruned"], false);
+    assert!(r1.get("context_refs").is_none());
+
+    // 3. Serialized MCP TurnResult > 256 KiB (e.g. ~140 KiB in BOTH inline_text and structured_output)
+    //    MUST return the standard `{ spilled: true, artifact, note }` MCP spill envelope readable via dolgorae_artifact_read.
+    let (is_err, t2) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": sid, "text": "mcp spill envelope" }),
+        )
+        .await;
+    assert!(!is_err);
+    let tid2 = t2["turn_id"].as_str().unwrap().to_owned();
+    let payload_140k = "k".repeat(140 * 1024);
+    let text_140k = format!(r#"{{"data":"{payload_140k}"}}"#);
+    ctrl.emit(NormalizedEvent::TurnStarted {
+        turn_id: tid2.clone(),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::AssistantMessage {
+        turn_id: tid2.clone(),
+        item_id: Some("mcp-m2".to_owned()),
+        text: text_140k.clone(),
+        structured_output: Some(json!({ "data": payload_140k })),
+    })
+    .await;
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: tid2.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    // Wait until turn_get shows completed before calling dolgorae_turn_result.
+    for _ in 0..80 {
+        let (err, tg) = ext
+            .call_tool(
+                "dolgorae_turn_get",
+                json!({ "session_id": sid, "turn_id": tid2 }),
+            )
+            .await;
+        assert!(!err);
+        if tg["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let (is_err, spilled) = ext
+        .call_tool(
+            "dolgorae_turn_result",
+            json!({ "session_id": sid, "turn_id": tid2 }),
+        )
+        .await;
+    assert!(!is_err, "spilled turn_result failed: {spilled}");
+    assert_eq!(
+        spilled["spilled"], true,
+        "expected MCP spill envelope: {spilled}"
+    );
+    assert!(spilled["note"].as_str().is_some());
+    let spilled_art_id = spilled["artifact"]["artifact_id"]
+        .as_str()
+        .expect("spilled artifact_id")
+        .to_owned();
+    let mut reconstructed = String::new();
+    let mut offset = 0u64;
+    loop {
+        let (err, page) = ext
+            .call_tool(
+                "dolgorae_artifact_read",
+                json!({ "artifact_id": spilled_art_id, "offset": offset, "max_bytes": 65536 }),
+            )
+            .await;
+        assert!(!err, "artifact_read failed: {page}");
+        reconstructed.push_str(page["content"].as_str().unwrap());
+        if page["eof"] == true {
+            break;
+        }
+        offset = page["next_offset"].as_u64().unwrap();
+    }
+    let parsed_spilled: Value =
+        serde_json::from_str(&reconstructed).expect("parse reconstructed TurnResult");
+    assert_eq!(parsed_spilled["turn"]["turn_id"], tid2);
+    assert_eq!(
+        parsed_spilled["assistant_message"]["inline_text"],
+        text_140k
+    );
+    assert_eq!(
+        parsed_spilled["assistant_message"]["structured_output_omitted"],
+        false
+    );
+
+    // 4. Error parity: empty/whitespace turn_id -> BAD_REQUEST; missing turn -> NOT_FOUND.
+    let (err_empty, body_empty) = ext
+        .call_tool(
+            "dolgorae_turn_result",
+            json!({ "session_id": sid, "turn_id": "" }),
+        )
+        .await;
+    assert!(err_empty && body_empty["error"]["code"] == "BAD_REQUEST");
+
+    let (err_ws, body_ws) = ext
+        .call_tool(
+            "dolgorae_turn_result",
+            json!({ "session_id": sid, "turn_id": "   " }),
+        )
+        .await;
+    assert!(err_ws && body_ws["error"]["code"] == "BAD_REQUEST");
+
+    let (err_nf, body_nf) = ext
+        .call_tool(
+            "dolgorae_turn_result",
+            json!({ "session_id": sid, "turn_id": "no-such-turn" }),
+        )
+        .await;
+    assert!(err_nf && body_nf["error"]["code"] == "NOT_FOUND");
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

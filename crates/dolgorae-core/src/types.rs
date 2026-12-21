@@ -625,6 +625,38 @@ pub struct TurnListResponse {
     pub turns: Vec<TurnRecord>,
 }
 
+/// Final post-denial assistant output attached to `TurnResult` (`specs` §14.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnAssistantOutput {
+    pub cursor: Cursor,
+    pub created_at: String,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub inline_text: Option<String>,
+    #[serde(default)]
+    pub artifact: Option<ArtifactRef>,
+    #[serde(default)]
+    pub structured_output: Option<Value>,
+    #[serde(default)]
+    pub structured_output_omitted: bool,
+    #[serde(default)]
+    pub schema_validation: Option<SchemaValidationResult>,
+}
+
+/// Single-turn status record and bounded final assistant output (`specs` §14.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnResult {
+    pub session_id: String,
+    pub revision: u64,
+    pub head_cursor: Cursor,
+    pub turn: TurnRecord,
+    #[serde(default)]
+    pub assistant_message: Option<TurnAssistantOutput>,
+    #[serde(default)]
+    pub assistant_output_pruned: bool,
+}
+
 /// Durable timeline item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineItem {

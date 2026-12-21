@@ -414,6 +414,35 @@ paths:
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
+  /v2/sessions/{session_id}/turns/{turn_id}/result:
+    get:
+      operationId: getTurnResult
+      summary: Fetch a single turn record with its bounded final post-denial assistant output
+      description: |
+        Returns the turn status record alongside the latest post-denial final
+        assistant message (capped to `<= 256 KiB` per inline field) in one read
+        transaction without paginating `/timeline`. Status-gated to `completed`
+        and `failed` (`OUTPUT_SCHEMA_MISMATCH`) turns; other statuses always
+        return `assistant_message: null` and `assistant_output_pruned: false`.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - name: turn_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Single-turn status record and bounded final assistant output
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TurnResult" }
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
   /v2/sessions/{session_id}/turns/{turn_id}/interrupt:
     post:
       operationId: interruptTurn
@@ -1742,6 +1771,68 @@ components:
         turns:
           type: array
           items: { $ref: "#/components/schemas/TurnRecord" }
+
+    SchemaValidationResult:
+      type: object
+      required: [validated]
+      properties:
+        validated: { type: boolean }
+        errors:
+          type: array
+          default: []
+          items: { type: string }
+
+    TurnAssistantOutput:
+      type: object
+      description: Final post-denial assistant output for a completed or `OUTPUT_SCHEMA_MISMATCH`-failed turn with each inline field capped to `<= 256 KiB`.
+      required:
+        - cursor
+        - created_at
+        - structured_output_omitted
+      properties:
+        cursor: { $ref: "#/components/schemas/Cursor" }
+        created_at: { type: string, format: date-time }
+        item_id: { type: [string, "null"] }
+        inline_text:
+          type: [string, "null"]
+          description: Inline UTF-8 assistant text (`<= 256 KiB`; `null` when spilled to `artifact`).
+        artifact:
+          oneOf:
+            - $ref: "#/components/schemas/ArtifactRef"
+            - type: "null"
+        structured_output:
+          description: Parsed or provider-supplied structured JSON (`null` when absent or omitted because `artifact` is present or serialized JSON exceeds `256 KiB`).
+        structured_output_omitted:
+          type: boolean
+          default: false
+          description: "`true` only when a non-null `structured_output` was omitted because `artifact` is present or serialized `structured_output` exceeded `256 KiB`; consumers read `artifact` when present or fall back to `/timeline` when `artifact` is `null`."
+        schema_validation:
+          oneOf:
+            - $ref: "#/components/schemas/SchemaValidationResult"
+            - type: "null"
+
+    TurnResult:
+      type: object
+      description: Single-turn status record and bounded final post-denial assistant output (carries no `context_refs`, preserving `ADR-003` D11).
+      required:
+        - session_id
+        - revision
+        - head_cursor
+        - turn
+        - assistant_output_pruned
+      properties:
+        session_id: { type: string }
+        revision: { type: integer, minimum: 0 }
+        head_cursor: { $ref: "#/components/schemas/Cursor" }
+        turn: { $ref: "#/components/schemas/TurnRecord" }
+        assistant_message:
+          oneOf:
+            - $ref: "#/components/schemas/TurnAssistantOutput"
+            - type: "null"
+        assistant_output_pruned:
+          type: boolean
+          default: false
+          description: Conservative indicator under `SCHEMA_VERSION = 8` that an eligible turn's assistant output may have been pruned from the bounded event ring (`false` whenever `assistant_message` is present, turn status is ineligible, `earliest_retained_cursor <= 1`, `turn_started` is retained, or `turn_completed` is retained at `C_target` after a strictly earlier non-reserved turn's retained `turn_completed` at `C_earlier < C_target`; late duplicate `complete_turn` interleaving is a documented residual).
 
     TimelineItem:
       type: object
