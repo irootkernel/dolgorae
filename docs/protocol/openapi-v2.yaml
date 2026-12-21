@@ -1994,13 +1994,16 @@ components:
         - turn_id
         - session_generation
         - expected_interaction_revision
-        - expected_session_revision
         - decision_id
       properties:
         turn_id: { type: string, minLength: 1 }
         session_generation: { type: integer, minimum: 1 }
         expected_interaction_revision: { type: integer, minimum: 0 }
-        expected_session_revision: { type: integer, minimum: 0 }
+        expected_session_revision:
+          type: [integer, "null"]
+          minimum: 0
+          deprecated: true
+          description: "Optional; omitted and explicit null map to None, and non-u64 values fail closed with 400 BAD_REQUEST. When provided, must satisfy stored_interaction_rev <= expected_session_revision <= session.snapshot.revision, where stored_interaction_rev is the answered interaction's InteractionRecord.interaction_revision / interaction_requested SSE id (409 SNAPSHOT_CONFLICT outside that range). Deprecated since 0.2.1. Replacement: expected_interaction_revision. Removal condition: after a released Gul version omits expected_session_revision."
         decision_id: { type: string }
         answers:
           type: object

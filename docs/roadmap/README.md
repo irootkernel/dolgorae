@@ -1984,41 +1984,25 @@ updated `docs/protocol/drivers-v2.md` (§3b and §7), promoted `DF-V2-010` to
 
 ### TASK-155: Relax Interaction Answer `expected_session_revision` OCC (`DF-V2-006`)
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-039`.
 
-Update `docs/specs/README.md` (§7), `docs/protocol/{openapi-v2.yaml,mcp-v2.md}`,
-and `skills/use-dolgorae/SKILL.md` first, marking `expected_session_revision`
-optional and deprecated with all three §11.4 attributes (`deprecated_since`,
-`replacement: expected_interaction_revision`, `removal_condition: after a
-released Gul version omits expected_session_revision`) and nullable integer
-schema (`type: ["integer", "null"], minimum: 0`). Change
-`AnswerInteractionRequest.expected_session_revision` to `Option<u64>` (so both
-omission and explicit JSON `null` map identically to `None`, while negative,
-string, float, boolean, or `> u64::MAX` values fail closed with `400
-BAD_REQUEST` on both HTTP and MCP), update External Host MCP
-`dolgorae_interaction_answer` (removed from `required`, schema `type:
-["integer", "null"], minimum: 0`, parsed via `opt_deser::<u64>`) and CLI
-`dolgorae session answer` (`Option<u64>`), and update
-`validate_interaction_answer_tx` in
-`crates/dolgorae-core/src/store/interactions.rs` to keep `status == Active`,
-`interaction.status == Pending`, `turn_id`, `session_generation`, and
-`expected_interaction_revision == session.snapshot.interaction_revision` strictly
-enforced while validating `Some(expected_srev)` against
-`stored_interaction_rev <= expected_srev && expected_srev <=
-session.snapshot.revision` (returning `409 SNAPSHOT_CONFLICT` outside that
-range). Keep `ApprovalPolicy::AutoApproveScoped` (`UserQuestion -> Deny`)
-unchanged (`dolgorae-spi` and Shared Conformance Scenario 8B untouched), and
-promote `DF-V2-006` to `Promoted Items` in `docs/deferred-feedback/README.md`.
-
-Verification: core, API, MCP, and CLI tests confirm answering succeeds while
-concurrent `usage` / `tool_activity` events advance `session.revision` (for
-`Some(card_session_rev)`, `Some(card_interaction_rev)`, omitted, and explicit
-JSON `null`), rejects stale `expected_interaction_revision`, stale
-`session_generation`, `expected_session_revision < stored_interaction_rev`
-(including `0`), and `expected_session_revision > current_rev` with `409
-SNAPSHOT_CONFLICT`, rejects `-1`, `"5"`, `1.5`, `true`, and `> u64::MAX` with
-`400 BAD_REQUEST` on both HTTP and MCP, and passes full `make test`.
+Result: Synchronized `docs/specs/README.md` (§7 + §11.4 deprecation attributes),
+`docs/protocol/{openapi-v2.yaml,mcp-v2.md}`, `skills/use-dolgorae/SKILL.md`,
+`docs/deferred-feedback/README.md` (promoted `DF-V2-006`), and `CHANGELOG.md`
+(`Changed` entry); changed `AnswerInteractionRequest.expected_session_revision`
+to `Option<u64>` (omission and explicit JSON `null` -> `None`, invalid non-`u64`
+inputs -> `400 BAD_REQUEST` on both HTTP and External Host MCP
+`dolgorae_interaction_answer`) and CLI `--expected-session-revision` to
+`Option<u64>`; updated `validate_interaction_answer_tx` to preserve all five
+strict invariants (`Active`, `Pending`, `turn_id`, `session_generation`,
+`expected_interaction_revision == session.snapshot.interaction_revision`) while
+validating `Some(expected_srev)` against
+`stored_interaction_rev <= expected_srev <= session.snapshot.revision`
+(`409 SNAPSHOT_CONFLICT` outside that range); kept
+`ApprovalPolicy::AutoApproveScoped` (`UserQuestion -> Deny`) and `dolgorae-spi`
+untouched; and verified with core, API, MCP, and CLI tests, `check_v2_guards.py`,
+and full `make test`.
 
 ### TASK-156: Expose Single-Turn Final Result Endpoint and Add `config.template.yaml`
 

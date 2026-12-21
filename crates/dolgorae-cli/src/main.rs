@@ -339,7 +339,7 @@ enum SessionCmd {
         #[arg(long)]
         expected_interaction_revision: u64,
         #[arg(long)]
-        expected_session_revision: u64,
+        expected_session_revision: Option<u64>,
         #[arg(long)]
         decision_id: String,
         #[arg(long)]

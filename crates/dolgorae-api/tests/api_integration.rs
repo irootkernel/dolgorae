@@ -729,7 +729,7 @@ async fn all_twenty_one_routes_auth_size_caps_and_sse_framing() {
         turn_id: turn.turn_id.clone(),
         session_generation: ilist.interactions[0].session_generation,
         expected_interaction_revision: 0,
-        expected_session_revision: ilist.session_revision,
+        expected_session_revision: Some(ilist.session_revision),
         decision_id: "allow".to_owned(),
         answers: BTreeMap::new(),
         payload: None,
@@ -4216,6 +4216,273 @@ async fn task153_http_require_mcp_attach_verification_and_capabilities() {
     .await;
     assert_eq!(st_fail, 501, "body_fail={body_fail}");
     assert_eq!(body_fail["error"]["code"], "DRIVER_UNSUPPORTED");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn api_interaction_answer_relaxed_expected_session_revision_occ_and_validation() {
+    let home = TempDir::new("api-occ-home");
+    let ws = TempDir::new("api-occ-ws");
+    let drv = MockDriver::new();
+    let srv =
+        RunningServer::start(home.path(), drv.clone(), 64, 1000, Duration::from_secs(30)).await;
+    let sock = srv.socket_path.clone();
+    let client = UdsClient::new(sock.clone());
+
+    let sess: Value = client
+        .post_json(
+            "/v2/sessions",
+            &json!({
+                "workspace": ws.path(),
+                "driver": "mock-drv",
+                "access": "workspace_write",
+                "approval_policy": "interactive"
+            }),
+        )
+        .await
+        .expect("create session");
+    let sid = sess["session_id"].as_str().unwrap().to_owned();
+    let ctrl = drv.last_ctrl();
+
+    let turn: Value = client
+        .post_json(
+            &format!("/v2/sessions/{sid}/turns"),
+            &json!({ "text": "approval flow" }),
+        )
+        .await
+        .expect("submit turn");
+    let tid = turn["turn_id"].as_str().unwrap().to_owned();
+
+    let post_answer_raw = |iid: &str, body_str: String| {
+        let sock = sock.clone();
+        let path = format!("/v2/sessions/{sid}/interactions/{iid}/answer");
+        async move {
+            raw_http(
+                &sock,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                ),
+            )
+            .await
+        }
+    };
+
+    let emit_and_advance = |iid: &str| {
+        let iid = iid.to_owned();
+        let tid = tid.clone();
+        let sid = sid.clone();
+        let ctrl = Arc::clone(&ctrl);
+        let client = UdsClient::new(sock.clone());
+        async move {
+            ctrl.emit(NormalizedEvent::InteractionRequested {
+                request: InteractionRequest {
+                    interaction_id: iid.clone(),
+                    turn_id: tid.clone(),
+                    kind: InteractionKind::CommandApproval {
+                        command: vec!["echo".to_owned(), iid.clone()],
+                        cwd: None,
+                        reason: None,
+                    },
+                    original_kind: "command_approval".to_owned(),
+                    title: format!("Run {iid}"),
+                    decisions: vec![DecisionOption {
+                        decision_id: "allow".to_owned(),
+                        label: "Allow".to_owned(),
+                        kind: DecisionKind::AllowOnce,
+                    }],
+                    protected: false,
+                    response_schema: None,
+                    max_response_bytes: None,
+                },
+            })
+            .await;
+
+            let mut card = None;
+            for _ in 0..80 {
+                let ilist: InteractionList = client
+                    .get_json(&format!(
+                        "/v2/sessions/{sid}/interactions?pending_only=true"
+                    ))
+                    .await
+                    .expect("list interactions");
+                if let Some(rec) = ilist
+                    .interactions
+                    .into_iter()
+                    .find(|r| r.interaction_id == iid)
+                {
+                    card = Some(rec);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let rec = card.expect("pending interaction appeared");
+            assert_eq!(rec.session_revision, rec.interaction_revision + 1);
+
+            ctrl.emit(NormalizedEvent::Usage {
+                turn_id: Some(tid.clone()),
+                metrics: dolgorae_core::UsageMetrics {
+                    input_tokens: Some(12),
+                    output_tokens: Some(3),
+                    ..Default::default()
+                },
+            })
+            .await;
+            ctrl.emit(NormalizedEvent::tool_activity(
+                tid.clone(),
+                format!("tool-{iid}"),
+                "shell",
+                dolgorae_core::ToolActivityStatus::Started,
+                Some("concurrent work".to_owned()),
+                Some("true".to_owned()),
+                None,
+                Vec::new(),
+            ))
+            .await;
+
+            let target_rev = rec.session_revision + 2;
+            let mut cur_rev = 0;
+            for _ in 0..80 {
+                let snap: Value = client
+                    .get_json(&format!("/v2/sessions/{sid}"))
+                    .await
+                    .expect("get session");
+                cur_rev = snap["revision"].as_u64().unwrap();
+                if cur_rev >= target_rev {
+                    assert_eq!(
+                        snap["interaction_revision"].as_u64().unwrap(),
+                        rec.interaction_revision
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(cur_rev >= target_rev, "revision did not advance: {cur_rev}");
+            (rec, cur_rev)
+        }
+    };
+
+    // Card 1: 400 BAD_REQUEST on invalid non-u64 values & 409 SNAPSHOT_CONFLICT on stale/out-of-range.
+    let (rec1, cur_rev1) = emit_and_advance("int-http-1").await;
+    for raw_bad in ["-1", "\"5\"", "1.5", "true", "18446744073709551616"] {
+        let raw_body = format!(
+            r#"{{"turn_id":"{tid}","session_generation":{},"expected_interaction_revision":{},"expected_session_revision":{raw_bad},"decision_id":"allow"}}"#,
+            rec1.session_generation, rec1.interaction_revision
+        );
+        let (st, body) = post_answer_raw("int-http-1", raw_body).await;
+        assert_eq!(st, 400, "raw_bad={raw_bad}, body={body}");
+        assert_eq!(body["error"]["code"], "BAD_REQUEST");
+    }
+
+    for bad_body in [
+        json!({
+            "turn_id": tid,
+            "session_generation": rec1.session_generation,
+            "expected_interaction_revision": rec1.interaction_revision - 1,
+            "expected_session_revision": rec1.session_revision,
+            "decision_id": "allow"
+        }),
+        json!({
+            "turn_id": tid,
+            "session_generation": rec1.session_generation + 1,
+            "expected_interaction_revision": rec1.interaction_revision,
+            "expected_session_revision": rec1.session_revision,
+            "decision_id": "allow"
+        }),
+        json!({
+            "turn_id": tid,
+            "session_generation": rec1.session_generation,
+            "expected_interaction_revision": rec1.interaction_revision,
+            "expected_session_revision": 0,
+            "decision_id": "allow"
+        }),
+        json!({
+            "turn_id": tid,
+            "session_generation": rec1.session_generation,
+            "expected_interaction_revision": rec1.interaction_revision,
+            "expected_session_revision": rec1.interaction_revision - 1,
+            "decision_id": "allow"
+        }),
+        json!({
+            "turn_id": tid,
+            "session_generation": rec1.session_generation,
+            "expected_interaction_revision": rec1.interaction_revision,
+            "expected_session_revision": cur_rev1 + 1,
+            "decision_id": "allow"
+        }),
+    ] {
+        let (st, body) =
+            post_answer_raw("int-http-1", serde_json::to_string(&bad_body).unwrap()).await;
+        assert_eq!(st, 409, "bad_body={bad_body}, body={body}");
+        assert_eq!(body["error"]["code"], "SNAPSHOT_CONFLICT");
+    }
+
+    // 1) Some(card_session_rev) succeeds after concurrent revision bumps.
+    let (st1, b1) = post_answer_raw(
+        "int-http-1",
+        serde_json::to_string(&json!({
+            "turn_id": tid,
+            "session_generation": rec1.session_generation,
+            "expected_interaction_revision": rec1.interaction_revision,
+            "expected_session_revision": rec1.session_revision,
+            "decision_id": "allow"
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st1, 200, "b1={b1}");
+    assert_eq!(b1["status"], "resolved");
+
+    // 2) Some(card_interaction_rev) (SSE id: N lower bound) succeeds.
+    let (rec2, _cur_rev2) = emit_and_advance("int-http-2").await;
+    let (st2, b2) = post_answer_raw(
+        "int-http-2",
+        serde_json::to_string(&json!({
+            "turn_id": tid,
+            "session_generation": rec2.session_generation,
+            "expected_interaction_revision": rec2.interaction_revision,
+            "expected_session_revision": rec2.interaction_revision,
+            "decision_id": "allow"
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st2, 200, "b2={b2}");
+    assert_eq!(b2["status"], "resolved");
+
+    // 3) Omitted expected_session_revision succeeds.
+    let (rec3, _cur_rev3) = emit_and_advance("int-http-3").await;
+    let (st3, b3) = post_answer_raw(
+        "int-http-3",
+        serde_json::to_string(&json!({
+            "turn_id": tid,
+            "session_generation": rec3.session_generation,
+            "expected_interaction_revision": rec3.interaction_revision,
+            "decision_id": "allow"
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st3, 200, "b3={b3}");
+    assert_eq!(b3["status"], "resolved");
+
+    // 4) Explicit JSON null expected_session_revision succeeds.
+    let (rec4, _cur_rev4) = emit_and_advance("int-http-4").await;
+    let (st4, b4) = post_answer_raw(
+        "int-http-4",
+        serde_json::to_string(&json!({
+            "turn_id": tid,
+            "session_generation": rec4.session_generation,
+            "expected_interaction_revision": rec4.interaction_revision,
+            "expected_session_revision": null,
+            "decision_id": "allow"
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st4, 200, "b4={b4}");
+    assert_eq!(b4["status"], "resolved");
 
     srv.stop().await;
 }

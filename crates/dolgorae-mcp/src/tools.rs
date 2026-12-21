@@ -304,7 +304,6 @@ fn external_host_tools() -> Vec<Value> {
                     "turn_id",
                     "session_generation",
                     "expected_interaction_revision",
-                    "expected_session_revision",
                     "decision_id"
                 ],
                 "properties": {
@@ -313,7 +312,7 @@ fn external_host_tools() -> Vec<Value> {
                     "turn_id": { "type": "string" },
                     "session_generation": { "type": "integer", "minimum": 1 },
                     "expected_interaction_revision": { "type": "integer", "minimum": 0 },
-                    "expected_session_revision": { "type": "integer", "minimum": 0 },
+                    "expected_session_revision": { "type": ["integer", "null"], "minimum": 0 },
                     "decision_id": { "type": "string" },
                     "answers": { "type": "object" },
                     "payload": {}
@@ -723,7 +722,7 @@ async fn dispatch_external_tool(
                 turn_id: req_str(&args, "turn_id")?.to_owned(),
                 session_generation: req_u64(&args, "session_generation")?,
                 expected_interaction_revision: req_u64(&args, "expected_interaction_revision")?,
-                expected_session_revision: req_u64(&args, "expected_session_revision")?,
+                expected_session_revision: opt_deser::<u64>(&args, "expected_session_revision")?,
                 decision_id: req_str(&args, "decision_id")?.to_owned(),
                 answers: opt_deser::<BTreeMap<String, Vec<String>>>(&args, "answers")?
                     .unwrap_or_default(),

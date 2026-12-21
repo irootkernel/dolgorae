@@ -303,6 +303,28 @@ impl McpTestHarness {
         let parsed: Value = serde_json::from_str(text).expect("json tool payload");
         (is_err, parsed)
     }
+
+    async fn call_tool_raw_args(&mut self, name: &str, raw_arguments_json: &str) -> (bool, Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{raw_arguments_json}}}}}"#
+        );
+        self.client_tx.write_all(line.as_bytes()).await.unwrap();
+        self.client_tx.write_all(b"\n").await.unwrap();
+        self.client_tx.flush().await.unwrap();
+
+        let mut resp_line = String::new();
+        self.client_rx.read_line(&mut resp_line).await.unwrap();
+        let resp: Value = serde_json::from_str(&resp_line).expect("valid jsonrpc");
+        assert_eq!(resp["id"], json!(id));
+        let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        let parsed: Value = serde_json::from_str(text).expect("json tool payload");
+        (is_err, parsed)
+    }
 }
 
 async fn start_daemon(
@@ -3171,6 +3193,314 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
             .get("AQUARIUM_CONTEXT")
             .is_some_and(|v| v.contains("aq:doksuri:task:t153"))
     );
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn mcp_interaction_answer_relaxed_expected_session_revision_occ_and_validation() {
+    let home = TempDir::new("mcp-occ-home");
+    let ws = TempDir::new("mcp-occ-ws");
+    let drv = MockDriver::new();
+    let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
+
+    let mut ext = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+            socket_path: sock.clone(),
+            actor_token: None,
+            self_session_id: None,
+        })
+        .unwrap(),
+    );
+    let _ = ext.rpc("initialize", json!({})).await;
+
+    // 1. Verify tools/list schema for dolgorae_interaction_answer.
+    let tools_resp = ext.rpc("tools/list", json!({})).await;
+    let ans_tool = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "dolgorae_interaction_answer")
+        .expect("dolgorae_interaction_answer");
+    let required = ans_tool["inputSchema"]["required"].as_array().unwrap();
+    assert!(
+        !required
+            .iter()
+            .any(|v| v.as_str() == Some("expected_session_revision")),
+        "expected_session_revision must not be in required: {required:?}"
+    );
+    assert_eq!(
+        ans_tool["inputSchema"]["properties"]["expected_session_revision"],
+        json!({ "type": ["integer", "null"], "minimum": 0 })
+    );
+
+    // 2. Start session + turn.
+    let (is_err, started) = ext
+        .call_tool(
+            "dolgorae_session_start",
+            json!({
+                "workspace": ws.path().to_str().unwrap(),
+                "driver": "mock-drv",
+                "access": "workspace_write",
+                "approval_policy": "interactive"
+            }),
+        )
+        .await;
+    assert!(!is_err, "start failed: {started}");
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    let ctrl = drv.last_ctrl();
+
+    let (is_err, turn) = ext
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": sid, "text": "mcp occ test" }),
+        )
+        .await;
+    assert!(!is_err, "turn failed: {turn}");
+    let tid = turn["turn_id"].as_str().unwrap().to_owned();
+
+    let emit_and_advance = |iid: &str| {
+        let iid = iid.to_owned();
+        let tid = tid.clone();
+        let sid = sid.clone();
+        let ctrl = Arc::clone(&ctrl);
+        let host_client = UdsClient::new(sock.clone());
+        async move {
+            ctrl.emit(NormalizedEvent::InteractionRequested {
+                request: InteractionRequest {
+                    interaction_id: iid.clone(),
+                    turn_id: tid.clone(),
+                    kind: InteractionKind::CommandApproval {
+                        command: vec!["echo".to_owned(), iid.clone()],
+                        cwd: None,
+                        reason: None,
+                    },
+                    original_kind: "command_approval".to_owned(),
+                    title: format!("Run {iid}"),
+                    decisions: vec![DecisionOption {
+                        decision_id: "allow".to_owned(),
+                        label: "Allow".to_owned(),
+                        kind: DecisionKind::AllowOnce,
+                    }],
+                    protected: false,
+                    response_schema: None,
+                    max_response_bytes: None,
+                },
+            })
+            .await;
+
+            let mut card = None;
+            for _ in 0..80 {
+                let ilist: Value = host_client
+                    .get_json(&format!(
+                        "/v2/sessions/{sid}/interactions?pending_only=true"
+                    ))
+                    .await
+                    .expect("list interactions");
+                if let Some(rec) = ilist["interactions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["interaction_id"].as_str() == Some(iid.as_str()))
+                {
+                    card = Some(rec.clone());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let rec = card.expect("pending interaction");
+            let card_irev = rec["interaction_revision"].as_u64().unwrap();
+            let card_srev = rec["session_revision"].as_u64().unwrap();
+            let sess_gen = rec["session_generation"].as_u64().unwrap();
+            assert_eq!(card_srev, card_irev + 1);
+
+            ctrl.emit(NormalizedEvent::Usage {
+                turn_id: Some(tid.clone()),
+                metrics: dolgorae_core::UsageMetrics {
+                    input_tokens: Some(8),
+                    output_tokens: Some(4),
+                    ..Default::default()
+                },
+            })
+            .await;
+            ctrl.emit(NormalizedEvent::tool_activity(
+                tid.clone(),
+                format!("tool-{iid}"),
+                "shell",
+                dolgorae_core::ToolActivityStatus::Started,
+                Some("concurrent activity".to_owned()),
+                Some("true".to_owned()),
+                None,
+                Vec::new(),
+            ))
+            .await;
+
+            let target_rev = card_srev + 2;
+            let mut cur_rev = 0;
+            for _ in 0..80 {
+                let snap: Value = host_client
+                    .get_json(&format!("/v2/sessions/{sid}"))
+                    .await
+                    .expect("get session");
+                cur_rev = snap["revision"].as_u64().unwrap();
+                if cur_rev >= target_rev {
+                    assert_eq!(snap["interaction_revision"].as_u64().unwrap(), card_irev);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(cur_rev >= target_rev);
+            (sess_gen, card_irev, card_srev, cur_rev)
+        }
+    };
+
+    // Card 1: 400 BAD_REQUEST for -1, "5", 1.5, true, > u64::MAX; 409 SNAPSHOT_CONFLICT for stale/out-of-range.
+    let (gen1, irev1, srev1, cur_rev1) = emit_and_advance("int-mcp-1").await;
+    for raw_bad in ["-1", "\"5\"", "1.5", "true", "18446744073709551616"] {
+        let raw_args = format!(
+            r#"{{"session_id":"{sid}","interaction_id":"int-mcp-1","turn_id":"{tid}","session_generation":{gen1},"expected_interaction_revision":{irev1},"expected_session_revision":{raw_bad},"decision_id":"allow"}}"#
+        );
+        let (is_err, body) = ext
+            .call_tool_raw_args("dolgorae_interaction_answer", &raw_args)
+            .await;
+        assert!(
+            is_err && body["error"]["code"] == "BAD_REQUEST",
+            "raw_bad={raw_bad}, body={body}"
+        );
+    }
+
+    for bad_args in [
+        json!({
+            "session_id": sid,
+            "interaction_id": "int-mcp-1",
+            "turn_id": tid,
+            "session_generation": gen1,
+            "expected_interaction_revision": irev1 - 1,
+            "expected_session_revision": srev1,
+            "decision_id": "allow"
+        }),
+        json!({
+            "session_id": sid,
+            "interaction_id": "int-mcp-1",
+            "turn_id": tid,
+            "session_generation": gen1 + 1,
+            "expected_interaction_revision": irev1,
+            "expected_session_revision": srev1,
+            "decision_id": "allow"
+        }),
+        json!({
+            "session_id": sid,
+            "interaction_id": "int-mcp-1",
+            "turn_id": tid,
+            "session_generation": gen1,
+            "expected_interaction_revision": irev1,
+            "expected_session_revision": 0,
+            "decision_id": "allow"
+        }),
+        json!({
+            "session_id": sid,
+            "interaction_id": "int-mcp-1",
+            "turn_id": tid,
+            "session_generation": gen1,
+            "expected_interaction_revision": irev1,
+            "expected_session_revision": irev1 - 1,
+            "decision_id": "allow"
+        }),
+        json!({
+            "session_id": sid,
+            "interaction_id": "int-mcp-1",
+            "turn_id": tid,
+            "session_generation": gen1,
+            "expected_interaction_revision": irev1,
+            "expected_session_revision": cur_rev1 + 1,
+            "decision_id": "allow"
+        }),
+    ] {
+        let (is_err, body) = ext
+            .call_tool("dolgorae_interaction_answer", bad_args.clone())
+            .await;
+        assert!(
+            is_err && body["error"]["code"] == "SNAPSHOT_CONFLICT",
+            "bad_args={bad_args}, body={body}"
+        );
+    }
+
+    // 1) Some(card_session_rev) succeeds.
+    let (is_err, ans1) = ext
+        .call_tool(
+            "dolgorae_interaction_answer",
+            json!({
+                "session_id": sid,
+                "interaction_id": "int-mcp-1",
+                "turn_id": tid,
+                "session_generation": gen1,
+                "expected_interaction_revision": irev1,
+                "expected_session_revision": srev1,
+                "decision_id": "allow"
+            }),
+        )
+        .await;
+    assert!(!is_err, "ans1={ans1}");
+    assert_eq!(ans1["status"], "resolved");
+
+    // 2) Some(card_interaction_rev) succeeds.
+    let (gen2, irev2, _srev2, _cur_rev2) = emit_and_advance("int-mcp-2").await;
+    let (is_err, ans2) = ext
+        .call_tool(
+            "dolgorae_interaction_answer",
+            json!({
+                "session_id": sid,
+                "interaction_id": "int-mcp-2",
+                "turn_id": tid,
+                "session_generation": gen2,
+                "expected_interaction_revision": irev2,
+                "expected_session_revision": irev2,
+                "decision_id": "allow"
+            }),
+        )
+        .await;
+    assert!(!is_err, "ans2={ans2}");
+    assert_eq!(ans2["status"], "resolved");
+
+    // 3) Omitted expected_session_revision succeeds.
+    let (gen3, irev3, _srev3, _cur_rev3) = emit_and_advance("int-mcp-3").await;
+    let (is_err, ans3) = ext
+        .call_tool(
+            "dolgorae_interaction_answer",
+            json!({
+                "session_id": sid,
+                "interaction_id": "int-mcp-3",
+                "turn_id": tid,
+                "session_generation": gen3,
+                "expected_interaction_revision": irev3,
+                "decision_id": "allow"
+            }),
+        )
+        .await;
+    assert!(!is_err, "ans3={ans3}");
+    assert_eq!(ans3["status"], "resolved");
+
+    // 4) Explicit JSON null expected_session_revision succeeds.
+    let (gen4, irev4, _srev4, _cur_rev4) = emit_and_advance("int-mcp-4").await;
+    let (is_err, ans4) = ext
+        .call_tool(
+            "dolgorae_interaction_answer",
+            json!({
+                "session_id": sid,
+                "interaction_id": "int-mcp-4",
+                "turn_id": tid,
+                "session_generation": gen4,
+                "expected_interaction_revision": irev4,
+                "expected_session_revision": null,
+                "decision_id": "allow"
+            }),
+        )
+        .await;
+    assert!(!is_err, "ans4={ans4}");
+    assert_eq!(ans4["status"], "resolved");
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;

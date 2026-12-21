@@ -410,6 +410,7 @@ development commits.
 
 ### Changed
 
+- Relax `expected_session_revision` on interaction answers to an optional, deprecated `Option<u64>` (omitted/`null` -> `None`, integer checked within `[stored_interaction_rev, session.snapshot.revision]`, non-`u64` -> `400 BAD_REQUEST`) across HTTP, MCP, and CLI while keeping `expected_interaction_revision`, `session_generation`, `turn_id`, and `AutoApproveScoped` strict (`TASK-155`, `DF-V2-006`).
 - Enforce defensive mailbox and resume bounds across sessions (`TASK-131`): reject per-message bodies above `1 MiB` (`1,048,576` bytes), undelivered External Host pending mailboxes above `256` messages (`delivered_in_turn_id IS NULL`; post-Turn-1 host messages stay bounded within `256` per session), and per-sender non-host (`self` or individual peer/child `actor`) mailboxes above `256` messages with `413 PAYLOAD_TOO_LARGE` (`details.limit_kind`), reject External Host `POST /v2/sessions/{id}/mailbox` requests whose `from_session_id` equals `session_id` (`400 BAD_REQUEST`), and reject unknown fields on `POST /v2/sessions/{id}/resume` (`400 BAD_REQUEST`).
 - Raise physical production line budgets in `ADR-002` Amendment 4
   (`dolgorae-driver-runtime <= 2,000`, each `driver-* <= 2,200`, keeping the

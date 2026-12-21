@@ -834,17 +834,34 @@ fn validate_interaction_answer_tx(
         ));
     }
 
-    let row: Option<(String, i64, String, String, Option<i64>)> = tx
+    let row: Option<(String, i64, i64, String, String, Option<i64>)> = tx
         .query_row(
-            "SELECT turn_id, session_generation, status, decisions_json, max_response_bytes
+            "SELECT turn_id, session_generation, interaction_revision, status, decisions_json, max_response_bytes
              FROM interactions WHERE session_id = ?1 AND interaction_id = ?2",
             params![sid, iid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(db_err)?;
 
-    let Some((stored_turn_id, stored_gen, status_str, decisions_json, max_resp)) = row else {
+    let Some((
+        stored_turn_id,
+        stored_gen,
+        stored_interaction_rev,
+        status_str,
+        decisions_json,
+        max_resp,
+    )) = row
+    else {
         return Err(CoreError::not_found(format!(
             "interaction '{iid}' not found on session '{sid}'"
         )));
@@ -878,11 +895,14 @@ fn validate_interaction_answer_tx(
             session.snapshot.interaction_revision, req.expected_interaction_revision
         )));
     }
-    if req.expected_session_revision != session.snapshot.revision {
-        return Err(CoreError::snapshot_conflict(format!(
-            "expected_session_revision mismatch: current {}, got {}",
-            session.snapshot.revision, req.expected_session_revision
-        )));
+    if let Some(expected_srev) = req.expected_session_revision {
+        let stored_interaction_rev_u64 = u64::try_from(stored_interaction_rev).unwrap_or(0);
+        if expected_srev < stored_interaction_rev_u64 || expected_srev > session.snapshot.revision {
+            return Err(CoreError::snapshot_conflict(format!(
+                "expected_session_revision out of range [{stored_interaction_rev_u64}, {}], got {expected_srev}",
+                session.snapshot.revision
+            )));
+        }
     }
 
     let answer_blob = serde_json::to_vec(&json!({

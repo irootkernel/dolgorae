@@ -529,7 +529,7 @@ async fn lifecycle_precedence_done_persistence_denial_and_schema_error() {
                     turn_id: t1.turn_id.clone(),
                     session_generation: rec.session_generation,
                     expected_interaction_revision: list.interaction_revision,
-                    expected_session_revision: list.session_revision,
+                    expected_session_revision: Some(list.session_revision),
                     decision_id: dec.to_owned(),
                     answers: BTreeMap::new(),
                     payload: None,

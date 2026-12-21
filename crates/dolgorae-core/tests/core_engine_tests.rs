@@ -964,7 +964,7 @@ async fn optimistic_concurrency_and_child_interaction_authority() {
         turn_id: turn.turn_id.clone(),
         session_generation: rec.session_generation,
         expected_interaction_revision: list.interaction_revision,
-        expected_session_revision: list.session_revision,
+        expected_session_revision: Some(list.session_revision),
         decision_id: "allow".to_owned(),
         answers: BTreeMap::new(),
         payload: None,
@@ -1076,7 +1076,7 @@ async fn optimistic_concurrency_and_child_interaction_authority() {
     );
 
     let mut stale_srev = valid_answer();
-    stale_srev.expected_session_revision = 0;
+    stale_srev.expected_session_revision = Some(0);
     assert_eq!(
         engine
             .answer_interaction(
@@ -1127,7 +1127,7 @@ async fn optimistic_concurrency_and_child_interaction_authority() {
     // Re-answering already-resolved interaction -> 409 SNAPSHOT_CONFLICT.
     let mut replay_ans = valid_answer();
     replay_ans.expected_interaction_revision = resolved.interaction_revision;
-    replay_ans.expected_session_revision = resolved.session_revision;
+    replay_ans.expected_session_revision = Some(resolved.session_revision);
     assert_eq!(
         engine
             .answer_interaction(
@@ -2321,7 +2321,7 @@ async fn answer_interaction_driver_error_does_not_commit_resolved() {
                 turn_id: turn.turn_id,
                 session_generation: rec.session_generation,
                 expected_interaction_revision: list.interaction_revision,
-                expected_session_revision: list.session_revision,
+                expected_session_revision: Some(list.session_revision),
                 decision_id: "allow".to_owned(),
                 answers: BTreeMap::new(),
                 payload: None,
@@ -2675,7 +2675,7 @@ async fn answer_interaction_succeeds_when_driver_advances_revision_during_delive
                 turn_id: turn.turn_id,
                 session_generation: rec.session_generation,
                 expected_interaction_revision: list.interaction_revision,
-                expected_session_revision: list.session_revision,
+                expected_session_revision: Some(list.session_revision),
                 decision_id: "allow".to_owned(),
                 answers: BTreeMap::new(),
                 payload: None,
@@ -4576,4 +4576,321 @@ async fn native_session_only_output_schema_override_truth_table() {
         .await
         .expect("NativePerTurn must accept differing per-turn output_schema_override");
     assert!(!pt_turn.turn_id.is_empty());
+}
+
+#[tokio::test]
+async fn interaction_answer_relaxed_expected_session_revision_occ() {
+    let home = TempDir::new("occ-home");
+    let ws = TempDir::new("occ-ws");
+    let drv = MockDriver::new("mock-occ", true, true);
+    let engine = Arc::new(
+        CoreEngine::new(
+            CoreConfig::new(home.path().to_path_buf()),
+            vec![drv.clone()],
+        )
+        .await
+        .unwrap(),
+    );
+
+    let snap = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-occ"),
+        )
+        .await
+        .expect("create session");
+    let ctrl = drv.last_control();
+    let turn = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            SubmitTurnRequest {
+                text: "run interactive step".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("submit turn");
+
+    // Verify invalid non-u64 JSON values fail deserialization for AnswerInteractionRequest.
+    for raw_bad in ["-1", "\"5\"", "1.5", "true", "18446744073709551616"] {
+        let raw_json = format!(
+            r#"{{"turn_id":"{}","session_generation":1,"expected_interaction_revision":1,"expected_session_revision":{raw_bad},"decision_id":"allow"}}"#,
+            turn.turn_id
+        );
+        assert!(
+            serde_json::from_str::<AnswerInteractionRequest>(&raw_json).is_err(),
+            "expected deserialization error for expected_session_revision={raw_bad}"
+        );
+    }
+    // Verify omitted and explicit null both deserialize to None.
+    let omitted_req: AnswerInteractionRequest = serde_json::from_value(json!({
+        "turn_id": turn.turn_id,
+        "session_generation": 1,
+        "expected_interaction_revision": 1,
+        "decision_id": "allow"
+    }))
+    .expect("omitted expected_session_revision");
+    assert_eq!(omitted_req.expected_session_revision, None);
+    let null_req: AnswerInteractionRequest = serde_json::from_value(json!({
+        "turn_id": turn.turn_id,
+        "session_generation": 1,
+        "expected_interaction_revision": 1,
+        "expected_session_revision": null,
+        "decision_id": "allow"
+    }))
+    .expect("null expected_session_revision");
+    assert_eq!(null_req.expected_session_revision, None);
+
+    let emit_card_and_bump_rev = |iid: &str| {
+        let iid = iid.to_owned();
+        let tid = turn.turn_id.clone();
+        let ctrl = Arc::clone(&ctrl);
+        let engine = Arc::clone(&engine);
+        let sid = snap.session_id.clone();
+        async move {
+            ctrl.emit(NormalizedEvent::InteractionRequested {
+                request: InteractionRequest {
+                    interaction_id: iid.clone(),
+                    turn_id: tid.clone(),
+                    kind: InteractionKind::CommandApproval {
+                        command: vec!["echo".to_owned(), iid.clone()],
+                        cwd: None,
+                        reason: Some("approval".to_owned()),
+                    },
+                    original_kind: "command_approval".to_owned(),
+                    title: format!("Run {iid}"),
+                    decisions: vec![DecisionOption {
+                        decision_id: "allow".to_owned(),
+                        label: "Allow".to_owned(),
+                        kind: DecisionKind::AllowOnce,
+                    }],
+                    protected: false,
+                    response_schema: None,
+                    max_response_bytes: None,
+                },
+            })
+            .await;
+
+            wait_for_condition(|| async {
+                engine
+                    .list_interactions(
+                        &CallerContext::ExternalHost,
+                        &sid,
+                        Some(InteractionStatus::Pending),
+                    )
+                    .await
+                    .is_ok_and(|l| l.interactions.iter().any(|r| r.interaction_id == iid))
+            })
+            .await;
+
+            let list = engine
+                .list_interactions(
+                    &CallerContext::ExternalHost,
+                    &sid,
+                    Some(InteractionStatus::Pending),
+                )
+                .await
+                .unwrap();
+            let rec = list
+                .interactions
+                .into_iter()
+                .find(|r| r.interaction_id == iid)
+                .expect("pending record");
+            // `activity_status_changed` co-fires in the same tx (`working -> blocked(permission)`),
+            // so `rec.session_revision == rec.interaction_revision + 1`.
+            assert_eq!(rec.session_revision, rec.interaction_revision + 1);
+
+            // Advance session.revision concurrently with Usage + ToolActivity without changing interaction_revision.
+            ctrl.emit(NormalizedEvent::Usage {
+                turn_id: Some(tid.clone()),
+                metrics: UsageMetrics {
+                    input_tokens: Some(42),
+                    output_tokens: Some(7),
+                    ..Default::default()
+                },
+            })
+            .await;
+            ctrl.emit(NormalizedEvent::tool_activity(
+                tid.clone(),
+                format!("tool-{iid}"),
+                "shell",
+                ToolActivityStatus::Started,
+                Some("concurrent background tool".to_owned()),
+                Some("pwd".to_owned()),
+                None,
+                Vec::new(),
+            ))
+            .await;
+
+            let target_rev = rec.session_revision + 2;
+            wait_for_condition(|| async {
+                engine
+                    .get_session(&CallerContext::ExternalHost, &sid)
+                    .await
+                    .is_ok_and(|s| s.revision >= target_rev)
+            })
+            .await;
+
+            let cur = engine
+                .get_session(&CallerContext::ExternalHost, &sid)
+                .await
+                .unwrap();
+            assert_eq!(cur.interaction_revision, rec.interaction_revision);
+            assert!(cur.revision >= rec.session_revision + 2);
+            (rec, cur.revision)
+        }
+    };
+
+    // Card 1: test all 409 SNAPSHOT_CONFLICT guards, then succeed with Some(card_session_rev).
+    let (rec1, cur_rev1) = emit_card_and_bump_rev("int-occ-1").await;
+    for bad_req in [
+        // Stale expected_interaction_revision
+        AnswerInteractionRequest {
+            turn_id: turn.turn_id.clone(),
+            session_generation: rec1.session_generation,
+            expected_interaction_revision: rec1.interaction_revision - 1,
+            expected_session_revision: Some(rec1.session_revision),
+            decision_id: "allow".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        },
+        // Stale session_generation
+        AnswerInteractionRequest {
+            turn_id: turn.turn_id.clone(),
+            session_generation: rec1.session_generation + 1,
+            expected_interaction_revision: rec1.interaction_revision,
+            expected_session_revision: Some(rec1.session_revision),
+            decision_id: "allow".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        },
+        // expected_session_revision = 0 (< stored_interaction_rev)
+        AnswerInteractionRequest {
+            turn_id: turn.turn_id.clone(),
+            session_generation: rec1.session_generation,
+            expected_interaction_revision: rec1.interaction_revision,
+            expected_session_revision: Some(0),
+            decision_id: "allow".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        },
+        // expected_session_revision = stored_interaction_rev - 1
+        AnswerInteractionRequest {
+            turn_id: turn.turn_id.clone(),
+            session_generation: rec1.session_generation,
+            expected_interaction_revision: rec1.interaction_revision,
+            expected_session_revision: Some(rec1.interaction_revision - 1),
+            decision_id: "allow".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        },
+        // expected_session_revision > session.snapshot.revision
+        AnswerInteractionRequest {
+            turn_id: turn.turn_id.clone(),
+            session_generation: rec1.session_generation,
+            expected_interaction_revision: rec1.interaction_revision,
+            expected_session_revision: Some(cur_rev1 + 1),
+            decision_id: "allow".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        },
+    ] {
+        let err = engine
+            .answer_interaction(
+                &CallerContext::ExternalHost,
+                &snap.session_id,
+                "int-occ-1",
+                bad_req,
+            )
+            .await
+            .expect_err("must reject stale/out-of-range OCC with SNAPSHOT_CONFLICT");
+        assert_eq!(err.code, ErrorCode::SnapshotConflict);
+    }
+
+    let ok1 = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            "int-occ-1",
+            AnswerInteractionRequest {
+                turn_id: turn.turn_id.clone(),
+                session_generation: rec1.session_generation,
+                expected_interaction_revision: rec1.interaction_revision,
+                expected_session_revision: Some(rec1.session_revision),
+                decision_id: "allow".to_owned(),
+                answers: BTreeMap::new(),
+                payload: None,
+            },
+        )
+        .await
+        .expect("Some(card_session_rev) succeeds after concurrent revision bumps");
+    assert_eq!(ok1.status, InteractionStatus::Resolved);
+
+    // Card 2: Some(card_interaction_rev) (co-fired activity_status_changed SSE id: N).
+    let (rec2, _cur_rev2) = emit_card_and_bump_rev("int-occ-2").await;
+    let ok2 = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            "int-occ-2",
+            AnswerInteractionRequest {
+                turn_id: turn.turn_id.clone(),
+                session_generation: rec2.session_generation,
+                expected_interaction_revision: rec2.interaction_revision,
+                expected_session_revision: Some(rec2.interaction_revision),
+                decision_id: "allow".to_owned(),
+                answers: BTreeMap::new(),
+                payload: None,
+            },
+        )
+        .await
+        .expect("Some(card_interaction_rev) succeeds after concurrent revision bumps");
+    assert_eq!(ok2.status, InteractionStatus::Resolved);
+
+    // Card 3: omitted (None).
+    let (rec3, _cur_rev3) = emit_card_and_bump_rev("int-occ-3").await;
+    let ok3 = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            "int-occ-3",
+            AnswerInteractionRequest {
+                turn_id: turn.turn_id.clone(),
+                session_generation: rec3.session_generation,
+                expected_interaction_revision: rec3.interaction_revision,
+                expected_session_revision: None,
+                decision_id: "allow".to_owned(),
+                answers: BTreeMap::new(),
+                payload: None,
+            },
+        )
+        .await
+        .expect("None (omitted) succeeds after concurrent revision bumps");
+    assert_eq!(ok3.status, InteractionStatus::Resolved);
+
+    // Card 4: explicit JSON null deserialized -> None.
+    let (rec4, _cur_rev4) = emit_card_and_bump_rev("int-occ-4").await;
+    let req4: AnswerInteractionRequest = serde_json::from_value(json!({
+        "turn_id": turn.turn_id,
+        "session_generation": rec4.session_generation,
+        "expected_interaction_revision": rec4.interaction_revision,
+        "expected_session_revision": null,
+        "decision_id": "allow"
+    }))
+    .expect("deserialize explicit null");
+    assert_eq!(req4.expected_session_revision, None);
+    let ok4 = engine
+        .answer_interaction(
+            &CallerContext::ExternalHost,
+            &snap.session_id,
+            "int-occ-4",
+            req4,
+        )
+        .await
+        .expect("explicit JSON null succeeds after concurrent revision bumps");
+    assert_eq!(ok4.status, InteractionStatus::Resolved);
+    assert_eq!(ctrl.answers().len(), 4);
 }

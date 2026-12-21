@@ -43,7 +43,17 @@ filters, `workspace lease|transfer|release`, `artifact read`) are
 implemented. Only `dolgorae session start` reads ambient
 `AQUARIUM_CONTEXT` (merging explicit `--context-ref` values first);
 `dolgorae serve` and `dolgorae mcp` never read it, and model-facing MCP tool
-results omit `context_refs` under `ADR-003` (`D11`).
+results omit `context_refs` under `ADR-003` (`D11`). When answering a pending
+interaction (`POST /v2/sessions/{id}/interactions/{iid}/answer`,
+`dolgorae_interaction_answer`, or `dolgorae session answer`), echo `turn_id`,
+`session_generation`, `expected_interaction_revision`, and `decision_id`;
+`expected_session_revision` (`--expected-session-revision` in CLI) is optional
+and deprecated (`deprecated_since: "0.2.1"`,
+`replacement: expected_interaction_revision`,
+`removal_condition: after a released Gul version omits expected_session_revision`),
+accepting omission or explicit `null` (or an integer within
+`[stored_interaction_rev, session.snapshot.revision]`, rejecting non-`u64`
+values with `400 BAD_REQUEST` and out-of-range values with `409 SNAPSHOT_CONFLICT`).
 
 Current driver verification depth (`docs/protocol/drivers-v2.md`):
 

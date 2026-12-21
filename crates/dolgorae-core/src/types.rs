@@ -718,7 +718,8 @@ pub struct AnswerInteractionRequest {
     pub turn_id: String,
     pub session_generation: u64,
     pub expected_interaction_revision: u64,
-    pub expected_session_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_revision: Option<u64>,
     pub decision_id: String,
     #[serde(default)]
     pub answers: BTreeMap<String, Vec<String>>,

@@ -2721,3 +2721,208 @@ fn task120_cli_session_activity_json_and_human_output() {
     );
     assert!(daemon.wait_exit(Duration::from_secs(5)).success());
 }
+
+#[test]
+fn cli_session_answer_optional_expected_session_revision() {
+    let home = TempDir::new("t155-home");
+    let ws = TempDir::new("t155-ws");
+    let bins = TempDir::new("t155-bins");
+    let sock = home.path().join("run").join("dolgorae.sock");
+
+    let fake_codex = make_python_wrapper(
+        bins.path(),
+        "fake-codex",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+
+    let mut serve_cmd = Command::new(dolgorae_bin());
+    serve_cmd
+        .env("HOME", home.path())
+        .env("DOLGORAE_HOME", home.path())
+        .env("DOLGORAE_SOCKET", &sock)
+        .env("DOLGORAE_CODEX_BIN", &fake_codex)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let daemon = ChildGuard::new(serve_cmd.spawn().expect("spawn dolgorae serve"));
+
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "daemon socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let started = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "start",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--driver",
+            "codex-app",
+            "--access",
+            "workspace-write",
+            "--approval-policy",
+            "interactive",
+        ],
+    );
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+
+    // Turn 1: answer WITHOUT `--expected-session-revision`.
+    let _t1 = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &["session", "turn", &sid, "parity_permission"],
+    );
+    let mut pending1 = None;
+    let deadline1 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline1 {
+        let ilist = run_cli_json(home.path(), &sock, &[], &["session", "interactions", &sid]);
+        if let Some(arr) = ilist["interactions"].as_array()
+            && !arr.is_empty()
+        {
+            pending1 = Some(ilist);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let ilist1 = pending1.expect("turn 1 pending interaction appeared");
+    let rec1 = &ilist1["interactions"][0];
+    let iid1 = rec1["interaction_id"].as_str().unwrap().to_owned();
+    let tid1 = rec1["turn_id"].as_str().unwrap().to_owned();
+    let gen1 = rec1["session_generation"].as_u64().unwrap().to_string();
+    let irev1 = ilist1["interaction_revision"].as_u64().unwrap().to_string();
+    let allow_id1 = rec1["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "allow_once" || d["kind"] == "allow_session")
+        .expect("allow decision")["decision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ans1 = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "answer",
+            &sid,
+            &iid1,
+            "--turn-id",
+            &tid1,
+            "--session-generation",
+            &gen1,
+            "--expected-interaction-revision",
+            &irev1,
+            "--decision-id",
+            &allow_id1,
+        ],
+    );
+    assert_eq!(ans1["status"], "resolved");
+    let waited1 = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &["session", "wait", &sid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(waited1["timed_out"], json!(false));
+
+    // Turn 2: answer WITH explicit `--expected-session-revision`.
+    let _t2 = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &["session", "turn", &sid, "parity_permission"],
+    );
+    let mut pending2 = None;
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 {
+        let ilist = run_cli_json(home.path(), &sock, &[], &["session", "interactions", &sid]);
+        if let Some(arr) = ilist["interactions"].as_array()
+            && !arr.is_empty()
+        {
+            pending2 = Some(ilist);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let ilist2 = pending2.expect("turn 2 pending interaction appeared");
+    let rec2 = &ilist2["interactions"][0];
+    let iid2 = rec2["interaction_id"].as_str().unwrap().to_owned();
+    let tid2 = rec2["turn_id"].as_str().unwrap().to_owned();
+    let gen2 = rec2["session_generation"].as_u64().unwrap().to_string();
+    let irev2_u64 = ilist2["interaction_revision"].as_u64().unwrap();
+    let srev2_u64 = ilist2["session_revision"].as_u64().unwrap();
+    assert!(
+        irev2_u64 < srev2_u64,
+        "co-fired activity_status_changed must place interaction_revision ({irev2_u64}) strictly below session_revision ({srev2_u64})"
+    );
+    let irev2 = irev2_u64.to_string();
+    let allow_id2 = rec2["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "allow_once" || d["kind"] == "allow_session")
+        .expect("allow decision")["decision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ans2 = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &[
+            "session",
+            "answer",
+            &sid,
+            &iid2,
+            "--turn-id",
+            &tid2,
+            "--session-generation",
+            &gen2,
+            "--expected-interaction-revision",
+            &irev2,
+            "--expected-session-revision",
+            &irev2,
+            "--decision-id",
+            &allow_id2,
+        ],
+    );
+    assert_eq!(ans2["status"], "resolved");
+    let waited2 = run_cli_json(
+        home.path(),
+        &sock,
+        &[],
+        &["session", "wait", &sid, "--timeout-ms", "5000"],
+    );
+    assert_eq!(waited2["timed_out"], json!(false));
+
+    let closed = run_cli_json(home.path(), &sock, &[], &["session", "close", &sid]);
+    assert_eq!(closed["status"], "closed");
+
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_exit(Duration::from_secs(5)).success());
+}

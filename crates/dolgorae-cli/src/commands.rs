@@ -753,7 +753,7 @@ pub async fn run_session_answer(
     turn_id: String,
     session_generation: u64,
     expected_interaction_revision: u64,
-    expected_session_revision: u64,
+    expected_session_revision: Option<u64>,
     decision_id: String,
     payload: Option<String>,
 ) -> Result<(), String> {
