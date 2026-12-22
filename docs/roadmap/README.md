@@ -2119,31 +2119,34 @@ deferred to authorized `TASK-162` closeout `make test-deploy`).
 
 ### TASK-158: Implement Shared `dolgorae-spi` `test-support` Doubles (`FakeDriver` & `FaultStub`) and Short-Path Failure-Preserving `TestTempDir`
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-157`.
 
-Complete `ADR-002` Decision 2 by adding `feature = "test-support"` and
-`[dev-dependencies] tokio` to `dolgorae-spi` (zero self `dev-dependency`,
-starting `crates/dolgorae-spi/src/test_support.rs` with
-`#![cfg(feature = "test-support")]` on line 1 so `check_v2_guards.py` counts
-zero production lines, zero banned provider terms, and wired immediately into
-`dolgorae-core` `[dev-dependencies]` so `cargo test --workspace --lib --bins`
-compiles and runs `dolgorae-spi::test_support` unit tests under the unified
-workspace feature graph) exposing a deterministic stateful `FakeDriver`
-(enforcing SPI single-active-turn, interaction lifecycle, and EOF event-ordering
-invariants with async state observers instead of fixed sleeps) and a minimal
-`FaultStub` for timeout, EOF, and classified `DriverErrorKind` fault injection.
-Provide a shared Unix short-path (`/tmp/dgt-<label>-<pid>-<seq>`, keeping UDS
-socket paths strictly below macOS's 104-byte `AF_UNIX` `SUN_LEN` limit)
-failure-preserving `TestTempDir` guard that cleans up on pass and preserves
-`<temp>` (`state.db`, logs, JSONL dumps) with stderr path diagnostics when
-`std::thread::panicking()` or `DOLGORAE_TEST_KEEP_ARTIFACTS=1`.
-
-Verification: both `make test-unit` (`cargo test --workspace --lib --bins`) and
-standalone `cargo test -p dolgorae-spi --lib --features test-support` execute
-and pass `FakeDriver`, `FaultStub`, and `< 104`-byte UDS bind + pass-cleanup vs.
-panic-retention tests; `python3 tools/check_v2_guards.py` reports zero added
-`dolgorae-spi` production lines; `make test` passes.
+Result: Added `[features] test-support = []` and `[dev-dependencies] tokio` to
+`crates/dolgorae-spi/Cargo.toml` (zero self `dev-dependency`), wired
+`dolgorae-spi` (`features = ["test-support"]`) under
+`crates/dolgorae-core/Cargo.toml` `[dev-dependencies]`, declared
+`#[cfg(feature = "test-support")] pub mod test_support;` in
+`crates/dolgorae-spi/src/lib.rs`, and implemented provider-neutral
+`crates/dolgorae-spi/src/test_support.rs` (starting with
+`#![cfg(feature = "test-support")]` on line 1, `0` prod lines counted, `0`
+banned terms outside `#[cfg(test)]`) exposing stateful `FakeDriver`,
+`FakeSessionHandle`, `TurnScript` / `ScriptedFollowUp`, `watch`-based async
+observers, `FaultStub` / `FaultError`, and Unix short-path
+(`/tmp/dgt-<label>-<pid>-<seq>`, `< 104`-byte macOS `AF_UNIX` `SUN_LEN`)
+failure-preserving `TestTempDir` (retaining directories with stderr diagnostics
+on panic, `keep()`, or `DOLGORAE_TEST_KEEP_ARTIFACTS=1`, cleaning up on pass).
+Verified `fmt`, `clippy -D warnings`, `check_v2_guards.py` (`dolgorae-spi`
+unchanged at `2,463` prod lines, `CORE GROUP 20,710 / 22,000`,
+`dolgorae-driver-runtime 1,998 / 2,000`), standalone
+`cargo test -p dolgorae-spi --lib --features test-support` (`21 passed` after
+review `local-settle` fixes for turn reservation during hang, `AutoDeny`
+decision ID, shared monotonic turn IDs across resume, already-closed `close()`
+observer wake-up, `trigger_eof` / `finish_turn` interaction ordering,
+per-session event serialization, `InvalidConfig` alignment, and lossy log
+reads), unified `make test-unit` (pre-settle `dolgorae-spi`: `18 passed`;
+non-`test_support.rs` bytes unchanged), full `make test` (pre-settle), and
+clean `/tmp/dgt-*`.
 
 ### TASK-159: Open Narrow Production Testability Seams (Async CLI Exit-Code-Preserving I/O & `CliEnv` Seam, API `build_app_router`, and Targeted `test-support` Driver Timing Builders)
 

@@ -2461,6 +2461,8 @@ pub trait DriverSession: Send + Sync {
     async fn close(&self) -> Result<ExitProof, DriverError>;
 }
 
+#[cfg(feature = "test-support")]
+pub mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;

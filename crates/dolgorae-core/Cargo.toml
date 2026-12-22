@@ -20,3 +20,6 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+dolgorae-spi = { workspace = true, features = ["test-support"] }
