@@ -550,9 +550,13 @@ async fn live_calibrated_behaviors_pinned_offline_tool_meta_resume_retry_and_mcp
         .count();
     assert_eq!(resume_attempts, 3, "expected 2 held retries + 1 success");
 
+    let retry_fail_log = dir.path().join("resume-retry-fail.jsonl");
     let retry_fail_bin = dir.make_wrapper(
         "grok-resume-fail.sh",
-        &[("FAKE_GROK_RESUME_HELD_COUNT", "61")],
+        &[
+            ("FAKE_GROK_LOG", &retry_fail_log.to_string_lossy()),
+            ("FAKE_GROK_RESUME_HELD_COUNT", "61"),
+        ],
     );
     let held_err = GrokAcpDriver::with_binary(retry_fail_bin)
         .with_resume_retry_backoff(Duration::from_millis(5))
@@ -573,6 +577,14 @@ async fn live_calibrated_behaviors_pinned_offline_tool_meta_resume_retry_and_mcp
         .err()
         .expect("exhausted held_by_other_process must fail");
     assert_eq!(held_err.native_code(), Some("held_by_other_process"));
+    let exhaust_attempts = read_wire_log(&retry_fail_log)
+        .into_iter()
+        .filter(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/resume")
+        .count();
+    assert_eq!(
+        exhaust_attempts, 61,
+        "expected 1 initial attempt + 60 held_by_other_process retries"
+    );
 
     // 3. `AQUARIUM_CONTEXT` propagates into `mcpServers[].env` on `session/new` and `session/resume`,
     //    while preserving an explicit per-server `AQUARIUM_CONTEXT` override (T-3c).

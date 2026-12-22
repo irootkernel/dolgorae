@@ -285,7 +285,7 @@ classification below is `unobserved` for them.
 - **Claude**: names of injected MCP servers can contain only ASCII letters,
   digits, `-`, and single `_` characters that are not at the start or end.
 - **Grok**: if another process still holds the session, a resume is tried again up
-  to five times, 500 ms apart.
+  to 60 times, 500 ms apart (up to 30 s).
 - **ZCode**: a prompt or role that starts with `/rewind` or `/fork` is refused,
   because ZCode would change workspace files without asking.
 - **ZCode**: a resume always sets the mode to `build`, also when the session was

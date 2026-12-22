@@ -2315,8 +2315,11 @@ passes + `4` fresh targeted post-fix passes: `agy_02` `35.83s`, `grok_02`
 Clean `/tmp/dgt-*` (`0` residue). `CHANGELOG.md`: `intentional no-note`.
 
 Epic acceptance: all six Tasks (`TASK-157`..`TASK-162`) are `COMPLETED` with
-100% traceability coverage, zero public contract or live daemon runtime behavior
-changes, SQLite `SCHEMA_VERSION = 8` unchanged, `python3 tools/check_v2_guards.py`
+100% traceability coverage, zero public CLI/UDS HTTP/MCP contract changes and
+zero live daemon runtime behavior changes outside the two Master-approved
+driver live-closeout fixes in `TASK-162` (`driver-grok-acp` `CLOSE_GRACE` `2s`
++ `60x500ms` resume retries; `driver-agy-acp` empty `session/set_mode` ACK
+fallback), SQLite `SCHEMA_VERSION = 8` unchanged, `python3 tools/check_v2_guards.py`
 passing all budgets (`CORE GROUP <= 22,000`, `dolgorae-driver-runtime <= 2,000`,
 each `driver-* <= 5,000`), layer-level target-partition, and `#[ignore]`
 `deploy_*`/`deploy_live_*` layer-isolation checks, `.gaori/tester.yaml` and
