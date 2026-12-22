@@ -5,9 +5,8 @@
 #![allow(deprecated)]
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,31 +21,10 @@ use dolgorae_core::{
     SessionConstraints, SessionPolicy, SessionSpec, SessionStatus, Store, SubmitTurnRequest,
     TurnAck, TurnInput, TurnTerminalStatus,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{EventReceiver, EventSender, UserQuestionItem, event_channel};
 use rusqlite::Connection;
 use serde_json::json;
-use uuid::Uuid;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("dolgorae-activity-test-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct MockControl {
     tx: Mutex<Option<EventSender>>,
@@ -353,8 +331,8 @@ fn question_interaction(id: &str, turn_id: &str) -> InteractionRequest {
 
 #[tokio::test]
 async fn lifecycle_precedence_done_persistence_denial_and_schema_error() {
-    let home = TempDir::new("lifecycle");
-    let ws = TempDir::new("ws");
+    let home = TestTempDir::new("lifecycle");
+    let ws = TestTempDir::new("ws");
     let drv = MockDriver::new("mock-act");
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
@@ -631,8 +609,8 @@ async fn lifecycle_precedence_done_persistence_denial_and_schema_error() {
 
 #[tokio::test]
 async fn delegation_isolation_clean_close_retention_and_unexpected_exit() {
-    let home = TempDir::new("delegation");
-    let ws = TempDir::new("ws");
+    let home = TestTempDir::new("delegation");
+    let ws = TestTempDir::new("ws");
     let drv = MockDriver::new("mock-del");
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
@@ -720,8 +698,8 @@ async fn delegation_isolation_clean_close_retention_and_unexpected_exit() {
 
 #[tokio::test]
 async fn daemon_restart_recovery_and_failed_resume_rollback_clear_blocked() {
-    let home = TempDir::new("recovery");
-    let ws = TempDir::new("ws");
+    let home = TestTempDir::new("recovery");
+    let ws = TestTempDir::new("ws");
 
     // First daemon instance: create two sessions, leave s1 blocked(permission) and s2 in error
     let (s1_id, s2_id) = {
@@ -885,7 +863,7 @@ async fn daemon_restart_recovery_and_failed_resume_rollback_clear_blocked() {
 
 #[tokio::test]
 async fn sqlite_v7_to_v8_migration_backfills_activity_status() {
-    let home = TempDir::new("mig-v7-v8");
+    let home = TestTempDir::new("mig-v7-v8");
     let db_path = home.path().join("state.db");
     {
         let conn = Connection::open(&db_path).expect("open raw sqlite");
@@ -1135,8 +1113,8 @@ async fn sqlite_v7_to_v8_migration_backfills_activity_status() {
 #[tokio::test]
 async fn unrecovered_error_survives_interrupted_completion_and_duplicate_turn_completed_is_ignored()
 {
-    let home = TempDir::new("reg-err-dup");
-    let ws = TempDir::new("ws");
+    let home = TestTempDir::new("reg-err-dup");
+    let ws = TestTempDir::new("ws");
     let drv = MockDriver::new("mock-reg");
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),

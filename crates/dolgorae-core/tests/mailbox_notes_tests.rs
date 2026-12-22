@@ -1,7 +1,6 @@
 //! Comprehensive core tests for `TASK-131` (Reinforce the Mailbox for Notes)
 //! and the whole-epic `EPIC-035` unattended session acceptance scenario.
 
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -20,29 +19,9 @@ use dolgorae_core::{
     SessionPolicy, SessionSpec, SessionStatus, SubmitTurnRequest, TurnAck, TurnInput,
     TurnRecordStatus, TurnTerminalStatus, WaitMode, WaitSessionsRequest,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
 use serde_json::json;
-use uuid::Uuid;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("dolgorae-t131-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Default)]
 struct DriverRecorder {
@@ -407,8 +386,8 @@ fn extract_injected_token(servers: &[McpServerInjection]) -> Option<String> {
 
 #[tokio::test]
 async fn task131_first_turn_framed_delivery_rollback_and_turn2_isolation() {
-    let home = TempDir::new("first-turn-home");
-    let ws = TempDir::new("first-turn-ws");
+    let home = TestTempDir::new("first-turn-home");
+    let ws = TestTempDir::new("first-turn-ws");
     let (drv, rec) = MockMailboxDriver::new("drv-mbox", true);
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
     cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
@@ -621,8 +600,8 @@ async fn task131_first_turn_framed_delivery_rollback_and_turn2_isolation() {
 
 #[tokio::test]
 async fn task131_sender_attribution_and_mailbox_limits() {
-    let home = TempDir::new("limits-home");
-    let ws = TempDir::new("limits-ws");
+    let home = TestTempDir::new("limits-home");
+    let ws = TestTempDir::new("limits-ws");
     let (drv, _rec) = MockMailboxDriver::new("drv-lim", true);
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
     cfg.max_mailbox_messages_per_session = 3;
@@ -863,7 +842,7 @@ async fn task131_sender_attribution_and_mailbox_limits() {
     }
 
     // 4. Exceeding host pending limit (3) -> 413 BEFORE granting artifact scope to target tree.
-    let unrelated_ws = TempDir::new("limits-unrel-ws");
+    let unrelated_ws = TestTempDir::new("limits-unrel-ws");
     let unrelated = engine
         .create_session(
             &CallerContext::ExternalHost,
@@ -981,8 +960,8 @@ async fn task131_sender_attribution_and_mailbox_limits() {
 
 #[tokio::test]
 async fn task131_mailbox_tool_profile_matrix_resume_and_self_only_defense_in_depth() {
-    let home = TempDir::new("profile-home");
-    let ws = TempDir::new("profile-ws");
+    let home = TestTempDir::new("profile-home");
+    let ws = TestTempDir::new("profile-ws");
     let (drv_mcp, rec_mcp) = MockMailboxDriver::new("drv-mcp", true);
     let (drv_nomcp, _rec_nomcp) = MockMailboxDriver::new("drv-nomcp", false);
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
@@ -1480,7 +1459,7 @@ async fn task131_mailbox_tool_profile_matrix_resume_and_self_only_defense_in_dep
 
 #[tokio::test]
 async fn task131_sqlite_v6_to_v7_migration_backfills_profile_and_sender_kind_idempotently() {
-    let home = TempDir::new("mig-v6-v7");
+    let home = TestTempDir::new("mig-v6-v7");
     let db_path = home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open v6 db");
@@ -1714,8 +1693,8 @@ async fn epic035_unattended_end_to_end_acceptance_under_auto_deny() {
     // `delivered_mailbox_message_ids` and `denied_interactions_count`, receives self-mailbox
     // output under `self_only`, closes with persisted `exit_proof`, and purges with zero
     // residue while preserving shared artifacts.
-    let home = TempDir::new("epic035-home");
-    let ws = TempDir::new("epic035-ws");
+    let home = TestTempDir::new("epic035-home");
+    let ws = TestTempDir::new("epic035-ws");
     let (drv, rec) = MockMailboxDriver::new("drv-epic035", true);
     rec.emit_interaction_on_turn_1.store(true, Ordering::SeqCst);
 
@@ -1999,8 +1978,8 @@ async fn epic035_unattended_end_to_end_acceptance_under_auto_deny() {
 async fn task131_remediation_post_send_turn_timeout_and_concurrent_close_preserve_delivery_claim() {
     // 1. Submission timeout after send_turn leaves turn 1 interrupted with
     //    delivered_in_turn_id preserved -> resuming does NOT redeliver turn-1 notes.
-    let home = TempDir::new("timeout-redeliver-home");
-    let ws = TempDir::new("timeout-redeliver-ws");
+    let home = TestTempDir::new("to-redeliver-home");
+    let ws = TestTempDir::new("timeout-redeliver-ws");
     let (drv, rec) = MockMailboxDriver::new("drv-tm", true);
     let engine = Arc::new(
         CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
@@ -2202,8 +2181,8 @@ async fn task131_remediation_post_send_turn_timeout_and_concurrent_close_preserv
 
 #[tokio::test]
 async fn task131_remediation_self_only_without_mcp_bin_path_fails_501() {
-    let home = TempDir::new("nomcpbin-home");
-    let ws = TempDir::new("nomcpbin-ws");
+    let home = TestTempDir::new("nomcpbin-home");
+    let ws = TestTempDir::new("nomcpbin-ws");
     let (drv, _rec) = MockMailboxDriver::new("drv-nb", true);
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
     cfg.mcp_bin_path = None;
@@ -2254,8 +2233,8 @@ async fn task131_remediation_concurrent_eof_sync_error_and_detach_preserve_deliv
     // R2-M1: If drain transitions session to Failed (`'reserved'` -> `'interrupted'`) while
     // `send_turn` is in flight, a subsequent non-timeout error from `send_turn` MUST NOT
     // roll back `delivered_in_turn_id` on the preserved `'interrupted'` turn row.
-    let home = TempDir::new("eof-sync-err-home");
-    let ws = TempDir::new("eof-sync-err-ws");
+    let home = TestTempDir::new("eof-sync-err-home");
+    let ws = TestTempDir::new("eof-sync-err-ws");
     let (drv, rec) = MockMailboxDriver::new("drv-r2", true);
     let engine = Arc::new(
         CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])

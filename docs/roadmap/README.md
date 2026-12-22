@@ -2180,27 +2180,34 @@ UDS-error exit code `1`), pre-settle full `make test` and `make test-deploy-unit
 
 ### TASK-160: Migrate `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` Tests to `FakeDriver`, Structured OpenAPI Router Verification, and `test-deploy-int` Heavy Tiering
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-158` and `TASK-159`.
 
-Consolidate duplicated `MockDriver` and unconditional-delete `TempDir` helpers
-across `dolgorae-core/tests/*`, `dolgorae-api/tests/api_integration.rs`, and
-`dolgorae-mcp/tests/mcp_integration.rs` onto `dolgorae-spi` `FakeDriver` /
-`FaultStub` and short-path failure-preserving `TestTempDir`. Add `serde_yaml_ng`
-to `dolgorae-api` `[dev-dependencies]` (reusing existing `tower`) and replace
-the leading-space indentation OpenAPI parser in `api_integration.rs` with
-`serde_yaml_ng` AST validation (`22` paths, `27` operations, unique
-`operationId`s, full local `$ref` resolution) paired with in-process
-`tower::ServiceExt::oneshot` probes against `dolgorae_api::build_app_router` for
-every declared `(path, method)`, replace fixed pre-assertion `sleep` calls with
-deterministic synchronization, and tier `64 MiB+` / `8 MiB+` / `1.28 MiB` UDS
-lag saturation / multi-hop historical SQLite migration soak tests into
-`deploy_*` (`test-deploy-int`, zero network) per Dossier §4.3 while keeping fast
-functional boundary coverage in `test-int`.
-
-Verification: zero bespoke duplicate mock drivers remain in `api_integration.rs`
-and `mcp_integration.rs`; negative controls verify OpenAPI `$ref`/unmounted
-route detection; `make test` and `make test-deploy-int` pass with zero overlap.
+Result: Wired `dolgorae-spi` (`features = ["test-support"]`) under
+`[dev-dependencies]` of `dolgorae-api` and `dolgorae-mcp` and `serde_yaml_ng`
+under `dolgorae-api` `[dev-dependencies]`; replaced all 5 bespoke `impl
+AgentDriver` structs in `api_integration.rs`, all 3 in `mcp_integration.rs`,
+and `CaptureDriver` in `inline_instructions_tests.rs` with `FakeDriver` /
+`FaultStub` / `TurnScript` (`0` `impl AgentDriver` remaining in `api`/`mcp`
+tests; `9` bespoke drivers retained across `7` core test files for specialized
+race-hook, fault-injection, or config-mutation behavior); migrated local
+`TempDir` helpers across all 8 `dolgorae-core` integration targets,
+`api_integration.rs`, and `mcp_integration.rs` to short-path failure-preserving
+`TestTempDir`; replaced the indentation OpenAPI parser in `api_integration.rs`
+with `serde_yaml_ng` AST validation (`22` paths, `27` operations, unique
+`operationId`s, recursive `#/components/...` `$ref` resolution with RFC 6901
+unescaping), in-process `tower::ServiceExt::oneshot` probes against
+`dolgorae_api::build_app_router`, and negative controls for unresolved `$ref`
+and unmounted `(path, method)`; replaced fixed pre-assertion `sleep` waits
+(`api_integration.rs`, `mcp_integration.rs`, and 6 waits in
+`core_engine_tests.rs`) with deterministic polling/SQLite event waits; added
+`core_config_home_dir_isolates_roles_store_and_artifacts`; and tiered the 5
+heavy soak tests into `#[ignore = "deploy-tier"] fn deploy_*`
+(`test-deploy-int`, zero network) with fast counterparts kept in `test-int`.
+Verified `fmt`, `clippy -D warnings`, `check_v2_guards.py` (production line
+counts unchanged: `CORE GROUP 20,935 / 22,000`, `dolgorae-driver-runtime
+1,998 / 2,000`), full `make test`, `make test-deploy-int` (`5/5` passed), and
+clean `/tmp/dgt-*`.
 
 ### TASK-161: Consolidate 5-Driver Test Suites (In-Memory `OnceLock` Fake ZCode Template, Retire 8 Redundant Stage-1 & `*_runtime_env` Binaries, Tier 6 Sabotage Subprocess Suites to `test-deploy-int`)
 

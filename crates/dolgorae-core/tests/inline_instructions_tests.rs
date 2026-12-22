@@ -15,41 +15,36 @@
 //!   column + backfill from `sessions.role`).
 
 use std::fs;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 
 use dolgorae_core::{
-    AccessMode, AgentDriver, ApprovalPolicy, CallerContext, CoreConfig, CoreEngine,
-    CreateSessionRequest, DriverCapabilities, DriverError, DriverFeatures, DriverSession,
-    ErrorCode, ExitProof, InlineInstructions, InteractionAnswer, MAX_ROLE_FILE_BYTES,
-    ResumeSessionRequest, ResumeSpec, SessionCapabilities, SessionConstraints, SessionSpec,
-    TurnAck, TurnInput, load_role, parse_inline_instructions,
+    AccessMode, ApprovalPolicy, CallerContext, CoreConfig, CoreEngine, CreateSessionRequest,
+    DriverFeatures, ErrorCode, InlineInstructions, MAX_ROLE_FILE_BYTES, ResumeSessionRequest,
+    SessionCapabilities, SessionConstraints, load_role, parse_inline_instructions,
 };
-use dolgorae_spi::{EventReceiver, EventSender, event_channel};
+use dolgorae_spi::test_support::{FakeDriver, TestTempDir};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("dolgorae-t130-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+#[allow(deprecated)]
+fn capture_driver(id: &'static str) -> Arc<FakeDriver> {
+    let drv = FakeDriver::with_id(id);
+    drv.update_capabilities(|c| {
+        c.models = Vec::new();
+        c.qualified_versions = Vec::new();
+        c.features = DriverFeatures {
+            resume: Some(true),
+            mcp_injection: Some(true),
+            ..DriverFeatures::default()
+        };
+        c.supports_effort = true;
+        c.supports_interactive_approval = true;
+        c.native_output_schema = false;
+        c.supports_mcp_injection = true;
+        c.supports_resume = true;
+    });
+    drv.set_default_session_capabilities(SessionCapabilities::default());
+    drv
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -59,174 +54,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-struct CaptureSession {
-    prov_id: String,
-    _tx: EventSender,
-    rx: Mutex<Option<EventReceiver>>,
-}
-
-impl DriverSession for CaptureSession {
-    fn provider_session_id(&self) -> &str {
-        &self.prov_id
-    }
-
-    fn session_capabilities(&self) -> SessionCapabilities {
-        SessionCapabilities::default()
-    }
-
-    fn take_events(&mut self) -> Option<EventReceiver> {
-        self.rx.lock().unwrap().take()
-    }
-
-    fn send_turn<'life0, 'async_trait>(
-        &'life0 self,
-        _input: TurnInput,
-    ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async {
-            Ok(TurnAck {
-                turn_id: "t130-turn-1".to_owned(),
-                effort_applied: None,
-            })
-        })
-    }
-
-    fn interrupt_turn<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        _turn_id: &'life1 str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn answer_interaction<'life0, 'async_trait>(
-        &'life0 self,
-        _answer: InteractionAnswer,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn close<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async { Ok(ExitProof::unknown()) })
-    }
-}
-
-struct CaptureDriver {
-    id: &'static str,
-    seq: AtomicU64,
-    start_specs: Mutex<Vec<SessionSpec>>,
-    resume_specs: Mutex<Vec<ResumeSpec>>,
-}
-
-impl CaptureDriver {
-    fn new(id: &'static str) -> Arc<Self> {
-        Arc::new(Self {
-            id,
-            seq: AtomicU64::new(0),
-            start_specs: Mutex::new(Vec::new()),
-            resume_specs: Mutex::new(Vec::new()),
-        })
-    }
-}
-
-impl AgentDriver for CaptureDriver {
-    fn driver_id(&self) -> &'static str {
-        self.id
-    }
-
-    #[allow(deprecated)]
-    fn probe<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        let id = self.id.to_owned();
-        Box::pin(async move {
-            Ok(DriverCapabilities {
-                driver_id: id,
-                cli_version: Some("1.0.0".to_owned()),
-                available: true,
-                unavailable_reason: None,
-                models: Vec::new(),
-                qualified_versions: Vec::new(),
-                features: DriverFeatures {
-                    resume: Some(true),
-                    mcp_injection: Some(true),
-                    ..DriverFeatures::default()
-                },
-                supports_effort: true,
-                supports_interactive_approval: true,
-                native_output_schema: false,
-                supports_mcp_injection: true,
-                supports_resume: true,
-            })
-        })
-    }
-
-    fn start_session<'life0, 'async_trait>(
-        &'life0 self,
-        spec: SessionSpec,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>> + Send + 'async_trait>,
-    >
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            self.start_specs.lock().unwrap().push(spec);
-            let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let (tx, rx) = event_channel(16);
-            Ok(Box::new(CaptureSession {
-                prov_id: format!("prov-{n}"),
-                _tx: tx,
-                rx: Mutex::new(Some(rx)),
-            }) as Box<dyn DriverSession>)
-        })
-    }
-
-    fn resume_session<'life0, 'async_trait>(
-        &'life0 self,
-        spec: ResumeSpec,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>> + Send + 'async_trait>,
-    >
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let prov_id = spec.provider_session_id.clone();
-            self.resume_specs.lock().unwrap().push(spec);
-            let (tx, rx) = event_channel(16);
-            Ok(Box::new(CaptureSession {
-                prov_id,
-                _tx: tx,
-                rx: Mutex::new(Some(rx)),
-            }) as Box<dyn DriverSession>)
-        })
-    }
 }
 
 fn base_req(ws: &Path, driver: Option<&str>) -> CreateSessionRequest {
@@ -253,9 +80,9 @@ fn base_req(ws: &Path, driver: Option<&str>) -> CreateSessionRequest {
 
 #[tokio::test]
 async fn inline_instructions_start_resume_restart_and_role_plain_regressions() {
-    let home = TempDir::new("inline-home");
-    let ws = TempDir::new("inline-ws");
-    let drv = CaptureDriver::new("mock-t130");
+    let home = TestTempDir::new("inline-home");
+    let ws = TestTempDir::new("inline-ws");
+    let drv = capture_driver("mock-t130");
 
     // Place a role file on disk with the SAME name as an inline session to prove
     // inline instructions never look up or read `.dolgorae/roles/<name>.md`.
@@ -306,7 +133,7 @@ async fn inline_instructions_start_resume_restart_and_role_plain_regressions() {
 
     // Driver SessionSpec received raw inline text, NOT the on-disk role file.
     {
-        let starts = drv.start_specs.lock().unwrap();
+        let starts = drv.started_specs();
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0].role_instructions.as_deref(), Some(raw_text));
     }
@@ -327,7 +154,7 @@ async fn inline_instructions_start_resume_restart_and_role_plain_regressions() {
         Some(expected_sha.as_str())
     );
     {
-        let resumes = drv.resume_specs.lock().unwrap();
+        let resumes = drv.resumed_specs();
         assert_eq!(resumes.len(), 1);
         assert_eq!(resumes[0].role_instructions.as_deref(), Some(raw_text));
     }
@@ -348,7 +175,7 @@ async fn inline_instructions_start_resume_restart_and_role_plain_regressions() {
         Some(loaded_role.summary.snapshot_sha256.as_str())
     );
     {
-        let starts = drv.start_specs.lock().unwrap();
+        let starts = drv.started_specs();
         assert_eq!(
             starts[1].role_instructions.as_deref(),
             Some("Review carefully.")
@@ -405,9 +232,9 @@ async fn inline_instructions_start_resume_restart_and_role_plain_regressions() {
 
 #[tokio::test]
 async fn inline_instructions_validation_bounds_and_rejections() {
-    let home = TempDir::new("inline-val-home");
-    let ws = TempDir::new("inline-val-ws");
-    let drv = CaptureDriver::new("mock-val");
+    let home = TestTempDir::new("inline-val-home");
+    let ws = TestTempDir::new("inline-val-ws");
+    let drv = capture_driver("mock-val");
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
         vec![drv.clone()],
@@ -504,9 +331,9 @@ async fn inline_instructions_validation_bounds_and_rejections() {
 
 #[tokio::test]
 async fn inline_instructions_ancestor_delegation_cycle_detection() {
-    let home = TempDir::new("inline-cycle-home");
-    let ws = TempDir::new("inline-cycle-ws");
-    let drv = CaptureDriver::new("mock-cycle");
+    let home = TestTempDir::new("inline-cycle-home");
+    let ws = TestTempDir::new("inline-cycle-ws");
+    let drv = capture_driver("mock-cycle");
 
     let roles_dir = ws.path().join(".dolgorae/roles");
     fs::create_dir_all(&roles_dir).unwrap();
@@ -597,7 +424,7 @@ async fn inline_instructions_ancestor_delegation_cycle_detection() {
 
 #[tokio::test]
 async fn sqlite_v5_to_v6_migration_backfills_instruction_name_and_is_idempotent() {
-    let drv = CaptureDriver::new("mock-mig");
+    let drv = capture_driver("mock-mig");
     let v5_sql = "
         PRAGMA user_version = 5;
         CREATE TABLE sessions (
@@ -744,7 +571,7 @@ async fn sqlite_v5_to_v6_migration_backfills_instruction_name_and_is_idempotent(
     ";
 
     // 1. Standard v5 -> v6 migration.
-    let home = TempDir::new("v5-mig");
+    let home = TestTempDir::new("v5-mig");
     let db_path = home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open v5 db");
@@ -782,7 +609,7 @@ async fn sqlite_v5_to_v6_migration_backfills_instruction_name_and_is_idempotent(
     assert_eq!(plain_snap.instruction_sha256, None);
 
     // 2. Partial-migration idempotency: column already exists while user_version = 5.
-    let partial_home = TempDir::new("v5-partial");
+    let partial_home = TestTempDir::new("v5-partial");
     let partial_db = partial_home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&partial_db).expect("open partial v5 db");

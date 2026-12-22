@@ -26,33 +26,9 @@ use dolgorae_core::{
     SessionStatus, SettingScope, SubmitTurnRequest, ToolActivityStatus, TurnAck, TurnInput,
     TurnTerminalStatus, UsageMetrics, WaitMode, WaitSessionsRequest,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
 use serde_json::json;
-use uuid::Uuid;
-
-/// Isolated temporary directory cleaned up automatically on drop.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("dolgorae-core-test-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self { path: dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 /// Programmable mock driver session allowing tests to inspect RPC calls and emit
 /// arbitrary `NormalizedEvent`s at exact points in time.
@@ -82,6 +58,7 @@ struct MockDriverSession {
     provider_session_id: String,
     event_rx: Mutex<Option<EventReceiver>>,
     control: Arc<MockSessionControl>,
+    db_path: Arc<Mutex<Option<PathBuf>>>,
     fail_send_turn_with_protocol: Arc<AtomicBool>,
     fail_send_turn_with_timeout_and_late_start: Arc<AtomicBool>,
     yield_before_timeout_error: Arc<AtomicBool>,
@@ -97,6 +74,37 @@ struct MockDriverSession {
     session_caps: SessionCapabilities,
     ack_effort_applied: Option<bool>,
     turn_seq: AtomicU64,
+}
+
+async fn wait_for_persisted_event(
+    db_path: &Arc<Mutex<Option<PathBuf>>>,
+    event_type: &str,
+    turn_id: &str,
+) {
+    let path = db_path
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("db_path must be set before deterministic drain wait");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) && let Ok(count) = conn.query_row(
+            "SELECT COUNT(*) FROM session_events WHERE event_type = ?1 AND turn_id = ?2",
+            rusqlite::params![event_type, turn_id],
+            |row| row.get::<_, i64>(0),
+        ) && count >= 1
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for drain task to persist {event_type} for {turn_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 impl DriverSession for MockDriverSession {
@@ -136,8 +144,13 @@ impl DriverSession for MockDriverSession {
                             turn_id: "turn-started-before-timeout".to_owned(),
                         })
                         .await;
-                    // Let the drain task persist `turn_started` before `send_turn` times out.
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    // Wait deterministically for the drain task to persist `turn_started`.
+                    wait_for_persisted_event(
+                        &self.db_path,
+                        "turn_started",
+                        "turn-started-before-timeout",
+                    )
+                    .await;
                 }
                 return Err(DriverError::Timeout(
                     "turn/start timed out waiting for acceptance".to_owned(),
@@ -170,8 +183,9 @@ impl DriverSession for MockDriverSession {
                         error: None,
                     })
                     .await;
-                // Yield so the drain task processes all three events BEFORE send_turn returns.
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                // Wait deterministically for the drain task to commit all three events
+                // BEFORE `send_turn` returns.
+                wait_for_persisted_event(&self.db_path, "turn_completed", &turn_id).await;
             }
             if self.pause_send_turn_before_ack.load(Ordering::Relaxed) {
                 self.send_turn_entered.notify_one();
@@ -229,9 +243,9 @@ impl DriverSession for MockDriverSession {
                         Vec::new(),
                     ))
                     .await;
-                // Let the drain task persist ToolActivity and bump session.revision
-                // BEFORE driver.answer_interaction returns Ok(()).
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                // Wait deterministically for the drain task to persist ToolActivity and bump
+                // session.revision BEFORE driver.answer_interaction returns Ok(()).
+                wait_for_persisted_event(&self.db_path, "tool_activity", "turn-1").await;
             }
             Ok(())
         })
@@ -263,6 +277,7 @@ struct MockDriver {
     features: DriverFeatures,
     session_caps: SessionCapabilities,
     ack_effort_applied: Option<bool>,
+    db_path: Arc<Mutex<Option<PathBuf>>>,
     fail_send_turn_with_protocol: Arc<AtomicBool>,
     fail_send_turn_with_timeout_and_late_start: Arc<AtomicBool>,
     yield_before_timeout_error: Arc<AtomicBool>,
@@ -311,6 +326,7 @@ impl MockDriver {
             features,
             session_caps,
             ack_effort_applied,
+            db_path: Arc::new(Mutex::new(None)),
             fail_send_turn_with_protocol: Arc::new(AtomicBool::new(false)),
             fail_send_turn_with_timeout_and_late_start: Arc::new(AtomicBool::new(false)),
             yield_before_timeout_error: Arc::new(AtomicBool::new(false)),
@@ -328,6 +344,10 @@ impl MockDriver {
             start_specs: Mutex::new(Vec::new()),
             resume_specs: Mutex::new(Vec::new()),
         })
+    }
+
+    fn set_db_path(&self, path: PathBuf) {
+        *self.db_path.lock().unwrap() = Some(path);
     }
 
     fn last_control(&self) -> Arc<MockSessionControl> {
@@ -425,6 +445,7 @@ impl AgentDriver for MockDriver {
                 provider_session_id: prov_id,
                 event_rx: Mutex::new(Some(rx)),
                 control,
+                db_path: Arc::clone(&self.db_path),
                 fail_send_turn_with_protocol: Arc::clone(&self.fail_send_turn_with_protocol),
                 fail_send_turn_with_timeout_and_late_start: Arc::clone(
                     &self.fail_send_turn_with_timeout_and_late_start,
@@ -481,6 +502,7 @@ impl AgentDriver for MockDriver {
                 provider_session_id,
                 event_rx: Mutex::new(Some(rx)),
                 control,
+                db_path: Arc::clone(&self.db_path),
                 fail_send_turn_with_protocol: Arc::clone(&self.fail_send_turn_with_protocol),
                 fail_send_turn_with_timeout_and_late_start: Arc::clone(
                     &self.fail_send_turn_with_timeout_and_late_start,
@@ -562,8 +584,8 @@ impl Read for RepeatingReader {
 
 #[tokio::test]
 async fn stamps_ephemeral_deltas_and_distinct_page_tokens() {
-    let home = TempDir::new("stamps-home");
-    let ws = TempDir::new("stamps-ws");
+    let home = TestTempDir::new("stamps-home");
+    let ws = TestTempDir::new("stamps-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
@@ -732,8 +754,8 @@ async fn stamps_ephemeral_deltas_and_distinct_page_tokens() {
 
 #[tokio::test]
 async fn retention_pruning_gap_and_exclusive_replay() {
-    let home = TempDir::new("retention-home");
-    let ws = TempDir::new("retention-ws");
+    let home = TestTempDir::new("retention-home");
+    let ws = TestTempDir::new("retention-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
     cfg.max_retained_events_per_session = 3;
@@ -836,8 +858,8 @@ async fn retention_pruning_gap_and_exclusive_replay() {
 
 #[tokio::test]
 async fn optimistic_concurrency_and_child_interaction_authority() {
-    let home = TempDir::new("occ-home");
-    let ws = TempDir::new("occ-ws");
+    let home = TestTempDir::new("occ-home");
+    let ws = TestTempDir::new("occ-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
@@ -1156,11 +1178,11 @@ async fn optimistic_concurrency_and_child_interaction_authority() {
 
 #[tokio::test]
 async fn invariant4_depth_cycles_escalation_escape_and_token_revocation() {
-    let home = TempDir::new("inv4-home");
-    let ws = TempDir::new("inv4-ws");
+    let home = TestTempDir::new("inv4-home");
+    let ws = TestTempDir::new("inv4-ws");
     let sub_ws = ws.path().join("sub");
     fs::create_dir_all(&sub_ws).expect("sub ws");
-    let outside_ws = TempDir::new("inv4-outside");
+    let outside_ws = TestTempDir::new("inv4-outside");
 
     // Workspace-local untrusted role requesting workspace_write!
     let ws_roles_dir = ws.path().join(".dolgorae").join("roles");
@@ -1350,8 +1372,8 @@ async fn invariant4_depth_cycles_escalation_escape_and_token_revocation() {
 
 #[tokio::test]
 async fn unified_mailbox_isolation_policy_and_artifact_spill() {
-    let home = TempDir::new("mbox-home");
-    let ws = TempDir::new("mbox-ws");
+    let home = TestTempDir::new("mbox-home");
+    let ws = TestTempDir::new("mbox-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
         .await
@@ -1504,8 +1526,8 @@ async fn unified_mailbox_isolation_policy_and_artifact_spill() {
 
 #[tokio::test]
 async fn streaming_artifacts_permissions_size_cap_and_tree_isolation() {
-    let home = TempDir::new("art-home");
-    let ws = TempDir::new("art-ws");
+    let home = TestTempDir::new("art-home");
+    let ws = TestTempDir::new("art-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
         .await
@@ -1582,26 +1604,25 @@ async fn streaming_artifacts_permissions_size_cap_and_tree_isolation() {
         .unwrap_err();
     assert_eq!(cross_err.code, ErrorCode::ForbiddenScope);
 
-    // Streaming >64 MiB upload -> 413 PAYLOAD_TOO_LARGE without OOM.
-    let oversized_reader = RepeatingReader {
-        remaining: MAX_ARTIFACT_BYTES + 1,
-        byte: b'z',
-    };
-    let big_err = engine
-        .create_artifact(
+    // Fast test-int counterpart verifies 0600 permissions, SHA-256 dedup, slice read,
+    // and tree scope isolation. Full >64 MiB disk stream + concurrent purge soak runs
+    // in `deploy_streaming_artifacts_64mib_cap_and_concurrent_purge_soak`.
+    let dedup_art = engine
+        .create_artifact_bytes(
             &CallerContext::ExternalHost,
-            "application/octet-stream".to_owned(),
-            oversized_reader,
+            "text/plain",
+            b"0123456789abcdef".to_vec(),
         )
         .await
-        .unwrap_err();
-    assert_eq!(big_err.code, ErrorCode::PayloadTooLarge);
+        .expect("dedup artifact");
+    assert_eq!(dedup_art.sha256, art.sha256);
+    assert_eq!(dedup_art.artifact_id, art.artifact_id);
 }
 
 #[tokio::test]
 async fn role_loader_precedence_guards_and_non_native_output_schema() {
-    let home = TempDir::new("role-home");
-    let ws = TempDir::new("role-ws");
+    let home = TestTempDir::new("role-home");
+    let ws = TestTempDir::new("role-ws");
 
     // Global role vs workspace role precedence.
     let global_roles = home.path().join("roles");
@@ -1731,8 +1752,8 @@ async fn role_loader_precedence_guards_and_non_native_output_schema() {
 
 #[tokio::test]
 async fn wait_any_all_writer_lease_and_daemon_restart_recovery() {
-    let home = TempDir::new("lifecycle-home");
-    let ws = TempDir::new("lifecycle-ws");
+    let home = TestTempDir::new("lifecycle-home");
+    let ws = TestTempDir::new("lifecycle-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = Arc::new(
         CoreEngine::new(
@@ -1954,8 +1975,8 @@ async fn wait_any_all_writer_lease_and_daemon_restart_recovery() {
 
 #[tokio::test]
 async fn all_ten_canonical_error_codes_and_driver_faults() {
-    let home = TempDir::new("errors-home");
-    let ws = TempDir::new("errors-ws");
+    let home = TestTempDir::new("errors-home");
+    let ws = TestTempDir::new("errors-ws");
     let unavailable = MockDriver::new("mock-down", false, true);
     let faulty = MockDriver::new("mock-faulty", true, true);
     faulty
@@ -2064,9 +2085,9 @@ async fn all_ten_canonical_error_codes_and_driver_faults() {
 
 #[tokio::test]
 async fn scoped_actor_per_operation_authorization_blocks_root_and_sibling() {
-    let home = TempDir::new("authz-home");
-    let ws = TempDir::new("authz-ws");
-    let outside_ws = TempDir::new("authz-outside");
+    let home = TestTempDir::new("authz-home");
+    let ws = TestTempDir::new("authz-ws");
+    let outside_ws = TestTempDir::new("authz-outside");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
         .await
@@ -2232,8 +2253,8 @@ async fn scoped_actor_per_operation_authorization_blocks_root_and_sibling() {
 
 #[tokio::test]
 async fn answer_interaction_driver_error_does_not_commit_resolved() {
-    let home = TempDir::new("ans-err-home");
-    let ws = TempDir::new("ans-err-ws");
+    let home = TestTempDir::new("ans-err-home");
+    let ws = TestTempDir::new("ans-err-ws");
     let drv = MockDriver::new("mock-a", true, true);
     drv.fail_answer_with_invalid_config
         .store(true, Ordering::Relaxed);
@@ -2355,12 +2376,13 @@ async fn answer_interaction_driver_error_does_not_commit_resolved() {
 
 #[tokio::test]
 async fn turn_start_and_fast_complete_before_send_turn_returns() {
-    let home = TempDir::new("fast-turn-home");
-    let ws = TempDir::new("fast-turn-ws");
+    let home = TestTempDir::new("fast-turn-home");
+    let ws = TestTempDir::new("fast-turn-ws");
     // Use a non-native output_schema driver so we also prove per-turn
     // `output_schema_override` was persisted in `reserve_active_turn` BEFORE
     // early `AssistantMessage` drained!
     let drv = MockDriver::new("mock-a", true, false);
+    drv.set_db_path(home.join("state.db"));
     drv.emit_start_and_complete_before_ack
         .store(true, Ordering::Relaxed);
 
@@ -2468,8 +2490,8 @@ async fn turn_start_and_fast_complete_before_send_turn_returns() {
 
 #[tokio::test]
 async fn resume_rotates_actor_token_and_reinjects_scoped_mcp() {
-    let home = TempDir::new("resume-tok-home");
-    let ws = TempDir::new("resume-tok-ws");
+    let home = TestTempDir::new("resume-tok-home");
+    let ws = TestTempDir::new("resume-tok-ws");
     let drv1 = MockDriver::new("mock-a", true, true);
 
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
@@ -2584,9 +2606,10 @@ async fn resume_rotates_actor_token_and_reinjects_scoped_mcp() {
 
 #[tokio::test]
 async fn answer_interaction_succeeds_when_driver_advances_revision_during_delivery() {
-    let home = TempDir::new("ans-rev-home");
-    let ws = TempDir::new("ans-rev-ws");
+    let home = TestTempDir::new("ans-rev-home");
+    let ws = TestTempDir::new("ans-rev-ws");
     let drv = MockDriver::new("mock-a", true, true);
+    drv.set_db_path(home.join("state.db"));
     drv.emit_tool_activity_during_answer
         .store(true, Ordering::Relaxed);
 
@@ -2700,8 +2723,8 @@ async fn answer_interaction_succeeds_when_driver_advances_revision_during_delive
 
 #[tokio::test]
 async fn wait_sessions_wakes_and_settles_on_mailbox_delivery() {
-    let home = TempDir::new("wait-mbox-home");
-    let ws = TempDir::new("wait-mbox-ws");
+    let home = TestTempDir::new("wait-mbox-home");
+    let ws = TestTempDir::new("wait-mbox-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = Arc::new(
         CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
@@ -2808,9 +2831,9 @@ async fn wait_sessions_wakes_and_settles_on_mailbox_delivery() {
 
 #[tokio::test]
 async fn writer_lease_containment_readonly_target_and_hardening_guards() {
-    let home = TempDir::new("harden-home");
-    let ws = TempDir::new("harden-ws");
-    let other_ws = TempDir::new("harden-other");
+    let home = TestTempDir::new("harden-home");
+    let ws = TestTempDir::new("harden-ws");
+    let other_ws = TestTempDir::new("harden-other");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
         .await
@@ -2966,9 +2989,9 @@ async fn writer_lease_containment_readonly_target_and_hardening_guards() {
 async fn context_refs_storage_inheritance_filters_and_v1_migration() {
     use dolgorae_core::{CapabilitiesSnapshot, SessionFilter};
 
-    let home = TempDir::new("ctx-home");
-    let ws_a = TempDir::new("ctx-ws-a");
-    let ws_b = TempDir::new("ctx-ws-b");
+    let home = TestTempDir::new("ctx-home");
+    let ws_a = TestTempDir::new("ctx-ws-a");
+    let ws_b = TestTempDir::new("ctx-ws-b");
     let drv = MockDriver::new("mock-a", true, true);
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
@@ -3202,7 +3225,7 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
     assert_eq!(resumed.context_refs, parent_refs);
 
     // 7. In-place v1 -> v2 SQLite migration: existing v1 session reports context_refs: [].
-    let v1_home = TempDir::new("ctx-v1-migrate");
+    let v1_home = TestTempDir::new("ctx-v1-migrate");
     let v1_db = v1_home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&v1_db).expect("open v1 db");
@@ -3319,8 +3342,8 @@ async fn context_refs_storage_inheritance_filters_and_v1_migration() {
 
 #[tokio::test]
 async fn engine_exports_composed_aquarium_context_on_start_resume_and_mcp_injection() {
-    let home = TempDir::new("ctx-export-home");
-    let ws = TempDir::new("ctx-export-ws");
+    let home = TestTempDir::new("ctx-export-home");
+    let ws = TestTempDir::new("ctx-export-ws");
     let drv = MockDriver::new("mock-a", true, true);
     let mut cfg = CoreConfig::new(home.path().to_path_buf());
     cfg.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
@@ -3399,8 +3422,8 @@ async fn engine_exports_composed_aquarium_context_on_start_resume_and_mcp_inject
 
 #[tokio::test]
 async fn revised_driver_contract_resume_gate_unapplied_effort_and_classified_errors() {
-    let home = TempDir::new("contract-home");
-    let ws = TempDir::new("contract-ws");
+    let home = TestTempDir::new("contract-home");
+    let ws = TestTempDir::new("contract-ws");
 
     // Driver 1: resume unsupported via DriverFeatures.resume = Some(false), session-only effort.
     let no_resume_driver = MockDriver::with_contract(
@@ -3533,7 +3556,14 @@ async fn revised_driver_contract_resume_gate_unapplied_effort_and_classified_err
         error: None,
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_for_condition(|| async {
+        let tl = engine
+            .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 50)
+            .await
+            .unwrap();
+        tl.items.iter().any(|i| i.kind == "error")
+    })
+    .await;
 
     let tl2 = engine
         .get_timeline(&CallerContext::ExternalHost, &snap.session_id, None, 50)
@@ -3582,6 +3612,7 @@ async fn revised_driver_contract_resume_gate_unapplied_effort_and_classified_err
         .unwrap();
     assert_eq!(turn_applied.effort_applied, Some(true));
     let ctrl2 = per_turn_driver.last_control();
+    let tid_applied = turn_applied.turn_id.clone();
     ctrl2
         .emit(NormalizedEvent::TurnCompleted {
             turn_id: turn_applied.turn_id,
@@ -3589,7 +3620,18 @@ async fn revised_driver_contract_resume_gate_unapplied_effort_and_classified_err
             error: None,
         })
         .await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_for_condition(|| async {
+        engine
+            .get_turn(
+                &CallerContext::ExternalHost,
+                &snap2.session_id,
+                &tid_applied,
+            )
+            .await
+            .map(|t| t.status == dolgorae_core::TurnRecordStatus::Completed)
+            .unwrap_or(false)
+    })
+    .await;
 
     let turn_no_effort = engine
         .submit_turn(
@@ -3623,8 +3665,8 @@ async fn revised_driver_contract_resume_gate_unapplied_effort_and_classified_err
 
 #[tokio::test]
 async fn effort_applied_survives_both_drain_after_ack_and_early_drain_reconciliation() {
-    let home = TempDir::new("effort-race-home");
-    let ws = TempDir::new("effort-race-ws");
+    let home = TestTempDir::new("effort-race-home");
+    let ws = TestTempDir::new("effort-race-ws");
 
     // Driver A: effort_scope=PerTurn (predicted=true), emits TurnStarted + TurnCompleted BEFORE ack,
     // while ack explicitly reports effort_applied=Some(false) (disagreeing with prediction!).
@@ -3643,6 +3685,7 @@ async fn effort_applied_survives_both_drain_after_ack_and_early_drain_reconcilia
         },
         Some(false),
     );
+    early_mismatch_drv.set_db_path(home.join("state.db"));
     early_mismatch_drv
         .emit_start_and_complete_before_ack
         .store(true, Ordering::Relaxed);
@@ -3750,7 +3793,16 @@ async fn effort_applied_survives_both_drain_after_ack_and_early_drain_reconcilia
             error: None,
         })
         .await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_for_condition(|| async {
+        let tl = engine
+            .get_timeline(&CallerContext::ExternalHost, &snap_b.session_id, None, 50)
+            .await
+            .unwrap();
+        tl.items
+            .iter()
+            .any(|i| i.kind == "turn_completed" && i.turn_id.as_deref() == Some(&acc_b.turn_id))
+    })
+    .await;
     let tl_b = engine
         .get_timeline(&CallerContext::ExternalHost, &snap_b.session_id, None, 50)
         .await
@@ -3844,8 +3896,8 @@ async fn effort_applied_survives_both_drain_after_ack_and_early_drain_reconcilia
 #[tokio::test]
 async fn ambiguous_submission_timeout_surfaces_classified_error_and_fails_session_without_turn_completed()
  {
-    let home = TempDir::new("ambiguous-timeout-home");
-    let ws = TempDir::new("ambiguous-timeout-ws");
+    let home = TestTempDir::new("amb-to-home");
+    let ws = TestTempDir::new("ambiguous-timeout-ws");
     let drv = MockDriver::new("mock-timeout", true, true);
     drv.fail_send_turn_with_timeout_and_late_start
         .store(true, Ordering::Relaxed);
@@ -3947,9 +3999,10 @@ async fn ambiguous_submission_timeout_surfaces_classified_error_and_fails_sessio
 
 #[tokio::test]
 async fn post_start_submission_timeout_closes_started_turn_as_failed_before_session_closed() {
-    let home = TempDir::new("post-start-timeout-home");
-    let ws = TempDir::new("post-start-timeout-ws");
+    let home = TestTempDir::new("post-to-home");
+    let ws = TestTempDir::new("post-to-ws");
     let drv = MockDriver::new("mock-post-timeout", true, true);
+    drv.set_db_path(home.join("state.db"));
     drv.fail_send_turn_with_timeout_and_late_start
         .store(true, Ordering::Relaxed);
     drv.yield_before_timeout_error
@@ -4041,8 +4094,8 @@ async fn post_start_submission_timeout_closes_started_turn_as_failed_before_sess
 
 #[tokio::test]
 async fn stale_generation_timeout_does_not_clobber_resumed_generation() {
-    let home = TempDir::new("stale-gen-timeout-home");
-    let ws = TempDir::new("stale-gen-timeout-ws");
+    let home = TestTempDir::new("stale-to-home");
+    let ws = TestTempDir::new("stale-gen-timeout-ws");
     let drv = MockDriver::new("mock-stale-gen", true, true);
     drv.fail_send_turn_with_timeout_and_late_start
         .store(true, Ordering::Relaxed);
@@ -4140,8 +4193,8 @@ async fn stale_generation_timeout_does_not_clobber_resumed_generation() {
 
 #[tokio::test]
 async fn native_session_only_output_schema_override_truth_table() {
-    let home = TempDir::new("schema-override-home");
-    let ws = TempDir::new("schema-override-ws");
+    let home = TestTempDir::new("schema-override-home");
+    let ws = TestTempDir::new("schema-override-ws");
     let features = DriverFeatures {
         output_schema: dolgorae_spi::OutputSchemaSupport::NativeSessionOnly,
         ..DriverFeatures::default()
@@ -4549,7 +4602,7 @@ async fn native_session_only_output_schema_override_truth_table() {
         pt_session_caps,
         Some(true),
     );
-    let pt_home = TempDir::new("schema-override-pt-home");
+    let pt_home = TestTempDir::new("sch-ov-pt-h");
     let engine_pt = CoreEngine::new(
         CoreConfig::new(pt_home.path().to_path_buf()),
         vec![pt_drv.clone()],
@@ -4580,8 +4633,8 @@ async fn native_session_only_output_schema_override_truth_table() {
 
 #[tokio::test]
 async fn interaction_answer_relaxed_expected_session_revision_occ() {
-    let home = TempDir::new("occ-home");
-    let ws = TempDir::new("occ-ws");
+    let home = TestTempDir::new("occ-home");
+    let ws = TestTempDir::new("occ-ws");
     let drv = MockDriver::new("mock-occ", true, true);
     let engine = Arc::new(
         CoreEngine::new(
@@ -4893,4 +4946,187 @@ async fn interaction_answer_relaxed_expected_session_revision_occ() {
         .expect("explicit JSON null succeeds after concurrent revision bumps");
     assert_eq!(ok4.status, InteractionStatus::Resolved);
     assert_eq!(ctrl.answers().len(), 4);
+}
+
+/// Behavioral `CoreConfig.home_dir` isolation check (TASK-160 / Dossier §3.3 #1):
+/// role lookup, `Store::open` (`state.db`), and `ArtifactStore` operate strictly
+/// under `CoreConfig.home_dir` inside `TestTempDir`.
+#[tokio::test]
+async fn core_config_home_dir_isolates_roles_store_and_artifacts() {
+    let home_a = TestTempDir::new("iso-home-a");
+    let home_b = TestTempDir::new("iso-home-b");
+    let ws = TestTempDir::new("iso-ws");
+
+    let roles_a = home_a.join("roles");
+    let roles_b = home_b.join("roles");
+    fs::create_dir_all(&roles_a).expect("mkdir roles a");
+    fs::create_dir_all(&roles_b).expect("mkdir roles b");
+    fs::write(
+        roles_a.join("iso-role.md"),
+        "---\ndriver: mock-iso\n---\nInstructions from home A",
+    )
+    .expect("write role a");
+    fs::write(
+        roles_b.join("iso-role.md"),
+        "---\ndriver: mock-iso\n---\nInstructions from home B",
+    )
+    .expect("write role b");
+
+    let drv_a = MockDriver::new("mock-iso", true, true);
+    let eng_a = CoreEngine::new(
+        CoreConfig::new(home_a.path().to_path_buf()),
+        vec![drv_a.clone()],
+    )
+    .await
+    .expect("engine a");
+    assert!(home_a.join("state.db").is_file());
+    assert!(!home_b.join("state.db").exists());
+
+    let roles_list_a = eng_a
+        .list_roles(Some(ws.path()))
+        .expect("list roles from home a");
+    let role_a = roles_list_a
+        .iter()
+        .find(|r| r.name == "iso-role")
+        .expect("iso-role in home a");
+    let detail_a = eng_a
+        .get_role(&role_a.name, Some(ws.path()))
+        .expect("get role from home a");
+    assert!(detail_a.instructions.contains("home A"));
+
+    let art_a = eng_a
+        .create_artifact_bytes(
+            &CallerContext::ExternalHost,
+            "text/plain",
+            b"isolated-home-a-artifact".to_vec(),
+        )
+        .await
+        .expect("artifact in home a");
+    let blob_a = home_a
+        .join("artifacts")
+        .join(&art_a.sha256[..2])
+        .join(&art_a.sha256);
+    let blob_b = home_b
+        .join("artifacts")
+        .join(&art_a.sha256[..2])
+        .join(&art_a.sha256);
+    assert!(blob_a.is_file());
+    assert!(!blob_b.exists());
+
+    // Opening engine B with its own `home_dir` sees neither A's sessions/artifacts nor A's role.
+    let drv_b = MockDriver::new("mock-iso", true, true);
+    let eng_b = CoreEngine::new(CoreConfig::new(home_b.path().to_path_buf()), vec![drv_b])
+        .await
+        .expect("engine b");
+    let detail_b = eng_b
+        .get_role("iso-role", Some(ws.path()))
+        .expect("get role from home b");
+    assert!(detail_b.instructions.contains("home B"));
+    assert_eq!(
+        eng_b
+            .read_artifact(&CallerContext::ExternalHost, &art_a.artifact_id, 0, 64)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+#[ignore = "deploy-tier"]
+async fn deploy_streaming_artifacts_64mib_cap_and_concurrent_purge_soak() {
+    let home = TestTempDir::new("art-soak-h");
+    let ws = TestTempDir::new("art-soak-w");
+    let drv = MockDriver::new("mock-a", true, true);
+    let engine = Arc::new(
+        CoreEngine::new(CoreConfig::new(home.path().to_path_buf()), vec![drv])
+            .await
+            .expect("init"),
+    );
+
+    // Streaming >64 MiB upload -> 413 PAYLOAD_TOO_LARGE without OOM.
+    let oversized_reader = RepeatingReader {
+        remaining: MAX_ARTIFACT_BYTES + 1,
+        byte: b'z',
+    };
+    let big_err = engine
+        .create_artifact(
+            &CallerContext::ExternalHost,
+            "application/octet-stream".to_owned(),
+            oversized_reader,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(big_err.code, ErrorCode::PayloadTooLarge);
+
+    // Concurrent purge + identical artifact write soak preserves surviving blob.
+    let s1 = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-a"),
+        )
+        .await
+        .expect("s1");
+    let s2 = engine
+        .create_session(
+            &CallerContext::ExternalHost,
+            base_create_req(ws.path(), "mock-a"),
+        )
+        .await
+        .expect("s2");
+    let payload = vec![b's'; MAX_INLINE_BYTES + 128];
+    let _ = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &s1.session_id,
+            SubmitTurnRequest {
+                text: String::from_utf8(payload.clone()).unwrap(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("spill turn on s1");
+    let _ = engine
+        .close_session(&CallerContext::ExternalHost, &s1.session_id)
+        .await
+        .expect("close s1");
+
+    let eng_p = Arc::clone(&engine);
+    let s1_id = s1.session_id.clone();
+    let purge_task = tokio::spawn(async move {
+        eng_p
+            .purge_session(&CallerContext::ExternalHost, &s1_id)
+            .await
+    });
+    let s2_art = engine
+        .submit_turn(
+            &CallerContext::ExternalHost,
+            &s2.session_id,
+            SubmitTurnRequest {
+                text: String::from_utf8(payload.clone()).unwrap(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            },
+        )
+        .await
+        .expect("spill turn on s2");
+    assert!(!s2_art.turn_id.is_empty());
+    let _ = purge_task.await.unwrap().expect("purge s1");
+    let s2_art_id: String = {
+        let conn = rusqlite::Connection::open(home.path().join("state.db")).expect("open db");
+        conn.query_row(
+            "SELECT artifact_id FROM session_artifacts WHERE session_id = ?1 LIMIT 1",
+            [&s2.session_id],
+            |r| r.get(0),
+        )
+        .expect("s2 surviving artifact link")
+    };
+    let (_, read_back) = engine
+        .read_artifact(&CallerContext::ExternalHost, &s2_art_id, 0, payload.len())
+        .await
+        .expect("read surviving blob on s2");
+    assert_eq!(read_back, payload);
 }

@@ -264,6 +264,7 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "thiserror",
  "tokio",
  "tokio-stream",

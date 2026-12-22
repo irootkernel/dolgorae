@@ -4,9 +4,8 @@
 
 #![allow(deprecated)]
 
-use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,31 +19,10 @@ use dolgorae_core::{
     SessionCapabilities, SessionSpec, SessionStatus, SubmitTurnRequest, TurnAck, TurnInput,
     TurnTerminalStatus,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
 use serde_json::json;
 use tokio::sync::Notify;
-use uuid::Uuid;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("dolgorae-hardening-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn poll_until<F, Fut>(label: &str, mut cond: F)
 where
@@ -341,8 +319,8 @@ async fn new_engine(home: &Path, driver: Arc<ScriptedDriver>) -> CoreEngine {
 
 #[tokio::test]
 async fn active_session_resume_failure_rolls_back_to_idle_and_allows_retry() {
-    let home = TempDir::new("resume-active-fail-home");
-    let ws = TempDir::new("resume-active-fail-ws");
+    let home = TestTempDir::new("res-act-fail-h");
+    let ws = TestTempDir::new("res-act-fail-w");
     let drv = ScriptedDriver::new("mock-resume");
     let engine = new_engine(home.path(), Arc::clone(&drv)).await;
 
@@ -516,8 +494,8 @@ async fn active_session_resume_failure_rolls_back_to_idle_and_allows_retry() {
 
 #[tokio::test]
 async fn idle_and_failed_session_resume_failure_preserves_status_without_spurious_recovery() {
-    let home = TempDir::new("resume-idle-fail-home");
-    let ws = TempDir::new("resume-idle-fail-ws");
+    let home = TestTempDir::new("res-idle-fail-h");
+    let ws = TestTempDir::new("resume-idle-fail-ws");
     let drv = ScriptedDriver::new("mock-idle-fail");
     let engine = new_engine(home.path(), Arc::clone(&drv)).await;
 
@@ -645,8 +623,8 @@ async fn idle_and_failed_session_resume_failure_preserves_status_without_spuriou
 
 #[tokio::test]
 async fn concurrent_close_during_resume_closes_new_driver_and_preserves_closed_status() {
-    let home = TempDir::new("resume-close-race-home");
-    let ws = TempDir::new("resume-close-race-ws");
+    let home = TestTempDir::new("res-close-race-h");
+    let ws = TestTempDir::new("resume-close-race-ws");
     let drv = ScriptedDriver::new("mock-close-race");
     let engine = Arc::new(new_engine(home.path(), Arc::clone(&drv)).await);
 
@@ -721,8 +699,8 @@ async fn concurrent_close_during_resume_closes_new_driver_and_preserves_closed_s
 
 #[tokio::test]
 async fn turn_placeholder_clearing_is_exact_across_fast_complete_and_duplicate_events() {
-    let home = TempDir::new("placeholder-exact-home");
-    let ws = TempDir::new("placeholder-exact-ws");
+    let home = TestTempDir::new("ph-exact-h");
+    let ws = TestTempDir::new("placeholder-exact-ws");
     let drv = ScriptedDriver::new("mock-placeholder");
     let engine = Arc::new(new_engine(home.path(), Arc::clone(&drv)).await);
 
@@ -967,8 +945,8 @@ async fn turn_placeholder_clearing_is_exact_across_fast_complete_and_duplicate_e
 
 #[tokio::test]
 async fn finalize_turn_start_error_releases_placeholder_and_unblocks_next_turn() {
-    let home = TempDir::new("finalize-err-release-home");
-    let ws = TempDir::new("finalize-err-release-ws");
+    let home = TestTempDir::new("fin-err-rel-h");
+    let ws = TestTempDir::new("fin-err-rel-w");
     let drv = ScriptedDriver::new("mock-finalize-err");
     let engine = Arc::new(new_engine(home.path(), Arc::clone(&drv)).await);
 

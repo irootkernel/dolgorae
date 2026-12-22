@@ -3,247 +3,75 @@
 
 #![allow(deprecated)]
 
-use std::collections::HashMap;
 use std::fs;
-use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dolgorae_api::{BoundUdsServer, DaemonLock, ServerConfig, UdsClient};
 use dolgorae_core::{
     AccessMode, AgentDriver, ApprovalPolicy, CallerContext, CoreConfig, CoreEngine,
-    CreateSessionRequest, DecisionKind, DecisionOption, DriverCapabilities, DriverError,
-    DriverSession, ExitProof, InteractionAnswer, InteractionKind, InteractionRequest,
-    NormalizedEvent, ResumeSpec, SessionPolicy, SessionSpec, TurnAck, TurnInput,
-    TurnTerminalStatus,
+    CreateSessionRequest, DecisionKind, DecisionOption, DriverFeatures, InteractionKind,
+    InteractionRequest, NormalizedEvent, SessionCapabilities, SessionPolicy, TurnTerminalStatus,
 };
 use dolgorae_mcp::{McpError, McpMode, McpServer, McpServerConfig};
-use dolgorae_spi::{EventReceiver, EventSender, event_channel};
+use dolgorae_spi::test_support::{
+    FakeDriver, FakeSessionHandle, FaultError, FaultStub, TestTempDir, TurnScript,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
+fn mock_driver() -> Arc<FakeDriver> {
+    let drv = FakeDriver::with_id("mock-drv");
+    drv.update_capabilities(|c| {
+        c.models = Vec::new();
+        c.qualified_versions = Vec::new();
+        c.features = DriverFeatures::default();
+        c.supports_effort = true;
+        c.supports_interactive_approval = true;
+        c.native_output_schema = true;
+        c.supports_mcp_injection = true;
+        c.supports_resume = true;
+    });
+    drv.set_default_session_capabilities(SessionCapabilities::default());
+    drv
 }
 
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from("/tmp").join(format!("dg-m-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-        Self { path: dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
+trait EmitExt {
+    async fn emit(&self, ev: NormalizedEvent);
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct MockCtrl {
-    tx: EventSender,
-    answers: Mutex<Vec<InteractionAnswer>>,
-    prompts: Mutex<Vec<String>>,
-}
-
-impl MockCtrl {
+impl EmitExt for FakeSessionHandle {
     async fn emit(&self, ev: NormalizedEvent) {
-        self.tx.send(ev).await.expect("emit");
+        self.emit_event(ev).await.expect("emit mock event");
     }
 }
 
-struct MockSession {
-    prov_id: String,
-    rx: Mutex<Option<EventReceiver>>,
-    ctrl: Arc<MockCtrl>,
-    turn_seq: AtomicU64,
-}
-
-impl DriverSession for MockSession {
-    fn provider_session_id(&self) -> &str {
-        &self.prov_id
-    }
-
-    fn take_events(&mut self) -> Option<EventReceiver> {
-        self.rx.lock().unwrap().take()
-    }
-
-    fn send_turn<'life0, 'async_trait>(
-        &'life0 self,
-        input: TurnInput,
-    ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            self.ctrl.prompts.lock().unwrap().push(input.text);
-            let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            Ok(TurnAck::new(format!("turn-{n}")))
-        })
-    }
-
-    fn interrupt_turn<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        _turn_id: &'life1 str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn answer_interaction<'life0, 'async_trait>(
-        &'life0 self,
-        answer: InteractionAnswer,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            self.ctrl.answers.lock().unwrap().push(answer);
-            Ok(())
-        })
-    }
-
-    fn close<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async { Ok(ExitProof::unknown()) })
-    }
-}
-
-struct MockDriver {
-    seq: AtomicU64,
-    ctrls: Mutex<HashMap<u64, Arc<MockCtrl>>>,
-    started_specs: Mutex<Vec<SessionSpec>>,
-}
-
-impl MockDriver {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            seq: AtomicU64::new(0),
-            ctrls: Mutex::new(HashMap::new()),
-            started_specs: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn started_specs(&self) -> Vec<SessionSpec> {
-        self.started_specs.lock().unwrap().clone()
-    }
-
-    fn last_ctrl(&self) -> Arc<MockCtrl> {
-        let n = self.seq.load(Ordering::Relaxed);
-        self.ctrls.lock().unwrap().get(&n).cloned().expect("ctrl")
-    }
-}
-
-impl AgentDriver for MockDriver {
-    fn driver_id(&self) -> &'static str {
-        "mock-drv"
-    }
-
-    fn probe<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async {
-            Ok(DriverCapabilities {
-                driver_id: "mock-drv".to_owned(),
-                cli_version: Some("1.0.0".to_owned()),
-                available: true,
-                unavailable_reason: None,
-                models: Vec::new(),
-                qualified_versions: Vec::new(),
-                features: Default::default(),
-                supports_effort: true,
-                supports_interactive_approval: true,
-                native_output_schema: true,
-                supports_mcp_injection: true,
-                supports_resume: true,
-            })
-        })
-    }
-
-    fn start_session<'life0, 'async_trait>(
-        &'life0 self,
-        spec: SessionSpec,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>> + Send + 'async_trait>,
-    >
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            self.started_specs.lock().unwrap().push(spec);
-            let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let (tx, rx) = event_channel(64);
-            let ctrl = Arc::new(MockCtrl {
-                tx,
-                answers: Mutex::new(Vec::new()),
-                prompts: Mutex::new(Vec::new()),
-            });
-            self.ctrls.lock().unwrap().insert(n, Arc::clone(&ctrl));
-            Ok(Box::new(MockSession {
-                prov_id: format!("prov-{n}"),
-                rx: Mutex::new(Some(rx)),
-                ctrl,
-                turn_seq: AtomicU64::new(0),
-            }) as Box<dyn DriverSession>)
-        })
-    }
-
-    fn resume_session<'life0, 'async_trait>(
-        &'life0 self,
-        spec: ResumeSpec,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>> + Send + 'async_trait>,
-    >
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let (tx, rx) = event_channel(64);
-            let ctrl = Arc::new(MockCtrl {
-                tx,
-                answers: Mutex::new(Vec::new()),
-                prompts: Mutex::new(Vec::new()),
-            });
-            self.ctrls.lock().unwrap().insert(n, Arc::clone(&ctrl));
-            Ok(Box::new(MockSession {
-                prov_id: spec.provider_session_id,
-                rx: Mutex::new(Some(rx)),
-                ctrl,
-                turn_seq: AtomicU64::new(0),
-            }) as Box<dyn DriverSession>)
-        })
+async fn wait_for_turn_status(
+    h: &mut McpTestHarness,
+    session_id: &str,
+    turn_id: &str,
+    target_status: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (err, val) = h
+            .call_tool(
+                "dolgorae_turn_get",
+                json!({ "session_id": session_id, "turn_id": turn_id }),
+            )
+            .await;
+        assert!(!err, "dolgorae_turn_get failed: {val}");
+        if val["status"] == target_status {
+            return val;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for turn {turn_id} status={target_status}, last={val}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -329,7 +157,7 @@ impl McpTestHarness {
 
 async fn start_daemon(
     home: &Path,
-    drv: Arc<MockDriver>,
+    drv: Arc<FakeDriver>,
 ) -> (
     PathBuf,
     Arc<CoreEngine>,
@@ -357,9 +185,9 @@ async fn start_daemon(
 
 #[tokio::test]
 async fn external_host_mode_epic_squad_workflow() {
-    let home = TempDir::new("ext-home");
-    let ws = TempDir::new("ext-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("ext-home");
+    let ws = TestTempDir::new("ext-ws");
+    let drv = mock_driver();
     let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     let mcp = McpServer::new(McpServerConfig {
@@ -396,7 +224,7 @@ async fn external_host_mode_epic_squad_workflow() {
         )
         .await;
     assert!(!err, "start s1 failed: {s1}");
-    let ctrl1 = drv.last_ctrl();
+    let ctrl1 = drv.last_session();
     let s1_id = s1["session_id"].as_str().unwrap().to_owned();
 
     let (err, s2) = h
@@ -539,9 +367,9 @@ async fn read_entire_artifact_via_mcp(h: &mut McpTestHarness, artifact_id: &str)
 
 #[tokio::test]
 async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly() {
-    let home = TempDir::new("spill-home");
-    let ws = TempDir::new("spill-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("spill-home");
+    let ws = TestTempDir::new("spill-ws");
+    let drv = mock_driver();
     let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     let mut h = McpTestHarness::spawn(
@@ -555,7 +383,9 @@ async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly()
         .unwrap(),
     );
 
-    // Start session and emit 4 AssistantMessage events of 100 KiB each (~400 KiB timeline page).
+    // Fast test-int counterpart: single > 256 KiB timeline spill-envelope round-trip
+    // plus small multi-byte UTF-8 and binary boundary checks.
+    // (Full 400 KiB / 300 KiB UTF-8 / 300 KiB binary / self_only multipage soak runs in `test-deploy-int`.)
     let (err, sess) = h
         .call_tool(
             "dolgorae_session_start",
@@ -564,7 +394,131 @@ async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly()
         .await;
     assert!(!err);
     let sid = sess["session_id"].as_str().unwrap().to_owned();
-    let ctrl = drv.last_ctrl();
+    let ctrl = drv.last_session();
+
+    let (err, turn) = h
+        .call_tool(
+            "dolgorae_turn_submit",
+            json!({ "session_id": sid, "text": "generate spill timeline" }),
+        )
+        .await;
+    assert!(!err);
+    let tid = turn["turn_id"].as_str().unwrap().to_owned();
+
+    let msg_chunk = "M".repeat(100 * 1024);
+    for idx in 0..3 {
+        ctrl.emit(NormalizedEvent::AssistantMessage {
+            turn_id: tid.clone(),
+            item_id: Some(format!("big-{idx}")),
+            text: format!("{idx}:{msg_chunk}"),
+            structured_output: None,
+        })
+        .await;
+    }
+    ctrl.emit(NormalizedEvent::TurnCompleted {
+        turn_id: tid.clone(),
+        status: TurnTerminalStatus::Completed,
+        error: None,
+    })
+    .await;
+    wait_for_turn_status(&mut h, &sid, &tid, "completed").await;
+
+    let raw_resp = h
+        .rpc(
+            "tools/call",
+            json!({
+                "name": "dolgorae_timeline_read",
+                "arguments": { "session_id": sid, "limit": 50 }
+            }),
+        )
+        .await;
+    assert_eq!(raw_resp["result"]["isError"], json!(false));
+    let raw_text = raw_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(raw_text.len() <= dolgorae_core::MAX_INLINE_BYTES);
+    let spill_val: Value = serde_json::from_str(raw_text).unwrap();
+    assert_eq!(spill_val["spilled"], json!(true));
+    let spill_art_id = spill_val["artifact"]["artifact_id"]
+        .as_str()
+        .expect("spilled artifact_id")
+        .to_owned();
+    let reconstructed_bytes = read_entire_artifact_via_mcp(&mut h, &spill_art_id).await;
+    let reconstructed_json: Value =
+        serde_json::from_slice(&reconstructed_bytes).expect("reconstructed spilled timeline JSON");
+    assert_eq!(reconstructed_json["session_id"], sid);
+    let big_items = reconstructed_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "assistant_message")
+        .count();
+    assert_eq!(big_items, 3);
+
+    // Small UTF-8 multi-byte boundary and binary hex fallback round-trips.
+    let client = UdsClient::new(sock);
+    let utf8_payload = "가나다라마바사아자차카타파하-Dolgorae-🐬\n".repeat(40);
+    let utf8_art = client
+        .post_artifact_bytes(
+            "text/plain; charset=utf-8",
+            utf8_payload.as_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+    let (u_err, u_page) = h
+        .call_tool(
+            "dolgorae_artifact_read",
+            json!({ "artifact_id": utf8_art.artifact_id, "offset": 0, "max_bytes": 17 }),
+        )
+        .await;
+    assert!(!u_err);
+    assert_eq!(u_page["encoding"], "utf-8");
+    assert_eq!(u_page["bytes_read"], 15);
+    assert_eq!(u_page["next_offset"], 15);
+    assert_eq!(u_page["eof"], false);
+    assert_eq!(u_page["content"], "가나다라마");
+    let got_utf8 = read_entire_artifact_via_mcp(&mut h, &utf8_art.artifact_id).await;
+    assert_eq!(got_utf8, utf8_payload.as_bytes());
+
+    let bin_payload: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
+    let bin_art = client
+        .post_artifact_bytes("application/octet-stream", bin_payload.clone())
+        .await
+        .unwrap();
+    let got_bin = read_entire_artifact_via_mcp(&mut h, &bin_art.artifact_id).await;
+    assert_eq!(got_bin, bin_payload);
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+#[ignore = "deploy-tier"]
+async fn deploy_mcp_large_artifact_and_self_only_multipage_soak() {
+    let home = TestTempDir::new("spill-soak-h");
+    let ws = TestTempDir::new("spill-soak-w");
+    let drv = mock_driver();
+    let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
+
+    let mut h = McpTestHarness::spawn(
+        McpServer::new(McpServerConfig {
+            mode: McpMode::ExternalHost,
+            mailbox_profile: dolgorae_mcp::McpMailboxProfile::Full,
+            socket_path: sock.clone(),
+            actor_token: None,
+            self_session_id: None,
+        })
+        .unwrap(),
+    );
+
+    // 400 KiB timeline page spill + lossless reconstruction.
+    let (err, sess) = h
+        .call_tool(
+            "dolgorae_session_start",
+            json!({ "workspace": ws.path(), "driver": "mock-drv" }),
+        )
+        .await;
+    assert!(!err);
+    let sid = sess["session_id"].as_str().unwrap().to_owned();
+    let ctrl = drv.last_session();
 
     let (err, turn) = h
         .call_tool(
@@ -586,14 +540,13 @@ async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly()
         .await;
     }
     ctrl.emit(NormalizedEvent::TurnCompleted {
-        turn_id: tid,
+        turn_id: tid.clone(),
         status: TurnTerminalStatus::Completed,
         error: None,
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_turn_status(&mut h, &sid, &tid, "completed").await;
 
-    // B2(a): `dolgorae_timeline_read` exceeds 256 KiB -> MUST spill to a real ArtifactRef!
     let raw_resp = h
         .rpc(
             "tools/call",
@@ -616,8 +569,6 @@ async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly()
         spill_val["artifact"]["byte_len"].as_u64().unwrap()
             > dolgorae_core::MAX_INLINE_BYTES as u64
     );
-
-    // Reconstruct the spilled JSON byte-for-byte via paginated `dolgorae_artifact_read`!
     let reconstructed_bytes = read_entire_artifact_via_mcp(&mut h, &spill_art_id).await;
     let reconstructed_json: Value =
         serde_json::from_slice(&reconstructed_bytes).expect("reconstructed spilled timeline JSON");
@@ -630,8 +581,7 @@ async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly()
         .count();
     assert_eq!(big_items, 4);
 
-    // B2(b): Upload 300 KiB multi-byte UTF-8 artifact AND 300 KiB binary artifact,
-    // paginate BOTH using default `dolgorae_artifact_read` to EOF with zero truncation!
+    // 300 KiB multi-byte UTF-8 + 300 KiB binary paginated reads.
     let client = UdsClient::new(sock);
     let utf8_unit = "가나다라마바사아자차카타파하-Dolgorae-🐬\n";
     let mut utf8_payload = String::new();
@@ -658,12 +608,211 @@ async fn oversized_tool_response_spills_and_artifact_read_paginates_losslessly()
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
+
+    // 8 x 48 KiB + 200 KiB escaped + 260 KiB spilled self_only multi-page soak.
+    let home_big = TestTempDir::new("mcp-t131-big-page");
+    let mut cfg_big = CoreConfig::new(home_big.path().to_path_buf());
+    let sock_big = home_big.path().join("dolgorae.sock");
+    cfg_big.socket_path = Some(sock_big.clone());
+    cfg_big.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
+    cfg_big.max_mailbox_messages_per_session = 64;
+    cfg_big.max_mailbox_message_bytes = 512 * 1024;
+    let engine_big = Arc::new(CoreEngine::new(cfg_big, vec![mock_driver()]).await.unwrap());
+    let lock_big = dolgorae_api::DaemonLock::acquire(home_big.path()).unwrap();
+    let bound_big = BoundUdsServer::bind(
+        lock_big,
+        Arc::clone(&engine_big),
+        ServerConfig::new(sock_big.clone()),
+    )
+    .await
+    .unwrap();
+    let (stop_big_tx, stop_big_rx) = oneshot::channel();
+    let h_big = tokio::spawn(async move {
+        let _ = bound_big
+            .serve_until(async move {
+                let _ = stop_big_rx.await;
+            })
+            .await;
+    });
+    let snap_big = engine_big
+        .create_session(
+            &CallerContext::ExternalHost,
+            dolgorae_core::CreateSessionRequest {
+                workspace: ws.path().to_path_buf(),
+                driver: Some("mock-drv".to_owned()),
+                role: None,
+                inline_instructions: None,
+                parent_session_id: None,
+                model: None,
+                effort: None,
+                access: None,
+                approval_policy: None,
+                output_schema: None,
+                allow_delegation: false,
+                mailbox_tools: Some(dolgorae_core::MailboxToolProfile::SelfOnly),
+                policy: None,
+                context_refs: Vec::new(),
+                constraints: Default::default(),
+                mcp_servers: Vec::new(),
+                require_mcp_attach_verification: true,
+            },
+        )
+        .await
+        .expect("start big page self_only");
+    for i in 0..8 {
+        engine_big
+            .post_mailbox_message(
+                &CallerContext::ExternalHost,
+                &snap_big.session_id,
+                dolgorae_core::PostMailboxRequest {
+                    from_session_id: None,
+                    kind: dolgorae_core::MailboxMessageKind::Note,
+                    subject: Some(format!("p-{i}")),
+                    body: "k".repeat(48 * 1024),
+                    artifact_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("post 48k note");
+    }
+    let tok_big = engine_big
+        .mint_actor_token(&CallerContext::ExternalHost, &snap_big.session_id)
+        .await
+        .expect("mint tok big");
+    let mcp_big = McpServer::new(McpServerConfig {
+        mode: McpMode::ScopedActor,
+        mailbox_profile: dolgorae_mcp::McpMailboxProfile::SelfOnly,
+        socket_path: sock_big,
+        actor_token: Some(tok_big),
+        self_session_id: Some(snap_big.session_id.clone()),
+    })
+    .expect("mcp big");
+    let mut scoped_big = McpTestHarness::spawn(mcp_big);
+    let mut collected_ids = Vec::new();
+    let mut next_after: Option<String> = None;
+    loop {
+        let args = match next_after.as_deref() {
+            Some(tok) => json!({ "after": tok, "limit": 20 }),
+            None => json!({ "limit": 20 }),
+        };
+        let (big_err, big_page) = scoped_big.call_tool("actor_mailbox_read", args).await;
+        assert!(
+            !big_err,
+            "self_only big read must paginate inline: {big_page}"
+        );
+        assert!(serde_json::to_string(&big_page).unwrap().len() <= dolgorae_core::MAX_INLINE_BYTES);
+        let msgs = big_page["messages"].as_array().unwrap();
+        assert!(!msgs.is_empty());
+        for m in msgs {
+            collected_ids.push(m["message_id"].as_str().unwrap().to_owned());
+        }
+        match big_page.get("next_page_token").and_then(Value::as_str) {
+            Some(tok) => {
+                assert!(tok.starts_with("tok:"), "expected tok:<cursor>, got {tok}");
+                next_after = Some(tok.to_owned());
+            }
+            None => break,
+        }
+    }
+    assert_eq!(collected_ids.len(), 8);
+    let unique_ids: std::collections::BTreeSet<_> = collected_ids.iter().collect();
+    assert_eq!(unique_ids.len(), 8);
+
+    let escaped_body = "\n".repeat(200 * 1024);
+    let (esc_send_err, esc_send_val) = scoped_big
+        .call_tool(
+            "actor_mailbox_send",
+            json!({ "kind": "note", "body": escaped_body }),
+        )
+        .await;
+    assert!(
+        !esc_send_err,
+        "self_only escaped send failed: {esc_send_val}"
+    );
+    assert!(esc_send_val["message_id"].as_str().is_some());
+    assert_eq!(esc_send_val["inline_body"], Value::Null);
+    assert_eq!(esc_send_val["inline_body_omitted"], true);
+
+    let mut seen_esc = false;
+    let mut cursor_after: Option<String> = None;
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        assert!(guard <= 20, "pagination loop exceeded expected bounds");
+        let a = match cursor_after.as_deref() {
+            Some(tok) => json!({ "after": tok, "limit": 20 }),
+            None => json!({ "limit": 20 }),
+        };
+        let (re, rp) = scoped_big.call_tool("actor_mailbox_read", a).await;
+        assert!(
+            !re,
+            "paginated read with oversized single entry failed: {rp}"
+        );
+        for m in rp["messages"].as_array().unwrap() {
+            if m["message_id"] == esc_send_val["message_id"] {
+                seen_esc = true;
+                assert_eq!(m["inline_body_omitted"], true);
+            }
+        }
+        match rp.get("next_page_token").and_then(Value::as_str) {
+            Some(tok) => cursor_after = Some(tok.to_owned()),
+            None => break,
+        }
+    }
+    assert!(
+        seen_esc,
+        "single >256KiB escaped entry must still appear cleanly"
+    );
+
+    let spilled_msg = engine_big
+        .post_mailbox_message(
+            &CallerContext::ExternalHost,
+            &snap_big.session_id,
+            dolgorae_core::PostMailboxRequest {
+                from_session_id: None,
+                kind: dolgorae_core::MailboxMessageKind::Note,
+                subject: Some("spilled-note".to_owned()),
+                body: "S".repeat(260 * 1024),
+                artifact_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post spilled host note");
+    assert!(spilled_msg.artifact.is_some());
+    let (sp_err, sp_read) = scoped_big
+        .call_tool(
+            "actor_mailbox_read",
+            json!({ "after": esc_send_val["cursor"].as_str().unwrap(), "limit": 10 }),
+        )
+        .await;
+    assert!(!sp_err, "self_only spilled read failed: {sp_read}");
+    let sp_msgs = sp_read["messages"].as_array().unwrap();
+    let sp_entry = sp_msgs
+        .iter()
+        .find(|m| m["message_id"] == spilled_msg.message_id)
+        .expect("spilled message in actor_mailbox_read");
+    assert_eq!(sp_entry["inline_body"], Value::Null);
+    assert!(sp_entry["artifact"]["artifact_id"].as_str().is_some());
+    assert!(
+        sp_entry.get("inline_body_omitted").is_none(),
+        "spilled artifact entries must not set inline_body_omitted: {sp_entry}"
+    );
+    let (art_err, art_val) = scoped_big
+        .call_tool(
+            "actor_artifact_read",
+            json!({ "artifact_id": sp_entry["artifact"]["artifact_id"].as_str().unwrap() }),
+        )
+        .await;
+    assert!(art_err && art_val["error"]["code"] == "FORBIDDEN_SCOPE");
+
+    let _ = stop_big_tx.send(());
+    let _ = h_big.await;
 }
 
 #[tokio::test]
 async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries() {
-    let home = TempDir::new("scoped-home");
-    let ws = TempDir::new("scoped-ws");
+    let home = TestTempDir::new("scoped-home");
+    let ws = TestTempDir::new("scoped-ws");
     fs::create_dir_all(ws.path().join(".dolgorae/roles")).unwrap();
     fs::write(
         ws.path().join(".dolgorae/roles/lead.md"),
@@ -671,7 +820,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
     )
     .unwrap();
 
-    let drv = MockDriver::new();
+    let drv = mock_driver();
     let (sock, engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     // Fail closed when token is missing or empty.
@@ -763,7 +912,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
         .unwrap()
         .to_owned();
     let child_turn_id = delegated["turn"]["turn_id"].as_str().unwrap().to_owned();
-    let child_ctrl = drv.last_ctrl();
+    let child_ctrl = drv.last_session();
 
     // Child emits approval -> External Host discovers it over SSE and answers via External MCP!
     let host_client = UdsClient::new(sock.clone());
@@ -920,9 +1069,9 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
 
 #[tokio::test]
 async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
-    let home = TempDir::new("mcp-ctx-home");
-    let ws = TempDir::new("mcp-ctx-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("mcp-ctx-home");
+    let ws = TestTempDir::new("mcp-ctx-ws");
+    let drv = mock_driver();
     let (sock, engine, stop_tx, srv_handle) = start_daemon(home.path(), drv).await;
 
     // External Host MCP accepts context_refs input on dolgorae_session_start,
@@ -1067,9 +1216,9 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
 
 #[tokio::test]
 async fn external_host_session_start_advertises_and_enforces_constraints() {
-    let home = TempDir::new("mcp-c124-home");
-    let ws = TempDir::new("mcp-c124-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("mcp-c124-home");
+    let ws = TestTempDir::new("mcp-c124-ws");
+    let drv = mock_driver();
     let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv).await;
 
     let mut ext = McpTestHarness::spawn(
@@ -1360,7 +1509,7 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
         rr_schema["properties"]["value"]["items"]["pattern"],
         ".*\\S.*"
     );
-    let ro_dir = TempDir::new("mcp-t135-ro");
+    let ro_dir = TestTempDir::new("mcp-t135-ro");
     let missing_ro = ws.path().join("mcp-missing-ro-135");
     let (is_err, missing_rr) = ext
         .call_tool(
@@ -1424,9 +1573,9 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
 async fn task128_external_host_mcp_turn_list_and_turn_get() {
     use dolgorae_core::{DecisionKind, DecisionOption, InteractionKind, InteractionRequest};
 
-    let home = TempDir::new("mcp-t128-home");
-    let ws = TempDir::new("mcp-t128-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("mcp-t128-home");
+    let ws = TestTempDir::new("mcp-t128-ws");
+    let drv = mock_driver();
     let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     let mcp = McpServer::new(McpServerConfig {
@@ -1461,7 +1610,7 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
         .await;
     assert!(!is_err, "start failed: {sess}");
     let sid = sess["session_id"].as_str().unwrap().to_owned();
-    let ctrl = drv.last_ctrl();
+    let ctrl = drv.last_session();
 
     // Turn 1: denied + no final answer -> completed_after_denial / DENIED_INTERACTION.
     let (is_err, t1) = ext
@@ -1605,206 +1754,83 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
     // Also verify `completed_after_denial` / `DENIED_INTERACTION` (with `output_schema`
     // configured and no final answer) AND post-denial `OUTPUT_SCHEMA_MISMATCH` via
     // External Host MCP when core enforces `output_schema` (`native_output_schema = false`).
-    struct NonNativeSchemaSession {
-        prov_id: String,
-        rx: Mutex<Option<EventReceiver>>,
-        tx: EventSender,
-        turn_seq: AtomicU64,
-    }
-    impl DriverSession for NonNativeSchemaSession {
-        fn provider_session_id(&self) -> &str {
-            &self.prov_id
-        }
-        fn take_events(&mut self) -> Option<EventReceiver> {
-            self.rx.lock().unwrap().take()
-        }
-        fn send_turn<'life0, 'async_trait>(
-            &'life0 self,
-            _input: TurnInput,
-        ) -> Pin<Box<dyn Future<Output = Result<TurnAck, DriverError>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let n = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                let tid = format!("nn-turn-{n}");
-                let tx = self.tx.clone();
-                let tid_c = tid.clone();
-                tokio::spawn(async move {
-                    let int_id = format!("nn-int-{n}");
-                    let _ = tx
-                        .send(NormalizedEvent::InteractionRequested {
-                            request: InteractionRequest {
-                                interaction_id: int_id.clone(),
-                                turn_id: tid_c.clone(),
-                                kind: InteractionKind::CommandApproval {
-                                    command: vec!["false".to_owned()],
-                                    cwd: None,
-                                    reason: None,
-                                },
-                                original_kind: "command".to_owned(),
-                                title: "Deny".to_owned(),
-                                decisions: vec![DecisionOption {
-                                    decision_id: "deny_once".to_owned(),
-                                    label: "Deny".to_owned(),
-                                    kind: DecisionKind::DenyOnce,
-                                }],
-                                protected: false,
-                                response_schema: None,
-                                max_response_bytes: None,
-                            },
-                        })
-                        .await;
-                    let _ = tx
-                        .send(NormalizedEvent::InteractionResolved {
-                            interaction_id: int_id,
-                            turn_id: tid_c.clone(),
-                            decision_id: Some("deny_once".to_owned()),
-                        })
-                        .await;
-                    if n >= 2 {
-                        let _ = tx
-                            .send(NormalizedEvent::AssistantMessage {
-                                turn_id: tid_c.clone(),
-                                item_id: Some(format!("nn-msg-{n}")),
-                                text: "MCP_SECRET_NOT_JSON_OUTPUT".to_owned(),
-                                structured_output: None,
-                            })
-                            .await;
-                    }
-                    let _ = tx
-                        .send(NormalizedEvent::TurnCompleted {
-                            turn_id: tid_c,
-                            status: TurnTerminalStatus::Completed,
-                            error: None,
-                        })
-                        .await;
-                });
-                Ok(TurnAck::new(tid))
-            })
-        }
-        fn interrupt_turn<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _: &'life1 str,
-        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(()) })
-        }
-        fn answer_interaction<'life0, 'async_trait>(
-            &'life0 self,
-            _: InteractionAnswer,
-        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(()) })
-        }
-        fn close<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = Result<ExitProof, DriverError>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(ExitProof::unknown()) })
-        }
-    }
-    struct NonNativeSchemaDriver;
-    impl AgentDriver for NonNativeSchemaDriver {
-        fn driver_id(&self) -> &'static str {
-            "nn-schema-drv"
-        }
-        fn probe<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<
-            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async {
-                Ok(DriverCapabilities {
-                    driver_id: "nn-schema-drv".to_owned(),
-                    cli_version: Some("1.0.0".to_owned()),
-                    available: true,
-                    unavailable_reason: None,
-                    models: Vec::new(),
-                    qualified_versions: Vec::new(),
-                    features: Default::default(),
-                    supports_effort: true,
-                    supports_interactive_approval: true,
-                    native_output_schema: false,
-                    supports_mcp_injection: true,
-                    supports_resume: true,
-                })
-            })
-        }
-        fn start_session<'life0, 'async_trait>(
-            &'life0 self,
-            _spec: SessionSpec,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async {
-                let (tx, rx) = event_channel(16);
-                Ok(Box::new(NonNativeSchemaSession {
-                    prov_id: "nn-prov-1".to_owned(),
-                    rx: Mutex::new(Some(rx)),
-                    tx,
-                    turn_seq: AtomicU64::new(0),
-                }) as Box<dyn DriverSession>)
-            })
-        }
-        fn resume_session<'life0, 'async_trait>(
-            &'life0 self,
-            spec: ResumeSpec,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let (tx, rx) = event_channel(16);
-                Ok(Box::new(NonNativeSchemaSession {
-                    prov_id: spec.provider_session_id,
-                    rx: Mutex::new(Some(rx)),
-                    tx,
-                    turn_seq: AtomicU64::new(0),
-                }) as Box<dyn DriverSession>)
-            })
-        }
-    }
+    let nn_drv = FakeDriver::with_id("nn-schema-drv");
+    nn_drv.update_capabilities(|c| {
+        c.models = Vec::new();
+        c.qualified_versions = Vec::new();
+        c.features = DriverFeatures::default();
+        c.supports_effort = true;
+        c.supports_interactive_approval = true;
+        c.native_output_schema = false;
+        c.supports_mcp_injection = true;
+        c.supports_resume = true;
+    });
+    nn_drv.set_default_session_capabilities(SessionCapabilities::default());
+    let deny_req = |int_id: &str, turn_id: &str| InteractionRequest {
+        interaction_id: int_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        kind: InteractionKind::CommandApproval {
+            command: vec!["false".to_owned()],
+            cwd: None,
+            reason: None,
+        },
+        original_kind: "command".to_owned(),
+        title: "Deny".to_owned(),
+        decisions: vec![DecisionOption {
+            decision_id: "deny_once".to_owned(),
+            label: "Deny".to_owned(),
+            kind: DecisionKind::DenyOnce,
+        }],
+        protected: false,
+        response_schema: None,
+        max_response_bytes: None,
+    };
+    nn_drv.enqueue_turn_script(TurnScript::RawEvents {
+        events: vec![
+            NormalizedEvent::InteractionRequested {
+                request: deny_req("nn-int-1", "turn-1"),
+            },
+            NormalizedEvent::InteractionResolved {
+                interaction_id: "nn-int-1".to_owned(),
+                turn_id: "turn-1".to_owned(),
+                decision_id: Some("deny_once".to_owned()),
+            },
+            NormalizedEvent::TurnCompleted {
+                turn_id: "turn-1".to_owned(),
+                status: TurnTerminalStatus::Completed,
+                error: None,
+            },
+        ],
+    });
+    nn_drv.enqueue_turn_script(TurnScript::RawEvents {
+        events: vec![
+            NormalizedEvent::InteractionRequested {
+                request: deny_req("nn-int-2", "turn-2"),
+            },
+            NormalizedEvent::InteractionResolved {
+                interaction_id: "nn-int-2".to_owned(),
+                turn_id: "turn-2".to_owned(),
+                decision_id: Some("deny_once".to_owned()),
+            },
+            NormalizedEvent::AssistantMessage {
+                turn_id: "turn-2".to_owned(),
+                item_id: Some("nn-msg-2".to_owned()),
+                text: "MCP_SECRET_NOT_JSON_OUTPUT".to_owned(),
+                structured_output: None,
+            },
+            NormalizedEvent::TurnCompleted {
+                turn_id: "turn-2".to_owned(),
+                status: TurnTerminalStatus::Completed,
+                error: None,
+            },
+        ],
+    });
 
-    let home_nn = TempDir::new("mcp-t128-nn");
+    let home_nn = TestTempDir::new("mcp-t128-nn");
     let sock_nn = home_nn.path().join("dolgorae.sock");
     let mut cfg_nn = CoreConfig::new(home_nn.path().to_path_buf());
     cfg_nn.socket_path = Some(sock_nn.clone());
-    let eng_nn = Arc::new(
-        CoreEngine::new(cfg_nn, vec![Arc::new(NonNativeSchemaDriver)])
-            .await
-            .unwrap(),
-    );
+    let eng_nn = Arc::new(CoreEngine::new(cfg_nn, vec![nn_drv]).await.unwrap());
     let lock_nn = DaemonLock::acquire(home_nn.path()).unwrap();
     let srv_nn = BoundUdsServer::bind(lock_nn, eng_nn, ServerConfig::new(sock_nn.clone()))
         .await
@@ -1923,9 +1949,9 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
 
 #[tokio::test]
 async fn mcp_session_purge_and_exit_proof_external_only() {
-    let home = TempDir::new("mcp-t129-home");
-    let ws = TempDir::new("mcp-t129-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("mcp-t129-home");
+    let ws = TestTempDir::new("mcp-t129-ws");
+    let drv = mock_driver();
     let (sock, engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     let ext_mcp = McpServer::new(McpServerConfig {
@@ -2032,8 +2058,8 @@ async fn mcp_session_purge_and_exit_proof_external_only() {
 
 #[tokio::test]
 async fn mcp_session_start_inline_instructions_and_rejections() {
-    let home = TempDir::new("mcp-t130-home");
-    let ws = TempDir::new("mcp-t130-ws");
+    let home = TestTempDir::new("mcp-t130-home");
+    let ws = TestTempDir::new("mcp-t130-ws");
     fs::create_dir_all(ws.path().join(".dolgorae/roles")).unwrap();
     fs::write(
         ws.path().join(".dolgorae/roles/auditor.md"),
@@ -2041,7 +2067,7 @@ async fn mcp_session_start_inline_instructions_and_rejections() {
     )
     .unwrap();
 
-    let drv = MockDriver::new();
+    let drv = mock_driver();
     let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     let ext_mcp = McpServer::new(McpServerConfig {
@@ -2149,9 +2175,9 @@ async fn mcp_session_start_inline_instructions_and_rejections() {
 
 #[tokio::test]
 async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
-    let home = TempDir::new("t131-mcp-home");
-    let ws = TempDir::new("t131-mcp-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("t131-mcp-home");
+    let ws = TestTempDir::new("t131-mcp-ws");
+    let drv = mock_driver();
 
     let lock = DaemonLock::acquire(home.path()).unwrap();
     let sock = home.path().join("run/dolgorae.sock");
@@ -2325,221 +2351,14 @@ async fn task131_mcp_self_only_profile_kind_and_structured_limit_errors() {
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
-
-    // 5. Large actor_mailbox_read page (> 256 KiB) in self_only profile paginates inline
-    // without calling POST /v2/artifacts (which would return 403 FORBIDDEN_SCOPE).
-    let home_big = TempDir::new("mcp-t131-big-page");
-    let mut cfg_big = CoreConfig::new(home_big.path().to_path_buf());
-    let sock_big = home_big.path().join("dolgorae.sock");
-    cfg_big.socket_path = Some(sock_big.clone());
-    cfg_big.mcp_bin_path = Some(PathBuf::from("/usr/local/bin/dolgorae"));
-    cfg_big.max_mailbox_messages_per_session = 64;
-    cfg_big.max_mailbox_message_bytes = 512 * 1024;
-    let engine_big = Arc::new(
-        CoreEngine::new(cfg_big, vec![MockDriver::new()])
-            .await
-            .unwrap(),
-    );
-    let lock_big = dolgorae_api::DaemonLock::acquire(home_big.path()).unwrap();
-    let bound_big = BoundUdsServer::bind(
-        lock_big,
-        Arc::clone(&engine_big),
-        ServerConfig::new(sock_big.clone()),
-    )
-    .await
-    .unwrap();
-    let (stop_big_tx, stop_big_rx) = oneshot::channel();
-    let h_big = tokio::spawn(async move {
-        let _ = bound_big
-            .serve_until(async move {
-                let _ = stop_big_rx.await;
-            })
-            .await;
-    });
-    let snap_big = engine_big
-        .create_session(
-            &CallerContext::ExternalHost,
-            dolgorae_core::CreateSessionRequest {
-                workspace: ws.path().to_path_buf(),
-                driver: Some("mock-drv".to_owned()),
-                role: None,
-                inline_instructions: None,
-                parent_session_id: None,
-                model: None,
-                effort: None,
-                access: None,
-                approval_policy: None,
-                output_schema: None,
-                allow_delegation: false,
-                mailbox_tools: Some(dolgorae_core::MailboxToolProfile::SelfOnly),
-                policy: None,
-                context_refs: Vec::new(),
-                constraints: Default::default(),
-                mcp_servers: Vec::new(),
-                require_mcp_attach_verification: true,
-            },
-        )
-        .await
-        .expect("start big page self_only");
-    for i in 0..8 {
-        engine_big
-            .post_mailbox_message(
-                &CallerContext::ExternalHost,
-                &snap_big.session_id,
-                dolgorae_core::PostMailboxRequest {
-                    from_session_id: None,
-                    kind: dolgorae_core::MailboxMessageKind::Note,
-                    subject: Some(format!("p-{i}")),
-                    body: "k".repeat(48 * 1024),
-                    artifact_ids: Vec::new(),
-                },
-            )
-            .await
-            .expect("post 48k note");
-    }
-    let tok_big = engine_big
-        .mint_actor_token(&CallerContext::ExternalHost, &snap_big.session_id)
-        .await
-        .expect("mint tok big");
-    let mcp_big = McpServer::new(McpServerConfig {
-        mode: McpMode::ScopedActor,
-        mailbox_profile: dolgorae_mcp::McpMailboxProfile::SelfOnly,
-        socket_path: sock_big,
-        actor_token: Some(tok_big),
-        self_session_id: Some(snap_big.session_id.clone()),
-    })
-    .expect("mcp big");
-    let mut scoped_big = McpTestHarness::spawn(mcp_big);
-    let mut collected_ids = Vec::new();
-    let mut next_after: Option<String> = None;
-    loop {
-        let args = match next_after.as_deref() {
-            Some(tok) => json!({ "after": tok, "limit": 20 }),
-            None => json!({ "limit": 20 }),
-        };
-        let (big_err, big_page) = scoped_big.call_tool("actor_mailbox_read", args).await;
-        assert!(
-            !big_err,
-            "self_only big read must paginate inline: {big_page}"
-        );
-        assert!(serde_json::to_string(&big_page).unwrap().len() <= dolgorae_core::MAX_INLINE_BYTES);
-        let msgs = big_page["messages"].as_array().unwrap();
-        assert!(!msgs.is_empty());
-        for m in msgs {
-            collected_ids.push(m["message_id"].as_str().unwrap().to_owned());
-        }
-        match big_page.get("next_page_token").and_then(Value::as_str) {
-            Some(tok) => {
-                assert!(tok.starts_with("tok:"), "expected tok:<cursor>, got {tok}");
-                next_after = Some(tok.to_owned());
-            }
-            None => break,
-        }
-    }
-    assert_eq!(collected_ids.len(), 8);
-    let unique_ids: std::collections::BTreeSet<_> = collected_ids.iter().collect();
-    assert_eq!(unique_ids.len(), 8);
-
-    // Single message whose JSON-escaped body inflates past 256 KiB also preserves
-    // message_id/cursor on actor_mailbox_send and advances cleanly on actor_mailbox_read.
-    let escaped_body = "\n".repeat(200 * 1024);
-    let (esc_send_err, esc_send_val) = scoped_big
-        .call_tool(
-            "actor_mailbox_send",
-            json!({ "kind": "note", "body": escaped_body }),
-        )
-        .await;
-    assert!(
-        !esc_send_err,
-        "self_only escaped send failed: {esc_send_val}"
-    );
-    assert!(esc_send_val["message_id"].as_str().is_some());
-    assert_eq!(esc_send_val["inline_body"], Value::Null);
-    assert_eq!(esc_send_val["inline_body_omitted"], true);
-
-    let mut seen_esc = false;
-    let mut cursor_after: Option<String> = None;
-    let mut guard = 0;
-    loop {
-        guard += 1;
-        assert!(guard <= 20, "pagination loop exceeded expected bounds");
-        let a = match cursor_after.as_deref() {
-            Some(tok) => json!({ "after": tok, "limit": 20 }),
-            None => json!({ "limit": 20 }),
-        };
-        let (re, rp) = scoped_big.call_tool("actor_mailbox_read", a).await;
-        assert!(
-            !re,
-            "paginated read with oversized single entry failed: {rp}"
-        );
-        for m in rp["messages"].as_array().unwrap() {
-            if m["message_id"] == esc_send_val["message_id"] {
-                seen_esc = true;
-                assert_eq!(m["inline_body_omitted"], true);
-            }
-        }
-        match rp.get("next_page_token").and_then(Value::as_str) {
-            Some(tok) => cursor_after = Some(tok.to_owned()),
-            None => break,
-        }
-    }
-    assert!(
-        seen_esc,
-        "single >256KiB escaped entry must still appear cleanly"
-    );
-
-    // Spilled (> 256 KiB) mailbox message read via self_only returns `inline_body: null`
-    // and `artifact` metadata WITHOUT `inline_body_omitted`, and cannot read artifact bytes.
-    let spilled_msg = engine_big
-        .post_mailbox_message(
-            &CallerContext::ExternalHost,
-            &snap_big.session_id,
-            dolgorae_core::PostMailboxRequest {
-                from_session_id: None,
-                kind: dolgorae_core::MailboxMessageKind::Note,
-                subject: Some("spilled-note".to_owned()),
-                body: "S".repeat(260 * 1024),
-                artifact_ids: Vec::new(),
-            },
-        )
-        .await
-        .expect("post spilled host note");
-    assert!(spilled_msg.artifact.is_some());
-    let (sp_err, sp_read) = scoped_big
-        .call_tool(
-            "actor_mailbox_read",
-            json!({ "after": esc_send_val["cursor"].as_str().unwrap(), "limit": 10 }),
-        )
-        .await;
-    assert!(!sp_err, "self_only spilled read failed: {sp_read}");
-    let sp_msgs = sp_read["messages"].as_array().unwrap();
-    let sp_entry = sp_msgs
-        .iter()
-        .find(|m| m["message_id"] == spilled_msg.message_id)
-        .expect("spilled message in actor_mailbox_read");
-    assert_eq!(sp_entry["inline_body"], Value::Null);
-    assert!(sp_entry["artifact"]["artifact_id"].as_str().is_some());
-    assert!(
-        sp_entry.get("inline_body_omitted").is_none(),
-        "spilled artifact entries must not set inline_body_omitted: {sp_entry}"
-    );
-    let (art_err, art_val) = scoped_big
-        .call_tool(
-            "actor_artifact_read",
-            json!({ "artifact_id": sp_entry["artifact"]["artifact_id"].as_str().unwrap() }),
-        )
-        .await;
-    assert!(art_err && art_val["error"]["code"] == "FORBIDDEN_SCOPE");
-
-    let _ = stop_big_tx.send(());
-    let _ = h_big.await;
+    // Large self_only multi-page soak moved to `deploy_mcp_large_artifact_and_self_only_multipage_soak`.
 }
 
 #[tokio::test]
 async fn task131_mcp_profiles_delegation_and_kind_framing() {
-    let home = TempDir::new("t131-mcp-all-home");
-    let ws = TempDir::new("t131-mcp-all-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("t131-mcp-all-home");
+    let ws = TestTempDir::new("t131-mcp-all-ws");
+    let drv = mock_driver();
 
     let lock = DaemonLock::acquire(home.path()).unwrap();
     let sock = home.path().join("run/dolgorae.sock");
@@ -2664,7 +2483,7 @@ async fn task131_mcp_profiles_delegation_and_kind_framing() {
     assert!(!c_err, "child start failed: {child_sess}");
     assert_eq!(child_sess["mailbox_tools"], "full");
     let child_sid = child_sess["session_id"].as_str().unwrap().to_owned();
-    let child_ctrl = drv.last_ctrl();
+    let child_ctrl = drv.last_session();
 
     // Verify Core actually injected the expected internal MCP args on MockDriver SessionSpecs:
     // [0]=none root, [1]=self_only root, [2]=delegating root, [3]=delegated child.
@@ -2778,7 +2597,11 @@ async fn task131_mcp_profiles_delegation_and_kind_framing() {
     assert!(!t2_err, "t2 failed: {t2_val}");
 
     {
-        let prompts = child_ctrl.prompts.lock().unwrap();
+        let prompts: Vec<String> = child_ctrl
+            .turn_inputs()
+            .into_iter()
+            .map(|(_, input)| input.text)
+            .collect();
         assert_eq!(prompts.len(), 2);
         assert!(prompts[0].contains("[kind: alert | sender: host |"));
         assert!(prompts[0].contains("[kind: result | sender: self |"));
@@ -2805,9 +2628,9 @@ async fn task131_mcp_profiles_delegation_and_kind_framing() {
 
 #[tokio::test]
 async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
-    let home = TempDir::new("t120-mcp-home");
-    let ws = TempDir::new("t120-mcp-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("t120-mcp-home");
+    let ws = TestTempDir::new("t120-mcp-ws");
+    let drv = mock_driver();
 
     let lock = DaemonLock::acquire(home.path()).unwrap();
     let sock = home.path().join("run/dolgorae.sock");
@@ -2873,7 +2696,7 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
     assert_eq!(gv1["activity_status"]["state"], "working");
     assert!(gv1.get("context_refs").is_none());
 
-    drv.last_ctrl()
+    drv.last_session()
         .emit(NormalizedEvent::TurnCompleted {
             turn_id: tid,
             status: TurnTerminalStatus::Completed,
@@ -2942,102 +2765,23 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
 
 #[tokio::test]
 async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding() {
-    use dolgorae_core::DriverFeatures;
-
-    struct UnverifiedMcpDriver {
-        seq: AtomicU64,
-        started: Mutex<Vec<SessionSpec>>,
-    }
-
-    impl AgentDriver for UnverifiedMcpDriver {
-        fn driver_id(&self) -> &'static str {
-            "unverified-drv"
-        }
-
-        fn supports_caller_mcp_attach_verification(&self) -> bool {
-            false
-        }
-
-        fn probe<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<
-            Box<dyn Future<Output = Result<DriverCapabilities, DriverError>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async {
-                Ok(DriverCapabilities::from_features(
-                    "unverified-drv",
-                    Some("1.0.0".to_owned()),
-                    true,
-                    None,
-                    &["1.0.0"],
-                    DriverFeatures {
-                        mcp_injection: Some(true),
-                        caller_mcp_attach_verification: Some(false),
-                        ..DriverFeatures::default()
-                    },
-                ))
-            })
-        }
-
-        fn start_session<'life0, 'async_trait>(
-            &'life0 self,
-            spec: SessionSpec,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            self.started.lock().unwrap().push(spec);
-            let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            Box::pin(async move {
-                let (tx, rx) = event_channel(16);
-                let ctrl = Arc::new(MockCtrl {
-                    tx,
-                    answers: Mutex::new(Vec::new()),
-                    prompts: Mutex::new(Vec::new()),
-                });
-                Ok(Box::new(MockSession {
-                    prov_id: format!("prov-unv-{n}"),
-                    rx: Mutex::new(Some(rx)),
-                    ctrl,
-                    turn_seq: AtomicU64::new(0),
-                }) as Box<dyn DriverSession>)
-            })
-        }
-
-        fn resume_session<'life0, 'async_trait>(
-            &'life0 self,
-            _spec: ResumeSpec,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<Box<dyn DriverSession>, DriverError>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Err(DriverError::Unsupported("not needed".into())) })
-        }
-    }
-
-    let home = TempDir::new("mcp-t153-home");
-    let ws = TempDir::new("mcp-t153-ws");
-    let drv = Arc::new(UnverifiedMcpDriver {
-        seq: AtomicU64::new(0),
-        started: Mutex::new(Vec::new()),
+    let home = TestTempDir::new("mcp-t153-home");
+    let ws = TestTempDir::new("mcp-t153-ws");
+    let drv = FakeDriver::with_id("unverified-drv");
+    drv.set_supports_caller_mcp_attach_verification(false);
+    drv.update_capabilities(|c| {
+        c.models = Vec::new();
+        c.qualified_versions = vec!["1.0.0".to_owned()];
+        c.features = DriverFeatures {
+            mcp_injection: Some(true),
+            caller_mcp_attach_verification: Some(false),
+            ..DriverFeatures::default()
+        };
+    });
+    drv.set_default_session_capabilities(SessionCapabilities::default());
+    drv.set_faults(FaultStub {
+        resume_error: Some(FaultError::unsupported("not needed")),
+        ..FaultStub::default()
     });
     let lock = DaemonLock::acquire(home.path()).expect("acquire lock");
     let sock = home.path().join("run").join("mcp-t153.sock");
@@ -3128,7 +2872,7 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
             "default/true must fail DRIVER_UNSUPPORTED: {resp}"
         );
     }
-    assert!(drv.started.lock().unwrap().is_empty());
+    assert!(drv.started_specs().is_empty());
 
     // 4. Explicit false forwards on unverified-drv, injects AQUARIUM_CONTEXT, reports
     //    evidence="unverified", hides env secrets, and omits context_refs (D11).
@@ -3164,7 +2908,7 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
     );
     assert!(snap.get("context_refs").is_none());
     assert!(!serde_json::to_string(&snap).unwrap().contains(secret));
-    let specs = drv.started.lock().unwrap().clone();
+    let specs = drv.started_specs();
     assert_eq!(specs.len(), 1);
     let injected = specs[0]
         .mcp_servers
@@ -3185,9 +2929,9 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
 
 #[tokio::test]
 async fn mcp_interaction_answer_relaxed_expected_session_revision_occ_and_validation() {
-    let home = TempDir::new("mcp-occ-home");
-    let ws = TempDir::new("mcp-occ-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("mcp-occ-home");
+    let ws = TestTempDir::new("mcp-occ-ws");
+    let drv = mock_driver();
     let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     let mut ext = McpTestHarness::spawn(
@@ -3236,7 +2980,7 @@ async fn mcp_interaction_answer_relaxed_expected_session_revision_occ_and_valida
         .await;
     assert!(!is_err, "start failed: {started}");
     let sid = started["session_id"].as_str().unwrap().to_owned();
-    let ctrl = drv.last_ctrl();
+    let ctrl = drv.last_session();
 
     let (is_err, turn) = ext
         .call_tool(
@@ -3251,7 +2995,7 @@ async fn mcp_interaction_answer_relaxed_expected_session_revision_occ_and_valida
         let iid = iid.to_owned();
         let tid = tid.clone();
         let sid = sid.clone();
-        let ctrl = Arc::clone(&ctrl);
+        let ctrl = ctrl.clone();
         let host_client = UdsClient::new(sock.clone());
         async move {
             ctrl.emit(NormalizedEvent::InteractionRequested {
@@ -3493,9 +3237,9 @@ async fn mcp_interaction_answer_relaxed_expected_session_revision_occ_and_valida
 
 #[tokio::test]
 async fn task156_mcp_turn_result_and_spill_envelope() {
-    let home = TempDir::new("t156-mcp-home");
-    let ws = TempDir::new("t156-mcp-ws");
-    let drv = MockDriver::new();
+    let home = TestTempDir::new("t156-mcp-home");
+    let ws = TestTempDir::new("t156-mcp-ws");
+    let drv = mock_driver();
     let (sock, _engine, stop_tx, srv_handle) = start_daemon(home.path(), drv.clone()).await;
 
     let mcp = McpServer::new(McpServerConfig {
@@ -3527,7 +3271,7 @@ async fn task156_mcp_turn_result_and_spill_envelope() {
         .await;
     assert!(!is_err, "start failed: {s}");
     let sid = s["session_id"].as_str().unwrap().to_owned();
-    let ctrl = drv.last_ctrl();
+    let ctrl = drv.last_session();
 
     // 2. Normal inline + structured_output turn result.
     let (is_err, t1) = ext

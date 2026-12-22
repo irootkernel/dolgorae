@@ -4,9 +4,8 @@
 
 #![allow(deprecated)]
 
-use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,29 +20,9 @@ use dolgorae_core::{
     SubmitTurnRequest, ToolActivityDetails, ToolActivityOutcome, ToolActivityStatus, TurnAck,
     TurnInput, TurnRecordStatus, TurnTerminalStatus,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
 use serde_json::{Value, json};
-use uuid::Uuid;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("dolgorae-t128-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn poll_until<F, Fut>(label: &str, mut cond: F)
 where
@@ -361,8 +340,8 @@ fn assert_turn_record_omits_bodies(val: &Value) {
 
 #[tokio::test]
 async fn turn_records_denial_and_core_output_schema_precedence() {
-    let home = TempDir::new("precedence-home");
-    let ws = TempDir::new("precedence-ws");
+    let home = TestTempDir::new("precedence-home");
+    let ws = TestTempDir::new("precedence-ws");
     // Even if legacy `native_output_schema` is true, session capability `PromptValidated`
     // must govern `effective_settings.output_schema` and core validation.
     let prompt_drv = TurnTestDriver::new(
@@ -1011,7 +990,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
     );
 
     // 1. Clean v3 -> v4 upgrade.
-    let home = TempDir::new("v3-migrate");
+    let home = TestTempDir::new("v3-migrate");
     let db_path = home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open v3 db");
@@ -1051,7 +1030,7 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
     );
 
     // 2. Partial-column idempotency: simulate interrupted v3 -> v4 where error_code already exists.
-    let partial_home = TempDir::new("v3-partial");
+    let partial_home = TestTempDir::new("v3-partial");
     let partial_db = partial_home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&partial_db).expect("open partial v3 db");
@@ -1079,8 +1058,8 @@ async fn sqlite_v3_to_v4_migration_preserves_turns_and_is_idempotent() {
 
 #[tokio::test]
 async fn turn_records_scope_auth_and_native_session_only_override() {
-    let home = TempDir::new("scope-home");
-    let ws = TempDir::new("scope-ws");
+    let home = TestTempDir::new("scope-home");
+    let ws = TestTempDir::new("scope-ws");
     let session_only_drv = TurnTestDriver::new(
         "drv-sess-only",
         true,
@@ -1285,8 +1264,8 @@ async fn turn_records_scope_auth_and_native_session_only_override() {
 
 #[tokio::test]
 async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_checks() {
-    let home = TempDir::new("rework-home");
-    let ws = TempDir::new("rework-ws");
+    let home = TestTempDir::new("rework-home");
+    let ws = TestTempDir::new("rework-ws");
     let prompt_drv = TurnTestDriver::new(
         "drv-prompt-rework",
         false,
@@ -1729,8 +1708,11 @@ async fn task128_prompt_validated_forwarding_predenial_text_and_bounded_schema_c
     assert_eq!(tc.payload.as_ref().unwrap()["error"], "provider note");
 }
 
+// Seeds historical v1 and v2 schemas and migrates to current SCHEMA_VERSION;
+// v3..v7 hop migrations are covered by the adjacent `test-int` migration tests.
 #[tokio::test]
-async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
+#[ignore = "deploy-tier"]
+async fn deploy_sqlite_historical_v1_through_v8_full_migration_matrix() {
     let drv = TurnTestDriver::new(
         "drv-mig",
         false,
@@ -1739,7 +1721,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
     );
 
     // 1. Seed a v1 schema (no turns table yet, missing v2/v3/v4 tables) and open CoreEngine.
-    let home_v1 = TempDir::new("v1-mig");
+    let home_v1 = TestTempDir::new("v1-mig");
     let db_v1 = home_v1.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_v1).expect("open v1 db");
@@ -1892,7 +1874,7 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
     assert_eq!(has_idx, 1);
 
     // 2. Seed a v2 schema (with v2 session_context_refs & constraints_json, no v3 tables yet).
-    let home_v2 = TempDir::new("v2-mig");
+    let home_v2 = TestTempDir::new("v2-mig");
     let db_v2 = home_v2.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_v2).expect("open v2 db");
@@ -2032,8 +2014,8 @@ async fn sqlite_v1_and_v2_to_v4_migration_and_reopen_v4_succeed() {
 
 #[tokio::test]
 async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epoch_edges() {
-    let home = TempDir::new("edges-home");
-    let ws = TempDir::new("edges-ws");
+    let home = TestTempDir::new("edges-home");
+    let ws = TestTempDir::new("edges-ws");
     let drv_unknown = TurnTestDriver::new(
         "drv-unknown",
         false,
@@ -2718,8 +2700,8 @@ async fn task128_structured_output_after_deltas_schema_forwarding_and_answer_epo
 
 #[tokio::test]
 async fn task156_core_get_turn_result_comprehensive() {
-    let home = TempDir::new("t156-core-home");
-    let ws = TempDir::new("t156-core-ws");
+    let home = TestTempDir::new("t156-core-home");
+    let ws = TestTempDir::new("t156-core-ws");
     let drv = TurnTestDriver::new(
         "prompt-val-t156",
         false,

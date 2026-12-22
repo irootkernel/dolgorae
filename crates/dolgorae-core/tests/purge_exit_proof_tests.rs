@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,28 +28,8 @@ use dolgorae_core::{
     SessionCapabilities, SessionConstraints, SessionSpec, SessionStatus, SubmitTurnRequest,
     TurnAck, TurnInput, TurnTerminalStatus,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{EventReceiver, EventSender, event_channel};
-use uuid::Uuid;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("dolgorae-t129-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn poll_until<F, Fut>(label: &str, mut cond: F)
 where
@@ -328,8 +308,8 @@ fn create_req(ws: &Path, parent: Option<String>) -> CreateSessionRequest {
 #[tokio::test]
 async fn exit_proof_persists_across_code_signal_unknown_crash_timeout_idempotent_close_recovery_and_resume()
  {
-    let home = TempDir::new("exit-proof-home");
-    let ws = TempDir::new("exit-proof-ws");
+    let home = TestTempDir::new("exit-proof-home");
+    let ws = TestTempDir::new("exit-proof-ws");
     let drv = ProofMockDriver::new();
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
@@ -569,8 +549,8 @@ async fn exit_proof_persists_across_code_signal_unknown_crash_timeout_idempotent
 
 #[tokio::test]
 async fn purge_session_removes_all_records_and_unshared_blobs_while_preserving_shared_artifacts() {
-    let home = TempDir::new("purge-home");
-    let ws = TempDir::new("purge-ws");
+    let home = TestTempDir::new("purge-home");
+    let ws = TestTempDir::new("purge-ws");
     let drv = ProofMockDriver::new();
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),
@@ -1229,7 +1209,7 @@ fn seed_v4_db(home: &Path) -> (String, String, String, String, String) {
 
 #[tokio::test]
 async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_idempotently() {
-    let home = TempDir::new("v4-to-v5");
+    let home = TestTempDir::new("v4-to-v5");
     let (sha_ev, sha_turn, sha_mb, sha_scope, sha_shared) = seed_v4_db(home.path());
     let drv = ProofMockDriver::new();
 
@@ -1287,7 +1267,7 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
     assert!(art_store.blob_path(&sha_shared).unwrap().is_file());
 
     // Partial-migration idempotency: pre-existing column + table with user_version = 4.
-    let partial_home = TempDir::new("v4-partial");
+    let partial_home = TestTempDir::new("v4-partial");
     let _ = seed_v4_db(partial_home.path());
     {
         let conn = rusqlite::Connection::open(partial_home.path().join("state.db")).unwrap();
@@ -1325,8 +1305,8 @@ async fn sqlite_v4_to_v5_migration_backfills_exit_proof_and_session_artifacts_id
 
 #[tokio::test]
 async fn purge_session_succeeds_for_failed_session_and_removes_unshared_blob() {
-    let home = TempDir::new("purge-failed");
-    let ws = TempDir::new("purge-failed-ws");
+    let home = TestTempDir::new("purge-failed");
+    let ws = TestTempDir::new("purge-failed-ws");
     let drv = ProofMockDriver::new();
     let proof = ExitProof {
         pgid: Some(7100),
@@ -1403,8 +1383,8 @@ async fn purge_session_succeeds_for_failed_session_and_removes_unshared_blob() {
 
 #[tokio::test]
 async fn session_closed_race_with_close_and_resume_preserves_exit_proof_and_resumed_generation() {
-    let home = TempDir::new("teardown-race");
-    let ws = TempDir::new("teardown-race-ws");
+    let home = TestTempDir::new("teardown-race");
+    let ws = TestTempDir::new("teardown-race-ws");
     let drv = ProofMockDriver::new();
     let code_proof = ExitProof {
         pgid: Some(8801),
@@ -1489,8 +1469,8 @@ async fn session_closed_race_with_close_and_resume_preserves_exit_proof_and_resu
 
 #[tokio::test]
 async fn concurrent_purge_and_identical_artifact_write_preserves_surviving_blob() {
-    let home = TempDir::new("gc-race");
-    let ws = TempDir::new("gc-race-ws");
+    let home = TestTempDir::new("gc-race");
+    let ws = TestTempDir::new("gc-race-ws");
     let drv = ProofMockDriver::new();
     let engine = Arc::new(
         CoreEngine::new(
@@ -1606,8 +1586,8 @@ async fn slow_upload_stream_does_not_block_concurrent_purge_or_turn_spill() {
         }
     }
 
-    let home = TempDir::new("slow-upload");
-    let ws = TempDir::new("slow-upload-ws");
+    let home = TestTempDir::new("slow-upload");
+    let ws = TestTempDir::new("slow-upload-ws");
     let drv = ProofMockDriver::new();
     let engine = Arc::new(
         CoreEngine::new(
@@ -1706,8 +1686,8 @@ async fn slow_upload_stream_does_not_block_concurrent_purge_or_turn_spill() {
 
 #[tokio::test]
 async fn child_artifact_shared_with_parent_is_preserved_until_parent_purges() {
-    let home = TempDir::new("child-parent-shared");
-    let ws = TempDir::new("child-parent-shared-ws");
+    let home = TestTempDir::new("child-parent-shared");
+    let ws = TestTempDir::new("cp-shared-ws");
     let drv = ProofMockDriver::new();
     let engine = CoreEngine::new(
         CoreConfig::new(home.path().to_path_buf()),

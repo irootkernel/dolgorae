@@ -19,26 +19,10 @@ use dolgorae_core::{
     SessionSpec, SettingEvidence, ToolActivityDetails, ToolActivityOutcome, ToolActivityStatus,
     TurnAck, TurnInput, WriteScope,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{EventReceiver, EventSender, FileChangeEntry, UserQuestionItem, event_channel};
 use serde_json::json;
 use uuid::Uuid;
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("dolgorae-core-c124-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&p).expect("mkdir");
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ConfigurableDriver {
     id: String,
@@ -360,8 +344,8 @@ fn base_req(ws: &Path, driver: &str, access: AccessMode) -> CreateSessionRequest
 
 #[tokio::test]
 async fn core_enforces_required_optional_contradictory_usage_billed_and_output_schema() {
-    let home = TempDir::new("core-enforces");
-    let ws = TempDir::new("core-enforces-ws");
+    let home = TestTempDir::new("core-enforces");
+    let ws = TestTempDir::new("core-enforces-ws");
 
     let unverified_drv = ConfigurableDriver::new("drv-unver", false, EffectiveSettings::default());
     let billed_drv = ConfigurableDriver::new(
@@ -611,8 +595,8 @@ async fn wait_for_pending_interaction(
 
 #[tokio::test]
 async fn denied_interactions_count_tracks_auto_denials_user_question_interactive_denies_and_race() {
-    let home = TempDir::new("denied-count");
-    let ws = TempDir::new("denied-count-ws");
+    let home = TestTempDir::new("denied-count");
+    let ws = TestTempDir::new("denied-count-ws");
     let drv = ConfigurableDriver::new(
         "drv-deny",
         true,
@@ -911,7 +895,7 @@ INSERT INTO interactions (
 
 #[tokio::test]
 async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
-    let home = TempDir::new("v2-migrate");
+    let home = TestTempDir::new("v2-migrate");
     let db_path = home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open v2 db");
@@ -971,7 +955,7 @@ async fn sqlite_v2_to_v3_in_place_migration_preserves_legacy_sessions() {
 
     // Partial-column idempotency: simulate an interrupted v2 -> v3 migration where only
     // sessions.effective_settings_json was added while user_version remained 2.
-    let partial_home = TempDir::new("v2-partial");
+    let partial_home = TestTempDir::new("v2-partial");
     let partial_db = partial_home.path().join("state.db");
     {
         let conn = rusqlite::Connection::open(&partial_db).expect("open partial v2 db");
@@ -1013,8 +997,8 @@ async fn task125_tool_surface_config_isolation_web_search_and_pre_task125_v3_com
         ToolSurfaceConstraint, ToolSurfaceEnforcer, ToolSurfaceForm, ToolSurfaceReport,
     };
 
-    let home = TempDir::new("core-t125-home");
-    let ws = TempDir::new("core-t125-ws");
+    let home = TestTempDir::new("core-t125-home");
+    let ws = TestTempDir::new("core-t125-ws");
     let eff_unremovable_ws = EffectiveSettings {
         auth_mode: EffectiveAuthMode::provider_reported(AuthMode::Subscription),
         network_access: EffectiveSetting::provider_reported(false),
@@ -1258,7 +1242,7 @@ async fn task125_tool_surface_config_isolation_web_search_and_pre_task125_v3_com
         },
     );
     let engine_modes = CoreEngine::new(
-        CoreConfig::new(TempDir::new("core-t125-modes").path().to_path_buf()),
+        CoreConfig::new(TestTempDir::new("core-t125-modes").path().to_path_buf()),
         vec![drv_none, drv_full],
     )
     .await
@@ -1345,8 +1329,8 @@ impl tracing::Subscriber for CaptureSubscriber {
 
 #[tokio::test]
 async fn task126_core_caller_mcp_validation_attach_scoped_actor_and_zero_secret_leak() {
-    let home = TempDir::new("core-t126-home");
-    let ws = TempDir::new("core-t126-ws");
+    let home = TestTempDir::new("core-t126-home");
+    let ws = TestTempDir::new("core-t126-ws");
     let secret = "CORE_MCP_ENV_SECRET_SENTINEL_9c4e1a";
 
     let attached_eff = EffectiveSettings {
@@ -1651,10 +1635,10 @@ async fn task126_core_caller_mcp_validation_attach_scoped_actor_and_zero_secret_
 
 #[tokio::test]
 async fn task135_read_roots_validation_canonicalization_scope_and_resume() {
-    let home = TempDir::new("t135-home");
-    let ws = TempDir::new("t135-ws");
-    let ro_a = TempDir::new("t135-ro-a");
-    let ro_b = TempDir::new("t135-ro-b");
+    let home = TestTempDir::new("t135-home");
+    let ws = TestTempDir::new("t135-ws");
+    let ro_a = TestTempDir::new("t135-ro-a");
+    let ro_b = TestTempDir::new("t135-ro-b");
     let sub_dir = ws.path().join("sub-ro");
     fs::create_dir_all(&sub_dir).expect("mkdir sub");
     let regular_file = ws.path().join("not-a-dir.txt");
@@ -1993,8 +1977,8 @@ async fn task135_read_roots_validation_canonicalization_scope_and_resume() {
 
 #[tokio::test]
 async fn task136_durable_tool_activity_records_read_write_web_mcp_legacy_and_denied() {
-    let home = TempDir::new("t136-home");
-    let ws = TempDir::new("t136-ws");
+    let home = TestTempDir::new("t136-home");
+    let ws = TestTempDir::new("t136-ws");
     let drv = ConfigurableDriver::new(
         "drv-t136",
         true,
@@ -2877,7 +2861,7 @@ async fn post_creation_usage_billed_persists_effective_settings_fails_session_an
         }
     }
 
-    let tmp = TempDir::new("post-usage-billed");
+    let tmp = TestTempDir::new("post-usage-billed");
     let home = tmp.path().join("home");
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws).unwrap();
@@ -3151,7 +3135,7 @@ async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
         }
     }
 
-    let tmp = TempDir::new("mut-settings");
+    let tmp = TestTempDir::new("mut-settings");
     let home = tmp.path().join("home");
     let ws = tmp.path().join("ws");
     let ro = tmp.path().join("ro");
@@ -3272,8 +3256,8 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
         NativeToolGroup, ToolSurfaceConstraint, ToolSurfaceEnforcer, ToolSurfaceForm,
         ToolSurfaceReport,
     };
-    let home = TempDir::new("core-t153-home");
-    let ws = TempDir::new("core-t153-ws");
+    let home = TestTempDir::new("core-t153-home");
+    let ws = TestTempDir::new("core-t153-ws");
     let secret = "CORE_T153_SECRET_SENTINEL_7e1c9d";
 
     // Serde strict-bool validation on CreateSessionRequest: omitted -> true, false -> false,
