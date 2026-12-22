@@ -8,6 +8,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Compiles the test switch that shortens `session/resume` retry backoff (`src/launch.rs`).
+# Only dev-dependencies may enable it; `tools/check_v2_guards.py` rejects anything else.
+test-support = []
+
 [dependencies]
 async-trait.workspace = true
 dolgorae-driver-runtime.workspace = true
@@ -18,3 +23,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 dolgorae-driver-runtime = { workspace = true, features = ["test-support"] }
+driver-grok-acp = { path = ".", features = ["test-support"] }

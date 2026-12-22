@@ -40,6 +40,7 @@ pub(crate) fn normalize_grok_version(raw: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct GrokAcpDriver {
     binary: PathBuf,
+    resume_retry_backoff: Duration,
     probed_version: Arc<Mutex<Option<String>>>,
 }
 
@@ -56,8 +57,16 @@ impl GrokAcpDriver {
     pub fn with_binary(binary: PathBuf) -> Self {
         Self {
             binary: absolutize_relative_binary(binary),
+            resume_retry_backoff: launch::DEFAULT_RESUME_RETRY_BACKOFF,
             probed_version: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Shortens the `held_by_other_process` retry backoff on `session/resume` for tests.
+    #[cfg(feature = "test-support")]
+    pub fn with_resume_retry_backoff(mut self, backoff: Duration) -> Self {
+        self.resume_retry_backoff = backoff;
+        self
     }
 }
 
@@ -115,7 +124,8 @@ impl AgentDriver for GrokAcpDriver {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         Ok(Box::new(
-            launch::launch_session(&self.binary, None, ver, spec).await?,
+            launch::launch_session(&self.binary, None, ver, self.resume_retry_backoff, spec)
+                .await?,
         ))
     }
     async fn resume_session(
@@ -129,7 +139,8 @@ impl AgentDriver for GrokAcpDriver {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         Ok(Box::new(
-            launch::launch_session(&self.binary, Some(sid), ver, ss).await?,
+            launch::launch_session(&self.binary, Some(sid), ver, self.resume_retry_backoff, ss)
+                .await?,
         ))
     }
 }
@@ -171,5 +182,14 @@ mod tests {
         assert_eq!(caps.features.non_persistent_history, Some(false));
         assert_eq!(caps.features.read_roots, Some(false));
         assert_eq!(caps.features.web_tool_mode, WebToolMode::Unknown);
+    }
+
+    #[test]
+    fn resume_retry_backoff_defaults_and_overrides_via_test_support() {
+        let driver =
+            GrokAcpDriver::with_binary(PathBuf::from("/nonexistent/dolgorae-missing-grok"));
+        assert_eq!(driver.resume_retry_backoff, Duration::from_millis(500));
+        let fast = driver.with_resume_retry_backoff(Duration::from_millis(5));
+        assert_eq!(fast.resume_retry_backoff, Duration::from_millis(5));
     }
 }

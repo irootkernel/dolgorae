@@ -283,7 +283,8 @@ async fn closing_session_approves_and_shows_nothing() {
 #[tokio::test]
 async fn close_is_bounded_when_zcode_no_longer_reads_its_input() {
     let fake = FakeInstall::new();
-    let mut live = start(&fake).await;
+    let driver = fake.driver().with_close_limit(Duration::from_millis(100));
+    let mut live = Live::start(&driver, session_spec(fake.workspace())).await;
     live.run("go_deaf").await;
     let large = "x".repeat(1024 * 1024);
     let (sent, closed) = tokio::join!(live.session.send_turn(turn(&large)), async {

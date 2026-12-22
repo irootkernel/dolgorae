@@ -341,4 +341,42 @@ mod tests {
             .expect_err("write after close must fail");
         assert!(matches!(closed, DriverError::ProcessExited(msg) if msg == "pipe closed"));
     }
+
+    #[tokio::test]
+    #[ignore = "deploy-tier"]
+    async fn deploy_ndjson_max_line_boundary_stress() {
+        let overhead = r#"{"p":""}"#.len();
+        let exact_payload_len = DEFAULT_MAX_LINE_BYTES - overhead;
+        let mut stream = Vec::with_capacity(DEFAULT_MAX_LINE_BYTES * 2 + 32);
+        stream.extend_from_slice(br#"{"p":""#);
+        stream.resize(stream.len() + exact_payload_len, b'a');
+        stream.extend_from_slice(b"\"}\r\n");
+
+        stream.extend_from_slice(br#"{"p":""#);
+        stream.resize(stream.len() + exact_payload_len + 1, b'b');
+        stream.extend_from_slice(b"\"}\n");
+        stream.extend_from_slice(b"{\"ok\":true}\n");
+
+        let mut reader = NdjsonReader::new(&stream[..]);
+        let exact = reader
+            .next_line()
+            .await
+            .expect("exact DEFAULT_MAX_LINE_BYTES line succeeds")
+            .expect("expected line");
+        assert_eq!(exact.len(), DEFAULT_MAX_LINE_BYTES);
+
+        let err = reader
+            .next_line()
+            .await
+            .expect_err("DEFAULT_MAX_LINE_BYTES + 1 line must fail");
+        assert!(matches!(err, DriverError::Protocol(_)));
+
+        let recovered = reader
+            .next_line()
+            .await
+            .expect("reader recovers after oversized line")
+            .expect("expected trailing line");
+        assert_eq!(recovered, "{\"ok\":true}");
+        assert_eq!(reader.next_line().await.unwrap(), None);
+    }
 }

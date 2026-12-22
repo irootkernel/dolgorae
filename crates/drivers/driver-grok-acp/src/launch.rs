@@ -20,6 +20,7 @@ use crate::{DRIVER_ID, PROBE_TIMEOUT, QUALIFIED_VERSIONS, normalize_grok_version
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const DEFAULT_RESUME_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 fn is_mcp_attach_rpc_error(err: &DriverError) -> bool {
     use DriverErrorKind as K;
@@ -95,6 +96,7 @@ pub(crate) async fn launch_session(
     binary: &Path,
     resume_id: Option<String>,
     cached_version: Option<String>,
+    resume_retry_backoff: Duration,
     spec: SessionSpec,
 ) -> Result<GrokSession, DriverError> {
     let (_, rr_canon) = match spec.constraints.read_roots.as_ref() {
@@ -164,6 +166,7 @@ pub(crate) async fn launch_session(
         &spec,
         resume_id.as_deref(),
         cached_version,
+        resume_retry_backoff,
         rr_canon.is_empty(),
         auth_mode,
     )
@@ -204,6 +207,7 @@ async fn run_handshake(
     spec: &SessionSpec,
     resume_id: Option<&str>,
     cached_version: Option<String>,
+    resume_retry_backoff: Duration,
     no_read_roots: bool,
     auth_mode: EffectiveAuthMode,
 ) -> Result<HandshakeOut, DriverError> {
@@ -228,7 +232,7 @@ async fn run_handshake(
                     && attempt < 5 =>
             {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(resume_retry_backoff).await;
             }
             Err(e)
                 if spec

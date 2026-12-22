@@ -2150,34 +2150,33 @@ clean `/tmp/dgt-*`.
 
 ### TASK-159: Open Narrow Production Testability Seams (Async CLI Exit-Code-Preserving I/O & `CliEnv` Seam, API `build_app_router`, and Targeted `test-support` Driver Timing Builders)
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-157`.
 
-Introduce `pub(crate) async fn run_cli_with_io(...) -> i32` + isolated `CliEnv`
-inside `dolgorae-cli` (`src/{main.rs,commands.rs}`, keeping `dolgorae-cli` as
-its single existing `[[bin]]` crate with zero added Cargo test binaries,
-preserving terminal ANSI rendering via `clap_err.render().ansi()` on TTYs,
-leaving `Command::Mcp` live stdio framing on `McpServer::run_stdio`, and
-preserving exit codes `0` for success/`--help`/`--version`, `2` for `clap`
-parse/usage errors, and `1` for runtime validation/execution errors including
-unpaired `--instructions-*` and `mcp --mailbox-profile self-only` without
-`--scoped`), expose `dolgorae_api::build_app_router` (keeping `BoundUdsServer`
-and `LOCAL_PEERCRED` untouched), add `[features] test-support = []` + dev
-self-dependency to `driver-grok-acp/Cargo.toml` and expose targeted
-`#[cfg(feature = "test-support")]` driver timing builder overrides following
-`ZcodeAppDriver::with_answer_limit` (`GrokAcpDriver::with_resume_retry_backoff`
-and `ZcodeAppDriver::with_close_limit`, with zero `probe()` cache, zero
-production runtime behavior change, and zero net lines added to
-`dolgorae-driver-runtime`), and partition multi-megabyte streaming/schema stress
-unit tests into `deploy_*` (`test-deploy-unit`) while keeping fast boundary unit
-tests in `test-unit`.
-
-Verification: unit and integration tests verify async `run_cli_with_io().await`
-inside `#[tokio::test]` with exact exit codes `0`/`1`/`2` and isolated `CliEnv`
-without `std::env` mutation, in-process `build_app_router` `oneshot` dispatch,
-and `clippy`-clean targeted fast-timing retry/close determinism;
-`python3 tools/check_v2_guards.py`, `make test`, and `make test-deploy-unit`
-pass.
+Result: Added `pub(crate) enum CliEnv` (`Os`, `#[cfg(test)] Map`),
+`pub(crate) enum ClapErrorOutput` (`Native`, `#[cfg(test)] Plain`,
+`#[cfg(test)] Ansi`), and `pub(crate) async fn run_cli_with_io(...) -> i32`
+inside `dolgorae-cli` (`src/{main.rs,commands.rs}`, retaining the single
+`[[bin]]` crate with zero added test binaries, routing stdout/stderr through
+explicit writers, keeping `clap::Error::print()` on `ClapErrorOutput::Native`
+so per-stream TTY detection and `NO_COLOR`/`CLICOLOR_FORCE`/`CLICOLOR`/`TERM`
+remain untouched, preserving exit codes `0`/`1`/`2`, and keeping
+`Command::Mcp` live stdio on `McpServer::run_stdio`), exposed and re-exported
+`dolgorae_api::build_app_router` (leaving `BoundUdsServer` and `LOCAL_PEERCRED`
+untouched, with in-process `/v2/health` `oneshot` test), added
+`[features] test-support = []` + dev self-dependency to
+`driver-grok-acp/Cargo.toml` and `#[cfg(feature = "test-support")]` timing
+builders `GrokAcpDriver::with_resume_retry_backoff` and
+`ZcodeAppDriver::with_close_limit` (zero `probe()` cache, defaults unchanged,
+exercised in `grok_constraints.rs` and `session_protocol.rs`), added the 3
+`#[ignore = "deploy-tier"]` stress unit tests to `test-deploy-unit` (`probe.rs`,
+`framing.rs` `#[cfg(test)]` only, and `schema.rs`), and updated
+`docs/architecture/README.md` (`driver-grok-acp` `test-support`). Verified
+`fmt`, `clippy -D warnings`, `check_v2_guards.py` (`CORE GROUP <= 22,000`,
+`dolgorae-driver-runtime 1,998 / 2,000` [`+0` prod lines], all `driver-* <=
+5,000`), post-settle `dolgorae-cli --bin dolgorae` unit tests (including
+UDS-error exit code `1`), pre-settle full `make test` and `make test-deploy-unit`
+(`3/3` passed; non-CLI/doc bytes unchanged), and clean `/tmp/dgt-*`.
 
 ### TASK-160: Migrate `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` Tests to `FakeDriver`, Structured OpenAPI Router Verification, and `test-deploy-int` Heavy Tiering
 

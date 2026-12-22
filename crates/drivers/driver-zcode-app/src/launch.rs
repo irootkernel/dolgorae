@@ -128,6 +128,7 @@ pub(crate) async fn launch_session(
         shared,
         process: Arc::new(process),
         provider_files: Mutex::new(files),
+        close_limit: driver.close_limit,
         close_requested: OnceCell::new(),
         tasks: AsyncMutex::new(tasks),
     })

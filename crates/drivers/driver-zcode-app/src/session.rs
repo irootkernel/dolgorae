@@ -52,7 +52,7 @@ const STOP_WRITE_LIMIT: Duration = Duration::from_secs(3);
 /// How long ZCode may take to start or end a turn after it confirmed `session/stop`.
 const UNBOUND_TURN_WAIT: Duration = Duration::from_secs(2);
 /// Covers everything that `close()` does before it ends the process.
-const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(3);
 const TASK_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 /// `session/resume` and `session/setThoughtLevel` return the whole stored history in one line. The
 /// reader drops a longer line, so with the shared limit of 16 MiB a long session could not be
@@ -746,6 +746,7 @@ pub struct ZcodeSession {
     pub(crate) shared: Arc<SessionShared>,
     pub(crate) process: Arc<SupervisedProcess>,
     pub(crate) provider_files: Mutex<PrivateProviderFiles>,
+    pub(crate) close_limit: Duration,
     pub(crate) close_requested: OnceCell<()>,
     pub(crate) tasks: AsyncMutex<Vec<JoinHandle<()>>>,
 }
@@ -914,7 +915,7 @@ impl DriverSession for ZcodeSession {
                     let params = json!({"sessionId": self.session_id});
                     shared.call("session/close", params).await
                 };
-                let _ = tokio::time::timeout(CLOSE_LIMIT, goodbye).await;
+                let _ = tokio::time::timeout(self.close_limit, goodbye).await;
                 self.shared.close_stdin();
             })
             .await;

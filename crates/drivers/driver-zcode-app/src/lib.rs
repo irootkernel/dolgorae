@@ -50,6 +50,8 @@ pub struct ZcodeAppDriver {
     signature: SignatureCheck,
     /// How long ZCode may take to accept a turn, or to end one whose `send_turn()` was dropped.
     answer_limit: Duration,
+    /// How long `close()` waits for `session/close` before ending the process.
+    close_limit: Duration,
     /// Last `--version` result, valid only while the hashed file is unchanged.
     version_cache: Arc<Mutex<Option<ProbedVersion>>>,
 }
@@ -71,6 +73,7 @@ impl ZcodeAppDriver {
             install,
             signature: SignatureCheck::configured(),
             answer_limit: session::ANSWER_LIMIT,
+            close_limit: session::CLOSE_LIMIT,
             version_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -86,6 +89,13 @@ impl ZcodeAppDriver {
     #[cfg(feature = "test-support")]
     pub fn with_answer_limit(mut self, limit: Duration) -> Self {
         self.answer_limit = limit;
+        self
+    }
+
+    /// Shortens how long `close()` waits for `session/close` before ending the process.
+    #[cfg(feature = "test-support")]
+    pub fn with_close_limit(mut self, limit: Duration) -> Self {
+        self.close_limit = limit;
         self
     }
 
@@ -191,5 +201,22 @@ impl AgentDriver for ZcodeAppDriver {
         Ok(Box::new(
             launch::launch_session(self, Some(session_id), spec).await?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_limit_defaults_and_overrides_via_test_support() {
+        let driver = ZcodeAppDriver::with_install(ZcodeInstall {
+            bin: None,
+            app_bundle: None,
+            home: None,
+        });
+        assert_eq!(driver.close_limit, Duration::from_secs(3));
+        let fast = driver.with_close_limit(Duration::from_millis(25));
+        assert_eq!(fast.close_limit, Duration::from_millis(25));
     }
 }

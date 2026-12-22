@@ -2,10 +2,13 @@
 
 mod commands;
 
+use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use commands::CliEnv;
 use dolgorae_api::UdsClient;
 use dolgorae_core::{AccessMode, ApprovalPolicy, MailboxMessageKind, MailboxToolProfile, WaitMode};
 use dolgorae_mcp::McpMailboxProfile;
@@ -423,30 +426,123 @@ fn init_stderr_tracing() {
         .try_init();
 }
 
-#[tokio::main]
-async fn main() {
-    init_stderr_tracing();
-    let cli = Cli::parse();
+/// Controls how `clap` formats and prints help, version, and parse errors.
+///
+/// `Native` delegates directly to `clap::Error::print()`, preserving per-stream TTY
+/// detection alongside `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, and `TERM`.
+pub(crate) enum ClapErrorOutput {
+    Native,
+    #[cfg(test)]
+    Plain,
+    #[cfg(test)]
+    Ansi,
+}
 
-    if let Err(err) = dispatch(cli).await {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+/// Async, exit-code-preserving CLI entrypoint supporting isolated environment and I/O
+/// seams for in-process `#[tokio::test]` execution without spawning subprocesses.
+///
+/// Live `Command::Mcp` JSON-RPC framing continues binding `tokio::io::stdin()`/`stdout()`
+/// via `McpServer::run_stdio`; pre-stdio flag/env validation runs through this entrypoint.
+pub(crate) async fn run_cli_with_io<I, S>(
+    args: I,
+    env: &CliEnv,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    clap_output: ClapErrorOutput,
+    drivers_override: Option<Vec<Arc<dyn AgentDriver>>>,
+) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(clap_err) => {
+            return match clap_output {
+                ClapErrorOutput::Native => {
+                    let _ = clap_err.print();
+                    clap_err.exit_code()
+                }
+                #[cfg(test)]
+                ClapErrorOutput::Plain => {
+                    let rendered = clap_err.render().to_string();
+                    if !clap_err.use_stderr() {
+                        let _ = stdout.write_all(rendered.as_bytes());
+                        let _ = stdout.flush();
+                        0
+                    } else {
+                        let _ = stderr.write_all(rendered.as_bytes());
+                        let _ = stderr.flush();
+                        2
+                    }
+                }
+                #[cfg(test)]
+                ClapErrorOutput::Ansi => {
+                    let rendered = clap_err.render().ansi().to_string();
+                    if !clap_err.use_stderr() {
+                        let _ = stdout.write_all(rendered.as_bytes());
+                        let _ = stdout.flush();
+                        0
+                    } else {
+                        let _ = stderr.write_all(rendered.as_bytes());
+                        let _ = stderr.flush();
+                        2
+                    }
+                }
+            };
+        }
+    };
+
+    match dispatch(cli, env, stdout, stderr, drivers_override).await {
+        Ok(()) => 0,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            let _ = stderr.flush();
+            1
+        }
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<(), String> {
+#[tokio::main]
+async fn main() {
+    init_stderr_tracing();
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let code = run_cli_with_io(
+        std::env::args_os(),
+        &CliEnv::os(),
+        &mut stdout,
+        &mut stderr,
+        ClapErrorOutput::Native,
+        None,
+    )
+    .await;
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+async fn dispatch(
+    cli: Cli,
+    env: &CliEnv,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    drivers_override: Option<Vec<Arc<dyn AgentDriver>>>,
+) -> Result<(), String> {
     if matches!(cli.command, Command::Version) {
-        commands::run_version(cli.json);
-        return Ok(());
+        return commands::run_version(stdout, cli.json);
     }
 
-    let home_dir = commands::resolve_home_dir(cli.home)?;
-    let socket_path = commands::resolve_socket_path(cli.socket, &home_dir);
+    let home_dir = commands::resolve_home_dir(cli.home, env)?;
+    let socket_path = commands::resolve_socket_path(cli.socket, &home_dir, env);
     let client = UdsClient::new(socket_path.clone());
 
     match cli.command {
         Command::Version => unreachable!(),
-        Command::Serve => commands::run_serve(home_dir, socket_path, registered_drivers()).await,
+        Command::Serve => {
+            let drivers = drivers_override.unwrap_or_else(registered_drivers);
+            commands::run_serve(home_dir, socket_path, drivers).await
+        }
         Command::Mcp {
             scoped,
             mailbox_profile,
@@ -454,18 +550,21 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             if !scoped && matches!(mailbox_profile, CliMailboxProfile::SelfOnly) {
                 return Err("--mailbox-profile self-only requires --scoped".to_owned());
             }
-            commands::run_mcp(scoped, mailbox_profile.into(), socket_path).await
+            commands::run_mcp(scoped, mailbox_profile.into(), socket_path, env).await
         }
         Command::Drivers
         | Command::Driver {
             action: DriverCmd::List | DriverCmd::Doctor,
-        } => commands::run_driver_list(cli.json, &socket_path, registered_drivers()).await,
+        } => {
+            let drivers = drivers_override.unwrap_or_else(registered_drivers);
+            commands::run_driver_list(stdout, cli.json, &socket_path, drivers).await
+        }
         Command::Role { action } => match action {
             RoleCmd::List { workspace } => {
-                commands::run_role_list(cli.json, &client, workspace).await
+                commands::run_role_list(stdout, cli.json, &client, workspace).await
             }
             RoleCmd::Show { name, workspace } => {
-                commands::run_role_show(cli.json, &client, &name, workspace).await
+                commands::run_role_show(stdout, cli.json, &client, &name, workspace).await
             }
         },
         Command::Session { action } => match action {
@@ -488,6 +587,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 context_refs,
             } => {
                 commands::run_session_start(
+                    stdout,
+                    stderr,
+                    env,
                     cli.json,
                     &client,
                     workspace,
@@ -517,6 +619,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 context_ref,
             } => {
                 commands::run_session_list(
+                    stdout,
                     cli.json,
                     &client,
                     parent,
@@ -528,10 +631,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 .await
             }
             SessionCmd::Get { session_id } => {
-                commands::run_session_get(cli.json, &client, &session_id).await
+                commands::run_session_get(stdout, cli.json, &client, &session_id).await
             }
             SessionCmd::Activity { session_id } => {
-                commands::run_session_activity(cli.json, &client, &session_id).await
+                commands::run_session_activity(stdout, cli.json, &client, &session_id).await
             }
             SessionCmd::Resume {
                 session_id,
@@ -541,6 +644,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 approval_policy,
             } => {
                 commands::run_session_resume(
+                    stdout,
                     cli.json,
                     &client,
                     &session_id,
@@ -552,10 +656,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 .await
             }
             SessionCmd::Close { session_id } => {
-                commands::run_session_close(cli.json, &client, &session_id).await
+                commands::run_session_close(stdout, cli.json, &client, &session_id).await
             }
             SessionCmd::Purge { session_id } => {
-                commands::run_session_purge(cli.json, &client, &session_id).await
+                commands::run_session_purge(stdout, cli.json, &client, &session_id).await
             }
             SessionCmd::Wait {
                 session_ids,
@@ -564,6 +668,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 waiter,
             } => {
                 commands::run_session_wait(
+                    stdout,
                     cli.json,
                     &client,
                     session_ids,
@@ -580,6 +685,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 output_schema,
             } => {
                 commands::run_session_turn(
+                    stdout,
                     cli.json,
                     &client,
                     &session_id,
@@ -590,38 +696,62 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 .await
             }
             SessionCmd::Turns { session_id } => {
-                commands::run_session_turns(cli.json, &client, &session_id).await
+                commands::run_session_turns(stdout, cli.json, &client, &session_id).await
             }
             SessionCmd::TurnGet {
                 session_id,
                 turn_id,
-            } => commands::run_session_turn_get(cli.json, &client, &session_id, &turn_id).await,
+            } => {
+                commands::run_session_turn_get(stdout, cli.json, &client, &session_id, &turn_id)
+                    .await
+            }
             SessionCmd::TurnResult {
                 session_id,
                 turn_id,
-            } => commands::run_session_turn_result(cli.json, &client, &session_id, &turn_id).await,
+            } => {
+                commands::run_session_turn_result(stdout, cli.json, &client, &session_id, &turn_id)
+                    .await
+            }
             SessionCmd::Interrupt {
                 session_id,
                 turn_id,
-            } => commands::run_session_interrupt(cli.json, &client, &session_id, &turn_id).await,
+            } => {
+                commands::run_session_interrupt(stdout, cli.json, &client, &session_id, &turn_id)
+                    .await
+            }
             SessionCmd::Timeline {
                 session_id,
                 page_token,
                 limit,
             } => {
-                commands::run_session_timeline(cli.json, &client, &session_id, page_token, limit)
-                    .await
+                commands::run_session_timeline(
+                    stdout,
+                    cli.json,
+                    &client,
+                    &session_id,
+                    page_token,
+                    limit,
+                )
+                .await
             }
             SessionCmd::Events {
                 session_id,
                 after,
                 max_events,
             } => {
-                commands::run_session_events(cli.json, &client, &session_id, after, max_events)
-                    .await
+                commands::run_session_events(
+                    stdout,
+                    cli.json,
+                    &client,
+                    &session_id,
+                    after,
+                    max_events,
+                )
+                .await
             }
             SessionCmd::Interactions { session_id, all } => {
-                commands::run_session_interactions(cli.json, &client, &session_id, all).await
+                commands::run_session_interactions(stdout, cli.json, &client, &session_id, all)
+                    .await
             }
             SessionCmd::Answer {
                 session_id,
@@ -634,6 +764,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 payload,
             } => {
                 commands::run_session_answer(
+                    stdout,
                     cli.json,
                     &client,
                     &session_id,
@@ -655,6 +786,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 from,
             } => {
                 commands::run_mailbox_send(
+                    stdout,
                     cli.json,
                     &client,
                     &session_id,
@@ -669,22 +801,34 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 session_id,
                 after,
                 limit,
-            } => commands::run_mailbox_read(cli.json, &client, &session_id, after, limit).await,
+            } => {
+                commands::run_mailbox_read(stdout, cli.json, &client, &session_id, after, limit)
+                    .await
+            }
         },
         Command::Workspace { action } => match action {
             WorkspaceCmd::Lease {
                 workspace,
                 session_id,
-            } => commands::run_workspace_lease(cli.json, &client, workspace, session_id).await,
+            } => {
+                commands::run_workspace_lease(stdout, cli.json, &client, workspace, session_id)
+                    .await
+            }
             WorkspaceCmd::Transfer {
                 workspace,
                 from,
                 to,
-            } => commands::run_workspace_transfer(cli.json, &client, workspace, from, to).await,
+            } => {
+                commands::run_workspace_transfer(stdout, cli.json, &client, workspace, from, to)
+                    .await
+            }
             WorkspaceCmd::Release {
                 workspace,
                 session_id,
-            } => commands::run_workspace_release(cli.json, &client, workspace, session_id).await,
+            } => {
+                commands::run_workspace_release(stdout, cli.json, &client, workspace, session_id)
+                    .await
+            }
         },
         Command::Artifact { action } => match action {
             ArtifactCmd::Read {
@@ -692,8 +836,15 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 offset,
                 max_bytes,
             } => {
-                commands::run_artifact_read(cli.json, &client, &artifact_id, offset, max_bytes)
-                    .await
+                commands::run_artifact_read(
+                    stdout,
+                    cli.json,
+                    &client,
+                    &artifact_id,
+                    offset,
+                    max_bytes,
+                )
+                .await
             }
         },
     }
@@ -729,5 +880,193 @@ mod tests {
             Cli::command().render_version(),
             format!("dolgorae {expected_version}\n")
         );
+    }
+
+    #[test]
+    fn cli_env_seam_resolves_home_and_socket_without_std_env_mutation() {
+        let empty = CliEnv::from_map(std::iter::empty::<(&str, &str)>());
+        assert!(commands::resolve_home_dir(None, &empty).is_err());
+
+        let env = CliEnv::from_map([
+            ("HOME", "/virtual/home"),
+            ("DOLGORAE_HOME", "/virtual/dolgorae"),
+            ("DOLGORAE_SOCKET", "/virtual/sock/d.sock"),
+        ]);
+        let home = commands::resolve_home_dir(None, &env).expect("home from DOLGORAE_HOME");
+        assert_eq!(home, PathBuf::from("/virtual/dolgorae"));
+        assert_eq!(
+            commands::resolve_socket_path(None, &home, &env),
+            PathBuf::from("/virtual/sock/d.sock")
+        );
+
+        let home_only = CliEnv::from_map([("HOME", "/virtual/home")]);
+        let fallback_home = commands::resolve_home_dir(None, &home_only).expect("home from HOME");
+        assert_eq!(fallback_home, PathBuf::from("/virtual/home/.dolgorae"));
+        assert_eq!(
+            commands::resolve_socket_path(None, &fallback_home, &home_only),
+            PathBuf::from("/virtual/home/.dolgorae/run/dolgorae.sock")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_with_io_preserves_exit_codes_and_ansi_mode() {
+        let env = CliEnv::from_map([("DOLGORAE_HOME", "/tmp/dgt-cli-unit-nonexistent")]);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "--help"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert!(String::from_utf8(out).unwrap().contains("Usage:"));
+        assert!(err.is_empty());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "--version"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("dolgorae v{}\n", dolgorae_core::CORE_VERSION)
+        );
+        assert!(err.is_empty());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "--json", "version"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_slice(&out).expect("valid version JSON");
+        assert_eq!(v["version"], format!("v{}", dolgorae_core::CORE_VERSION));
+        assert!(err.is_empty());
+
+        // Parse/usage errors return exit code 2; ANSI is omitted in Plain mode
+        // and emitted in Ansi mode (production uses ClapErrorOutput::Native).
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "--bogus"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let plain_err = String::from_utf8(err).unwrap();
+        assert!(plain_err.contains("--bogus"));
+        assert!(!plain_err.contains("\x1b["));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "--bogus"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Ansi,
+            None,
+        )
+        .await;
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("\x1b["));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "session", "start"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 2);
+        assert!(String::from_utf8(err).unwrap().contains("--workspace"));
+
+        // Post-parse runtime validation errors return exit code 1.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            [
+                "dolgorae",
+                "session",
+                "start",
+                "--workspace",
+                "/tmp",
+                "--instructions-name",
+                "only-name",
+            ],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(err_text.starts_with("error: "));
+        assert!(err_text.contains("--instructions-name"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "mcp", "--mailbox-profile", "self-only"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(err_text.starts_with("error: "));
+        assert!(err_text.contains("--scoped"));
+
+        // UDS / execution errors also return exit code 1.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "session", "get", "x"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(err_text.starts_with("error: "));
     }
 }

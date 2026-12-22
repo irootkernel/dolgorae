@@ -245,6 +245,15 @@ impl BoundUdsServer {
     }
 }
 
+/// Builds the 22-path (27-operation) Axum router for in-process testing without
+/// binding a Unix domain socket.
+pub fn build_app_router(engine: Arc<CoreEngine>, heartbeat_interval: Duration) -> Router {
+    build_router(AppState {
+        engine,
+        heartbeat_interval,
+    })
+}
+
 fn build_router(state: AppState) -> Router {
     let artifact_upload = Router::new()
         .route("/v2/artifacts", post(create_artifact))

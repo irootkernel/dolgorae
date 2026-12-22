@@ -390,4 +390,25 @@ mod tests {
             cwd.join("tools/fake-agy")
         );
     }
+
+    #[test]
+    #[ignore = "deploy-tier"]
+    fn deploy_sha256_multi_megabyte_streaming_chunks() {
+        const FILE_LEN: usize = 8 * 1024 * 1024 + 137;
+        let dir = std::env::temp_dir().join(format!("dgt-probe-sha-stress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..FILE_LEN)
+            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 8)) as u8)
+            .collect();
+        std::fs::write(&path, &payload).expect("write multi-mb payload");
+
+        let mut expected = String::with_capacity(64);
+        for b in Sha256::digest(&payload) {
+            let _ = write!(&mut expected, "{b:02x}");
+        }
+        let actual = sha256_file(&path).expect("streaming sha256");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(actual, expected);
+    }
 }

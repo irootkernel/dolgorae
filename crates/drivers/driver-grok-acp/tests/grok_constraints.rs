@@ -533,6 +533,7 @@ async fn live_calibrated_behaviors_pinned_offline_tool_meta_resume_retry_and_mcp
         ],
     );
     let resumed_ok = GrokAcpDriver::with_binary(retry_ok_bin)
+        .with_resume_retry_backoff(Duration::from_millis(5))
         .resume_session(ResumeSpec {
             provider_session_id: "grok-sess-retry".to_owned(),
             workspace: dir.path().to_path_buf(),
@@ -561,6 +562,7 @@ async fn live_calibrated_behaviors_pinned_offline_tool_meta_resume_retry_and_mcp
         &[("FAKE_GROK_RESUME_HELD_COUNT", "6")],
     );
     let held_err = GrokAcpDriver::with_binary(retry_fail_bin)
+        .with_resume_retry_backoff(Duration::from_millis(5))
         .resume_session(ResumeSpec {
             provider_session_id: "grok-sess-exhaust".to_owned(),
             workspace: dir.path().to_path_buf(),

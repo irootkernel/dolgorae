@@ -544,4 +544,56 @@ mod tests {
         assert!(!depth_res.validated);
         assert!(depth_res.errors[0].contains("depth"));
     }
+
+    #[test]
+    #[ignore = "deploy-tier"]
+    fn deploy_deep_schema_and_high_cardinality_validation_stress() {
+        const NUM_PROPS: usize = 500;
+        const NUM_ITEMS: usize = 1_000;
+
+        let mut properties = serde_json::Map::with_capacity(NUM_PROPS);
+        let mut required = Vec::with_capacity(NUM_PROPS);
+        let mut instance = serde_json::Map::with_capacity(NUM_PROPS);
+        for i in 0..NUM_PROPS {
+            let key = format!("field_{i}");
+            properties.insert(key.clone(), json!({"type": "integer", "minimum": 0}));
+            required.push(json!(key));
+            instance.insert(key, json!(i));
+        }
+        let wide_schema = json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        });
+        assert!(validate_json_schema(&wide_schema, &Value::Object(instance.clone())).validated);
+        instance.insert("unexpected".to_owned(), json!(1));
+        assert!(!validate_json_schema(&wide_schema, &Value::Object(instance)).validated);
+
+        let unique_schema = json!({
+            "type": "array",
+            "minItems": NUM_ITEMS,
+            "maxItems": NUM_ITEMS,
+            "uniqueItems": true,
+            "items": {"type": "integer"}
+        });
+        let mut items: Vec<Value> = (0..NUM_ITEMS).map(|i| json!(i)).collect();
+        assert!(validate_json_schema(&unique_schema, &Value::Array(items.clone())).validated);
+        items[NUM_ITEMS - 1] = json!(0);
+        assert!(!validate_json_schema(&unique_schema, &Value::Array(items)).validated);
+
+        let mut ok_schema = json!({"type": "integer"});
+        let mut ok_val = json!(42);
+        for _ in 0..31 {
+            ok_schema = json!({"type": "object", "properties": {"n": ok_schema}});
+            ok_val = json!({"n": ok_val});
+        }
+        assert!(validate_json_schema(&ok_schema, &ok_val).validated);
+
+        let deep_schema = json!({"type": "object", "properties": {"n": {"type": "object", "properties": {"n": ok_schema}}}});
+        let deep_val = json!({"n": {"n": ok_val}});
+        let deep_res = validate_json_schema(&deep_schema, &deep_val);
+        assert!(!deep_res.validated);
+        assert!(deep_res.errors[0].contains("depth"));
+    }
 }

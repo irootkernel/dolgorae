@@ -1,6 +1,7 @@
 //! CLI command execution helpers backing `dolgorae`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,16 +22,59 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-pub fn resolve_home_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+/// Environment lookup seam allowing in-process CLI tests to run without mutating
+/// process-global `std::env`.
+pub(crate) enum CliEnv {
+    Os,
+    #[cfg(test)]
+    Map(BTreeMap<OsString, OsString>),
+}
+
+impl CliEnv {
+    pub(crate) fn os() -> Self {
+        Self::Os
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_map<I, K, V>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        Self::Map(
+            iter.into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn var_os(&self, key: &str) -> Option<OsString> {
+        match self {
+            Self::Os => std::env::var_os(key),
+            #[cfg(test)]
+            Self::Map(map) => map.get(std::ffi::OsStr::new(key)).cloned(),
+        }
+    }
+
+    pub(crate) fn var(&self, key: &str) -> Result<String, std::env::VarError> {
+        match self.var_os(key) {
+            Some(v) => v.into_string().map_err(std::env::VarError::NotUnicode),
+            None => Err(std::env::VarError::NotPresent),
+        }
+    }
+}
+
+pub fn resolve_home_dir(explicit: Option<PathBuf>, env: &CliEnv) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(p);
     }
-    if let Some(v) = std::env::var_os("DOLGORAE_HOME")
+    if let Some(v) = env.var_os("DOLGORAE_HOME")
         && !v.is_empty()
     {
         return Ok(PathBuf::from(v));
     }
-    if let Some(home) = std::env::var_os("HOME")
+    if let Some(home) = env.var_os("HOME")
         && !home.is_empty()
     {
         return Ok(PathBuf::from(home).join(".dolgorae"));
@@ -41,11 +85,11 @@ pub fn resolve_home_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     )
 }
 
-pub fn resolve_socket_path(explicit: Option<PathBuf>, home_dir: &Path) -> PathBuf {
+pub fn resolve_socket_path(explicit: Option<PathBuf>, home_dir: &Path, env: &CliEnv) -> PathBuf {
     if let Some(p) = explicit {
         return p;
     }
-    if let Some(v) = std::env::var_os("DOLGORAE_SOCKET")
+    if let Some(v) = env.var_os("DOLGORAE_SOCKET")
         && !v.is_empty()
     {
         return PathBuf::from(v);
@@ -53,24 +97,31 @@ pub fn resolve_socket_path(explicit: Option<PathBuf>, home_dir: &Path) -> PathBu
     home_dir.join("run").join("dolgorae.sock")
 }
 
-pub fn print_value<T: Serialize>(json_mode: bool, value: &T, human: impl FnOnce() -> String) {
-    if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
-        );
+pub fn print_value<T: Serialize>(
+    stdout: &mut (dyn Write + Send),
+    json_mode: bool,
+    value: &T,
+    human: impl FnOnce() -> String,
+) -> Result<(), String> {
+    let line = if json_mode {
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
     } else {
-        println!("{}", human());
-    }
+        human()
+    };
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|e| format!("failed to write stdout: {e}"))
 }
 
-pub fn run_version(json_mode: bool) {
+pub fn run_version(stdout: &mut (dyn Write + Send), json_mode: bool) -> Result<(), String> {
     let payload = json!({
         "name": "dolgorae",
         "version": format!("v{CORE_VERSION}"),
         "api_version": API_VERSION,
     });
-    print_value(json_mode, &payload, || format!("dolgorae v{CORE_VERSION}"));
+    print_value(stdout, json_mode, &payload, || {
+        format!("dolgorae v{CORE_VERSION}")
+    })
 }
 
 pub async fn run_serve(
@@ -131,10 +182,13 @@ async fn shutdown_signal() {
     }
 }
 
+/// Runs the stdio MCP server. Live JSON-RPC framing continues to bind
+/// `tokio::io::stdin()` / `tokio::io::stdout()` directly via `McpServer::run_stdio`.
 pub async fn run_mcp(
     scoped: bool,
     mailbox_profile: McpMailboxProfile,
     socket_path: PathBuf,
+    env: &CliEnv,
 ) -> Result<(), String> {
     let mode = if scoped {
         McpMode::ScopedActor
@@ -142,13 +196,11 @@ pub async fn run_mcp(
         McpMode::ExternalHost
     };
     let actor_token = if scoped {
-        std::env::var("DOLGORAE_ACTOR_TOKEN")
-            .ok()
-            .map(Zeroizing::new)
+        env.var("DOLGORAE_ACTOR_TOKEN").ok().map(Zeroizing::new)
     } else {
         None
     };
-    let self_session_id = std::env::var("DOLGORAE_SESSION_ID").ok();
+    let self_session_id = env.var("DOLGORAE_SESSION_ID").ok();
 
     let server = McpServer::new(McpServerConfig {
         mode,
@@ -168,6 +220,7 @@ pub async fn run_mcp(
 }
 
 pub async fn run_driver_list(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     socket_path: &Path,
     drivers: Vec<Arc<dyn AgentDriver>>,
@@ -191,7 +244,7 @@ pub async fn run_driver_list(
             out
         }
     };
-    print_value(json_mode, &caps, || {
+    print_value(stdout, json_mode, &caps, || {
         caps.iter()
             .map(|c| {
                 let state = if c.available {
@@ -204,11 +257,11 @@ pub async fn run_driver_list(
             })
             .collect::<Vec<_>>()
             .join("\n")
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_role_list(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     workspace: Option<PathBuf>,
@@ -218,7 +271,7 @@ pub async fn run_role_list(
         None => "/v2/roles".to_owned(),
     };
     let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    print_value(json_mode, &resp, || {
+    print_value(stdout, json_mode, &resp, || {
         resp["roles"]
             .as_array()
             .map(|arr| {
@@ -235,11 +288,11 @@ pub async fn run_role_list(
                     .join("\n")
             })
             .unwrap_or_default()
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_role_show(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     name: &str,
@@ -250,7 +303,7 @@ pub async fn run_role_show(
         path.push_str(&format!("?workspace={}", url_encode(ws)));
     }
     let detail: RoleDetail = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    print_value(json_mode, &detail, || {
+    print_value(stdout, json_mode, &detail, || {
         format!(
             "Role: {} ({:?})\nAccess: {:?}\nApproval: {:?}\nSHA256: {}\n\n{}",
             detail.summary.name,
@@ -260,12 +313,14 @@ pub async fn run_role_show(
             detail.summary.snapshot_sha256,
             detail.instructions
         )
-    });
-    Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_start(
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    env: &CliEnv,
     json_mode: bool,
     client: &UdsClient,
     workspace: PathBuf,
@@ -294,12 +349,12 @@ pub async fn run_session_start(
             );
         }
     };
-    let ambient = std::env::var_os(dolgorae_core::AQUARIUM_CONTEXT_ENV);
+    let ambient = env.var_os(dolgorae_core::AQUARIUM_CONTEXT_ENV);
     let (context_refs, ambient_diag) =
         dolgorae_core::merge_cli_context_refs(&explicit_context_refs, ambient.as_deref())
             .map_err(|e| e.to_string())?;
     if let Some(diag) = ambient_diag {
-        eprintln!("{diag}");
+        let _ = writeln!(stderr, "{diag}");
     }
     let parsed_schema = match output_schema {
         Some(raw) => Some(
@@ -344,11 +399,12 @@ pub async fn run_session_start(
         .post_json("/v2/sessions", &req)
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &snap, || format_session_human(&snap));
-    Ok(())
+    print_value(stdout, json_mode, &snap, || format_session_human(&snap))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_session_list(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     parent: Option<String>,
@@ -379,7 +435,7 @@ pub async fn run_session_list(
         path.push_str(&qs.join("&"));
     }
     let val: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    print_value(json_mode, &val, || {
+    print_value(stdout, json_mode, &val, || {
         val["sessions"]
             .as_array()
             .map(|arr| {
@@ -417,11 +473,11 @@ pub async fn run_session_list(
                     .join("\n")
             })
             .unwrap_or_default()
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_session_get(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -430,11 +486,11 @@ pub async fn run_session_get(
         .get_json(&format!("/v2/sessions/{}", url_encode(session_id)))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &snap, || format_session_human(&snap));
-    Ok(())
+    print_value(stdout, json_mode, &snap, || format_session_human(&snap))
 }
 
 pub async fn run_session_activity(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -452,7 +508,7 @@ pub async fn run_session_activity(
         "active_turn_id": snap.active_turn_id,
         "pending_interaction_count": snap.pending_interaction_count,
     });
-    print_value(json_mode, &payload, || {
+    print_value(stdout, json_mode, &payload, || {
         format!(
             "session={} activity={} lifecycle={} rev={} head={} active_turn={} pending_interactions={}",
             snap.session_id,
@@ -463,11 +519,12 @@ pub async fn run_session_activity(
             snap.active_turn_id.as_deref().unwrap_or("-"),
             snap.pending_interaction_count,
         )
-    });
-    Ok(())
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_session_resume(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -489,11 +546,11 @@ pub async fn run_session_resume(
         )
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &snap, || format_session_human(&snap));
-    Ok(())
+    print_value(stdout, json_mode, &snap, || format_session_human(&snap))
 }
 
 pub async fn run_session_close(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -502,11 +559,11 @@ pub async fn run_session_close(
         .delete_json(&format!("/v2/sessions/{}", url_encode(session_id)))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &snap, || format_session_human(&snap));
-    Ok(())
+    print_value(stdout, json_mode, &snap, || format_session_human(&snap))
 }
 
 pub async fn run_session_purge(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -515,11 +572,11 @@ pub async fn run_session_purge(
         .post_empty(&format!("/v2/sessions/{}/purge", url_encode(session_id)))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &resp, || format_purge_human(&resp));
-    Ok(())
+    print_value(stdout, json_mode, &resp, || format_purge_human(&resp))
 }
 
 pub async fn run_session_wait(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_ids: Vec<String>,
@@ -537,7 +594,7 @@ pub async fn run_session_wait(
         .post_json("/v2/sessions/wait", &req)
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &resp, || {
+    print_value(stdout, json_mode, &resp, || {
         let mut lines = vec![format!(
             "timed_out={} completed=[{}]",
             resp.timed_out,
@@ -547,11 +604,11 @@ pub async fn run_session_wait(
             lines.push(format_session_human(snap));
         }
         lines.join("\n")
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_session_turn(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -579,7 +636,7 @@ pub async fn run_session_turn(
         )
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &acc, || {
+    print_value(stdout, json_mode, &acc, || {
         let mut line = format!(
             "turn={} session={} rev={}",
             acc.turn_id, acc.session_id, acc.revision
@@ -588,11 +645,11 @@ pub async fn run_session_turn(
             line.push_str(&format!(" effort_applied={applied}"));
         }
         line
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_session_turns(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -601,17 +658,17 @@ pub async fn run_session_turns(
         .get_json(&format!("/v2/sessions/{}/turns", url_encode(session_id)))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &resp, || {
+    print_value(stdout, json_mode, &resp, || {
         resp.turns
             .iter()
             .map(format_turn_human)
             .collect::<Vec<_>>()
             .join("\n")
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_session_turn_get(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -625,11 +682,11 @@ pub async fn run_session_turn_get(
         ))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &record, || format_turn_human(&record));
-    Ok(())
+    print_value(stdout, json_mode, &record, || format_turn_human(&record))
 }
 
 pub async fn run_session_turn_result(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -643,11 +700,13 @@ pub async fn run_session_turn_result(
         ))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &result, || format_turn_result_human(&result));
-    Ok(())
+    print_value(stdout, json_mode, &result, || {
+        format_turn_result_human(&result)
+    })
 }
 
 pub async fn run_session_interrupt(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -661,13 +720,13 @@ pub async fn run_session_interrupt(
         ))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &resp, || {
+    print_value(stdout, json_mode, &resp, || {
         format!("interrupt requested for turn {turn_id}")
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_session_timeline(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -682,7 +741,7 @@ pub async fn run_session_timeline(
         path.push_str(&format!("&page_token={}", url_encode(&tok)));
     }
     let page: TimelinePage = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    print_value(json_mode, &page, || {
+    print_value(stdout, json_mode, &page, || {
         page.items
             .iter()
             .map(|i| {
@@ -695,11 +754,11 @@ pub async fn run_session_timeline(
             })
             .collect::<Vec<_>>()
             .join("\n")
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_session_events(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -714,21 +773,25 @@ pub async fn run_session_events(
     let mut count = 0usize;
     while let Some(frame) = stream.next_frame().await.map_err(|e| e.to_string())? {
         if json_mode {
-            println!(
+            writeln!(
+                stdout,
                 "{}",
                 json!({
                     "id": frame.id,
                     "event": frame.event,
                     "data": serde_json::from_str::<Value>(&frame.data).unwrap_or(Value::String(frame.data)),
                 })
-            );
+            )
+            .map_err(|e| format!("failed to write stdout: {e}"))?;
         } else {
-            println!(
+            writeln!(
+                stdout,
                 "id={} event={} data={}",
                 frame.id.as_deref().unwrap_or("-"),
                 frame.event.as_deref().unwrap_or("message"),
                 frame.data
-            );
+            )
+            .map_err(|e| format!("failed to write stdout: {e}"))?;
         }
         count += 1;
         if let Some(limit) = max_events
@@ -737,10 +800,13 @@ pub async fn run_session_events(
             break;
         }
     }
-    Ok(())
+    stdout
+        .flush()
+        .map_err(|e| format!("failed to write stdout: {e}"))
 }
 
 pub async fn run_session_interactions(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -752,18 +818,18 @@ pub async fn run_session_interactions(
         !all
     );
     let list: InteractionList = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    print_value(json_mode, &list, || {
+    print_value(stdout, json_mode, &list, || {
         list.interactions
             .iter()
             .map(|i| format!("{}\t{:?}\t{}", i.interaction_id, i.status, i.title))
             .collect::<Vec<_>>()
             .join("\n")
-    });
-    Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_answer(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -802,17 +868,18 @@ pub async fn run_session_answer(
         )
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &resp, || {
+    print_value(stdout, json_mode, &resp, || {
         format!(
             "interaction {} resolved (rev={})",
             interaction_id,
             resp["session_revision"].as_u64().unwrap_or(0)
         )
-    });
-    Ok(())
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_mailbox_send(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -835,7 +902,7 @@ pub async fn run_mailbox_send(
         )
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &msg, || {
+    print_value(stdout, json_mode, &msg, || {
         format!(
             "sent {} (kind={} sender={}) at cursor {}",
             msg.message_id,
@@ -843,11 +910,11 @@ pub async fn run_mailbox_send(
             msg.sender_kind.as_str(),
             msg.cursor
         )
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_mailbox_read(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     session_id: &str,
@@ -862,7 +929,7 @@ pub async fn run_mailbox_read(
         path.push_str(&format!("&after={}", url_encode(&a)));
     }
     let page: MailboxPage = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    print_value(json_mode, &page, || {
+    print_value(stdout, json_mode, &page, || {
         page.messages
             .iter()
             .map(|m| {
@@ -877,11 +944,11 @@ pub async fn run_mailbox_read(
             })
             .collect::<Vec<_>>()
             .join("\n")
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_workspace_lease(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     workspace: PathBuf,
@@ -894,16 +961,16 @@ pub async fn run_workspace_lease(
         )
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &lease, || {
+    print_value(stdout, json_mode, &lease, || {
         format!(
             "lease acquired by {} on {}",
             lease.holder_session_id, lease.workspace
         )
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_workspace_transfer(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     workspace: PathBuf,
@@ -921,16 +988,16 @@ pub async fn run_workspace_transfer(
         )
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &lease, || {
+    print_value(stdout, json_mode, &lease, || {
         format!(
             "lease transferred to {} on {}",
             lease.holder_session_id, lease.workspace
         )
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_workspace_release(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     workspace: PathBuf,
@@ -947,13 +1014,13 @@ pub async fn run_workspace_release(
         ))
         .await
         .map_err(|e| e.to_string())?;
-    print_value(json_mode, &resp, || {
+    print_value(stdout, json_mode, &resp, || {
         format!("released={}", resp["released"].as_bool().unwrap_or(false))
-    });
-    Ok(())
+    })
 }
 
 pub async fn run_artifact_read(
+    stdout: &mut (dyn Write + Send),
     json_mode: bool,
     client: &UdsClient,
     artifact_id: &str,
@@ -965,7 +1032,6 @@ pub async fn run_artifact_read(
             .get_artifact_slice(artifact_id, offset, max_bytes)
             .await
             .map_err(|e| e.to_string())?;
-        let mut stdout = std::io::stdout().lock();
         stdout
             .write_all(&bytes)
             .and_then(|()| stdout.flush())
@@ -1030,8 +1096,7 @@ pub async fn run_artifact_read(
         "encoding": encoding,
         "content": content,
     });
-    print_value(true, &payload, String::new);
-    Ok(())
+    print_value(stdout, true, &payload, String::new)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
