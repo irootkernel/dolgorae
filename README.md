@@ -34,19 +34,23 @@ crates/
 Dolgorae v2 requires only **Rust 1.97.1** (pinned in `rust-toolchain.toml`,
 with `rustfmt` and `clippy`) and **Python 3** (standard library only).
 
-Run the full repository verification gate:
+Run the routine repository verification gate:
 
 ```sh
 make test
 ```
 
-Individual gate layers:
+Ordered routine gate layers (`make test`):
 
 - `make format-check`: read-only `cargo fmt --check`.
-- `make test-prepare`: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `python3 tools/check_v2_guards.py` (workspace dependency closure, production line budgets, and scoped banned-term guard).
-- `make test-unit`: Rust library unit tests and Python guard self-tests.
-- `make test-int`: Rust integration tests.
-- `make test-e2e`: End-to-end verification layer.
+- `make test-prepare`: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `python3 tools/check_v2_guards.py` (workspace dependency closure, production line budgets, static hygiene checks, and scoped banned-term guard).
+- `make test-unit`: Rust unit tests and Python guard self-tests (strictly internal logic; zero network or external communication).
+- `make test-int`: Rust local component integration tests (strictly local SQLite/UDS/fake-stdio integration; zero network or external LLM calls).
+- `make test-e2e` (`make test-e2e-system` from `EPIC-041` / `TASK-157`): Essential lightweight system end-to-end verification.
+
+Closeout and release verification gate (`EPIC-041` / `TASK-157`):
+
+- `make test-deploy`: executes `test-deploy-unit`, `test-deploy-int` (both strictly network-free), and `test-deploy-e2e` (`test-deploy-e2e-system`, including exhaustive multi-driver system matrices and real external provider CLI / LLM E2E suites) sequentially with zero overlap against `make test` for Epic/Initiative closeout and Release QA.
 
 ## Documentation Authorities
 

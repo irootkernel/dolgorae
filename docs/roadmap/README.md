@@ -41,6 +41,7 @@ trailers:
 9. `EPIC-038` follows `EPIC-031`. It adds the unified Grok Build CLI v2.0 driver (`driver-grok-acp`, superseding legacy `cursor-agent`) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
 10. `EPIC-039` follows `EPIC-038`. It adds the ZCode Protocol stdio app-server driver (`driver-zcode-app`, `driver_id = "zcode-app"`) targeting `zcode.cjs app-server --stdio` directly (without `herdr` or PTY scraping) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
 11. `EPIC-040` follows `EPIC-039`. It delivers four 100% additive Phase 1 consumer-hardening improvements for Doksuri and Gul without bumping SQLite `SCHEMA_VERSION` (`8`), changing the default `~/.dolgorae` home, removing deprecated `DriverCapabilities` booleans (`EPIC-033`), or blocking `EPIC-032`, `EPIC-033`, or `EPIC-037`.
+12. `EPIC-041` follows `EPIC-040`. It hardens production testability seams, builds the `ADR-002` shared `dolgorae-spi` `test-support` driver doubles, eliminates prose/indentation string-matching tests, establishes a zero-overlap two-tier test pipeline across `Makefile` and `.gaori/tester.yaml` (`make test` running sequential `test-prepare -> test-unit -> test-int -> test-e2e` [`test-e2e-system`] for routine development and `make test-deploy` running exclusive sequential `test-deploy-unit -> test-deploy-int -> test-deploy-e2e` [`test-deploy-e2e-system`] for Epic/Initiative closeout and Release QA, enforcing zero network/external communication in `unit` and `int` while placing heavy system matrices and real provider CLI/LLM E2E suites in `test-deploy-e2e`), and preserves failure diagnostics without altering any public CLI, UDS HTTP/SSE, MCP, or SQLite `SCHEMA_VERSION = 8` contract or introducing wall-clock timing gates.
 
 Sections below appear in delivery order, not in ID order, except optional
 `EPIC-037` (which has no fixed slot and appears before the post-`EPIC-031`
@@ -2051,3 +2052,243 @@ execution with `AQUARIUM_CONTEXT` injection on `zcode-app`, `grok-acp`, and
 approval answer omitting `--expected-session-revision` under `irev < srev` on
 `claude-wire`; native `structured_output` `turn-result` on `codex-app`; and
 `exit_proof.pgid_empty == "empty"` across all five providers).
+
+## EPIC-041: Test Pyramid Optimization and Testability Hardening
+
+Status: `PLANNED`
+Depends on: `EPIC-040`.
+Detailed SOT: [docs/todo/TODO-TEST-PYRAMID-HARDENING.md](../todo/TODO-TEST-PYRAMID-HARDENING.md)
+
+Goal: Eliminate duplicate target execution, cross-stage feature-split
+recompilation, repeated subprocess/bundle setup, fragile prose/source/indentation
+matching tests, pipe-buffer deadlock hazards, and post-failure diagnostic loss
+across the 11-crate workspace while opening narrow, zero-behavior-change
+production testability seams and aligning a zero-overlap two-tier `Makefile` and
+`.gaori/tester.yaml` pipeline: routine development/task gate `make test`
+(`test-prepare -> test-unit -> test-int -> test-e2e` [`test-e2e-system`]) and
+exclusive closeout/release gate `make test-deploy` (`test-deploy-unit ->
+test-deploy-int -> test-deploy-e2e` [`test-deploy-e2e-system`]). `unit`
+(`test-unit`, `test-deploy-unit`) and `int` (`test-int`, `test-deploy-int`)
+never use the network or communicate with external services/LLMs, whereas `e2e`
+(`test-e2e`, `test-deploy-e2e`) runs essential lightweight system E2E checks in
+`test-e2e` and places heavy multi-driver matrices and real external provider
+CLI/LLM E2E verification in `test-deploy-e2e` (without an `offline`/`online`
+target split). External CLI flags, terminal ANSI rendering, and exit codes (`0`,
+`1`, `2`), UDS HTTP/1.1 22-path / 27-operation OpenAPI routes, stdio MCP tool
+contracts, live daemon `probe()` / runtime semantics, SQLite
+`SCHEMA_VERSION = 8`, `~/.dolgorae` home defaults, deprecated
+`DriverCapabilities` booleans (`EPIC-033`), and mechanical production line
+budgets (`CORE GROUP <= 22,000`, `dolgorae-driver-runtime <= 2,000`, each
+`driver-* <= 5,000`) remain strictly preserved. Quantitative wall-clock timing
+gates (`p95`/`p50`, hard second limits, or `%` speedup assertions) are
+forbidden.
+
+### TASK-157: Align Unified-`--workspace` Two-Tier `Makefile` and `gaori` Pipeline (`test` & `test-deploy`), Tier Heavy/Live E2E Targets, and Harden `test-prepare` Static Guards
+
+Status: `PLANNED`
+Depends on: `EPIC-040`.
+
+Fix `Makefile` (`format-check`, `test-prepare`, `test-unit`, `test-int`,
+`test-e2e-system` / `test-e2e`, `test`, and exclusive `test-deploy-unit` /
+`test-deploy-int` / `test-deploy-e2e-system` / `test-deploy-e2e` /
+`test-deploy`, with zero `test-offline` or separate `test-live` target) to use
+`cargo test --workspace` across every stage (zero `Compiling` lines across
+stages after `cargo test --workspace --no-run`), include all 8 `dolgorae-core`
+integration test targets in `CORE_INT_TESTS`, exclude all external-LLM
+`live_*_constraints` binaries from `test-int` and `test-deploy-int`, and align
+`.gaori/tester.yaml` (removing hardcoded `PYTHON_BIN=.venv/bin/python` and
+aligning `full`, `prepare`, `format-check`, `unit`, `integration`, `e2e`,
+`e2e-system`, `deploy`, `deploy-unit`, `deploy-integration`, `deploy-e2e`, and
+`deploy-e2e-system`). Move the 2 heavy offline 5-driver cross-product suites in
+`activity_status_parity.rs` (`deploy_five_driver_activity_status_parity`,
+`deploy_five_driver_caller_mcp_forwarding_and_capabilities`) into
+`test-deploy-e2e-system` right away, move the 3 Stage-1 live smoke tests into
+`live_{codex,claude,agy}_constraints.rs`, rename all 29 real provider CLI/LLM
+E2E tests to `deploy_live_*` wired under `test-deploy-e2e-system`
+(`DOLGORAE_LIVE_SMOKE=1` on the serial `--test-threads=1` target, replacing
+silent early returns with fail-closed `assert!` across `live_enabled()`,
+`live_zcode_constraints.rs::is_live_child`, the 3 smoke tests, and
+`activity_status_parity.rs`, updating child `--exact` re-exec filter strings in
+`live_claude_constraints.rs:223` [plus a `"1 passed"` check],
+`live_grok_constraints.rs:190`, and all 5 `is_live_child` callsites in
+`live_zcode_constraints.rs`, and aligning
+`live_{codex,claude,agy,grok}_constraints.rs` version & `qualified` assertions
+to `dolgorae_driver_runtime::is_version_qualified`), extend
+`tools/check_v2_guards.py` (and `tools/test_check_v2_guards.py`) to enforce
+`#[ignore]` `deploy_*` / `deploy_live_*` layer isolation, layer-level 1:1
+`cargo metadata` target partitioning in `Makefile`, grouped-import-safe static
+environment-symbol bans (`env::home_dir`, `use ... home_dir`, bare `home_dir(`
+calls, `var("HOME")`, `var_os("HOME")`, and `dirs::` in `dolgorae-core` while
+allowing `config.home_dir`; `AQUARIUM_CONTEXT` in `dolgorae-mcp`), and
+`/config.template.yaml` + `.gitignore` structural hygiene, and remove the three
+corresponding string-matching blocks from `dolgorae-core/src/lib.rs`,
+`dolgorae-mcp/tests/mcp_integration.rs`, and `dolgorae-cli/tests/cli_e2e.rs`.
+
+Verification: `python3 -m unittest discover -s tools -p 'test_*.py' -v` passes
+all guard, `config.home_dir` positive-control, grouped-import `home_dir`
+negative-control, zero-network-layer, and layer-partition tests; after
+`cargo test --workspace --no-run`, `make test-unit`, `make test-int`,
+`make test-e2e-system`, `make test-deploy-unit`, `make test-deploy-int`, and the
+non-live `deploy_*` command of `test-deploy-e2e-system` pass with zero
+`Compiling` lines and zero overlap, all 8 `dolgorae-core` integration targets
+running in `test-int`, and all 29 `deploy_live_*` E2E tests verified via
+`--ignored deploy_live_ --list` and fail-closed guard checks.
+
+### TASK-158: Implement Shared `dolgorae-spi` `test-support` Doubles (`FakeDriver` & `FaultStub`) and Short-Path Failure-Preserving `TestTempDir`
+
+Status: `PLANNED`
+Depends on: `TASK-157`.
+
+Complete `ADR-002` Decision 2 by adding `feature = "test-support"` and
+`[dev-dependencies] tokio` to `dolgorae-spi` (zero self `dev-dependency`,
+starting `crates/dolgorae-spi/src/test_support.rs` with
+`#![cfg(feature = "test-support")]` on line 1 so `check_v2_guards.py` counts
+zero production lines, zero banned provider terms, and wired immediately into
+`dolgorae-core` `[dev-dependencies]` so `cargo test --workspace --lib --bins`
+compiles and runs `dolgorae-spi::test_support` unit tests under the unified
+workspace feature graph) exposing a deterministic stateful `FakeDriver`
+(enforcing SPI single-active-turn, interaction lifecycle, and EOF event-ordering
+invariants with async state observers instead of fixed sleeps) and a minimal
+`FaultStub` for timeout, EOF, and classified `DriverErrorKind` fault injection.
+Provide a shared Unix short-path (`/tmp/dgt-<label>-<pid>-<seq>`, keeping UDS
+socket paths strictly below macOS's 104-byte `AF_UNIX` `SUN_LEN` limit)
+failure-preserving `TestTempDir` guard that cleans up on pass and preserves
+`<temp>` (`state.db`, logs, JSONL dumps) with stderr path diagnostics when
+`std::thread::panicking()` or `DOLGORAE_TEST_KEEP_ARTIFACTS=1`.
+
+Verification: both `make test-unit` (`cargo test --workspace --lib --bins`) and
+standalone `cargo test -p dolgorae-spi --lib --features test-support` execute
+and pass `FakeDriver`, `FaultStub`, and `< 104`-byte UDS bind + pass-cleanup vs.
+panic-retention tests; `python3 tools/check_v2_guards.py` reports zero added
+`dolgorae-spi` production lines; `make test` passes.
+
+### TASK-159: Open Narrow Production Testability Seams (Async CLI Exit-Code-Preserving I/O & `CliEnv` Seam, API `build_app_router`, and Targeted `test-support` Driver Timing Builders)
+
+Status: `PLANNED`
+Depends on: `TASK-157`.
+
+Introduce `pub(crate) async fn run_cli_with_io(...) -> i32` + isolated `CliEnv`
+inside `dolgorae-cli` (`src/{main.rs,commands.rs}`, keeping `dolgorae-cli` as
+its single existing `[[bin]]` crate with zero added Cargo test binaries,
+preserving terminal ANSI rendering via `clap_err.render().ansi()` on TTYs,
+leaving `Command::Mcp` live stdio framing on `McpServer::run_stdio`, and
+preserving exit codes `0` for success/`--help`/`--version`, `2` for `clap`
+parse/usage errors, and `1` for runtime validation/execution errors including
+unpaired `--instructions-*` and `mcp --mailbox-profile self-only` without
+`--scoped`), expose `dolgorae_api::build_app_router` (keeping `BoundUdsServer`
+and `LOCAL_PEERCRED` untouched), add `[features] test-support = []` + dev
+self-dependency to `driver-grok-acp/Cargo.toml` and expose targeted
+`#[cfg(feature = "test-support")]` driver timing builder overrides following
+`ZcodeAppDriver::with_answer_limit` (`GrokAcpDriver::with_resume_retry_backoff`
+and `ZcodeAppDriver::with_close_limit`, with zero `probe()` cache, zero
+production runtime behavior change, and zero net lines added to
+`dolgorae-driver-runtime`), and partition multi-megabyte streaming/schema stress
+unit tests into `deploy_*` (`test-deploy-unit`) while keeping fast boundary unit
+tests in `test-unit`.
+
+Verification: unit and integration tests verify async `run_cli_with_io().await`
+inside `#[tokio::test]` with exact exit codes `0`/`1`/`2` and isolated `CliEnv`
+without `std::env` mutation, in-process `build_app_router` `oneshot` dispatch,
+and `clippy`-clean targeted fast-timing retry/close determinism;
+`python3 tools/check_v2_guards.py`, `make test`, and `make test-deploy-unit`
+pass.
+
+### TASK-160: Migrate `dolgorae-core`, `dolgorae-api`, and `dolgorae-mcp` Tests to `FakeDriver`, Structured OpenAPI Router Verification, and `test-deploy-int` Heavy Tiering
+
+Status: `PLANNED`
+Depends on: `TASK-158` and `TASK-159`.
+
+Consolidate duplicated `MockDriver` and unconditional-delete `TempDir` helpers
+across `dolgorae-core/tests/*`, `dolgorae-api/tests/api_integration.rs`, and
+`dolgorae-mcp/tests/mcp_integration.rs` onto `dolgorae-spi` `FakeDriver` /
+`FaultStub` and short-path failure-preserving `TestTempDir`. Add `serde_yaml_ng`
+to `dolgorae-api` `[dev-dependencies]` (reusing existing `tower`) and replace
+the leading-space indentation OpenAPI parser in `api_integration.rs` with
+`serde_yaml_ng` AST validation (`22` paths, `27` operations, unique
+`operationId`s, full local `$ref` resolution) paired with in-process
+`tower::ServiceExt::oneshot` probes against `dolgorae_api::build_app_router` for
+every declared `(path, method)`, replace fixed pre-assertion `sleep` calls with
+deterministic synchronization, and tier `64 MiB+` / `8 MiB+` / `1.28 MiB` UDS
+lag saturation / multi-hop historical SQLite migration soak tests into
+`deploy_*` (`test-deploy-int`, zero network) per Dossier §4.3 while keeping fast
+functional boundary coverage in `test-int`.
+
+Verification: zero bespoke duplicate mock drivers remain in `api_integration.rs`
+and `mcp_integration.rs`; negative controls verify OpenAPI `$ref`/unmounted
+route detection; `make test` and `make test-deploy-int` pass with zero overlap.
+
+### TASK-161: Consolidate 5-Driver Test Suites (In-Memory `OnceLock` Fake ZCode Template, Retire 8 Redundant Stage-1 & `*_runtime_env` Binaries, Tier 6 Sabotage Subprocess Suites to `test-deploy-int`)
+
+Status: `PLANNED`
+Depends on: `TASK-158` and `TASK-159`.
+
+Wire `dolgorae-spi` (`features = ["test-support"]`) under `[dev-dependencies]`
+of all five `driver-*` crates and consolidate their local non-network
+integration suites strictly following the 1:1 function-level traceability matrix
+in `docs/todo/TODO-TEST-PYRAMID-HARDENING.md` §4.4.1: verify assertion-level
+parity for every deduplicated scenario before removal, migrate unique wire, env,
+and constraint assertions into `<driver>_constraints.rs` (or
+unit/`credential_safety` tests), retire the 8 redundant Stage-1 and
+`*_runtime_env.rs` test binaries (reducing workspace test binaries from `48` to
+`40`), tier all 6 per-driver sabotaged-subprocess negative-control suites
+(`deploy_{codex,agy,grok}_negative_control_*`,
+`deploy_claude_{negative_control,constraint_negative_controls}_*`, and
+`deploy_zcode_negative_controls_fail_the_matching_scenario`) into
+`test-deploy-int` while keeping all 18 positive conformance scenarios on all 5
+drivers in `test-int` (zero network in both `test-int` and `test-deploy-int`),
+keep all 28 real-provider `deploy_live_*` E2E tests in
+`live_<driver>_constraints.rs` wired strictly under `test-deploy-e2e-system`,
+generate fake `ZCode.app` + login bytes at most once per test binary into an
+in-memory `OnceLock<FakeZcodeTemplate>` (deleting the staging directory
+immediately and materializing isolated per-test copies into `TestTempDir` so
+`decrypt.rs` `env_clear()`, `zcode.cjs` update tests, and zero-`/tmp`-residue
+cleanup all hold without extra env vars), and apply targeted fast test timing
+builders and `TestTempDir` across all driver tests.
+
+Verification: every row of the §4.4.1 traceability matrix is verified with zero
+lost coverage; all 28 driver `deploy_live_*` E2E tests list cleanly under
+`test-deploy-e2e-system`; `make_fake_install.py` runs at most once per test
+binary with zero leftover `/tmp` directories on pass; standalone
+`cargo test -p driver-* --tests`, `make test`, and `make test-deploy-int` pass.
+
+### TASK-162: Rebalance `dolgorae-cli` Pyramid (Async In-Process CLI Suite, `test-e2e-system`, and `test-deploy-e2e`), Harden `DaemonHarness` Diagnostics, and Execute Cold `test` + `test-deploy` Closeout Audit
+
+Status: `PLANNED`
+Depends on: `TASK-160` and `TASK-161`.
+
+Move CLI flag validation, ambient `AQUARIUM_CONTEXT` merge/diagnostics,
+UTF-8/hex artifact pagination, human/`--json` formatting, and exit-code
+(`0`/`1`/`2`) matrices in-process into `dolgorae-cli`'s existing `[[bin]]` test
+target (`crates/dolgorae-cli/src/{main.rs,commands.rs}` `#[cfg(test)]` in
+`test-unit`, awaiting `run_cli_with_io` directly with zero network and zero
+added Cargo test binaries) per the §4.4.2 traceability matrix, keep the 4
+essential lightweight full-binary
+daemon/lock/exit-code/`SIGTERM`/`--scoped`-MCP/context-propagation/unsigned-ZCode/
+turn-result system E2E checks in routine `make test-e2e` (`test-e2e-system`),
+and tier `deploy_five_driver_denial_and_post_denial_schema_mismatch_matrix` into
+`make test-deploy-e2e` (`test-deploy-e2e-system`) alongside the 2
+`activity_status_parity.rs` offline matrices and 29 `deploy_live_*` external
+provider CLI/LLM system E2E tests moved in `TASK-157`. Harden `DaemonHarness`
+with background `stderr` draining to `daemon-stderr.log`, `/v2/health` readiness
+polling, short-path `/tmp` failure-preserving `TestTempDir`, and in-memory
+`OnceLock<FakeZcodeTemplate>` per-test materialization.
+
+Verification: both `make test` (`test-prepare -> test-unit -> test-int ->
+test-e2e`) and authorized closeout `make test-deploy` (`test-deploy-unit ->
+test-deploy-int -> test-deploy-e2e`, recording each host provider CLI's observed
+`version` and `qualified` value) pass cleanly with zero warnings, zero
+cross-stage `Compiling` lines after `cargo test --workspace --no-run`, zero
+duplicate target or test runs, zero network calls in `unit` or `int`, zero
+prose-matching tests, verified real-binary exit codes `0`/`1`/`2` and
+panic-time artifact preservation with zero `/tmp` residue on pass, and all
+line-budget/dependency/partition guards green.
+
+Epic acceptance: all six Tasks (`TASK-157`..`TASK-162`) are `COMPLETED` with
+100% traceability coverage, zero public contract or live daemon runtime behavior
+changes, SQLite `SCHEMA_VERSION = 8` unchanged, `python3 tools/check_v2_guards.py`
+passing all budgets (`CORE GROUP <= 22,000`, `dolgorae-driver-runtime <= 2,000`,
+each `driver-* <= 5,000`), layer-level target-partition, and `#[ignore]`
+`deploy_*`/`deploy_live_*` layer-isolation checks, `.gaori/tester.yaml` and
+`Makefile` running unified-`--workspace` sequential `make test` and exclusive
+closeout/release `make test-deploy` without overlap, `test-offline` aliasing, or
+`.venv` assumptions, and zero quantitative wall-clock timing gates.
