@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dolgorae_driver_runtime::{is_version_qualified, sha256_file};
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DecisionKind, DriverError,
     DriverErrorKind, EffectiveSetting, EventReceiver, InteractionAnswer, InteractionKind,
@@ -33,13 +34,14 @@ use uuid::Uuid;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
-struct TempDir(PathBuf);
+enum TempDir {
+    Short(TestTempDir),
+    Outside(PathBuf),
+}
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("dolgorae-live-agy-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&p).expect("create temp dir");
-        Self(p)
+        Self::Short(TestTempDir::new(label))
     }
 
     fn new_outside_tmpdir(label: &str) -> Self {
@@ -50,17 +52,26 @@ impl TempDir {
         };
         let p = base.join(format!("dolgorae-live-agy-{label}-{}", Uuid::now_v7()));
         fs::create_dir_all(&p).expect("create var/tmp dir");
-        Self(p)
+        Self::Outside(p)
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        match self {
+            Self::Short(d) => d.path(),
+            Self::Outside(p) => p,
+        }
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Self::Outside(p) = self {
+            let env_keep =
+                std::env::var_os("DOLGORAE_TEST_KEEP_ARTIFACTS").is_some_and(|v| v == "1");
+            if !std::thread::panicking() && !env_keep {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
     }
 }
 

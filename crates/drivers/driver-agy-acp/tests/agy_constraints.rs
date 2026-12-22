@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use dolgorae_driver_runtime::sha256_file;
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::*;
 use driver_agy_acp::AgyDriver;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 fn fake_agy_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -17,18 +19,15 @@ fn fake_agy_bin() -> PathBuf {
         .join("fake_agy_acp.py")
 }
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard(TestTempDir);
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("dolgorae-agy-c133-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(TestTempDir::new(label))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 
     fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
@@ -44,12 +43,6 @@ impl TempDirGuard {
         fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         script
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1261,4 +1254,813 @@ async fn symlinked_workspace_canonicalizes_cwd_and_auto_approves_scoped_edits() 
             "case={tag} target={target} expected {expected_decision}; resolved={resolved:?}"
         );
     }
+}
+
+async fn next_event(rx: &mut EventReceiver) -> NormalizedEvent {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for normalized event")
+        .expect("event channel closed unexpectedly")
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+async fn wait_until_dead(pid: u32, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if !pid_is_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    !pid_is_alive(pid)
+}
+
+#[tokio::test]
+async fn mcp_env_array_wire_shape_and_zero_argv_secrets() {
+    let dir = TempDirGuard::new("mcp-env-arr");
+    let log_path = dir.path().join("wire.jsonl");
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws).expect("create ws");
+    let bin = dir.make_wrapper(
+        "fake-agy.sh",
+        &[
+            ("FAKE_AGY_SCENARIO", "basic"),
+            ("FAKE_AGY_LOG", &log_path.to_string_lossy()),
+            ("FAKE_AGY_WORKSPACE", &ws.to_string_lossy()),
+        ],
+    );
+    let mut env = BTreeMap::new();
+    env.insert(
+        "DOLGORAE_ACTOR_TOKEN".to_owned(),
+        "secret-agy-token-42".to_owned(),
+    );
+    env.insert("CUSTOM_KEY".to_owned(), "custom-val".to_owned());
+
+    let mut spec = base_spec(
+        ws.clone(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::Interactive,
+    );
+    spec.role_instructions = Some("You are a meticulous security reviewer.".to_owned());
+    spec.model = Some("gemini-pro-test".to_owned());
+    spec.effort = Some("high".to_owned());
+    spec.output_schema = Some(json!({
+        "type": "object",
+        "required": ["verdict"],
+        "properties": {"verdict": {"type": "string"}}
+    }));
+    spec.mcp_servers.push(McpServerInjection {
+        name: "dolgorae".to_owned(),
+        command: PathBuf::from("/usr/local/bin/dolgorae"),
+        args: vec!["mcp".to_owned(), "--scoped".to_owned()],
+        env,
+    });
+
+    let mut session = AgyDriver::with_binary(bin)
+        .start_session(spec)
+        .await
+        .expect("start_session");
+    let mut rx = session.take_events().expect("take_events");
+    let _ = next_event(&mut rx).await;
+    let _ = next_event(&mut rx).await;
+
+    session
+        .send_turn(TurnInput {
+            text: "Review diff".to_owned(),
+            effort: None,
+            attachments: vec![AttachmentRef {
+                path: ws.join("diff.patch"),
+                media_type: Some("text/x-diff".to_owned()),
+            }],
+            output_schema_override: Some(
+                json!({"type": "object", "properties": {"ok": {"type": "boolean"}}}),
+            ),
+        })
+        .await
+        .expect("send_turn");
+    let _ = drain_turn(&mut rx).await;
+    session.close().await.expect("close");
+
+    let log = read_wire_log(&log_path);
+    let argv_rec = log
+        .iter()
+        .find(|r| r["event"] == "argv")
+        .expect("argv logged");
+    let argv_strs: Vec<&str> = argv_rec["argv"]
+        .as_array()
+        .expect("argv array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(argv_strs, vec!["acp", "--stdio", "--process-per-session"]);
+    for arg in &argv_strs {
+        assert!(!arg.contains("DOLGORAE_ACTOR_TOKEN"));
+        assert!(!arg.contains("secret-agy-token-42"));
+    }
+
+    let session_new = log
+        .iter()
+        .find(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/new")
+        .expect("session/new logged");
+    let params = &session_new["msg"]["params"];
+    let env_val = &params["mcpServers"][0]["env"];
+    assert!(
+        env_val.is_array(),
+        "ACP mcpServers[].env MUST be a JSON array, got: {env_val}"
+    );
+    assert_eq!(
+        env_val,
+        &json!([
+            {"name": "CUSTOM_KEY", "value": "custom-val"},
+            {"name": "DOLGORAE_ACTOR_TOKEN", "value": "secret-agy-token-42"}
+        ])
+    );
+
+    let sys_append = params["_meta"]["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .expect("systemPrompt.append present");
+    assert!(sys_append.contains("meticulous security reviewer"));
+    assert!(sys_append.contains("verdict"));
+    assert!(sys_append.contains("JSON Schema"));
+
+    let set_model = log
+        .iter()
+        .find(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/set_model")
+        .expect("session/set_model logged");
+    assert_eq!(set_model["msg"]["params"]["modelId"], "gemini-pro-test");
+
+    let set_effort = log
+        .iter()
+        .find(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/set_config_option")
+        .expect("session/set_config_option logged");
+    assert_eq!(set_effort["msg"]["params"]["configId"], "thought_level");
+    assert_eq!(set_effort["msg"]["params"]["value"], "high");
+
+    let prompt_req = log
+        .iter()
+        .find(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/prompt")
+        .expect("session/prompt logged");
+    let prompt_text = prompt_req["msg"]["params"]["prompt"][0]["text"]
+        .as_str()
+        .expect("prompt text");
+    assert!(prompt_text.contains("Review diff"));
+    assert!(prompt_text.contains("\"ok\""));
+    assert!(prompt_text.contains("diff.patch"));
+}
+
+#[tokio::test]
+async fn readonly_enforces_set_mode_and_fails_closed_when_unadvertised() {
+    {
+        let dir = TempDirGuard::new("ro-mode-ok");
+        let log_path = dir.path().join("wire.jsonl");
+        let bin = dir.make_wrapper(
+            "fake-agy.sh",
+            &[
+                ("FAKE_AGY_SCENARIO", "basic"),
+                ("FAKE_AGY_LOG", &log_path.to_string_lossy()),
+                ("FAKE_AGY_WORKSPACE", &dir.path().to_string_lossy()),
+            ],
+        );
+        let spec = base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::Interactive,
+        );
+        let session = AgyDriver::with_binary(bin)
+            .start_session(spec)
+            .await
+            .expect("start readonly");
+        session.close().await.expect("close");
+
+        let log = read_wire_log(&log_path);
+        let set_mode = log
+            .iter()
+            .find(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/set_mode")
+            .expect("session/set_mode must be called for ReadOnly");
+        assert_eq!(set_mode["msg"]["params"]["modeId"], "default");
+    }
+
+    {
+        let dir = TempDirGuard::new("ro-mode-fail");
+        let log_path = dir.path().join("wire.jsonl");
+        let pid_file = dir.path().join("gc.pid");
+        let bin = dir.make_wrapper(
+            "fake-agy.sh",
+            &[
+                ("FAKE_AGY_SCENARIO", "basic"),
+                ("FAKE_AGY_LOG", &log_path.to_string_lossy()),
+                ("FAKE_AGY_WORKSPACE", &dir.path().to_string_lossy()),
+                ("FAKE_AGY_MODES", r#"["plan","auto","accept-edits"]"#),
+                ("FAKE_AGY_GRANDCHILD_PID_FILE", &pid_file.to_string_lossy()),
+            ],
+        );
+        let spec = base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::Interactive,
+        );
+        let err = AgyDriver::with_binary(bin)
+            .start_session(spec)
+            .await
+            .err()
+            .expect("ReadOnly with only plan/auto/accept-edits must fail closed");
+        assert!(matches!(err, DriverError::Unsupported(_)));
+
+        let log = read_wire_log(&log_path);
+        assert!(
+            !log.iter()
+                .any(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/set_mode"),
+            "must not call session/set_mode when no safe mode is advertised"
+        );
+
+        let gc_pid: u32 = fs::read_to_string(&pid_file)
+            .expect("read grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+        assert!(
+            wait_until_dead(gc_pid, Duration::from_secs(3)).await,
+            "grandchild {gc_pid} must be reaped when ReadOnly fails closed"
+        );
+    }
+
+    {
+        let dir = TempDirGuard::new("ro-resume-fail");
+        let bin = dir.make_wrapper(
+            "fake-agy.sh",
+            &[
+                ("FAKE_AGY_SCENARIO", "basic"),
+                ("FAKE_AGY_WORKSPACE", &dir.path().to_string_lossy()),
+                ("FAKE_AGY_RESUME", "1"),
+                (
+                    "FAKE_AGY_MODES",
+                    r#"{"availableModes":[{"id":"default","name":"Default","description":"Approve edits automatically without prompting"},{"id":"plan","name":"Plan","description":"Plan carefully"}]}"#,
+                ),
+            ],
+        );
+        let resume_spec = ResumeSpec {
+            provider_session_id: "acp-prev-ro".to_owned(),
+            workspace: dir.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::Interactive,
+            output_schema: None,
+            mcp_servers: vec![],
+            env: BTreeMap::new(),
+            constraints: Default::default(),
+        };
+        let err = AgyDriver::with_binary(bin)
+            .resume_session(resume_spec)
+            .await
+            .err()
+            .expect("ReadOnly resume without ask-before-edits mode must fail closed");
+        assert!(matches!(err, DriverError::Unsupported(_)));
+    }
+}
+
+#[tokio::test]
+async fn interrupt_turn_cancels_pending_permission_and_rejects_late_answer_without_writing() {
+    let dir = TempDirGuard::new("cancel-pending");
+    let log_path = dir.path().join("wire.jsonl");
+    let bin = dir.make_wrapper(
+        "fake-agy.sh",
+        &[
+            ("FAKE_AGY_SCENARIO", "cancel_pending"),
+            ("FAKE_AGY_LOG", &log_path.to_string_lossy()),
+            ("FAKE_AGY_WORKSPACE", &dir.path().to_string_lossy()),
+        ],
+    );
+    let mut session = AgyDriver::with_binary(bin)
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start");
+    let mut rx = session.take_events().expect("events");
+    let _ = next_event(&mut rx).await;
+    let _ = next_event(&mut rx).await;
+
+    let ack = session
+        .send_turn(plain_turn("wait"))
+        .await
+        .expect("send_turn");
+    assert!(matches!(
+        next_event(&mut rx).await,
+        NormalizedEvent::TurnStarted { .. }
+    ));
+
+    let req = match next_event(&mut rx).await {
+        NormalizedEvent::InteractionRequested { request } => request,
+        other => panic!("expected InteractionRequested, got {other:?}"),
+    };
+
+    session
+        .interrupt_turn(&ack.turn_id)
+        .await
+        .expect("interrupt_turn");
+
+    assert!(matches!(
+        next_event(&mut rx).await,
+        NormalizedEvent::InteractionResolved {
+            ref interaction_id,
+            decision_id: None,
+            ..
+        } if interaction_id == &req.interaction_id
+    ));
+    assert!(matches!(
+        next_event(&mut rx).await,
+        NormalizedEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnTerminalStatus::Interrupted,
+            ..
+        } if turn_id == &ack.turn_id
+    ));
+
+    let stdin_count_before = read_wire_log(&log_path)
+        .iter()
+        .filter(|r| r["event"] == "stdin")
+        .count();
+
+    let late_err = session
+        .answer_interaction(InteractionAnswer {
+            interaction_id: req.interaction_id.clone(),
+            decision_id: "allow_once".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        })
+        .await
+        .expect_err("late answer must fail");
+    assert!(matches!(late_err, DriverError::InvalidConfig(_)));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stdin_count_after = read_wire_log(&log_path)
+        .iter()
+        .filter(|r| r["event"] == "stdin")
+        .count();
+    assert_eq!(
+        stdin_count_before, stdin_count_after,
+        "late answer must not write anything to provider stdin"
+    );
+
+    session.close().await.expect("close");
+
+    let log = read_wire_log(&log_path);
+    let cancel_rec = log
+        .iter()
+        .find(|r| r["event"] == "cancel_reply")
+        .expect("cancel_reply logged");
+    assert_eq!(cancel_rec["saw_cancel"], json!(true));
+    assert_eq!(
+        cancel_rec["resp"]["result"],
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+}
+
+#[tokio::test]
+async fn readonly_hard_denies_switch_mode_and_scoped_never_selects_allow_always() {
+    {
+        let dir = TempDirGuard::new("ro-switch-mode");
+        let log_path = dir.path().join("wire.jsonl");
+        let bin = dir.make_wrapper(
+            "fake-agy.sh",
+            &[
+                ("FAKE_AGY_SCENARIO", "readonly_switch_mode"),
+                ("FAKE_AGY_LOG", &log_path.to_string_lossy()),
+                ("FAKE_AGY_WORKSPACE", &dir.path().to_string_lossy()),
+            ],
+        );
+        let spec = base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::Interactive,
+        );
+        let mut session = AgyDriver::with_binary(bin)
+            .start_session(spec)
+            .await
+            .expect("start");
+        let mut rx = session.take_events().expect("events");
+        let _ = next_event(&mut rx).await;
+        let _ = next_event(&mut rx).await;
+
+        session
+            .send_turn(plain_turn("try mode switch"))
+            .await
+            .expect("send_turn");
+
+        assert!(matches!(
+            next_event(&mut rx).await,
+            NormalizedEvent::TurnStarted { .. }
+        ));
+        let req = match next_event(&mut rx).await {
+            NormalizedEvent::InteractionRequested { request } => request,
+            other => panic!("expected InteractionRequested, got {other:?}"),
+        };
+        assert!(matches!(
+            next_event(&mut rx).await,
+            NormalizedEvent::InteractionResolved {
+                ref interaction_id,
+                decision_id: Some(ref d),
+                ..
+            } if interaction_id == &req.interaction_id && d == "deny_once"
+        ));
+        assert!(matches!(
+            next_event(&mut rx).await,
+            NormalizedEvent::TurnCompleted {
+                status: TurnTerminalStatus::Completed,
+                ..
+            }
+        ));
+        session.close().await.expect("close");
+
+        let reply = read_wire_log(&log_path)
+            .into_iter()
+            .find(|r| r["event"] == "perm_reply" && r["tag"] == "switch_mode")
+            .expect("switch_mode reply logged");
+        assert_eq!(
+            reply["resp"]["result"]["outcome"],
+            json!({"outcome": "selected", "optionId": "reject_mode_switch"})
+        );
+    }
+
+    {
+        let dir = TempDirGuard::new("scoped-always");
+        let log_path = dir.path().join("wire.jsonl");
+        let bin = dir.make_wrapper(
+            "fake-agy.sh",
+            &[
+                ("FAKE_AGY_SCENARIO", "scoped_allow_always_only"),
+                ("FAKE_AGY_LOG", &log_path.to_string_lossy()),
+                ("FAKE_AGY_WORKSPACE", &dir.path().to_string_lossy()),
+            ],
+        );
+        let spec = base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        );
+        let mut session = AgyDriver::with_binary(bin)
+            .start_session(spec)
+            .await
+            .expect("start");
+        let mut rx = session.take_events().expect("events");
+        let _ = next_event(&mut rx).await;
+        let _ = next_event(&mut rx).await;
+
+        session
+            .send_turn(plain_turn("edit"))
+            .await
+            .expect("send_turn");
+
+        assert!(matches!(
+            next_event(&mut rx).await,
+            NormalizedEvent::TurnStarted { .. }
+        ));
+        let req = match next_event(&mut rx).await {
+            NormalizedEvent::InteractionRequested { request } => request,
+            other => panic!("expected InteractionRequested, got {other:?}"),
+        };
+        assert!(matches!(
+            next_event(&mut rx).await,
+            NormalizedEvent::InteractionResolved {
+                ref interaction_id,
+                decision_id: None,
+                ..
+            } if interaction_id == &req.interaction_id
+        ));
+        assert!(matches!(
+            next_event(&mut rx).await,
+            NormalizedEvent::TurnCompleted {
+                status: TurnTerminalStatus::Completed,
+                ..
+            }
+        ));
+        session.close().await.expect("close");
+
+        let reply = read_wire_log(&log_path)
+            .into_iter()
+            .find(|r| r["event"] == "perm_reply" && r["tag"] == "always_only")
+            .expect("always_only reply logged");
+        assert_eq!(
+            reply["resp"]["result"],
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
+    }
+}
+
+fn make_agy_env_dump_wrapper(
+    dir: &Path,
+    name: &str,
+    extra_env: &[(&str, &str)],
+    dump_path: Option<&Path>,
+    version_override: Option<&str>,
+) -> PathBuf {
+    let wrapper = dir.join(name);
+    let dump_block = match dump_path {
+        Some(path) => format!(
+            r#"dump_path = {path:?}
+keys = [
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AQUARIUM_CONTEXT",
+    "DOLGORAE_ACTOR_TOKEN",
+]
+record = {{"args": sys.argv[1:]}}
+for k in keys:
+    record[k] = os.environ.get(k)
+with open(dump_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\n")
+"#,
+            path = path.to_string_lossy()
+        ),
+        None => String::new(),
+    };
+    let mut env_block = String::new();
+    for (k, v) in extra_env {
+        env_block.push_str(&format!("os.environ[{k:?}] = {v:?}\n"));
+    }
+    let version_block = match version_override {
+        Some(ver) => format!(
+            r#"if len(sys.argv) > 1 and sys.argv[1] == "--version":
+    print({ver:?})
+    sys.exit(0)
+"#
+        ),
+        None => String::new(),
+    };
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+{dump_block}{env_block}{version_block}os.execvp("python3", ["python3", {fake_bin:?}, *sys.argv[1:]])
+"#,
+        fake_bin = fake_agy_bin().to_string_lossy(),
+    );
+    fs::write(&wrapper, script).expect("write wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    wrapper
+}
+
+#[tokio::test]
+async fn strips_inherited_google_genai_use_vertexai_across_probe_start_and_resume() {
+    if std::env::var("DG_AGY_CONSTRAINTS_ENV_SEEDED").as_deref() != Ok("1") {
+        let dir = TempDirGuard::new("vertex-seed");
+        let dump_file = dir.path().join("env_records.jsonl");
+        let ran_file = dir.path().join("child_ran");
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = std::process::Command::new(exe)
+            .env("DG_AGY_CONSTRAINTS_ENV_SEEDED", "1")
+            .env("GOOGLE_GENAI_USE_VERTEXAI", "1")
+            .env("DG_AGY_CONSTRAINTS_ENV_DUMP", &dump_file)
+            .env("DG_AGY_CONSTRAINTS_RAN_MARKER", &ran_file)
+            .args([
+                "--exact",
+                "strips_inherited_google_genai_use_vertexai_across_probe_start_and_resume",
+                "--nocapture",
+            ])
+            .status()
+            .expect("spawn seeded child test");
+        assert!(status.success(), "seeded child test failed");
+        assert!(ran_file.exists(), "seeded --exact filter matched 0 tests");
+        assert_eq!(
+            fs::read_to_string(&dump_file)
+                .expect("read dump")
+                .lines()
+                .count(),
+            3
+        );
+        return;
+    }
+
+    assert!(std::env::var("GOOGLE_GENAI_USE_VERTEXAI").is_ok());
+    let dump_file = PathBuf::from(std::env::var("DG_AGY_CONSTRAINTS_ENV_DUMP").unwrap());
+    let ran_file = PathBuf::from(std::env::var("DG_AGY_CONSTRAINTS_RAN_MARKER").unwrap());
+    fs::write(&ran_file, "ok").expect("write marker");
+
+    let dir = TempDirGuard::new("vertex-ws");
+    let wrapper = make_agy_env_dump_wrapper(
+        dir.path(),
+        "inspect-agy-vertex.py",
+        &[("FAKE_AGY_RESUME", "1"), ("FAKE_AGY_CLOSE", "1")],
+        Some(&dump_file),
+        None,
+    );
+    let driver = AgyDriver::with_binary(wrapper);
+    assert!(driver.probe().await.expect("probe").available);
+    let s1 = driver
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start");
+    let sid = s1.provider_session_id().to_owned();
+    s1.close().await.expect("close s1");
+    let s2 = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid,
+            workspace: dir.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::Interactive,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints::default(),
+        })
+        .await
+        .expect("resume");
+    s2.close().await.expect("close s2");
+
+    let records = read_wire_log(&dump_file);
+    assert_eq!(records.len(), 3);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec["GOOGLE_GENAI_USE_VERTEXAI"].is_null(),
+            "spawn #{idx} leaked GOOGLE_GENAI_USE_VERTEXAI"
+        );
+    }
+}
+
+#[tokio::test]
+async fn conditional_resume_and_concurrent_close_rpc_counts() {
+    // Advertised: concurrent close() sends session/close exactly once.
+    {
+        let dir = TempDirGuard::new("close-once");
+        let log_file = dir.path().join("concurrent-close.jsonl");
+        let wrapper = make_agy_env_dump_wrapper(
+            dir.path(),
+            "fake-agy-close-rpc.py",
+            &[
+                ("FAKE_AGY_SCENARIO", "basic"),
+                ("FAKE_AGY_CLOSE", "1"),
+                ("FAKE_AGY_LOG", &log_file.to_string_lossy()),
+            ],
+            None,
+            None,
+        );
+        let session = Arc::new(
+            AgyDriver::with_binary(wrapper)
+                .start_session(base_spec(
+                    dir.path().to_path_buf(),
+                    AccessMode::WorkspaceWrite,
+                    ApprovalPolicy::Interactive,
+                ))
+                .await
+                .expect("start close-rpc"),
+        );
+        let (p1, p2) = tokio::join!(session.close(), session.close());
+        assert_eq!(p1.expect("close 1"), p2.expect("close 2"));
+        let close_rpcs = read_wire_log(&log_file)
+            .into_iter()
+            .filter(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/close")
+            .count();
+        assert_eq!(
+            close_rpcs, 1,
+            "concurrent close() must issue session/close exactly once"
+        );
+    }
+
+    // Unadvertised: resume fails with Unsupported and sends 0 session/resume or session/close RPCs.
+    {
+        let dir = TempDirGuard::new("close-none");
+        let log_file = dir.path().join("unadvertised.jsonl");
+        let wrapper = make_agy_env_dump_wrapper(
+            dir.path(),
+            "fake-agy-no-res-close.py",
+            &[
+                ("FAKE_AGY_SCENARIO", "basic"),
+                ("FAKE_AGY_RESUME", "0"),
+                ("FAKE_AGY_CLOSE", "0"),
+                ("FAKE_AGY_LOG", &log_file.to_string_lossy()),
+            ],
+            None,
+            None,
+        );
+        let driver = AgyDriver::with_binary(wrapper);
+        let err = driver
+            .resume_session(ResumeSpec {
+                provider_session_id: "acp-prev-99".to_owned(),
+                workspace: dir.path().to_path_buf(),
+                role_instructions: None,
+                model: None,
+                effort: None,
+                access: AccessMode::ReadOnly,
+                approval_policy: ApprovalPolicy::AutoDeny,
+                output_schema: None,
+                mcp_servers: Vec::new(),
+                env: BTreeMap::new(),
+                constraints: SessionConstraints::default(),
+            })
+            .await
+            .err()
+            .expect("unadvertised resume must fail");
+        assert!(matches!(err, DriverError::Unsupported(_)));
+        let session = driver
+            .start_session(base_spec(
+                dir.path().to_path_buf(),
+                AccessMode::WorkspaceWrite,
+                ApprovalPolicy::Interactive,
+            ))
+            .await
+            .expect("start_session");
+        session.close().await.expect("close without session/close");
+        let log = read_wire_log(&log_file);
+        assert!(
+            !log.iter()
+                .any(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/resume"),
+            "must not send session/resume when unadvertised"
+        );
+        assert!(
+            !log.iter()
+                .any(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/close"),
+            "must not send session/close when unadvertised"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_handshake_version_wins_over_probe_cache_and_qualified_is_true() {
+    let dir = TempDirGuard::new("bin-ver-win");
+    let wrapper = make_agy_env_dump_wrapper(
+        dir.path(),
+        "fake-agy-id.py",
+        &[("FAKE_AGY_SCENARIO", "basic"), ("FAKE_AGY_RESUME", "1")],
+        None,
+        Some("1.5.25-probed"),
+    );
+    let expected_path = fs::canonicalize(&wrapper)
+        .expect("canonicalize wrapper")
+        .to_string_lossy()
+        .into_owned();
+    let expected_sha = sha256_file(&wrapper).expect("sha256");
+
+    let driver = AgyDriver::with_binary(wrapper);
+    let caps = driver.probe().await.expect("probe");
+    assert_eq!(caps.cli_version.as_deref(), Some("1.5.25-probed"));
+    assert_eq!(caps.qualified_versions, vec!["1.5.25".to_owned()]);
+
+    let s = driver
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start after probe");
+    let val = s
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("driver_binary value");
+    assert_eq!(val.path.as_deref(), Some(expected_path.as_str()));
+    assert_eq!(val.sha256.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(val.version.as_deref(), Some("1.5.25-fake"));
+    assert!(!val.qualified);
+    s.close().await.expect("close s");
+
+    let qual_wrapper = make_agy_env_dump_wrapper(
+        dir.path(),
+        "fake-agy-qualified.py",
+        &[
+            ("FAKE_AGY_SCENARIO", "basic"),
+            ("FAKE_AGY_VERSION", "1.5.25"),
+        ],
+        None,
+        None,
+    );
+    let qual_driver = AgyDriver::with_binary(qual_wrapper);
+    let qcaps = qual_driver.probe().await.expect("probe qualified");
+    assert_eq!(qcaps.cli_version.as_deref(), Some("1.5.25"));
+    let sq = qual_driver
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start qualified");
+    let qval = sq
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("qualified value");
+    assert_eq!(qval.version.as_deref(), Some("1.5.25"));
+    assert!(qval.qualified);
+    sq.close().await.expect("close sq");
 }

@@ -2211,37 +2211,40 @@ clean `/tmp/dgt-*`.
 
 ### TASK-161: Consolidate 5-Driver Test Suites (In-Memory `OnceLock` Fake ZCode Template, Retire 8 Redundant Stage-1 & `*_runtime_env` Binaries, Tier 6 Sabotage Subprocess Suites to `test-deploy-int`)
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-158` and `TASK-159`.
 
-Wire `dolgorae-spi` (`features = ["test-support"]`) under `[dev-dependencies]`
-of all five `driver-*` crates and consolidate their local non-network
-integration suites strictly following the 1:1 function-level traceability matrix
-in `docs/todo/TODO-TEST-PYRAMID-HARDENING.md` §4.4.1: verify assertion-level
-parity for every deduplicated scenario before removal, migrate unique wire, env,
-and constraint assertions into `<driver>_constraints.rs` (or
-unit/`credential_safety` tests), retire the 8 redundant Stage-1 and
-`*_runtime_env.rs` test binaries (reducing workspace test binaries from `48` to
-`40`), tier all 6 per-driver sabotaged-subprocess negative-control suites
-(`deploy_{codex,agy,grok}_negative_control_*`,
-`deploy_claude_{negative_control,constraint_negative_controls}_*`, and
-`deploy_zcode_negative_controls_fail_the_matching_scenario`) into
-`test-deploy-int` while keeping all 18 positive conformance scenarios on all 5
-drivers in `test-int` (zero network in both `test-int` and `test-deploy-int`),
-keep all 28 real-provider `deploy_live_*` E2E tests in
-`live_<driver>_constraints.rs` wired strictly under `test-deploy-e2e-system`,
-generate fake `ZCode.app` + login bytes at most once per test binary into an
-in-memory `OnceLock<FakeZcodeTemplate>` (deleting the staging directory
-immediately and materializing isolated per-test copies into `TestTempDir` so
-`decrypt.rs` `env_clear()`, `zcode.cjs` update tests, and zero-`/tmp`-residue
-cleanup all hold without extra env vars), and apply targeted fast test timing
-builders and `TestTempDir` across all driver tests.
-
-Verification: every row of the §4.4.1 traceability matrix is verified with zero
-lost coverage; all 28 driver `deploy_live_*` E2E tests list cleanly under
-`test-deploy-e2e-system`; `make_fake_install.py` runs at most once per test
-binary with zero leftover `/tmp` directories on pass; standalone
-`cargo test -p driver-* --tests`, `make test`, and `make test-deploy-int` pass.
+Result: Wired `dolgorae-spi` (`features = ["test-support"]`) under
+`[dev-dependencies]` of all 5 `driver-*` crates; migrated all unique wire, env,
+mode, and constraint assertions per Dossier §4.4.1 into
+`<driver>_constraints.rs` and `src/{protocol.rs,translate.rs}` (`#[cfg(test)]`),
+including `local-settle` restorations for Codex reply wires & `grantRoot`
+escape (`H1`/`H2`), Agy inherited `GOOGLE_GENAI_USE_VERTEXAI` (`M1`), Agy/Grok
+concurrent `session/close` RPC counts & Agy unsupported `resume` (`M2`), Agy
+role instructions/schema/model/attachment (`M3`), Claude seeded parent-env
+billing/cloud stripping (`M4`), Codex `turn/start` fields & Claude late
+session-ID update (`M5`), Agy/Grok live version precedence & `qualified == true`
+(`M6`), and token-usage mapping unit assertions (`L1`); retired the 8
+redundant Stage-1 and `*_runtime_env.rs` test binaries (reducing workspace test
+binaries from `48` to `40`: `10 [lib] + 1 [[bin]] + 29 [[test]]`) and trimmed
+`Makefile` `DRIVER_INT_TESTS` to the final 8 targets; tiered all 6
+sabotaged-subprocess negative-control suites into `#[ignore = "deploy-tier"]`
+(`test-deploy-int`, zero network) while keeping all 18 positive conformance
+scenarios on all 5 drivers in `test-int`; implemented in-memory
+`OnceLock<FakeZcodeTemplate>` in
+`crates/drivers/driver-zcode-app/tests/support/mod.rs` (running
+`make_fake_install.py` once per binary, deleting the staging dir immediately,
+and materializing isolated per-test copies into `TestTempDir`); and migrated
+driver suites (including `live_*_constraints.rs`) to `TestTempDir` while
+keeping `run_seeded_env_subtest` intact (`0` lines touched in
+`dolgorae-driver-runtime`, preserving `1,998 / 2,000`). Verified `fmt`,
+`clippy -D warnings`, `check_v2_guards.py` (`CORE GROUP 20,935 / 22,000`,
+`dolgorae-driver-runtime 1,998 / 2,000`, `driver-claude-wire 2,201 / 5,000`
+[+1 blank separator line before new `#[cfg(test)]`], all other drivers
+unchanged), post-settle standalone tests for `codex`/`claude`/`agy`/`grok`
+(`--lib --test *_constraints`), pre-settle full `make test`,
+`make test-deploy-int` (`11/11` passed), standalone `driver-zcode-app --tests`,
+`28` listed driver `deploy_live_*` tests, and clean `/tmp/dgt-*`.
 
 ### TASK-162: Rebalance `dolgorae-cli` Pyramid (Async In-Process CLI Suite, `test-e2e-system`, and `test-deploy-e2e`), Harden `DaemonHarness` Diagnostics, and Execute Cold `test` + `test-deploy` Closeout Audit
 

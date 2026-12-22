@@ -563,3 +563,72 @@ fn parse_usage(frame: &Value) -> Option<UsageMetrics> {
     };
     (m != UsageMetrics::default()).then_some(m)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_assistant_block_ignored_and_unknown_error_code_preserved() {
+        let mut calls = HashMap::new();
+        let (text, evs) = parse_assistant_blocks(
+            &json!({
+                "message": {
+                    "content": [
+                        {"type": "vendor_future_block", "data": 123},
+                        {"type": "text", "text": "hello"}
+                    ]
+                }
+            }),
+            "t1",
+            &mut calls,
+        );
+        assert_eq!(text, "hello");
+        assert!(evs.is_empty());
+
+        let ev = parse_error_frame(
+            &json!({"error_code": "vendor_future_fault", "message": "boom"}),
+            Some("t1".into()),
+        );
+        assert!(matches!(
+            ev,
+            NormalizedEvent::Error {
+                error_kind: DriverErrorKind::ProviderErrorUnknown,
+                native_code: Some(code),
+                ..
+            } if code == "vendor_future_fault"
+        ));
+    }
+
+    #[test]
+    fn result_usage_maps_cached_reasoning_and_cost() {
+        let evs = parse_result_events(
+            &json!({
+                "subtype": "success",
+                "is_error": false,
+                "result": "ok",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 45,
+                    "cache_read_input_tokens": 15,
+                    "reasoning_tokens": 9
+                },
+                "total_cost_usd": 0.0042
+            }),
+            "t1",
+            "",
+            false,
+        );
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            NormalizedEvent::Usage { turn_id: Some(tid), metrics }
+                if tid == "t1"
+                    && metrics.input_tokens == Some(120)
+                    && metrics.output_tokens == Some(45)
+                    && metrics.cached_input_tokens == Some(15)
+                    && metrics.reasoning_tokens == Some(9)
+                    && metrics.total_cost_usd == Some(0.0042)
+        )));
+    }
+}

@@ -4,17 +4,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use dolgorae_driver_runtime::sha256_file;
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AttachedMcpServer, AuthMode, ConfigIsolationGroup1,
-    ConfigIsolationReport, Constraint, DriverError, DriverErrorKind, EffectiveAuthMode,
-    EffectiveSetting, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer, InteractionKind,
-    McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent, OutputSchemaReport,
-    ReadScope, ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, ToolSurfaceConstraint,
-    ToolSurfaceEnforcer, ToolSurfaceForm, TurnInput, WriteScope,
+    ConfigIsolationReport, Constraint, DeniedToolRequest, DriverError, DriverErrorKind,
+    EffectiveAuthMode, EffectiveSetting, INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer,
+    InteractionKind, McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent,
+    OutputSchemaReport, ReadScope, ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence,
+    ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, ToolSurfaceEnforcer,
+    ToolSurfaceForm, TurnInput, WriteScope,
 };
 use driver_codex_app::CodexDriver;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 fn fake_codex_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -22,21 +23,13 @@ fn fake_codex_bin() -> PathBuf {
         .join("fake_codex.py")
 }
 
-struct TempDir(PathBuf);
+struct TempDir(TestTempDir);
 impl TempDir {
     fn new(label: &str) -> Self {
-        let p =
-            std::env::temp_dir().join(format!("dolgorae-codex-c124-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&p).expect("mkdir");
-        Self(p)
+        Self(TestTempDir::new(label))
     }
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -2314,4 +2307,676 @@ async fn task127_config_read_plugin_filter_and_user_agent_version_parity() {
         json!({ "_default": { "enabled": false } })
     );
     s_fb.close().await.expect("close fb");
+}
+
+fn read_jsonl_log(path: &Path) -> Vec<Value> {
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid jsonl"))
+        .collect()
+}
+
+async fn drain_turn_events(rx: &mut dolgorae_spi::EventReceiver) -> Vec<NormalizedEvent> {
+    let mut events = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for event")
+            .expect("event channel closed unexpectedly");
+        let done = matches!(ev, NormalizedEvent::TurnCompleted { .. });
+        events.push(ev);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+#[tokio::test]
+async fn mcp_actor_token_passed_via_stdin_never_in_argv() {
+    let dir = TempDir::new("mcp-secret");
+    let log = dir.path().join("transcript.jsonl");
+    let wrapper = make_wrapper(
+        dir.path(),
+        "fake-codex-wrapper.sh",
+        &[("FAKE_CODEX_LOG", log.to_str().unwrap())],
+    );
+    let secret_token = "SUPER_SECRET_ACTOR_TOKEN_991122";
+
+    let mut env = BTreeMap::new();
+    env.insert("DOLGORAE_ACTOR_TOKEN".to_owned(), secret_token.to_owned());
+
+    let mut spec = base_spec(
+        dir.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::Interactive,
+    );
+    spec.mcp_servers.push(McpServerInjection {
+        name: "dolgorae".to_owned(),
+        command: PathBuf::from("/usr/local/bin/dolgorae"),
+        args: vec!["mcp".to_owned(), "--scoped".to_owned()],
+        env,
+    });
+
+    let driver = CodexDriver::with_binary(wrapper);
+    let session = driver.start_session(spec).await.expect("start session");
+    session.close().await.expect("close");
+
+    let transcript = read_jsonl_log(&log);
+    let argv_record = transcript
+        .iter()
+        .find(|v| v["dir"] == "argv")
+        .expect("argv recorded");
+    let argv_str = serde_json::to_string(argv_record).expect("serialize argv");
+    assert!(
+        !argv_str.contains(secret_token),
+        "DOLGORAE_ACTOR_TOKEN must NEVER appear in spawned argv: {argv_str}"
+    );
+    assert!(
+        !argv_str.contains("mcp_servers"),
+        "mcp_servers must NOT be passed in argv: {argv_str}"
+    );
+
+    let thread_start = transcript
+        .iter()
+        .find(|v| v["dir"] == "in" && v["msg"]["method"] == "thread/start")
+        .expect("thread/start recorded");
+    assert_eq!(
+        thread_start["msg"]["params"]["config"]["mcp_servers"]["dolgorae"]["env"]["DOLGORAE_ACTOR_TOKEN"],
+        secret_token
+    );
+}
+
+#[tokio::test]
+async fn server_request_resolved_emits_none_and_rejects_late_answer_without_stdin_write() {
+    let dir = TempDir::new("resolved-race");
+    let log = dir.path().join("transcript.jsonl");
+    let wrapper = make_wrapper(
+        dir.path(),
+        "fake-codex-wrapper.sh",
+        &[("FAKE_CODEX_LOG", log.to_str().unwrap())],
+    );
+
+    let driver = CodexDriver::with_binary(wrapper);
+    let mut session = driver
+        .start_session(base_spec(
+            dir.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start session");
+    let mut rx = session.take_events().expect("take events");
+
+    session
+        .send_turn(TurnInput {
+            text: "server_resolved_race".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send_turn");
+
+    let events = drain_turn_events(&mut rx).await;
+    let interaction_id = events
+        .iter()
+        .find_map(|e| match e {
+            NormalizedEvent::InteractionRequested { request } => {
+                Some(request.interaction_id.clone())
+            }
+            _ => None,
+        })
+        .expect("interaction requested");
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::InteractionResolved {
+            interaction_id: iid,
+            decision_id: None,
+            ..
+        } if iid == &interaction_id
+    )));
+
+    let err = session
+        .answer_interaction(InteractionAnswer {
+            interaction_id,
+            decision_id: "allow_once".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        })
+        .await
+        .expect_err("late answer must fail");
+    assert!(matches!(err, DriverError::InvalidConfig(_)));
+
+    session.close().await.expect("close");
+
+    let transcript = read_jsonl_log(&log);
+    let any_reply_901 = transcript
+        .iter()
+        .any(|v| v["dir"] == "in" && v["msg"]["id"] == 901 && v["msg"]["method"].is_null());
+    assert!(
+        !any_reply_901,
+        "late answer must not write a reply for server-resolved request 901"
+    );
+}
+
+#[tokio::test]
+async fn task136_codex_extended_tool_activity_web_search_actions_mcp_and_declined() {
+    let dir = TempDir::new("t136-ext");
+    let log = dir.path().join("transcript.jsonl");
+    let wrapper = make_wrapper(
+        dir.path(),
+        "fake-codex-wrapper.sh",
+        &[("FAKE_CODEX_LOG", log.to_str().unwrap())],
+    );
+
+    let driver = CodexDriver::with_binary(wrapper);
+    let mut session = driver
+        .start_session(base_spec(
+            dir.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start_session");
+    let mut rx = session.take_events().expect("take_events");
+
+    session
+        .send_turn(TurnInput {
+            text: "tool_activity_extended".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send_turn");
+    let events = drain_turn_events(&mut rx).await;
+
+    // 1. commandExecution Started vs Completed with commandActions (read, search, listFiles).
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Started,
+            outcome: Some(ToolActivityOutcome::Started),
+            paths_read,
+            ..
+        } if item_id == "cmd-read-1"
+            && tool_name == "command_execution"
+            && paths_read == &vec!["README.md".to_owned()]
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            exit_status: Some(0),
+            paths_read,
+            paths_written,
+            query,
+            ..
+        } if item_id == "cmd-read-1"
+            && tool_name == "command_execution"
+            && paths_read == &vec!["README.md".to_owned(), "src".to_owned(), "docs".to_owned()]
+            && paths_written.is_empty()
+            && query.as_deref() == Some("wal")
+    )));
+
+    // 2. fileChange populates paths_written (including move_path) and keeps legacy paths.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            paths,
+            paths_read,
+            paths_written,
+            ..
+        } if item_id == "fc-write-1"
+            && tool_name == "file_change"
+            && paths == &vec!["src/old.rs".to_owned()]
+            && paths_read.is_empty()
+            && paths_written == &vec!["src/old.rs".to_owned(), "src/new.rs".to_owned()]
+    )));
+
+    // 3. mcpToolCall records mcp_server + tool_name without leaking arguments.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            mcp_server,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            ..
+        } if item_id == "mcp-call-1"
+            && tool_name == "lookup_spec"
+            && mcp_server.as_deref() == Some("docs_mcp")
+    )));
+    let serialized = serde_json::to_string(&events).unwrap();
+    assert!(
+        !serialized.contains("SUPER_SECRET_ARG"),
+        "MCP tool call arguments must not leak into ToolActivity"
+    );
+
+    // 4. webSearch (search with deduplicated results, openPage, findInPage).
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Started,
+            outcome: Some(ToolActivityOutcome::Started),
+            query,
+            ..
+        } if item_id == "ws-1"
+            && tool_name == "web_search"
+            && query.as_deref() == Some("sqlite wal mode")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Completed,
+            outcome: Some(ToolActivityOutcome::Completed),
+            query,
+            urls,
+            ..
+        } if item_id == "ws-1"
+            && tool_name == "web_search"
+            && query.as_deref() == Some("sqlite wal mode")
+            && urls == &vec![
+                "https://sqlite.org/wal.html".to_owned(),
+                "https://docs.rs/rusqlite".to_owned()
+            ]
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            urls,
+            ..
+        } if item_id == "ws-open-1"
+            && tool_name == "web_search"
+            && urls == &vec!["https://sqlite.org/wal.html".to_owned()]
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            query,
+            urls,
+            ..
+        } if item_id == "ws-find-1"
+            && tool_name == "web_search"
+            && query.as_deref() == Some("Connection")
+            && urls == &vec!["https://docs.rs/rusqlite".to_owned()]
+    )));
+
+    // 5. imageView populates paths and paths_read.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            paths,
+            paths_read,
+            paths_written,
+            ..
+        } if item_id == "img-1"
+            && tool_name == "image_view"
+            && paths == &vec!["assets/diagram.png".to_owned()]
+            && paths_read == &vec!["assets/diagram.png".to_owned()]
+            && paths_written.is_empty()
+    )));
+
+    // 6. Declined commandExecution (even with non-zero exitCode) & fileChange map to Failed + Denied,
+    //    while failed or non-zero exitCode without declined map to Failed + Failed with denied: None.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Failed,
+            outcome: Some(ToolActivityOutcome::Denied),
+            exit_status: Some(1),
+            denied: Some(DeniedToolRequest {
+                kind,
+                requested: Some(req),
+                reason: Some(reason),
+                ..
+            }),
+            ..
+        } if item_id == "cmd-declined-1"
+            && tool_name == "command_execution"
+            && kind == "command_execution"
+            && req == "rm -rf /tmp/forbidden"
+            && reason == "declined"
+    )));
+    for (expected_id, expected_exit) in [("cmd-failed-1", 1), ("cmd-nonzero-1", 2)] {
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NormalizedEvent::ToolActivity {
+                item_id,
+                tool_name,
+                status: ToolActivityStatus::Failed,
+                outcome: Some(ToolActivityOutcome::Failed),
+                exit_status: Some(code),
+                denied: None,
+                ..
+            } if item_id == expected_id
+                && tool_name == "command_execution"
+                && *code == expected_exit
+        )));
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::ToolActivity {
+            item_id,
+            tool_name,
+            status: ToolActivityStatus::Failed,
+            outcome: Some(ToolActivityOutcome::Denied),
+            denied: Some(DeniedToolRequest {
+                kind,
+                requested: Some(req),
+                reason: Some(reason),
+                ..
+            }),
+            ..
+        } if item_id == "fc-declined-1"
+            && tool_name == "file_change"
+            && kind == "file_change"
+            && req == "/etc/hosts"
+            && reason == "declined"
+    )));
+
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn interactive_all_and_readonly_file_reply_wire_payloads() {
+    // 1. interactive_all wire replies for request IDs 101-105.
+    {
+        let dir = TempDir::new("int-wire");
+        let log = dir.path().join("transcript.jsonl");
+        let wrapper = make_wrapper(
+            dir.path(),
+            "fake-codex-wrapper.sh",
+            &[("FAKE_CODEX_LOG", log.to_str().unwrap())],
+        );
+        let mut session = CodexDriver::with_binary(wrapper)
+            .start_session(base_spec(
+                dir.path(),
+                AccessMode::WorkspaceWrite,
+                ApprovalPolicy::Interactive,
+            ))
+            .await
+            .expect("start session");
+        let mut rx = session.take_events().expect("take events");
+        session
+            .send_turn(TurnInput {
+                text: "interactive_all".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            })
+            .await
+            .expect("send_turn");
+
+        let mut seen = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("event timeout")
+                .expect("channel open");
+            match ev {
+                NormalizedEvent::InteractionRequested { request } => match &request.kind {
+                    InteractionKind::CommandApproval { .. } => {
+                        seen.push("cmd");
+                        session
+                            .answer_interaction(InteractionAnswer {
+                                interaction_id: request.interaction_id,
+                                decision_id: "allow_once".to_owned(),
+                                answers: BTreeMap::new(),
+                                payload: None,
+                            })
+                            .await
+                            .expect("allow cmd");
+                    }
+                    InteractionKind::FileChangeApproval { .. } => {
+                        seen.push("file");
+                        session
+                            .answer_interaction(InteractionAnswer {
+                                interaction_id: request.interaction_id,
+                                decision_id: "deny_once".to_owned(),
+                                answers: BTreeMap::new(),
+                                payload: None,
+                            })
+                            .await
+                            .expect("deny file");
+                    }
+                    InteractionKind::PermissionRequest { .. } => {
+                        let ser = serde_json::to_string(&request).expect("ser");
+                        assert!(
+                            !ser.contains("SECRET_NATIVE_GRANT_PROFILE"),
+                            "native grant value leaked into SPI: {ser}"
+                        );
+                        seen.push("perm");
+                        session
+                            .answer_interaction(InteractionAnswer {
+                                interaction_id: request.interaction_id,
+                                decision_id: "allow_session".to_owned(),
+                                answers: BTreeMap::new(),
+                                payload: None,
+                            })
+                            .await
+                            .expect("allow perm");
+                    }
+                    InteractionKind::UserQuestion { .. } => {
+                        assert!(request.protected);
+                        seen.push("question");
+                        let mut answers = BTreeMap::new();
+                        answers.insert("q-secret".to_owned(), vec!["use-env".to_owned()]);
+                        session
+                            .answer_interaction(InteractionAnswer {
+                                interaction_id: request.interaction_id,
+                                decision_id: "submit".to_owned(),
+                                answers,
+                                payload: None,
+                            })
+                            .await
+                            .expect("submit question");
+                    }
+                    InteractionKind::McpElicitation { .. } => {
+                        seen.push("elicitation");
+                        session
+                            .answer_interaction(InteractionAnswer {
+                                interaction_id: request.interaction_id,
+                                decision_id: "allow_once".to_owned(),
+                                answers: BTreeMap::new(),
+                                payload: Some(json!({"confirmed": true})),
+                            })
+                            .await
+                            .expect("accept elicitation");
+                    }
+                    other => panic!("unexpected kind: {other:?}"),
+                },
+                NormalizedEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(seen, vec!["cmd", "file", "perm", "question", "elicitation"]);
+
+        let transcript = read_jsonl_log(&log);
+        let reply = |id: i64| -> Value {
+            transcript
+                .iter()
+                .find(|v| v["dir"] == "in" && v["msg"]["id"] == id && v["msg"]["method"].is_null())
+                .expect("reply logged")["msg"]["result"]
+                .clone()
+        };
+        assert_eq!(reply(101)["decision"], "accept");
+        assert_eq!(reply(102)["decision"], "decline");
+        assert_eq!(reply(103)["scope"], "session");
+        assert_eq!(
+            reply(103)["permissions"]["opaqueNativeToken"],
+            "SECRET_NATIVE_GRANT_PROFILE"
+        );
+        assert_eq!(
+            reply(104)["answers"]["q-secret"]["answers"],
+            json!(["use-env"])
+        );
+        assert_eq!(reply(105)["action"], "accept");
+        assert_eq!(reply(105)["content"], json!({"confirmed": true}));
+        session.close().await.expect("close");
+    }
+
+    // 2. readonly_file wire replies for 301, 302, 303 (-32601), 304 across both policies.
+    for policy in [
+        ApprovalPolicy::Interactive,
+        ApprovalPolicy::AutoApproveScoped,
+    ] {
+        let dir = TempDir::new("ro-wire");
+        let log = dir.path().join("transcript.jsonl");
+        let wrapper = make_wrapper(
+            dir.path(),
+            "fake-codex-wrapper.sh",
+            &[("FAKE_CODEX_LOG", log.to_str().unwrap())],
+        );
+        let mut session = CodexDriver::with_binary(wrapper)
+            .start_session(base_spec(dir.path(), AccessMode::ReadOnly, policy))
+            .await
+            .expect("start readonly");
+        let mut rx = session.take_events().expect("take events");
+        session
+            .send_turn(TurnInput {
+                text: "readonly_file".to_owned(),
+                effort: None,
+                attachments: Vec::new(),
+                output_schema_override: None,
+            })
+            .await
+            .expect("send_turn");
+        let events = drain_turn_events(&mut rx).await;
+        let denied_count = events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                NormalizedEvent::InteractionResolved { decision_id: Some(d), .. } if d == "deny_once"
+            ))
+            .count();
+        assert_eq!(denied_count, 3);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NormalizedEvent::Unknown { event_type, .. } if event_type == "vendor/unknownReverseRequest"
+        )));
+
+        let transcript = read_jsonl_log(&log);
+        assert_eq!(
+            transcript
+                .iter()
+                .find(|v| v["dir"] == "in" && v["msg"]["method"] == "thread/start")
+                .expect("thread/start")["msg"]["params"]["sandbox"],
+            "read-only"
+        );
+        let reply = |id: i64| -> &Value {
+            transcript
+                .iter()
+                .find(|v| v["dir"] == "in" && v["msg"]["id"] == id && v["msg"]["method"].is_null())
+                .expect("reply logged")
+        };
+        assert_eq!(reply(301)["msg"]["result"]["decision"], "decline");
+        assert_eq!(reply(302)["msg"]["result"]["permissions"], json!({}));
+        assert_eq!(reply(304)["msg"]["result"]["permissions"], json!({}));
+        assert_eq!(reply(303)["msg"]["error"]["code"], -32601);
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn auto_scoped_mix_enforces_ten_decisions_including_grant_root_escape() {
+    let dir = TempDir::new("auto-scoped");
+    let log = dir.path().join("transcript.jsonl");
+    let wrapper = make_wrapper(
+        dir.path(),
+        "fake-codex-wrapper.sh",
+        &[("FAKE_CODEX_LOG", log.to_str().unwrap())],
+    );
+    let mut session = CodexDriver::with_binary(wrapper)
+        .start_session(base_spec(
+            dir.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::AutoApproveScoped,
+        ))
+        .await
+        .expect("start session");
+    let mut rx = session.take_events().expect("take events");
+    session
+        .send_turn(TurnInput {
+            text: "auto_scoped_mix".to_owned(),
+            effort: None,
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send_turn");
+    let events = drain_turn_events(&mut rx).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, NormalizedEvent::InteractionRequested { .. }))
+            .count(),
+        10
+    );
+    let decisions: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedEvent::InteractionResolved { decision_id, .. } => Some(decision_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        vec![
+            Some("allow_once".to_owned()), // 201 inside workspace file
+            Some("deny_once".to_owned()),  // 202 ../escape.rs
+            Some("deny_once".to_owned()),  // 203 command prompt requests sandbox escape
+            Some("deny_once".to_owned()),  // 204 /etc cmd
+            Some("deny_once".to_owned()),  // 205 permissions
+            Some("deny_once".to_owned()),  // 206 elicitation
+            Some("deny_once".to_owned()),  // 207 user question
+            Some("deny_once".to_owned()),  // 208 networkApprovalContext command
+            Some("deny_once".to_owned()),  // 209 grantRoot=/etc escapes workspace
+            Some("deny_once".to_owned()),  // 210 nested kind.move_path=/etc/escaped.rs
+        ]
+    );
+    let transcript = read_jsonl_log(&log);
+    let reply = |id: i64| -> Value {
+        transcript
+            .iter()
+            .find(|v| v["dir"] == "in" && v["msg"]["id"] == id && v["msg"]["method"].is_null())
+            .expect("reply logged")["msg"]["result"]
+            .clone()
+    };
+    assert_eq!(reply(201)["decision"], "accept");
+    assert_eq!(reply(202)["decision"], "decline");
+    assert_eq!(reply(203)["decision"], "decline");
+    assert_eq!(reply(204)["decision"], "decline");
+    assert_eq!(reply(205)["permissions"], json!({}));
+    assert_eq!(reply(206)["action"], "decline");
+    assert_eq!(reply(207)["answers"], json!({}));
+    assert_eq!(reply(208)["decision"], "decline");
+    assert_eq!(reply(209)["decision"], "decline");
+    assert_eq!(reply(210)["decision"], "decline");
+    session.close().await.expect("close");
 }

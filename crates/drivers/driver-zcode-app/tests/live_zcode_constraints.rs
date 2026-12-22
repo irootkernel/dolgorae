@@ -20,6 +20,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use dolgorae_driver_runtime::sha256_file;
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy, AuthMode, DriverError,
     INTERNAL_MAILBOX_MCP_SERVER, InteractionAnswer, InteractionKind, InteractionRequest,
@@ -29,7 +30,6 @@ use dolgorae_spi::{
 use driver_zcode_app::{ACCEPT_UNSIGNED_BUNDLE_ENV, BIN_ENV, ZcodeAppDriver};
 use serde_json::{Value, json};
 use support::{Live, answer_text, decision_for, resume_spec, session_spec, turn};
-use uuid::Uuid;
 
 const VERSION: &str = "0.18.4";
 const LIVE_MODEL: &str = "GLM-5.3-Flash";
@@ -49,24 +49,17 @@ const POISON: [(&str, &str); 9] = [
     ("ZAI_OAUTH_ORIGIN", "http://127.0.0.1:9"),
 ];
 
-struct TempDir(PathBuf);
+struct TempDir(PathBuf, #[allow(dead_code)] TestTempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let name = format!("dolgorae-live-zcode-{label}-{}", Uuid::now_v7());
-        let path = std::env::temp_dir().join(name);
-        fs::create_dir_all(&path).expect("create temporary directory");
-        Self(fs::canonicalize(path).expect("canonical temporary directory"))
+        let dir = TestTempDir::new(label);
+        let canon = fs::canonicalize(dir.path()).expect("canonical temporary directory");
+        Self(canon, dir)
     }
 
     fn file(&self, name: &str) -> PathBuf {
         self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

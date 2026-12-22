@@ -20,6 +20,7 @@ use dolgorae_driver_runtime::conformance::{
     scenario_16_caller_mcp_attachment_allow_rule_and_secret_redaction,
     scenario_17_extended_tool_activity_record, scenario_18_unattended_workspace_editing_contract,
 };
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, DecisionKind, DecisionOption, DriverCapabilities,
     DriverError, DriverErrorKind, DriverFeatures, DriverSession, EffectiveSettings, EventReceiver,
@@ -30,7 +31,6 @@ use dolgorae_spi::{
 };
 use driver_grok_acp::{DRIVER_ID, GrokAcpDriver};
 use serde_json::json;
-use uuid::Uuid;
 
 fn fake_grok_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -38,13 +38,11 @@ fn fake_grok_bin() -> PathBuf {
         .join("fake_grok_acp.py")
 }
 
-struct WrapperDir(PathBuf);
+struct WrapperDir(TestTempDir);
 
 impl WrapperDir {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("dolgorae-grok-conf-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create conformance wrapper dir");
-        Self(dir)
+        Self(TestTempDir::new("grok-conf"))
     }
 
     fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
@@ -60,12 +58,6 @@ impl WrapperDir {
         fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         script
-    }
-}
-
-impl Drop for WrapperDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -580,7 +572,8 @@ impl DriverSession for SabotagedSession {
 }
 
 #[tokio::test]
-async fn grok_negative_control_violated_invariants_fail_conformance_suite() {
+#[ignore = "deploy-tier"]
+async fn deploy_grok_negative_control_violated_invariants_fail_conformance_suite() {
     let eof_err = scenario_05_process_exit_ordering_invariant(&SabotagedGrokFactory::new(
         FaultInjection::DropTurnCompletedFailedOnEof,
     ))
@@ -724,7 +717,7 @@ async fn final_answer_without_streamed_chunks_emits_assistant_message() {
     let factory = GrokConformanceFactory::new();
     let mut session = driver
         .start_session(factory.session_spec(
-            dir.0.clone(),
+            dir.0.path().to_path_buf(),
             AccessMode::ReadOnly,
             ApprovalPolicy::AutoDeny,
         ))

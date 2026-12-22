@@ -3,46 +3,95 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, DriverSession, EventReceiver, InteractionAnswer,
     InteractionRequest, NormalizedEvent, ResumeSpec, SessionSpec, TurnInput,
 };
 use driver_zcode_app::{ZcodeAppDriver, ZcodeInstall};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 /// An obviously fake key. No test may find it anywhere except in the reply that carries it.
 pub const CANARY: &str = "fake-zcode-canary-key-do-not-leak";
 pub const MODEL: &str = "GLM-5.4";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(15);
 
+struct FakeZcodeTemplate {
+    files: Vec<(PathBuf, Vec<u8>, u32)>,
+}
+
+impl FakeZcodeTemplate {
+    fn get() -> &'static Self {
+        static FAKE_ZCODE_TEMPLATE: OnceLock<FakeZcodeTemplate> = OnceLock::new();
+        FAKE_ZCODE_TEMPLATE.get_or_init(|| {
+            let staging = TestTempDir::new("zc-tpl");
+            let made = Command::new("python3")
+                .arg(test_file("make_fake_install.py"))
+                .arg(staging.path())
+                .arg(CANARY)
+                .status()
+                .expect("run make_fake_install.py");
+            assert!(made.success(), "make_fake_install.py failed");
+
+            let mut files = Vec::new();
+            collect_template_files(staging.path(), staging.path(), &mut files);
+            // Explicitly delete transient staging dir before OnceLock returns (0 /tmp residue).
+            let _ = fs::remove_dir_all(staging.path());
+            FakeZcodeTemplate { files }
+        })
+    }
+
+    fn materialize_into(&self, root: &Path) {
+        for (rel, bytes, mode) in &self.files {
+            let dst = root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).expect("create template parent dir");
+            }
+            fs::write(&dst, bytes).expect("write materialized template file");
+            fs::set_permissions(&dst, fs::Permissions::from_mode(*mode))
+                .expect("set materialized template file mode");
+        }
+    }
+}
+
+fn collect_template_files(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>, u32)>) {
+    for entry in fs::read_dir(dir).expect("read template dir") {
+        let entry = entry.expect("template dir entry");
+        let path = entry.path();
+        let meta = fs::metadata(&path).expect("template metadata");
+        if meta.is_dir() {
+            collect_template_files(base, &path, out);
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .expect("relative path")
+                .to_path_buf();
+            let bytes = fs::read(&path).expect("read template file");
+            let mode = meta.permissions().mode() & 0o777;
+            out.push((rel, bytes, mode));
+        }
+    }
+}
+
 /// Temporary directory with a fake `ZCode.app`, a `HOME` that holds a fake login, and a workspace.
 pub struct FakeInstall {
+    _dir: TestTempDir,
     root: PathBuf,
 }
 
 impl FakeInstall {
     pub fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("dolgorae-zcode-test-{}", Uuid::now_v7()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .expect("create fixture directory");
-        fs::create_dir(root.join("workspace")).expect("create workspace");
-        let root = fs::canonicalize(root).expect("canonical fixture directory");
-        let made = Command::new("python3")
-            .arg(test_file("make_fake_install.py"))
-            .arg(&root)
-            .arg(CANARY)
-            .status()
-            .expect("run make_fake_install.py");
-        assert!(made.success(), "make_fake_install.py failed");
-        let install = Self { root };
+        let dir = TestTempDir::new("zcode");
+        fs::create_dir(dir.path().join("workspace")).expect("create workspace");
+        let root = fs::canonicalize(dir.path()).expect("canonical fixture directory");
+        FakeZcodeTemplate::get().materialize_into(&root);
+        let install = Self { _dir: dir, root };
         install.configure(json!({}));
         install
     }
@@ -139,12 +188,6 @@ impl FakeInstall {
             .filter_map(|record| record["frame"]["result"]["decision"].as_str())
             .map(str::to_owned)
             .collect()
-    }
-}
-
-impl Drop for FakeInstall {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

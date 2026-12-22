@@ -20,15 +20,7 @@ DRIVER_INT_TESTS := \
 	--test grok_constraints \
 	--test zcode_constraints \
 	--test credential_safety \
-	--test session_protocol \
-	--test codex_driver_integration \
-	--test codex_runtime_env \
-	--test fake_stdio \
-	--test claude_runtime_env \
-	--test acp_conformance \
-	--test agy_runtime_env \
-	--test grok_runtime_env \
-	--test zcode_runtime_env
+	--test session_protocol
 
 E2E_SYSTEM_TESTS := \
 	--test cli_e2e \

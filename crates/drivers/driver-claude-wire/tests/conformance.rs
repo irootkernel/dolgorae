@@ -22,6 +22,7 @@ use dolgorae_driver_runtime::conformance::{
     scenario_17_extended_tool_activity_record, scenario_18_unattended_workspace_editing_contract,
 };
 use dolgorae_driver_runtime::format_schema_guidance;
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, DecisionKind, DecisionOption, DriverCapabilities,
     DriverError, DriverErrorKind, DriverSession, EffectiveSettings, EventReceiver, EventSender,
@@ -31,7 +32,6 @@ use dolgorae_spi::{
 };
 use driver_claude_wire::{ClaudeWireDriver, DRIVER_ID, driver_features};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 fn fake_claude_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -39,14 +39,11 @@ fn fake_claude_bin() -> PathBuf {
         .join("fake_claude.py")
 }
 
-struct TempWs(PathBuf);
+struct TempWs(TestTempDir);
 
 impl TempWs {
     fn new(label: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("dolgorae-claude-conf-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp ws");
-        Self(dir)
+        Self(TestTempDir::new(label))
     }
 
     fn read_stdin_user_turns(&self) -> Vec<Value> {
@@ -61,19 +58,11 @@ impl TempWs {
     }
 }
 
-impl Drop for TempWs {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct WrapperDir(PathBuf);
+struct WrapperDir(TestTempDir);
 
 impl WrapperDir {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("dolgorae-claude-wrap-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create conformance wrapper dir");
-        Self(dir)
+        Self(TestTempDir::new("claude-wrap"))
     }
 
     fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
@@ -86,12 +75,6 @@ impl WrapperDir {
         fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         script
-    }
-}
-
-impl Drop for WrapperDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -582,7 +565,8 @@ impl DriverSession for SabotagedSession {
 }
 
 #[tokio::test]
-async fn claude_negative_control_violated_invariants_fail_conformance_suite() {
+#[ignore = "deploy-tier"]
+async fn deploy_claude_negative_control_violated_invariants_fail_conformance_suite() {
     let eof_err = scenario_05_process_exit_ordering_invariant(&SabotagedClaudeFactory::new(
         FaultInjection::DropTurnCompletedFailedOnEof,
     ))
@@ -643,7 +627,8 @@ async fn claude_negative_control_violated_invariants_fail_conformance_suite() {
 }
 
 #[tokio::test]
-async fn claude_constraint_negative_controls_catch_violated_invariants() {
+#[ignore = "deploy-tier"]
+async fn deploy_claude_constraint_negative_controls_catch_violated_invariants() {
     let bin_err = scenario_11_effective_settings_baseline_and_binary_identity(
         &SabotagedClaudeFactory::new(FaultInjection::OmitBinaryVersion),
     )
@@ -752,7 +737,7 @@ async fn section9_output_schema_override_conflict_identical_and_prompt_fallback(
     // 1. Bound session (has --json-schema): conflicting override fails closed before turn reservation.
     let ws1 = TempWs::new("schema-bound");
     let mut spec1 = ClaudeConformanceFactory::new().session_spec(
-        ws1.0.clone(),
+        ws1.0.path().to_path_buf(),
         AccessMode::ReadOnly,
         ApprovalPolicy::AutoDeny,
     );
@@ -806,7 +791,7 @@ async fn section9_output_schema_override_conflict_identical_and_prompt_fallback(
     // 2. Unbound session (no --json-schema): per-turn override appends prompt guidance and omits fabricated structured_output.
     let ws2 = TempWs::new("schema-unbound");
     let spec2 = ClaudeConformanceFactory::new().session_spec(
-        ws2.0.clone(),
+        ws2.0.path().to_path_buf(),
         AccessMode::ReadOnly,
         ApprovalPolicy::AutoDeny,
     );
@@ -848,7 +833,7 @@ async fn error_during_execution_without_interrupt_maps_to_failed_not_interrupted
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let mut sess = driver
         .start_session(ClaudeConformanceFactory::new().session_spec(
-            ws.0.clone(),
+            ws.0.path().to_path_buf(),
             AccessMode::ReadOnly,
             ApprovalPolicy::AutoDeny,
         ))
@@ -904,7 +889,7 @@ async fn fatal_framing_error_mid_turn_closes_turn_failed_before_session_closed()
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let mut sess = driver
         .start_session(ClaudeConformanceFactory::new().session_spec(
-            ws.0.clone(),
+            ws.0.path().to_path_buf(),
             AccessMode::ReadOnly,
             ApprovalPolicy::AutoDeny,
         ))
@@ -997,7 +982,7 @@ async fn pre_init_eof_classifies_as_process_exited_with_stderr_tail() {
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let err = match driver
         .start_session(ClaudeConformanceFactory::new().session_spec(
-            ws.0.clone(),
+            ws.0.path().to_path_buf(),
             AccessMode::ReadOnly,
             ApprovalPolicy::AutoDeny,
         ))
@@ -1026,7 +1011,7 @@ async fn interrupt_wrong_turn_id_and_drains_pending_interaction_and_denies_symli
     let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
     let mut sess = driver
         .start_session(ClaudeConformanceFactory::new().session_spec(
-            ws.0.clone(),
+            ws.0.path().to_path_buf(),
             AccessMode::WorkspaceWrite,
             ApprovalPolicy::Interactive,
         ))
@@ -1100,7 +1085,7 @@ async fn interrupt_wrong_turn_id_and_drains_pending_interaction_and_denies_symli
     symlink(&target, &link).expect("symlink");
     let mut sess2 = driver
         .start_session(ClaudeConformanceFactory::new().session_spec(
-            ws2.0.clone(),
+            ws2.0.path().to_path_buf(),
             AccessMode::WorkspaceWrite,
             ApprovalPolicy::AutoApproveScoped,
         ))

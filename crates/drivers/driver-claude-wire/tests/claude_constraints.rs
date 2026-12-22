@@ -7,33 +7,40 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DriverError, DriverErrorKind,
-    EventReceiver, McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent,
-    ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, ToolActivityOutcome,
-    ToolActivityStatus, ToolSurfaceConstraint, ToolSurfaceForm, TurnInput, TurnTerminalStatus,
-    WriteScope,
+    EventReceiver, InteractionAnswer, InteractionKind, McpAllowEnforcer, McpServerInjection,
+    NativeToolGroup, NormalizedEvent, ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence,
+    ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, ToolSurfaceForm, TurnInput,
+    TurnTerminalStatus, WriteScope,
 };
 use driver_claude_wire::{CLAUDE_ENV_DENYLIST, ClaudeWireDriver};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
-struct TempDir(PathBuf);
+struct TempDir(TestTempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let p =
-            std::env::temp_dir().join(format!("dolgorae-claude-c134-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&p).expect("mkdir");
-        Self(p)
+        Self(TestTempDir::new(label))
     }
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
     fn read_startup(&self) -> Value {
         let raw =
             fs::read_to_string(self.0.join(".fake_claude_startup.json")).expect("read startup");
         serde_json::from_str(&raw).expect("parse startup")
+    }
+    fn read_stdin_lines(&self) -> Vec<Value> {
+        let path = self.0.join(".fake_claude_stdin.jsonl");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse stdin jsonl"))
+            .collect()
     }
     fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
         let script = self.0.join(name);
@@ -45,12 +52,6 @@ impl TempDir {
         fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         script
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -225,15 +226,55 @@ async fn unconstrained_launch_argv_preserves_exact_stage1_parity() {
 
 #[tokio::test]
 async fn claude_billing_and_cloud_env_vars_are_stripped_across_all_four_spawn_paths() {
+    if std::env::var("DG_CLAUDE_CLOUD_ENV_SEEDED").as_deref() != Ok("1") {
+        let dir = TempDir::new("cloud-env-seed");
+        let dump = dir.path().join("env.jsonl");
+        let ran = dir.path().join("child_ran");
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.env("DG_CLAUDE_CLOUD_ENV_SEEDED", "1")
+            .env("DG_CLAUDE_CLOUD_ENV_DUMP", &dump)
+            .env("DG_CLAUDE_CLOUD_RAN_MARKER", &ran);
+        for k in CLAUDE_ENV_DENYLIST {
+            cmd.env(k, format!("poison-inherited-{k}"));
+        }
+        cmd.args([
+            "--exact",
+            "claude_billing_and_cloud_env_vars_are_stripped_across_all_four_spawn_paths",
+            "--nocapture",
+        ]);
+        let status = cmd.status().expect("spawn seeded child test");
+        assert!(status.success(), "seeded child test failed");
+        assert!(
+            ran.exists(),
+            "seeded --exact child filter matched zero tests"
+        );
+        assert_eq!(
+            fs::read_to_string(&dump)
+                .expect("read dump")
+                .lines()
+                .count(),
+            5,
+            "expected 5 spawn dump lines"
+        );
+        return;
+    }
+
+    for k in CLAUDE_ENV_DENYLIST {
+        assert!(std::env::var(k).is_ok(), "parent must carry inherited {k}");
+    }
+    let dump = PathBuf::from(std::env::var("DG_CLAUDE_CLOUD_ENV_DUMP").unwrap());
+    let ran = PathBuf::from(std::env::var("DG_CLAUDE_CLOUD_RAN_MARKER").unwrap());
+    fs::write(&ran, "ok").expect("write child ran marker");
+
     let dir = TempDir::new("cloud-env-strip");
-    let dump = dir.path().join("env.jsonl");
     let wrapper = dir.make_wrapper(
         "wrap.sh",
         &[("FAKE_CLAUDE_ENV_DUMP", &dump.to_string_lossy())],
     );
     let driver = ClaudeWireDriver::with_binary(wrapper);
 
-    // Inject all 4 Claude-specific billing/cloud vars into spec.env for start & resume.
+    // Inject all 4 Claude-specific billing/cloud vars into spec.env as well.
     assert_eq!(
         CLAUDE_ENV_DENYLIST,
         [
@@ -245,7 +286,7 @@ async fn claude_billing_and_cloud_env_vars_are_stripped_across_all_four_spawn_pa
     );
     let mut poisoned_env = BTreeMap::new();
     for k in CLAUDE_ENV_DENYLIST {
-        poisoned_env.insert(k.to_owned(), format!("poison-{k}"));
+        poisoned_env.insert(k.to_owned(), format!("poison-spec-{k}"));
     }
 
     let caps = driver.probe().await.expect("probe");
@@ -720,7 +761,7 @@ async fn constrained_surface_config_isolation_and_extended_tool_activity_details
 
     // Verify read_scope: Unrestricted (required: true) succeeds without --restricted,
     // and undecoupled network_access: required(false) fails closed when WebSearch is forced.
-    let ws_unres = TempDir::new("read-scope-unrestricted");
+    let ws_unres = TempDir::new("read-scope-unres");
     let mut unres_spec = base_spec(
         ws_unres.path(),
         AccessMode::WorkspaceWrite,
@@ -1151,4 +1192,400 @@ async fn launch_cancellation_invalid_mcp_name_bedrock_auth_and_init_bash_downgra
     assert_eq!(PathBuf::from(&logged[0]), ws_canon);
     assert_ne!(PathBuf::from(&logged[1]), ws_canon);
     assert_ne!(PathBuf::from(&logged[2]), ws_canon);
+}
+
+#[tokio::test]
+async fn launch_flags_zero_secrets_in_argv_and_cleanup_on_close_and_drop() {
+    let secret_token = "tok-super-secret-actor-987654321";
+    let mut env = BTreeMap::new();
+    env.insert("DOLGORAE_ACTOR_TOKEN".to_owned(), secret_token.to_owned());
+
+    let ws1 = TempDir::new("secret-close");
+    let mut spec1 = base_spec(
+        ws1.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::Interactive,
+    );
+    spec1.mcp_servers.push(McpServerInjection {
+        name: "dolgorae".to_owned(),
+        command: PathBuf::from("/usr/local/bin/dolgorae"),
+        args: vec!["mcp".to_owned(), "--scoped".to_owned()],
+        env: env.clone(),
+    });
+
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let session = driver.start_session(spec1).await.expect("start session");
+    let startup = ws1.read_startup();
+    let argv: Vec<String> = startup["argv"]
+        .as_array()
+        .expect("argv array")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+
+    assert!(argv.iter().any(|a| a == "--verbose"));
+    assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--permission-prompts", "host"])
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--permission-mode", "manual"])
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--session-id", session.provider_session_id()]),
+        "start_session must pass --session-id matching provider_session_id(): {argv:?}"
+    );
+    assert!(!argv.iter().any(|a| a == "--resume"));
+    assert!(!argv.iter().any(|a| a == "--bare"));
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a.contains(secret_token) || a.contains("DOLGORAE_ACTOR_TOKEN")),
+        "secret token leaked into argv: {argv:?}"
+    );
+
+    assert_eq!(startup["mcp_file_mode"].as_u64(), Some(0o600));
+    assert_eq!(startup["mcp_dir_mode"].as_u64(), Some(0o700));
+    assert_eq!(
+        startup["mcp_config_json"]["mcpServers"]["dolgorae"]["env"]["DOLGORAE_ACTOR_TOKEN"]
+            .as_str(),
+        Some(secret_token)
+    );
+
+    let mcp_file = PathBuf::from(startup["mcp_config_path"].as_str().unwrap());
+    let mcp_dir = PathBuf::from(startup["mcp_dir_path"].as_str().unwrap());
+    assert!(mcp_file.exists());
+    assert!(mcp_dir.exists());
+
+    session.close().await.expect("close session");
+    assert!(
+        !mcp_file.exists(),
+        "mcp config file must be deleted on close()"
+    );
+    assert!(
+        !mcp_dir.exists(),
+        "mcp config dir must be deleted on close()"
+    );
+
+    let ws2 = TempDir::new("secret-drop");
+    let mut spec2 = base_spec(
+        ws2.path(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::Interactive,
+    );
+    spec2.mcp_servers.push(McpServerInjection {
+        name: "dolgorae".to_owned(),
+        command: PathBuf::from("/usr/local/bin/dolgorae"),
+        args: vec!["mcp".to_owned(), "--scoped".to_owned()],
+        env,
+    });
+
+    let session2 = driver.start_session(spec2).await.expect("start session2");
+    let startup2 = ws2.read_startup();
+    assert_eq!(startup2["mcp_file_mode"].as_u64(), Some(0o600));
+    assert_eq!(startup2["mcp_dir_mode"].as_u64(), Some(0o700));
+    let mcp_file2 = PathBuf::from(startup2["mcp_config_path"].as_str().unwrap());
+    let mcp_dir2 = PathBuf::from(startup2["mcp_dir_path"].as_str().unwrap());
+    assert!(mcp_file2.exists());
+
+    drop(session2);
+    assert!(
+        !mcp_file2.exists(),
+        "mcp config file must be deleted on Drop"
+    );
+    assert!(!mcp_dir2.exists(), "mcp config dir must be deleted on Drop");
+}
+
+#[tokio::test]
+async fn interactive_allow_echoes_updated_input_and_deny_sends_deny() {
+    let ws = TempDir::new("interactive");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let mut session = driver
+        .start_session(base_spec(
+            ws.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start");
+    let mut rx = session.take_events().expect("events");
+
+    let orig_input = json!({"command": "echo safe", "cwd": ws.path().to_string_lossy()});
+    let ack = session
+        .send_turn(turn(&format!("SCENARIO:can_use_tool:Bash:{orig_input}")))
+        .await
+        .expect("send allow turn");
+
+    let req = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timeout")
+            .expect("open");
+        if let NormalizedEvent::InteractionRequested { request } = ev {
+            break request;
+        }
+    };
+    assert_eq!(req.turn_id, ack.turn_id);
+    assert!(matches!(req.kind, InteractionKind::CommandApproval { .. }));
+    let dec_ids: Vec<&str> = req
+        .decisions
+        .iter()
+        .map(|d| d.decision_id.as_str())
+        .collect();
+    assert_eq!(dec_ids, vec!["allow_once", "deny_once"]);
+
+    session
+        .answer_interaction(InteractionAnswer {
+            interaction_id: req.interaction_id.clone(),
+            decision_id: "allow_once".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        })
+        .await
+        .expect("allow interaction");
+
+    let events = drain_until_closed_or_completed(&mut rx, false).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::InteractionResolved {
+            interaction_id,
+            decision_id: Some(dec),
+            ..
+        } if interaction_id == &req.interaction_id && dec == "allow_once"
+    )));
+
+    let perm_resp: Value = serde_json::from_str(
+        &fs::read_to_string(ws.path().join(".fake_claude_last_perm_response.json"))
+            .expect("read perm resp"),
+    )
+    .expect("parse perm resp");
+    assert_eq!(
+        perm_resp["response"]["response"]["behavior"].as_str(),
+        Some("allow")
+    );
+    assert_eq!(
+        perm_resp["response"]["response"]["updatedInput"], orig_input,
+        "allow control_response MUST echo updatedInput verbatim"
+    );
+
+    let edit_input = json!({"file_path": "src/main.rs", "old_string": "a", "new_string": "b"});
+    let _ack2 = session
+        .send_turn(turn(&format!("SCENARIO:can_use_tool:Edit:{edit_input}")))
+        .await
+        .expect("send deny turn");
+    let req2 = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timeout")
+            .expect("open");
+        if let NormalizedEvent::InteractionRequested { request } = ev {
+            break request;
+        }
+    };
+    assert!(matches!(
+        req2.kind,
+        InteractionKind::FileChangeApproval { .. }
+    ));
+
+    session
+        .answer_interaction(InteractionAnswer {
+            interaction_id: req2.interaction_id.clone(),
+            decision_id: "deny_once".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        })
+        .await
+        .expect("deny interaction");
+
+    let events2 = drain_until_closed_or_completed(&mut rx, false).await;
+    assert!(events2.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::InteractionResolved {
+            interaction_id,
+            decision_id: Some(dec),
+            ..
+        } if interaction_id == &req2.interaction_id && dec == "deny_once"
+    )));
+    let perm_resp2: Value = serde_json::from_str(
+        &fs::read_to_string(ws.path().join(".fake_claude_last_perm_response.json"))
+            .expect("read perm resp 2"),
+    )
+    .expect("parse perm resp 2");
+    assert_eq!(
+        perm_resp2["response"]["response"]["behavior"].as_str(),
+        Some("deny")
+    );
+    assert_eq!(
+        perm_resp2["response"]["response"]["interrupt"].as_bool(),
+        Some(false)
+    );
+
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn control_cancel_request_resolves_none_and_late_answer_errors_without_writing_stdin() {
+    let ws = TempDir::new("cancel-req");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let mut session = driver
+        .start_session(base_spec(
+            ws.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start");
+    let mut rx = session.take_events().expect("events");
+
+    session
+        .send_turn(turn("SCENARIO:cancel_request"))
+        .await
+        .expect("send");
+    let events = drain_until_closed_or_completed(&mut rx, false).await;
+
+    let interaction_id = events
+        .iter()
+        .find_map(|e| match e {
+            NormalizedEvent::InteractionRequested { request } => {
+                Some(request.interaction_id.clone())
+            }
+            _ => None,
+        })
+        .expect("expected InteractionRequested");
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::InteractionResolved {
+            interaction_id: id,
+            decision_id: None,
+            ..
+        } if id == &interaction_id
+    )));
+
+    let before_count = ws.read_stdin_lines().len();
+    let err = session
+        .answer_interaction(InteractionAnswer {
+            interaction_id,
+            decision_id: "allow_once".to_owned(),
+            answers: BTreeMap::new(),
+            payload: None,
+        })
+        .await
+        .expect_err("late answer must fail");
+    assert!(matches!(err, DriverError::InvalidConfig(_)));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        ws.read_stdin_lines().len(),
+        before_count,
+        "late answer must NOT write anything to provider stdin"
+    );
+
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn unknown_control_request_and_unknown_wire_event_emit_unknown() {
+    let ws = TempDir::new("unknown-ctrl");
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let mut session = driver
+        .start_session(base_spec(
+            ws.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start");
+    let mut rx = session.take_events().expect("events");
+
+    session
+        .send_turn(turn("SCENARIO:unknown_control_request"))
+        .await
+        .expect("send");
+    let events = drain_until_closed_or_completed(&mut rx, false).await;
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::Unknown { event_type, .. } if event_type == "control_request"
+    )));
+
+    let resp: Value = serde_json::from_str(
+        &fs::read_to_string(ws.path().join(".fake_claude_last_perm_response.json"))
+            .expect("read control_response"),
+    )
+    .expect("parse control_response");
+    assert_eq!(resp["type"].as_str(), Some("control_response"));
+    assert_eq!(resp["response"]["subtype"].as_str(), Some("error"));
+    assert_eq!(
+        resp["response"]["request_id"].as_str(),
+        Some("native-unk-1")
+    );
+    assert_eq!(
+        resp["response"]["error"].as_str(),
+        Some("unsupported control_request subtype: future_hook_probe")
+    );
+
+    session
+        .send_turn(turn("SCENARIO:stream_full"))
+        .await
+        .expect("send stream_full");
+    let stream_events = drain_until_closed_or_completed(&mut rx, false).await;
+    assert!(stream_events.iter().any(|e| matches!(
+        e,
+        NormalizedEvent::Unknown { event_type, .. } if event_type == "vendor_future_event"
+    )));
+
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn late_session_id_from_first_turn_init_is_sent_on_second_turn() {
+    let ws = TempDir::new("late-init");
+    fs::write(
+        ws.path().join(".fake_claude_mode.json"),
+        serde_json::to_vec(&json!({
+            "init_mode": "on_first_turn",
+            "session_id": "sess-late-init-77"
+        }))
+        .expect("encode mode"),
+    )
+    .expect("write mode");
+
+    let driver = ClaudeWireDriver::with_binary(fake_claude_bin());
+    let mut session = driver
+        .start_session(base_spec(
+            ws.path(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start session");
+    let mut rx = session.take_events().expect("take events");
+
+    session
+        .send_turn(turn("SCENARIO:stream_full"))
+        .await
+        .expect("send turn 1");
+    let _ = drain_until_closed_or_completed(&mut rx, false).await;
+
+    session
+        .send_turn(turn("second turn"))
+        .await
+        .expect("send turn 2");
+    let _ = drain_until_closed_or_completed(&mut rx, false).await;
+
+    let stdin_lines = ws.read_stdin_lines();
+    let user_turns: Vec<&Value> = stdin_lines
+        .iter()
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("user"))
+        .collect();
+    assert_eq!(user_turns.len(), 2);
+    assert_eq!(
+        user_turns[1]["session_id"].as_str(),
+        Some("sess-late-init-77")
+    );
+    session.close().await.expect("close");
 }

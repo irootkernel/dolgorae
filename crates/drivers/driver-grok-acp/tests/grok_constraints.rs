@@ -6,12 +6,14 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::Arc;
 use std::time::Duration;
 
+use dolgorae_driver_runtime::{DENIED_API_KEY_ENV_VARS, sha256_file};
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::*;
 use driver_grok_acp::GrokAcpDriver;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 fn fake_grok_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19,18 +21,15 @@ fn fake_grok_bin() -> PathBuf {
         .join("fake_grok_acp.py")
 }
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard(TestTempDir);
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("dolgorae-grok-c146-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(TestTempDir::new(label))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 
     fn make_wrapper(&self, name: &str, envs: &[(&str, &str)]) -> PathBuf {
@@ -46,12 +45,6 @@ impl TempDirGuard {
         fs::write(&script, lines.join("\n") + "\n").expect("write wrapper");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         script
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1267,4 +1260,406 @@ async fn first_turn_preamble_sends_role_and_schema_once_on_wire() {
         prompts[1], "second prompt body",
         "turn 2 must not repeat the first-turn preamble"
     );
+}
+
+fn make_env_dump_wrapper(dir: &Path, name: &str, dump_path: &Path) -> PathBuf {
+    let wrapper = dir.join(name);
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+dump_path = {path:?}
+keys = [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "XAI_API_KEY",
+    "CURSOR_API_KEY",
+    "AQUARIUM_CONTEXT",
+    "DOLGORAE_ACTOR_TOKEN",
+    "DOLGORAE_LEAK",
+    "DG_PRESERVED_SENTINEL",
+]
+record = {{"args": sys.argv[1:]}}
+for k in keys:
+    record[k] = os.environ.get(k)
+record["has_path"] = bool(os.environ.get("PATH"))
+with open(dump_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\n")
+
+os.environ["FAKE_GROK_RESUME"] = "1"
+os.environ["FAKE_GROK_CLOSE"] = "1"
+os.execvp("python3", ["python3", {fake_bin:?}, *sys.argv[1:]])
+"#,
+        path = dump_path.to_string_lossy(),
+        fake_bin = fake_grok_bin().to_string_lossy(),
+    );
+    fs::write(&wrapper, script).expect("write wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    wrapper
+}
+
+#[tokio::test]
+async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_auth_start_and_resume()
+ {
+    if std::env::var("DG_GROK_CONSTRAINTS_ENV_SEEDED").as_deref() != Ok("1") {
+        let dir = TempDirGuard::new("api-key-strip");
+        let dump_file = dir.path().join("env_records.jsonl");
+        let ran_file = dir.path().join("child_ran");
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = StdCommand::new(exe);
+        cmd.env("DG_GROK_CONSTRAINTS_ENV_SEEDED", "1")
+            .env("DG_GROK_CONSTRAINTS_ENV_DUMP", &dump_file)
+            .env("DG_GROK_CONSTRAINTS_RAN_MARKER", &ran_file)
+            .env("DG_PRESERVED_SENTINEL", "keep-oauth-env")
+            .env(
+                "AQUARIUM_CONTEXT",
+                r#"{"v":1,"refs":["aq:daemon:poison:inherited"]}"#,
+            )
+            .env("DOLGORAE_ACTOR_TOKEN", "poison-actor-token");
+        for key in DENIED_API_KEY_ENV_VARS {
+            cmd.env(key, format!("sk-poison-{key}"));
+        }
+        cmd.args([
+            "--exact",
+            "strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_auth_start_and_resume",
+            "--nocapture",
+        ]);
+        let status = cmd.status().expect("spawn seeded child test");
+        assert!(status.success(), "seeded child test failed");
+        assert!(
+            ran_file.exists(),
+            "seeded --exact child filter matched zero tests"
+        );
+        let dumped = fs::read_to_string(&dump_file).expect("read child dump_file");
+        assert_eq!(dumped.lines().count(), 13, "expected 13 spawn dump lines");
+        return;
+    }
+
+    for key in DENIED_API_KEY_ENV_VARS {
+        assert!(std::env::var(key).is_ok(), "parent must have {key}");
+    }
+    assert!(std::env::var("AQUARIUM_CONTEXT").is_ok());
+    assert!(std::env::var("DOLGORAE_ACTOR_TOKEN").is_ok());
+
+    let dump_file = PathBuf::from(std::env::var("DG_GROK_CONSTRAINTS_ENV_DUMP").unwrap());
+    let ran_file = PathBuf::from(std::env::var("DG_GROK_CONSTRAINTS_RAN_MARKER").unwrap());
+    fs::write(&ran_file, "ok").expect("write child ran marker");
+    let dir = TempDirGuard::new("ws");
+    let wrapper = make_env_dump_wrapper(dir.path(), "inspect-grok-env.py", &dump_file);
+    let driver = GrokAcpDriver::with_binary(wrapper);
+
+    // 1. probe() -> 1 spawn (`--version`)
+    let caps = driver.probe().await.expect("probe");
+    assert!(caps.available);
+
+    // 2. start_session() with explicit AQUARIUM_CONTEXT + attempted API-key & DOLGORAE_* injection
+    let start_ctx =
+        r#"{"v":1,"refs":["aq:dolgorae:session:sess-145","aq:dolgorae:root-session:sess-145"]}"#;
+    let mut start_spec = base_spec(
+        dir.path().to_path_buf(),
+        AccessMode::WorkspaceWrite,
+        ApprovalPolicy::Interactive,
+    );
+    start_spec
+        .env
+        .insert("AQUARIUM_CONTEXT".to_owned(), start_ctx.to_owned());
+    start_spec
+        .env
+        .insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
+    for key in DENIED_API_KEY_ENV_VARS {
+        start_spec
+            .env
+            .insert(key.to_owned(), format!("sk-spec-{key}"));
+    }
+    let s1 = driver.start_session(start_spec).await.expect("start s1");
+    let sid = s1.provider_session_id().to_owned();
+    s1.close().await.expect("close s1");
+
+    // 3. start_session() with empty env
+    let s2 = driver
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start s2");
+    s2.close().await.expect("close s2");
+
+    // 4. resume_session() with explicit AQUARIUM_CONTEXT
+    let resume_ctx = r#"{"v":1,"refs":["aq:dolgorae:session:sess-145","aq:podway:task:t-145"]}"#;
+    let mut resume_env = BTreeMap::new();
+    resume_env.insert("AQUARIUM_CONTEXT".to_owned(), resume_ctx.to_owned());
+    resume_env.insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
+    for key in DENIED_API_KEY_ENV_VARS {
+        resume_env.insert(key.to_owned(), format!("sk-resume-{key}"));
+    }
+    let s3 = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid.clone(),
+            workspace: dir.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::Interactive,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: resume_env,
+            constraints: Default::default(),
+        })
+        .await
+        .expect("resume s3");
+    s3.close().await.expect("close s3");
+
+    // 5. resume_session() with empty env
+    let s4 = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid,
+            workspace: dir.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: None,
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::Interactive,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: Default::default(),
+        })
+        .await
+        .expect("resume s4");
+    s4.close().await.expect("close s4");
+
+    let records: Vec<Value> = fs::read_to_string(&dump_file)
+        .expect("read env records")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json"))
+        .collect();
+    assert_eq!(records.len(), 13, "expected 13 spawns: {records:?}");
+
+    for (idx, rec) in records.iter().enumerate() {
+        for key in DENIED_API_KEY_ENV_VARS {
+            assert!(
+                rec[key].is_null(),
+                "spawn #{idx} leaked {key}: {}",
+                rec[key]
+            );
+        }
+        assert!(
+            rec["DOLGORAE_ACTOR_TOKEN"].is_null(),
+            "spawn #{idx} leaked DOLGORAE_ACTOR_TOKEN"
+        );
+        assert!(
+            rec["DOLGORAE_LEAK"].is_null(),
+            "spawn #{idx} leaked DOLGORAE_LEAK"
+        );
+        assert_eq!(
+            rec["DG_PRESERVED_SENTINEL"], "keep-oauth-env",
+            "spawn #{idx} must preserve base OS env"
+        );
+        assert_eq!(rec["has_path"], true, "spawn #{idx} must preserve PATH");
+    }
+
+    assert_eq!(records[0]["args"], json!(["--version"]));
+    assert!(records[0]["AQUARIUM_CONTEXT"].is_null());
+
+    let acp_args = json!([
+        "--permission-mode",
+        "default",
+        "agent",
+        "--no-leader",
+        "stdio"
+    ]);
+    let acp_spawns: Vec<&Value> = records.iter().filter(|r| r["args"] == acp_args).collect();
+    assert_eq!(acp_spawns.len(), 4);
+    assert_eq!(acp_spawns[0]["AQUARIUM_CONTEXT"], start_ctx);
+    assert!(acp_spawns[1]["AQUARIUM_CONTEXT"].is_null());
+    assert_eq!(acp_spawns[2]["AQUARIUM_CONTEXT"], resume_ctx);
+    assert!(acp_spawns[3]["AQUARIUM_CONTEXT"].is_null());
+
+    // Pre-flight `whoami` / `about` spawns must always strip AQUARIUM_CONTEXT.
+    for rec in records.iter().filter(|r| r["args"] != acp_args) {
+        assert!(
+            rec["AQUARIUM_CONTEXT"].is_null(),
+            "auxiliary probe spawn leaked AQUARIUM_CONTEXT: {rec:?}"
+        );
+    }
+}
+
+fn make_grok_wrapper(
+    dir: &Path,
+    name: &str,
+    extra_env: &[(&str, &str)],
+    version_override: Option<&str>,
+) -> PathBuf {
+    let wrapper = dir.join(name);
+    let mut env_block = String::new();
+    for (k, v) in extra_env {
+        env_block.push_str(&format!("os.environ[{k:?}] = {v:?}\n"));
+    }
+    let version_block = match version_override {
+        Some(ver) => format!(
+            r#"if len(sys.argv) > 1 and sys.argv[1] == "--version":
+    print({ver:?})
+    sys.exit(0)
+"#
+        ),
+        None => String::new(),
+    };
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys
+
+{env_block}{version_block}os.execvp("python3", ["python3", {fake_bin:?}, *sys.argv[1:]])
+"#,
+        fake_bin = fake_grok_bin().to_string_lossy(),
+    );
+    fs::write(&wrapper, script).expect("write wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    wrapper
+}
+
+#[tokio::test]
+async fn concurrent_close_sends_session_close_once_and_skips_when_unadvertised() {
+    // 1. Advertised: concurrent close() sends session/close exactly once.
+    {
+        let dir = TempDirGuard::new("close-once");
+        let log_file = dir.path().join("concurrent-close.jsonl");
+        let wrapper = make_grok_wrapper(
+            dir.path(),
+            "fake-grok-close-rpc.py",
+            &[
+                ("FAKE_GROK_SCENARIO", "basic"),
+                ("FAKE_GROK_CLOSE", "1"),
+                ("FAKE_GROK_LOG", &log_file.to_string_lossy()),
+            ],
+            None,
+        );
+        let session = Arc::new(
+            GrokAcpDriver::with_binary(wrapper)
+                .start_session(base_spec(
+                    dir.path().to_path_buf(),
+                    AccessMode::WorkspaceWrite,
+                    ApprovalPolicy::Interactive,
+                ))
+                .await
+                .expect("start close-rpc"),
+        );
+        let (p1, p2) = tokio::join!(session.close(), session.close());
+        assert_eq!(p1.expect("close 1"), p2.expect("close 2"));
+        let close_rpcs = read_wire_log(&log_file)
+            .into_iter()
+            .filter(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/close")
+            .count();
+        assert_eq!(
+            close_rpcs, 1,
+            "concurrent close() must send session/close exactly once"
+        );
+    }
+
+    // 2. Unadvertised: session/close RPC is sent 0 times.
+    {
+        let dir = TempDirGuard::new("close-none");
+        let log_file = dir.path().join("no-close.jsonl");
+        let wrapper = make_grok_wrapper(
+            dir.path(),
+            "fake-grok-no-close.py",
+            &[
+                ("FAKE_GROK_SCENARIO", "basic"),
+                ("FAKE_GROK_CLOSE", "0"),
+                ("FAKE_GROK_LOG", &log_file.to_string_lossy()),
+            ],
+            None,
+        );
+        let session = GrokAcpDriver::with_binary(wrapper)
+            .start_session(base_spec(
+                dir.path().to_path_buf(),
+                AccessMode::WorkspaceWrite,
+                ApprovalPolicy::Interactive,
+            ))
+            .await
+            .expect("start no-close");
+        session.close().await.expect("close");
+        let close_rpcs = read_wire_log(&log_file)
+            .into_iter()
+            .filter(|r| r["event"] == "stdin" && r["msg"]["method"] == "session/close")
+            .count();
+        assert_eq!(
+            close_rpcs, 0,
+            "session/close must be skipped when unadvertised"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_handshake_version_wins_over_probe_cache_and_qualified_is_true() {
+    let dir = TempDirGuard::new("bin-ver-win");
+    let wrapper = make_grok_wrapper(
+        dir.path(),
+        "fake-grok-id.py",
+        &[("FAKE_GROK_SCENARIO", "basic"), ("FAKE_GROK_RESUME", "1")],
+        Some("grok 2.0.21-probed (deadbeef) [unified]"),
+    );
+    let expected_path = fs::canonicalize(&wrapper)
+        .expect("canonicalize wrapper")
+        .to_string_lossy()
+        .into_owned();
+    let expected_sha = sha256_file(&wrapper).expect("sha256");
+
+    let driver = GrokAcpDriver::with_binary(wrapper);
+    let caps = driver.probe().await.expect("probe");
+    assert_eq!(caps.cli_version.as_deref(), Some("2.0.21-probed"));
+
+    let s = driver
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start after probe");
+    let val = s
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("driver_binary value");
+    assert_eq!(val.path.as_deref(), Some(expected_path.as_str()));
+    assert_eq!(val.sha256.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(val.version.as_deref(), Some("2.0.21-fake"));
+    assert!(!val.qualified);
+    s.close().await.expect("close s");
+
+    let qual_wrapper = make_grok_wrapper(
+        dir.path(),
+        "fake-grok-qualified.py",
+        &[
+            ("FAKE_GROK_SCENARIO", "basic"),
+            ("FAKE_GROK_VERSION", "2.0.21"),
+        ],
+        None,
+    );
+    let qual_driver = GrokAcpDriver::with_binary(qual_wrapper);
+    let qcaps = qual_driver.probe().await.expect("probe qualified");
+    assert_eq!(qcaps.cli_version.as_deref(), Some("2.0.21"));
+    assert_eq!(qcaps.qualified_versions, vec!["2.0.21".to_owned()]);
+    let sq = qual_driver
+        .start_session(base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::WorkspaceWrite,
+            ApprovalPolicy::Interactive,
+        ))
+        .await
+        .expect("start qualified");
+    let qval = sq
+        .effective_settings()
+        .driver_binary
+        .value
+        .expect("qualified value");
+    assert_eq!(qval.version.as_deref(), Some("2.0.21"));
+    assert!(qval.qualified);
+    sq.close().await.expect("close sq");
 }

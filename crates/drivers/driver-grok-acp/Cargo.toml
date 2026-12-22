@@ -23,4 +23,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 dolgorae-driver-runtime = { workspace = true, features = ["test-support"] }
+dolgorae-spi = { workspace = true, features = ["test-support"] }
 driver-grok-acp = { path = ".", features = ["test-support"] }

@@ -16,6 +16,7 @@ use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use dolgorae_driver_runtime::{DENIED_API_KEY_ENV_VARS, is_version_qualified, sha256_file};
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint,
     DriverError, EventReceiver, InteractionKind, McpServerInjection, NativeToolGroup,
@@ -24,27 +25,18 @@ use dolgorae_spi::{
 };
 use driver_grok_acp::{GrokAcpDriver, QUALIFIED_VERSIONS};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
-struct TempDir(PathBuf);
+struct TempDir(TestTempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("dolgorae-live-grok-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&p).expect("create temp dir");
-        Self(p)
+        Self(TestTempDir::new(label))
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

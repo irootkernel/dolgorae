@@ -796,4 +796,179 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn unknown_notification_maps_to_normalized_unknown() {
+        let ev = map_notification(
+            "vendor/futureMetric",
+            &json!({"turnId": "t1", "value": 42}),
+            Some("t1"),
+            false,
+        )
+        .expect("unknown notification");
+        assert!(matches!(
+            ev,
+            NormalizedEvent::Unknown { event_type, payload: Some(p) }
+                if event_type == "vendor/futureMetric" && p["value"] == 42
+        ));
+    }
+
+    #[test]
+    fn all_five_codex_wire_server_requests_translate_faithfully() {
+        // 1. CommandApproval
+        let (cmd_req, _) = map_server_request(
+            json!(101),
+            "101".into(),
+            "item/commandExecution/requestApproval",
+            &json!({"turnId": "t1", "command": ["cargo", "check"], "cwd": "/ws"}),
+            Some("t1"),
+            None,
+        )
+        .expect("command approval");
+        assert!(Uuid::parse_str(&cmd_req.interaction_id).is_ok());
+        assert!(matches!(
+            cmd_req.kind,
+            InteractionKind::CommandApproval { command, .. }
+                if command == vec!["cargo".to_owned(), "check".to_owned()]
+        ));
+
+        // 2. FileChangeApproval (falls back to cached item/started changes + discloses grantRoot)
+        let cached = vec![FileChangeEntry::new(
+            "src/main.rs",
+            Some("src/app.rs".into()),
+            "update",
+            None,
+        )];
+        let (fc_req, _) = map_server_request(
+            json!(102),
+            "102".into(),
+            "item/fileChange/requestApproval",
+            &json!({"turnId": "t1", "grantRoot": "/ws/extra"}),
+            Some("t1"),
+            Some(cached),
+        )
+        .expect("file change approval");
+        assert!(fc_req.title.contains("grantRoot=/ws/extra"));
+        assert!(
+            fc_req
+                .decisions
+                .iter()
+                .any(|d| d.decision_id == "allow_session" && d.label.contains("grantRoot="))
+        );
+        assert!(matches!(
+            fc_req.kind,
+            InteractionKind::FileChangeApproval { changes, reason: Some(r) }
+                if changes.len() == 1
+                    && changes[0].path == "src/main.rs"
+                    && changes[0].kind == "update"
+                    && changes[0].move_path.as_deref() == Some("src/app.rs")
+                    && r.contains("grantRoot=/ws/extra")
+        ));
+
+        // 3. PermissionRequest (protected=true, native secret token not leaked into SPI labels)
+        let (perm_req, perm_entry) = map_server_request(
+            json!(103),
+            "103".into(),
+            "item/permissions/requestApproval",
+            &json!({
+                "turnId": "t1",
+                "permissions": {"opaqueNativeToken": "SECRET_NATIVE_GRANT_PROFILE"}
+            }),
+            Some("t1"),
+            None,
+        )
+        .expect("permission request");
+        assert!(perm_req.protected);
+        let ser = serde_json::to_string(&perm_req).expect("serialize perm_req");
+        assert!(!ser.contains("SECRET_NATIVE_GRANT_PROFILE"));
+        assert!(matches!(
+            perm_req.kind,
+            InteractionKind::PermissionRequest { permissions, .. } if !permissions.is_empty()
+        ));
+        assert!(matches!(
+            perm_entry.state.native_kind,
+            NativePendingKind::Permissions(v)
+                if v["opaqueNativeToken"] == "SECRET_NATIVE_GRANT_PROFILE"
+        ));
+
+        // 4. UserQuestion (isSecret sets protected=true)
+        let (q_req, _) = map_server_request(
+            json!(104),
+            "104".into(),
+            "item/tool/requestUserInput",
+            &json!({
+                "turnId": "t1",
+                "questions": [{
+                    "id": "q-secret",
+                    "header": "Secret",
+                    "question": "Provide token?",
+                    "isSecret": true,
+                    "options": [{"label": "use-env"}]
+                }]
+            }),
+            Some("t1"),
+            None,
+        )
+        .expect("user question");
+        assert!(q_req.protected);
+        assert!(matches!(
+            q_req.kind,
+            InteractionKind::UserQuestion { questions }
+                if questions.len() == 1 && questions[0].id == "q-secret" && questions[0].is_secret
+        ));
+
+        // 5. McpElicitation
+        let (e_req, _) = map_server_request(
+            json!(105),
+            "105".into(),
+            "mcpServer/elicitation/request",
+            &json!({
+                "turnId": "t1",
+                "serverName": "vault-mcp",
+                "message": "Confirm secret access",
+                "requestedSchema": {"type": "object"}
+            }),
+            Some("t1"),
+            None,
+        )
+        .expect("mcp elicitation");
+        assert!(e_req.protected);
+        assert!(matches!(
+            e_req.kind,
+            InteractionKind::McpElicitation { server_name, requested_schema: Some(_), .. }
+                if server_name == "vault-mcp"
+        ));
+    }
+
+    #[test]
+    fn token_usage_maps_cached_reasoning_and_cost() {
+        let ev = map_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "turnId": "t1",
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": 120,
+                        "outputTokens": 30,
+                        "cachedInputTokens": 15,
+                        "reasoningOutputTokens": 7,
+                        "totalCostUsd": 0.0042
+                    }
+                }
+            }),
+            Some("t1"),
+            false,
+        )
+        .expect("usage event");
+        assert!(matches!(
+            ev,
+            NormalizedEvent::Usage { turn_id: Some(tid), metrics }
+                if tid == "t1"
+                    && metrics.input_tokens == Some(120)
+                    && metrics.output_tokens == Some(30)
+                    && metrics.cached_input_tokens == Some(15)
+                    && metrics.reasoning_tokens == Some(7)
+                    && metrics.total_cost_usd == Some(0.0042)
+        ));
+    }
 }

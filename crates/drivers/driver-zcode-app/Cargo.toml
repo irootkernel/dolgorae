@@ -26,5 +26,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 dolgorae-driver-runtime = { workspace = true, features = ["test-support"] }
+dolgorae-spi = { workspace = true, features = ["test-support"] }
 driver-zcode-app = { path = ".", features = ["test-support"] }
 tracing-subscriber.workspace = true

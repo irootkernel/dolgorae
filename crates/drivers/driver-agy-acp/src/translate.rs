@@ -881,4 +881,59 @@ mod tests {
             other => panic!("expected ToolActivity, got {other:?}"),
         }
     }
+
+    #[test]
+    fn unknown_session_update_maps_to_normalized_unknown() {
+        let ev = map_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "future_vendor_widget",
+                    "detail": "ok"
+                }
+            }),
+            Some("t1"),
+            &[],
+            None,
+            None,
+        )
+        .expect("unknown sessionUpdate");
+        assert!(matches!(
+            ev,
+            NormalizedEvent::Unknown { event_type, payload: Some(p) }
+                if event_type == "acp.session_update.future_vendor_widget" && p["detail"] == "ok"
+        ));
+    }
+
+    #[test]
+    fn usage_update_maps_cached_reasoning_and_cost() {
+        let ev = map_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "usage": {
+                        "inputTokens": 120,
+                        "outputTokens": 45,
+                        "cachedReadTokens": 10,
+                        "thoughtTokens": 5
+                    },
+                    "cost": { "amount": 0.0042 }
+                }
+            }),
+            Some("t1"),
+            &[],
+            None,
+            None,
+        )
+        .expect("usage event");
+        assert!(matches!(
+            ev,
+            NormalizedEvent::Usage { turn_id: Some(tid), metrics }
+                if tid == "t1"
+                    && metrics.input_tokens == Some(120)
+                    && metrics.output_tokens == Some(45)
+                    && metrics.cached_input_tokens == Some(10)
+                    && metrics.reasoning_tokens == Some(5)
+                    && metrics.total_cost_usd == Some(0.0042)
+        ));
+    }
 }

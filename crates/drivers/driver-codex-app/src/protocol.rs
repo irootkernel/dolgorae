@@ -289,4 +289,101 @@ mod tests {
             "on-request"
         );
     }
+
+    #[test]
+    fn build_reply_covers_all_five_request_kinds_allow_and_deny() {
+        let empty = BTreeMap::new();
+        let make = |id: i64, kind| PendingState {
+            raw_id: json!(id),
+            native_kind: kind,
+        };
+
+        // CommandApproval & FileChangeApproval
+        for (id, kind) in [
+            (101, NativePendingKind::CommandApproval),
+            (102, NativePendingKind::FileChangeApproval),
+        ] {
+            let p = make(id, kind);
+            assert_eq!(
+                build_reply(&p, "allow_once", &empty, None)["result"]["decision"],
+                "accept"
+            );
+            assert_eq!(
+                build_reply(&p, "allow_session", &empty, None)["result"]["decision"],
+                "acceptForSession"
+            );
+            assert_eq!(
+                build_reply(&p, "deny_once", &empty, None)["result"]["decision"],
+                "decline"
+            );
+            assert_eq!(
+                build_reply(&p, "cancel", &empty, None)["result"]["decision"],
+                "cancel"
+            );
+        }
+
+        // Permissions
+        let native = json!({"opaqueNativeToken": "SECRET_NATIVE_GRANT_PROFILE"});
+        let perm = make(103, NativePendingKind::Permissions(native.clone()));
+        assert_eq!(
+            build_reply(&perm, "allow_once", &empty, None)["result"],
+            json!({"permissions": native, "scope": "turn"})
+        );
+        assert_eq!(
+            build_reply(&perm, "allow_session", &empty, None)["result"],
+            json!({"permissions": native, "scope": "session"})
+        );
+        assert_eq!(
+            build_reply(&perm, "deny_once", &empty, None)["result"],
+            json!({"permissions": {}, "scope": "turn"})
+        );
+
+        // UserInput
+        let q = make(104, NativePendingKind::UserInput);
+        let mut answers = BTreeMap::new();
+        answers.insert("q-secret".to_owned(), vec!["use-env".to_owned()]);
+        assert_eq!(
+            build_reply(&q, "submit", &answers, None)["result"],
+            json!({"answers": {"q-secret": {"answers": ["use-env"]}}})
+        );
+        assert_eq!(
+            build_reply(&q, "deny_once", &answers, None)["result"],
+            json!({"answers": {}})
+        );
+
+        // McpElicitation
+        let e = make(105, NativePendingKind::McpElicitation);
+        let payload = json!({"confirmed": true});
+        assert_eq!(
+            build_reply(&e, "allow_once", &empty, Some(&payload))["result"],
+            json!({"action": "accept", "content": {"confirmed": true}})
+        );
+        assert_eq!(
+            build_reply(&e, "deny_once", &empty, Some(&payload))["result"],
+            json!({"action": "decline"})
+        );
+        assert_eq!(
+            build_reply(&e, "cancel", &empty, Some(&payload))["result"],
+            json!({"action": "cancel"})
+        );
+    }
+
+    #[test]
+    fn build_turn_start_params_carries_effort_and_output_schema() {
+        let input = TurnInput {
+            text: "hello".to_owned(),
+            effort: Some("xhigh".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        };
+        let schema = json!({"type": "object", "required": ["ok"]});
+        let params = build_turn_start_params("thr-1", &input, Some("xhigh"), Some(&schema));
+        assert_eq!(params["threadId"], "thr-1");
+        assert_eq!(params["effort"], "xhigh");
+        assert_eq!(params["outputSchema"], schema);
+
+        let minimal = build_turn_start_params("thr-1", &input, None, None);
+        assert!(minimal.get("effort").is_none());
+        assert!(minimal.get("outputSchema").is_none());
+    }
 }

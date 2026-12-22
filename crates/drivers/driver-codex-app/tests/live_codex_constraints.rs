@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dolgorae_driver_runtime::{is_version_qualified, sha256_file};
+use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DriverError, DriverErrorKind,
     EventReceiver, McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent,
@@ -28,24 +29,15 @@ use uuid::Uuid;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
-struct TempDir(PathBuf);
+struct TempDir(TestTempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let p =
-            std::env::temp_dir().join(format!("dolgorae-live-codex-{label}-{}", Uuid::now_v7()));
-        fs::create_dir_all(&p).expect("create temp dir");
-        Self(p)
+        Self(TestTempDir::new(label))
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

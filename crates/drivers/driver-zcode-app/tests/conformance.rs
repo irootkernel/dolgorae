@@ -431,7 +431,8 @@ impl DriverSession for FaultySession {
 }
 
 #[tokio::test]
-async fn negative_controls_fail_the_matching_scenario() {
+#[ignore = "deploy-tier"]
+async fn deploy_zcode_negative_controls_fail_the_matching_scenario() {
     let faulty = |fault| ZcodeFactory::new(Some(fault));
 
     let err = scenario_05_process_exit_ordering_invariant(&faulty(Fault::DropFailedTurnEnd))
