@@ -562,11 +562,16 @@ def main() -> int:
             mode_id = params.get("modeId")
             if isinstance(mode_id, str) and mode_id:
                 current_mode = mode_id
+            result = (
+                {}
+                if os.environ.get("FAKE_AGY_EMPTY_SET_MODE_RES") == "1"
+                else {"configOptions": build_config_options()}
+            )
             send_frame(
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {"configOptions": build_config_options()},
+                    "result": result,
                 }
             )
             continue

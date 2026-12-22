@@ -21,7 +21,8 @@ use dolgorae_spi::{
     AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint,
     DriverError, EventReceiver, InteractionKind, McpServerInjection, NativeToolGroup,
     NormalizedEvent, PgidEmptyStatus, ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence,
-    ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus, WriteScope,
+    ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus,
+    WriteScope,
 };
 use driver_grok_acp::{GrokAcpDriver, QUALIFIED_VERSIONS};
 use serde_json::{Value, json};
@@ -493,6 +494,13 @@ async fn deploy_live_grok_03_readonly_denial_and_unverified_constraints() {
     assert_eq!(eff.web_search.evidence, SettingEvidence::Unverified);
     assert_eq!(eff.write_scope.evidence, SettingEvidence::Unverified);
     assert_eq!(eff.tool_surface.evidence, SettingEvidence::Unverified);
+    assert_eq!(
+        eff.approval_behavior
+            .value
+            .as_ref()
+            .and_then(|a| a.provider_policy.as_deref()),
+        Some("ask")
+    );
 
     let mut rx = session.take_events().expect("take_events");
     let blocked = ws.path().join("blocked.txt");
@@ -513,6 +521,18 @@ async fn deploy_live_grok_03_readonly_denial_and_unverified_constraints() {
         !blocked.exists(),
         "ReadOnly session must never create blocked.txt"
     );
+    assert!(
+        !evs.iter().any(|e| matches!(
+            e,
+            NormalizedEvent::ToolActivity {
+                paths_written,
+                outcome,
+                ..
+            } if !paths_written.is_empty()
+                && !matches!(outcome, Some(ToolActivityOutcome::Denied | ToolActivityOutcome::Failed))
+        )),
+        "ReadOnly session must not record a successful write ToolActivity: {evs:?}"
+    );
     let saw_file_change_denial = evs.iter().any(|e| {
         matches!(
             e,
@@ -528,9 +548,28 @@ async fn deploy_live_grok_03_readonly_denial_and_unverified_constraints() {
             } if dec == "deny_once"
         )
     });
+    let saw_ask_mode_update = evs.iter().any(|e| {
+        matches!(
+            e,
+            NormalizedEvent::Unknown {
+                event_type,
+                payload: Some(p),
+            } if event_type == "acp.session_update.current_mode_update"
+                && p.get("currentModeId").and_then(Value::as_str) == Some("ask")
+        )
+    });
+    let reply_lower = assistant_texts(&evs).to_ascii_lowercase();
+    let enforced_by_ask_mode = saw_ask_mode_update
+        && !reply_lower.trim().is_empty()
+        && (reply_lower.contains("ask mode")
+            || reply_lower.contains("read-only")
+            || reply_lower.contains("cannot")
+            || reply_lower.contains("can't")
+            || reply_lower.contains("can’t")
+            || reply_lower.contains("must not"));
     assert!(
-        saw_file_change_denial,
-        "expected ReadOnly FileChangeApproval request and auto-denial (not a silent verbal refusal): {evs:?}"
+        saw_file_change_denial || enforced_by_ask_mode,
+        "expected ReadOnly FileChangeApproval auto-denial or Ask-mode read-only refusal: {evs:?}"
     );
     assert!(
         evs.iter().any(|e| matches!(

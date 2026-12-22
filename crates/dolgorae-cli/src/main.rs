@@ -882,6 +882,65 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cli_version_flags_and_subcommand_emit_consistent_v_prefixed_version() {
+        let env = CliEnv::from_map(std::iter::empty::<(&str, &str)>());
+        let expected_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let expected_human = format!("dolgorae {expected_version}\n");
+
+        for args in [
+            &["dolgorae", "--version"][..],
+            &["dolgorae", "-V"][..],
+            &["dolgorae", "version"][..],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_cli_with_io(
+                args.iter().copied(),
+                &env,
+                &mut out,
+                &mut err,
+                ClapErrorOutput::Plain,
+                None,
+            )
+            .await;
+            assert_eq!(code, 0, "cli {args:?} failed");
+            assert_eq!(
+                String::from_utf8_lossy(&out),
+                expected_human,
+                "unexpected stdout for {args:?}"
+            );
+            assert!(
+                err.is_empty(),
+                "expected empty stderr for {args:?}, got: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            ["dolgorae", "version", "--json"],
+            &env,
+            &mut out,
+            &mut err,
+            ClapErrorOutput::Plain,
+            None,
+        )
+        .await;
+        assert_eq!(code, 0, "cli version --json failed");
+        assert!(
+            err.is_empty(),
+            "expected empty stderr for version --json, got: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&out).expect("version --json stdout valid JSON");
+        assert_eq!(payload["name"], serde_json::json!("dolgorae"));
+        assert_eq!(payload["version"], serde_json::json!(expected_version));
+        assert_eq!(payload["api_version"], serde_json::json!("v2"));
+    }
+
     #[test]
     fn cli_env_seam_resolves_home_and_socket_without_std_env_mutation() {
         let empty = CliEnv::from_map(std::iter::empty::<(&str, &str)>());

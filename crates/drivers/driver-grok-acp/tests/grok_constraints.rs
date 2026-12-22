@@ -515,7 +515,7 @@ async fn live_calibrated_behaviors_pinned_offline_tool_meta_resume_retry_and_mcp
         "completed tc-edit-1 must inherit kind/title for paths_written: {evs_meta:?}"
     );
 
-    // 2. `session/resume` retries `held_by_other_process` (T-3b): succeeds within 5 retries,
+    // 2. `session/resume` retries `held_by_other_process` (T-3b): succeeds within 60 retries,
     //    and fails with preserved `native_code = Some("held_by_other_process")` after exhaustion.
     let retry_ok_log = dir.path().join("resume-retry-ok.jsonl");
     let retry_ok_bin = dir.make_wrapper(
@@ -552,7 +552,7 @@ async fn live_calibrated_behaviors_pinned_offline_tool_meta_resume_retry_and_mcp
 
     let retry_fail_bin = dir.make_wrapper(
         "grok-resume-fail.sh",
-        &[("FAKE_GROK_RESUME_HELD_COUNT", "6")],
+        &[("FAKE_GROK_RESUME_HELD_COUNT", "61")],
     );
     let held_err = GrokAcpDriver::with_binary(retry_fail_bin)
         .with_resume_retry_backoff(Duration::from_millis(5))

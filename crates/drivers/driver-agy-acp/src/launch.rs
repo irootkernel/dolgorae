@@ -261,7 +261,7 @@ async fn run_handshake(
         let r = shared
             .rpc("session/set_mode", json!({"sessionId": sid, "modeId": mid}))
             .await?;
-        mode = extract_current_mode(&r);
+        mode = extract_current_mode(&r).or(Some(mid));
     }
     if let Some(m) = spec.model.as_deref() {
         let r = shared

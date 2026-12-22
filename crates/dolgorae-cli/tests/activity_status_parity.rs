@@ -5,174 +5,15 @@
 //! `claude-wire`, `agy-acp`, `grok-acp`, `zcode-app`) and asserts identical
 //! `activity_status` sequences.
 
+mod support;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dolgorae_api::UdsClient;
 use serde_json::{Value, json};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        // Keep socket path well under macOS 104-byte SUN_LEN limit.
-        let dir = PathBuf::from("/tmp").join(format!("dgp-{label}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn stop_sigterm(mut self) {
-        if let Some(mut child) = self.0.take() {
-            let pid = child.id().to_string();
-            let _ = Command::new("kill").args(["-TERM", &pid]).status();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn dolgorae_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dolgorae"))
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn make_python_wrapper(dir: &Path, name: &str, script_rel: &str) -> PathBuf {
-    let wrapper = dir.join(name);
-    let script = workspace_root().join(script_rel);
-    let body = format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", script.display());
-    fs::write(&wrapper, body).expect("write wrapper");
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
-    wrapper
-}
-
-/// Creates a fake `ZCode.app` in `dir`, puts its fake Coding Plan login into `home`, and returns
-/// the path of the bundle.
-fn make_fake_zcode(dir: &Path, home: &Path) -> PathBuf {
-    let script = "crates/drivers/driver-zcode-app/tests/make_fake_install.py";
-    let made = Command::new("python3")
-        .arg(workspace_root().join(script))
-        .arg(dir)
-        .arg("fake-zcode-plan-key")
-        .status()
-        .expect("run make_fake_install.py");
-    assert!(made.success(), "make_fake_install.py failed");
-    fs::rename(dir.join("home/.zcode"), home.join(".zcode")).expect("install the fake login");
-    dir.join("ZCode.app")
-}
-
-/// `envs` can replace `HOME`, which is the daemon's `home` otherwise.
-fn spawn_daemon(home: &Path, sock: &Path, envs: &[(&str, &Path)]) -> ChildGuard {
-    let mut cmd = Command::new(dolgorae_bin());
-    // A hook of the user must not report a test turn to the terminal session of the test run.
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("HERDR_") {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.env("HOME", home)
-        .env("DOLGORAE_HOME", home)
-        .env("DOLGORAE_SOCKET", sock)
-        // An inherited value would replace the fake, or the signed app, with another program.
-        .env_remove(driver_zcode_app::BIN_ENV)
-        .arg("--home")
-        .arg(home)
-        .arg("--socket")
-        .arg(sock)
-        .arg("serve")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let guard = ChildGuard::new(cmd.spawn().expect("spawn dolgorae serve"));
-    let start = Instant::now();
-    while !sock.exists() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "daemon socket did not appear at {}",
-            sock.display()
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    guard
-}
-
-fn run_cli_json(home: &Path, sock: &Path, args: &[&str]) -> Value {
-    let out = Command::new(dolgorae_bin())
-        .env("HOME", home)
-        .env("DOLGORAE_HOME", home)
-        .env("DOLGORAE_SOCKET", sock)
-        .arg("--home")
-        .arg(home)
-        .arg("--socket")
-        .arg(sock)
-        .arg("--json")
-        .args(args)
-        .output()
-        .expect("run cli");
-    assert!(
-        out.status.success(),
-        "cli {:?} failed: stdout={} stderr={}",
-        args,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("parse cli json")
-}
+use support::{DaemonHarness, TestTempDir, make_fake_zcode, make_python_wrapper, run_cli_json};
 
 /// Compact canonical representation of `activity_status` for parity comparison.
 fn fmt_activity(val: &Value) -> String {
@@ -549,9 +390,9 @@ async fn run_driver_parity_suite(
 
     // Scenario 7: Daemon restart recovery & resume (`working` -> SIGTERM/restart -> `idle` -> resume -> `working` -> `done`).
     {
-        let rec_home = TempDir::new(&format!("rec-{driver}"));
+        let rec_home = TestTempDir::new(&format!("rec-{driver}"));
         let rec_sock = rec_home.path().join("run").join("dolgorae.sock");
-        let daemon1 = spawn_daemon(rec_home.path(), &rec_sock, envs);
+        let daemon1 = DaemonHarness::spawn(rec_home.path(), &rec_sock, envs);
         let rec_client = UdsClient::new(rec_sock.clone());
 
         let s: Value = rec_client
@@ -584,7 +425,7 @@ async fn run_driver_parity_suite(
         .await;
 
         daemon1.stop_sigterm();
-        let daemon2 = spawn_daemon(rec_home.path(), &rec_sock, envs);
+        let daemon2 = DaemonHarness::spawn(rec_home.path(), &rec_sock, envs);
         let after_restart: Value = rec_client
             .get_json(&format!("/v2/sessions/{sid}"))
             .await
@@ -623,9 +464,9 @@ async fn run_driver_parity_suite(
 #[tokio::test]
 #[ignore = "deploy-tier"]
 async fn deploy_five_driver_activity_status_parity() {
-    let home = TempDir::new("main-home");
-    let ws = TempDir::new("ws");
-    let bins = TempDir::new("bins");
+    let home = TestTempDir::new("main-home");
+    let ws = TestTempDir::new("ws");
+    let bins = TestTempDir::new("bins");
     let sock = home.path().join("run").join("dolgorae.sock");
 
     let fake_codex = make_python_wrapper(
@@ -660,7 +501,7 @@ async fn deploy_five_driver_activity_status_parity() {
         ("HOME", home.path()),
     ];
 
-    let daemon = spawn_daemon(home.path(), &sock, &envs);
+    let daemon = DaemonHarness::spawn(home.path(), &sock, &envs);
 
     let codex = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "codex-app").await;
     let claude = run_driver_parity_suite(home.path(), ws.path(), &sock, &envs, "claude-wire").await;
@@ -825,8 +666,11 @@ async fn deploy_five_driver_activity_status_parity() {
 }
 
 /// Authorized opt-in live parity smoke test across local `codex-app`, `claude-wire`,
-/// `agy-acp`, and `grok-acp` CLIs inside isolated temporary homes. `zcode-app` reads its login
-/// from `HOME`, so its daemon uses the real one; only the Dolgorae home and socket are temporary.
+/// `agy-acp`, `grok-acp`, and `zcode-app` CLIs. `DOLGORAE_HOME`, `DOLGORAE_SOCKET`, and
+/// `workspace` remain isolated in `TestTempDir`; `codex-app` and `claude-wire` request
+/// `non_persistent_history` (`ephemeral` / `--no-session-persistence`), while all five
+/// CLIs use the real `HOME` to read existing logins (`agy-acp`, `grok-acp`, and `zcode-app`
+/// have no non-persistent history mode).
 #[tokio::test]
 #[ignore = "deploy-tier"]
 async fn deploy_live_five_driver_activity_status_parity() {
@@ -834,34 +678,34 @@ async fn deploy_live_five_driver_activity_status_parity() {
         std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1"),
         "DOLGORAE_LIVE_SMOKE=1 is required to run deploy_live_* external provider/LLM E2E tests"
     );
-    let home = TempDir::new("live-home");
-    let ws = TempDir::new("live-ws");
+    let home = TestTempDir::new("live-home");
+    let ws = TestTempDir::new("live-ws");
     let sock = home.path().join("run").join("dolgorae.sock");
-    let daemon = spawn_daemon(home.path(), &sock, &[]);
-    let zcode_home = TempDir::new("live-zcode-home");
-    let zcode_sock = zcode_home.path().join("run").join("dolgorae.sock");
     let real_home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
-    let zcode_daemon = spawn_daemon(zcode_home.path(), &zcode_sock, &[("HOME", &real_home)]);
+    let daemon = DaemonHarness::spawn(home.path(), &sock, &[("HOME", &real_home)]);
 
     let mut sequences = Vec::new();
-    for (driver, sock) in [
-        ("codex-app", &sock),
-        ("claude-wire", &sock),
-        ("agy-acp", &sock),
-        ("grok-acp", &sock),
-        ("zcode-app", &zcode_sock),
+    for driver in [
+        "codex-app",
+        "claude-wire",
+        "agy-acp",
+        "grok-acp",
+        "zcode-app",
     ] {
         let client = UdsClient::new(sock.clone());
+        let mut create_body = json!({
+            "workspace": ws.path(),
+            "driver": driver,
+            "access": "read_only",
+            "approval_policy": "auto_deny"
+        });
+        if matches!(driver, "codex-app" | "claude-wire") {
+            create_body["constraints"] = json!({
+                "non_persistent_history": { "value": true, "required": true }
+            });
+        }
         let s: Value = client
-            .post_json(
-                "/v2/sessions",
-                &json!({
-                    "workspace": ws.path(),
-                    "driver": driver,
-                    "access": "read_only",
-                    "approval_policy": "auto_deny"
-                }),
-            )
+            .post_json("/v2/sessions", &create_body)
             .await
             .expect("start live session");
         let sid = s["session_id"].as_str().unwrap().to_owned();
@@ -891,7 +735,6 @@ async fn deploy_live_five_driver_activity_status_parity() {
     }
 
     daemon.stop_sigterm();
-    zcode_daemon.stop_sigterm();
 }
 
 /// Offline 5-driver end-to-end verification for `TASK-153`:
@@ -909,10 +752,10 @@ async fn deploy_live_five_driver_activity_status_parity() {
 #[tokio::test]
 #[ignore = "deploy-tier"]
 async fn deploy_five_driver_caller_mcp_forwarding_and_capabilities() {
-    let home = TempDir::new("t153-home");
-    let ws = TempDir::new("t153-ws");
-    let bins = TempDir::new("t153-bins");
-    let logs = TempDir::new("t153-logs");
+    let home = TestTempDir::new("t153-home");
+    let ws = TestTempDir::new("t153-ws");
+    let bins = TestTempDir::new("t153-bins");
+    let logs = TestTempDir::new("t153-logs");
     let sock = home.path().join("run").join("dolgorae.sock");
 
     let agy_log = logs.path().join("agy.jsonl");
@@ -961,7 +804,7 @@ async fn deploy_five_driver_caller_mcp_forwarding_and_capabilities() {
         ("FAKE_GROK_LOG", grok_log.as_path()),
         ("HOME", home.path()),
     ];
-    let daemon = spawn_daemon(home.path(), &sock, &envs);
+    let daemon = DaemonHarness::spawn(home.path(), &sock, &envs);
     let client = UdsClient::new(sock.clone());
 
     // 1. Verify GET /v2/capabilities advertises caller_mcp_attach_verification for all 5 drivers.

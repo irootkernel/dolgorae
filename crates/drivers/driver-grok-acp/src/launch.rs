@@ -19,8 +19,9 @@ use crate::session::{EffortState, GrokSession, SessionShared, run_stdout_reader}
 use crate::{DRIVER_ID, PROBE_TIMEOUT, QUALIFIED_VERSIONS, normalize_grok_version};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
-pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const DEFAULT_RESUME_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_RESUME_RETRIES: u8 = 60;
 
 fn is_mcp_attach_rpc_error(err: &DriverError) -> bool {
     use DriverErrorKind as K;
@@ -229,7 +230,7 @@ async fn run_handshake(
             Err(e)
                 if resume_id.is_some()
                     && e.native_code() == Some("held_by_other_process")
-                    && attempt < 5 =>
+                    && attempt < MAX_RESUME_RETRIES =>
             {
                 attempt += 1;
                 tokio::time::sleep(resume_retry_backoff).await;

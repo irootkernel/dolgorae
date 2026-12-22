@@ -32,6 +32,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+dolgorae-spi = { workspace = true, features = ["test-support"] }
 # Compiles the switch that lets `tests/cli_e2e.rs` use an unsigned fake ZCode bundle. A normal
 # build of `dolgorae` does not contain it.
 driver-zcode-app = { workspace = true, features = ["test-support"] }

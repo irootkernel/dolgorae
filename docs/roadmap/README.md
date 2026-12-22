@@ -2248,35 +2248,71 @@ unchanged), post-settle standalone tests for `codex`/`claude`/`agy`/`grok`
 
 ### TASK-162: Rebalance `dolgorae-cli` Pyramid (Async In-Process CLI Suite, `test-e2e-system`, and `test-deploy-e2e`), Harden `DaemonHarness` Diagnostics, and Execute Cold `test` + `test-deploy` Closeout Audit
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-160` and `TASK-161`.
 
-Move CLI flag validation, ambient `AQUARIUM_CONTEXT` merge/diagnostics,
-UTF-8/hex artifact pagination, human/`--json` formatting, and exit-code
-(`0`/`1`/`2`) matrices in-process into `dolgorae-cli`'s existing `[[bin]]` test
-target (`crates/dolgorae-cli/src/{main.rs,commands.rs}` `#[cfg(test)]` in
-`test-unit`, awaiting `run_cli_with_io` directly with zero network and zero
-added Cargo test binaries) per the §4.4.2 traceability matrix, keep the 4
-essential lightweight full-binary
-daemon/lock/exit-code/`SIGTERM`/`--scoped`-MCP/context-propagation/unsigned-ZCode/
-turn-result system E2E checks in routine `make test-e2e` (`test-e2e-system`),
-and tier `deploy_five_driver_denial_and_post_denial_schema_mismatch_matrix` into
-`make test-deploy-e2e` (`test-deploy-e2e-system`) alongside the 2
-`activity_status_parity.rs` offline matrices and 29 `deploy_live_*` external
-provider CLI/LLM system E2E tests moved in `TASK-157`. Harden `DaemonHarness`
-with background `stderr` draining to `daemon-stderr.log`, `/v2/health` readiness
-polling, short-path `/tmp` failure-preserving `TestTempDir`, and in-memory
-`OnceLock<FakeZcodeTemplate>` per-test materialization.
+Result: Wired `dolgorae-spi` (`features = ["test-support"]`) under
+`[dev-dependencies]` of `crates/dolgorae-cli/Cargo.toml`; migrated all 8 Dossier
+§4.4.2 CLI unit suites in-process into
+`crates/dolgorae-cli/src/{main.rs,commands.rs}` `#[cfg(test)]` using
+`run_cli_with_io` + `CliEnv` + `InProcessDaemon` (`0` added Cargo test
+binaries, `0` `std::env` mutation, `0` network calls); added shared
+`crates/dolgorae-cli/tests/support/mod.rs` (`DaemonHarness` with background
+`stderr` draining to `<home>/daemon-stderr.log`, raw stdlib UDS `/v2/health`
+readiness polling, `self.pid()`-first `stop_sigterm`, short-path
+failure-preserving `TestTempDir`, and in-memory `OnceLock<FakeZcodeTemplate>`);
+refactored `cli_e2e.rs` and `activity_status_parity.rs` onto `mod support;`,
+keeping the 4 essential lightweight full-binary system E2E checks (including
+real-binary `mcp --scoped --mailbox-profile self-only` 2-tool verification and
+daemon-only `driver list` env isolation) plus
+`daemon_harness_preserves_state_db_and_stderr_log_on_panic` (verifying
+`state.db`, `daemon-stderr.log`, and `wire.jsonl`) in `test-e2e-system`; tiered
+`deploy_five_driver_denial_and_post_denial_schema_mismatch_matrix` into
+`test-deploy-e2e-system` alongside the 2 `activity_status_parity.rs` offline
+matrices and 29 `deploy_live_*` tests; fixed the pre-existing isolated-`HOME`
+bug in `deploy_live_five_driver_activity_status_parity` and added
+`non_persistent_history: { value: true, required: true }` for `codex-app` and
+`claude-wire` (`agy-acp`, `grok-acp`, and `zcode-app` have no non-persistent
+history mode; all 5 CLIs use real `HOME` to read existing logins while
+`DOLGORAE_HOME`, `DOLGORAE_SOCKET`, and `workspace` stay isolated in
+`TestTempDir`); synced stale future-tense phrasing in `AGENTS.md` and
+`README.md`; and resolved all 3 live E2E failures found during closeout (per
+Master's decision after `herdr-review` ordinal 1): (1) `agy_02`:
+`driver-agy-acp/src/launch.rs` preserves `mid` on empty `{}` `session/set_mode`
+ACK (`.or(Some(mid))`, `+0` prod lines, covered by `FAKE_AGY_EMPTY_SET_MODE_RES=1`
+in `agy_constraints.rs`); (2) `grok_02`: `driver-grok-acp/src/launch.rs` raises
+`CLOSE_GRACE` (`500ms -> 2s`) and `held_by_other_process` resume retries
+(`5 -> 60` × `500ms` = `30s`, matching `docs/protocol/drivers-v2.md:697`,
+exhaustion fixture updated to `61` in `grok_constraints.rs`); (3) `grok_03`:
+`live_grok_constraints.rs` asserts `provider_policy == Some("ask")`, zero
+successful write `ToolActivity`, and either `FileChangeApproval` auto-denial
+or `ask`-mode read-only refusal.
 
-Verification: both `make test` (`test-prepare -> test-unit -> test-int ->
-test-e2e`) and authorized closeout `make test-deploy` (`test-deploy-unit ->
-test-deploy-int -> test-deploy-e2e`, recording each host provider CLI's observed
-`version` and `qualified` value) pass cleanly with zero warnings, zero
-cross-stage `Compiling` lines after `cargo test --workspace --no-run`, zero
-duplicate target or test runs, zero network calls in `unit` or `int`, zero
-prose-matching tests, verified real-binary exit codes `0`/`1`/`2` and
-panic-time artifact preservation with zero `/tmp` residue on pass, and all
-line-budget/dependency/partition guards green.
+Verification: `make test-prepare` PASS (`fmt`, `clippy --workspace --all-targets
+-- -D warnings`, `python3 tools/check_v2_guards.py`: `CORE GROUP 20,936 /
+22,000`, `dolgorae-driver-runtime 1,998 / 2,000`, `driver-agy-acp 2,197 /
+5,000`, `driver-claude-wire 2,201 / 5,000`, `driver-codex-app 2,012 / 5,000`,
+`driver-grok-acp 2,216 / 5,000`, `driver-zcode-app 4,139 / 5,000`); `40`
+workspace test binaries (`10 [lib] + 1 [[bin]] + 29 [[test]]`, `0` cross-stage
+`Compiling` lines across `make test` after `cargo test --workspace --no-run`);
+`make test-unit` (`204` Rust + `18` Python), `make test-int` (`233` runner
+passes incl. self-reexec subtests, `0` failed, `11` ignored), and
+`make test-e2e-system` (`5 passed; 1 ignored` in `cli_e2e.rs`, `2.91s`) passed on
+settled `dolgorae-cli` tree; post-driver-fix offline `agy_constraints`,
+`grok_constraints`, all 5 `conformance`, and all 6 `deploy_*` sabotage negative
+controls passed cleanly. Deploy-tier: `make test-deploy-unit` (`3/3`, `0.85s`),
+`make test-deploy-int` (`11/11`, `9.99s` prior + `6/6` driver negative controls
+re-verified post-fix), non-live `test-deploy-e2e-system` (`3/3`, `22.27s`), and
+`DOLGORAE_LIVE_SMOKE=1` live E2E **`29 / 29` PASS** (`25` unchanged prior
+passes + `4` fresh targeted post-fix passes: `agy_02` `35.83s`, `grok_02`
+`119.34s`, `grok_03` `35.17s`, `deploy_live_five_driver_activity_status_parity`
+`73.87s` with `non_persistent_history`). Observed host CLI
+`(version, qualified)` tuples: `codex-app` `("codex-cli 0.179.0", false)` vs
+`["0.172.0"]` (`6/6`), `claude-wire` `("2.1.356 (Claude Code)", false)` vs
+`["2.1.339"]` (`6/6`), `agy-acp` `("1.6.2", false)` vs `["1.5.25"]` (`6/6`),
+`grok-acp` `("2.0.21", true)` vs `["2.0.21"]` (`5/5`), `zcode-app`
+`("0.18.4", true)` vs `["0.18.4"]` (`5/5`), and 5-driver live parity (`1/1`).
+Clean `/tmp/dgt-*` (`0` residue). `CHANGELOG.md`: `intentional no-note`.
 
 Epic acceptance: all six Tasks (`TASK-157`..`TASK-162`) are `COMPLETED` with
 100% traceability coverage, zero public contract or live daemon runtime behavior

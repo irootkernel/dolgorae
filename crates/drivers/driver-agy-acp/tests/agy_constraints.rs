@@ -1448,6 +1448,40 @@ async fn readonly_enforces_set_mode_and_fails_closed_when_unadvertised() {
         assert_eq!(set_mode["msg"]["params"]["modeId"], "default");
     }
 
+    // Empty `{}` `session/set_mode` ACK (as observed on newer `agy` releases) preserves `mid`.
+    {
+        let dir = TempDirGuard::new("ro-mode-empty");
+        let log_path = dir.path().join("wire.jsonl");
+        let bin = dir.make_wrapper(
+            "fake-agy.sh",
+            &[
+                ("FAKE_AGY_SCENARIO", "basic"),
+                ("FAKE_AGY_LOG", &log_path.to_string_lossy()),
+                ("FAKE_AGY_WORKSPACE", &dir.path().to_string_lossy()),
+                ("FAKE_AGY_EMPTY_SET_MODE_RES", "1"),
+            ],
+        );
+        let spec = base_spec(
+            dir.path().to_path_buf(),
+            AccessMode::ReadOnly,
+            ApprovalPolicy::Interactive,
+        );
+        let session = AgyDriver::with_binary(bin)
+            .start_session(spec)
+            .await
+            .expect("start readonly with empty set_mode ack");
+        assert_eq!(
+            session
+                .effective_settings()
+                .approval_behavior
+                .value
+                .as_ref()
+                .and_then(|a| a.provider_policy.as_deref()),
+            Some("default")
+        );
+        session.close().await.expect("close");
+    }
+
     {
         let dir = TempDirGuard::new("ro-mode-fail");
         let log_path = dir.path().join("wire.jsonl");
