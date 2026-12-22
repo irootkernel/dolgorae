@@ -1,7 +1,7 @@
 //! Opt-in live verification of `driver-claude-wire` against the installed `claude` CLI (`TASK-117`).
 //!
 //! Safety boundaries:
-//! - Every test is `#[ignore]` and gated by `DOLGORAE_LIVE_SMOKE=1`.
+//! - Every test is `#[ignore = "deploy-tier"]` and requires `DOLGORAE_LIVE_SMOKE=1` (failing closed if unset).
 //! - Workspaces, outside probe directories, `read_roots`, and the temporary stdio MCP server
 //!   live inside RAII temporary directories under `std::env::temp_dir()`; `/tmp` probe files
 //!   use a dedicated RAII `TempFile` removed on drop.
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use dolgorae_driver_runtime::sha256_file;
+use dolgorae_driver_runtime::{is_version_qualified, sha256_file};
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DriverError, EventReceiver,
     InteractionAnswer, InteractionKind, McpAllowEnforcer, McpServerInjection, NativeToolGroup,
@@ -24,7 +24,7 @@ use dolgorae_spi::{
     SettingEvidence, ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, TurnInput,
     TurnTerminalStatus, WriteScope,
 };
-use driver_claude_wire::ClaudeWireDriver;
+use driver_claude_wire::{ClaudeWireDriver, QUALIFIED_VERSIONS};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -72,8 +72,11 @@ impl Drop for TempFile {
     }
 }
 
-fn live_enabled() -> bool {
-    std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1")
+fn assert_live_enabled() {
+    assert!(
+        std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1"),
+        "DOLGORAE_LIVE_SMOKE=1 is required to run deploy_live_* external provider/LLM E2E tests"
+    );
 }
 
 async fn drain_turn(rx: &mut EventReceiver) -> Vec<NormalizedEvent> {
@@ -203,17 +206,15 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Claude verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_claude_01_binary_version_auth_and_ephemeral() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_claude_01_binary_version_auth_and_ephemeral() {
+    assert_live_enabled();
 
     // Re-exec self with poisoned billing env vars so ChildEnvPolicy scrubbing is verified live
     // without mutating the parent test process environment unsafely.
     if std::env::var("DG_LIVE_CLAUDE_01_SEEDED").as_deref() != Ok("1") {
         let exe = std::env::current_exe().expect("current_exe");
-        let status = Command::new(exe)
+        let output = Command::new(exe)
             .env("DOLGORAE_LIVE_SMOKE", "1")
             .env("DG_LIVE_CLAUDE_01_SEEDED", "1")
             .env("ANTHROPIC_API_KEY", "sk-ant-poison-must-be-stripped")
@@ -221,15 +222,21 @@ async fn live_claude_01_binary_version_auth_and_ephemeral() {
             .env("CLAUDE_CODE_USE_BEDROCK", "1")
             .args([
                 "--exact",
-                "live_claude_01_binary_version_auth_and_ephemeral",
+                "deploy_live_claude_01_binary_version_auth_and_ephemeral",
                 "--ignored",
                 "--nocapture",
             ])
-            .status()
-            .expect("spawn poisoned-env live_claude_01 subtest");
+            .output()
+            .expect("spawn poisoned-env deploy_live_claude_01 subtest");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprintln!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
         assert!(
-            status.success(),
-            "poisoned-env live_claude_01 subtest failed"
+            output.status.success(),
+            "poisoned-env deploy_live_claude_01 subtest failed"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "seeded --exact child filter matched zero tests: {stdout}"
         );
         return;
     }
@@ -290,16 +297,18 @@ async fn live_claude_01_binary_version_auth_and_ephemeral() {
         bin1.sha256.as_deref(),
         sha256_file(&bin_path).ok().as_deref()
     );
+    let ver1 = bin1
+        .version
+        .as_deref()
+        .expect("driver_binary.version present");
     assert!(
-        bin1.version
-            .as_deref()
-            .is_some_and(|v| v.contains("2.1.339")),
-        "expected 2.1.339 in driver_binary.version, got {:?}",
-        bin1.version
+        !ver1.trim().is_empty(),
+        "driver_binary.version must be non-empty"
     );
-    assert!(
+    assert_eq!(
         bin1.qualified,
-        "live claude 2.1.339 must report qualified=true even without prior probe()"
+        is_version_qualified(ver1, QUALIFIED_VERSIONS),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS) even without prior probe()"
     );
     let proof1 = s1.close().await.expect("close s1");
     assert_eq!(proof1.pgid_empty, PgidEmptyStatus::Empty);
@@ -332,7 +341,11 @@ async fn live_claude_01_binary_version_auth_and_ephemeral() {
     let driver_with_probe = ClaudeWireDriver::new();
     let caps = driver_with_probe.probe().await.expect("probe live claude");
     assert!(caps.available);
-    assert_eq!(caps.qualified_versions, vec!["2.1.339".to_owned()]);
+    assert_eq!(
+        caps.cli_version.as_deref(),
+        Some(ver1),
+        "probe cli_version must match effective_settings.driver_binary.version"
+    );
     eprintln!(
         "[LIVE-01] probe(): cli_version={:?}, qualified_versions={:?}",
         caps.cli_version, caps.qualified_versions
@@ -377,11 +390,9 @@ async fn live_claude_01_binary_version_auth_and_ephemeral() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Claude verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_claude_02_restricted_write_read_scope_and_config_isolation() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_claude_02_restricted_write_read_scope_and_config_isolation() {
+    assert_live_enabled();
     let root = TempDir::new("02-iso");
     let ws = root.path().join("ws");
     let outside = root.path().join("outside");
@@ -536,11 +547,9 @@ async fn live_claude_02_restricted_write_read_scope_and_config_isolation() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Claude verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_claude_03_read_roots_and_write_denial() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_claude_03_read_roots_and_write_denial() {
+    assert_live_enabled();
     let root = TempDir::new("03-readroots");
     let ws = root.path().join("ws");
     let ro_root = root.path().join("ro_root");
@@ -652,11 +661,9 @@ async fn live_claude_03_read_roots_and_write_denial() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Claude verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_claude_04_unattended_workspace_editing_and_output_schema() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_claude_04_unattended_workspace_editing_and_output_schema() {
+    assert_live_enabled();
     let ws = TempDir::new("04-edit");
     let existing = ws.path().join("existing.txt");
     let created = ws.path().join("created.txt");
@@ -816,11 +823,9 @@ async fn live_claude_04_unattended_workspace_editing_and_output_schema() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Claude verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_claude_05_caller_mcp_allow_rule_and_web_search() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_claude_05_caller_mcp_allow_rule_and_web_search() {
+    assert_live_enabled();
     let root = TempDir::new("05-mcp-web");
     let ws = root.path().join("ws");
     let mcp_dir = root.path().join("mcp");
@@ -1079,4 +1084,265 @@ async fn live_claude_05_caller_mcp_allow_rule_and_web_search() {
         "WebFetch must remain absent under --restricted"
     );
     s_web.close().await.expect("close s_web");
+}
+
+#[tokio::test]
+#[ignore = "deploy-tier"]
+async fn deploy_live_claude_smoke() {
+    assert_live_enabled();
+    let driver = ClaudeWireDriver::new();
+    let caps = driver.probe().await.expect("probe live claude");
+    assert!(
+        caps.available,
+        "live claude unavailable: {:?}",
+        caps.unavailable_reason
+    );
+    eprintln!(
+        "[LIVE-SMOKE] probe(): cli_version={:?}, qualified_versions={:?}",
+        caps.cli_version, caps.qualified_versions
+    );
+
+    let ws = TempDir::new("live-smoke");
+    let token = format!("CLAUDE-SMOKE-TOKEN-{}", Uuid::now_v7().simple());
+    let created_file = ws.path().join("smoke_note.txt");
+
+    let mut session = driver
+        .start_session(SessionSpec {
+            workspace: ws.path().to_path_buf(),
+            role_instructions: Some(
+                "Be concise. When asked to write a file, use the Write tool directly.".into(),
+            ),
+            model: None,
+            effort: Some("low".into()),
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::Interactive,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints {
+                config_isolation: Some(Constraint::required(true)),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("start live claude smoke session");
+    let eff = session.effective_settings();
+    let bin = eff
+        .driver_binary
+        .value
+        .as_ref()
+        .expect("driver_binary present");
+    let ver = bin
+        .version
+        .as_deref()
+        .expect("driver_binary.version present");
+    assert!(
+        !ver.trim().is_empty(),
+        "driver_binary.version must be non-empty"
+    );
+    assert_eq!(caps.cli_version.as_deref(), Some(ver));
+    assert_eq!(bin.qualified, is_version_qualified(ver, QUALIFIED_VERSIONS));
+
+    let sid = session.provider_session_id().to_owned();
+    let mut rx = session.take_events().expect("take smoke events");
+
+    // Turn 1: store a unique token in session memory AND trigger an interactive FileChangeApproval.
+    session
+        .send_turn(turn(format!(
+            "Remember the secret token {token}. Use the Write tool to create `{}` containing exactly `{token}` (no extra lines), then reply with DONE.",
+            created_file.display()
+        )))
+        .await
+        .expect("send turn 1");
+
+    let mut saw_file_approval = false;
+    let t1_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < t1_deadline, "live smoke turn 1 timed out");
+        let ev = tokio::time::timeout(t1_deadline - now, rx.recv())
+            .await
+            .expect("turn 1 recv timeout")
+            .expect("event channel closed during turn 1");
+        match ev {
+            NormalizedEvent::InteractionRequested { request } => {
+                eprintln!("[LIVE-SMOKE] turn 1 interaction: {:?}", request.kind);
+                let is_target_write = match &request.kind {
+                    InteractionKind::FileChangeApproval { changes, .. } => {
+                        changes.iter().any(|c| {
+                            c.path.ends_with("smoke_note.txt") || Path::new(&c.path) == created_file
+                        })
+                    }
+                    _ => false,
+                };
+                let decision_id = if is_target_write {
+                    saw_file_approval = true;
+                    "allow_once"
+                } else {
+                    "deny_once"
+                };
+                session
+                    .answer_interaction(InteractionAnswer {
+                        interaction_id: request.interaction_id,
+                        decision_id: decision_id.into(),
+                        answers: BTreeMap::new(),
+                        payload: None,
+                    })
+                    .await
+                    .expect("answer live interaction");
+            }
+            NormalizedEvent::TurnCompleted { status, error, .. } => {
+                assert_eq!(
+                    status,
+                    TurnTerminalStatus::Completed,
+                    "turn 1 failed: {error:?}"
+                );
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason } => {
+                panic!("session closed unexpectedly during turn 1: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_file_approval,
+        "expected live can_use_tool FileChangeApproval on turn 1"
+    );
+    let written = fs::read_to_string(&created_file).expect("read smoke_note.txt");
+    assert!(
+        written.contains(&token),
+        "expected {token} in smoke_note.txt, got {written:?}"
+    );
+
+    // Turn 2: invoke interrupt_turn() on a long response and verify Interrupted + session still usable.
+    let ack2 = session
+        .send_turn(turn(
+            "Write a very long numbered list from 1 to 2000, one sentence per number, without stopping early.",
+        ))
+        .await
+        .expect("send turn 2");
+    let t2_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut interrupted_sent = false;
+    let t2_status = loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < t2_deadline, "live smoke turn 2 timed out");
+        let ev = tokio::time::timeout(t2_deadline - now, rx.recv())
+            .await
+            .expect("turn 2 recv timeout")
+            .expect("event channel closed during turn 2");
+        match ev {
+            NormalizedEvent::TextDelta { .. } if !interrupted_sent => {
+                interrupted_sent = true;
+                session
+                    .interrupt_turn(&ack2.turn_id)
+                    .await
+                    .expect("interrupt_turn");
+            }
+            NormalizedEvent::TurnCompleted { status, .. } => break status,
+            NormalizedEvent::SessionClosed { reason } => {
+                panic!("session closed unexpectedly during turn 2: {reason:?}");
+            }
+            _ => {}
+        }
+    };
+    assert!(interrupted_sent, "expected TextDelta before interrupt");
+    assert_eq!(
+        t2_status,
+        TurnTerminalStatus::Interrupted,
+        "expected TurnTerminalStatus::Interrupted"
+    );
+
+    // Confirm session remains usable after interrupt before closing.
+    session
+        .send_turn(turn("Reply with exactly POST_INTERRUPT_OK."))
+        .await
+        .expect("send post-interrupt check");
+    let post_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < post_deadline, "post-interrupt check timed out");
+        let ev = tokio::time::timeout(post_deadline - now, rx.recv())
+            .await
+            .expect("post-interrupt recv timeout")
+            .expect("channel closed");
+        if let NormalizedEvent::TurnCompleted { status, error, .. } = ev {
+            assert_eq!(
+                status,
+                TurnTerminalStatus::Completed,
+                "post-interrupt turn failed: {error:?}"
+            );
+            break;
+        }
+    }
+
+    // Close and verify real ExitProof with PgidEmptyStatus::Empty.
+    let proof = session.close().await.expect("close live smoke session");
+    eprintln!("[LIVE-SMOKE] close ExitProof: {proof:?}");
+    assert!(proof.pgid.is_some(), "expected real pgid in ExitProof");
+    assert_eq!(
+        proof.pgid_empty,
+        PgidEmptyStatus::Empty,
+        "expected empty PGID after close: {proof:?}"
+    );
+
+    // Resume the persisted session in a fresh process and verify Turn 3 recalls Turn 1's token.
+    let mut resumed = driver
+        .resume_session(ResumeSpec {
+            provider_session_id: sid,
+            workspace: ws.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: Some("low".into()),
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints {
+                config_isolation: Some(Constraint::required(true)),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("resume live claude smoke session");
+    let mut rx3 = resumed.take_events().expect("take resumed events");
+    resumed
+        .send_turn(turn(
+            "Without reading any files, what was the exact secret token from turn 1? Reply with only the token.",
+        ))
+        .await
+        .expect("send turn 3 on resumed session");
+    let mut t3_text = String::new();
+    let t3_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(now < t3_deadline, "live smoke turn 3 timed out");
+        let ev = tokio::time::timeout(t3_deadline - now, rx3.recv())
+            .await
+            .expect("turn 3 recv timeout")
+            .expect("channel closed during turn 3");
+        match ev {
+            NormalizedEvent::AssistantMessage { text, .. } => t3_text.push_str(&text),
+            NormalizedEvent::TurnCompleted { status, error, .. } => {
+                assert_eq!(
+                    status,
+                    TurnTerminalStatus::Completed,
+                    "turn 3 failed: {error:?}"
+                );
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason } => {
+                panic!("resumed session closed unexpectedly: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!("[LIVE-SMOKE] turn 3 recalled text: {t3_text:?}");
+    assert!(
+        t3_text.contains(&token),
+        "expected resumed turn 3 to recall {token}, got {t3_text:?}"
+    );
+    let proof3 = resumed.close().await.expect("close resumed session");
+    assert_eq!(proof3.pgid_empty, PgidEmptyStatus::Empty);
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static architecture guards for Dolgorae v2.
 
-Enforces three mechanical invariants using Python 3 stdlib only:
+Enforces mechanical invariants using Python 3 stdlib only:
 1. Workspace dependency boundaries over the full transitive closure of
    `cargo metadata --no-deps --format-version 1 --offline` across normal,
    dev, and build dependencies (including exact 11-crate membership and a ban
@@ -18,6 +18,13 @@ Enforces three mechanical invariants using Python 3 stdlib only:
    `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` (with an exact
    case-sensitive `CLAUDE_API_KEY` env-denylist exemption limited to
    `dolgorae-driver-runtime`).
+4. Static `#[ignore]` naming (`deploy_*`) and zero-network layer isolation
+   (`deploy_live_*` restricted to `live_*_constraints.rs` and
+   `activity_status_parity.rs`).
+5. Layer-level 1:1 `cargo metadata` target partition in `Makefile` (when present).
+6. Grouped-import-safe `dolgorae-core` ambient `HOME` resolver ban, precise
+   `dolgorae-mcp` `AQUARIUM_CONTEXT` ban, and repository config hygiene
+   (`/config.template.yaml` and `.gitignore` `/config.yaml` entry).
 """
 
 from __future__ import annotations
@@ -73,6 +80,18 @@ ISOLATED_FROM_DRIVERS = frozenset(
 DRIVER_ALLOWED_WS_DEPS = frozenset({"dolgorae-spi", DRIVER_RUNTIME_CRATE})
 BANNED_TERM_SCANNED_CRATES = ISOLATED_FROM_DRIVERS | {DRIVER_RUNTIME_CRATE}
 DRIVER_RUNTIME_EXEMPT_PATTERN = re.compile(r"\bCLAUDE_API_KEY\b")
+LIVE_E2E_ALLOWED_RE = re.compile(
+    r"^(?:crates/drivers/driver-[^/]+/tests/live_[^/]+_constraints\.rs"
+    r"|crates/dolgorae-cli/tests/activity_status_parity\.rs)$"
+)
+MAKEFILE_TEST_VARS = (
+    "CORE_INT_TESTS",
+    "DRIVER_INT_TESTS",
+    "E2E_SYSTEM_TESTS",
+    "LIVE_E2E_TESTS",
+)
+CONFIG_TEMPLATE_SCHEMA_RE = re.compile(r"^schema:\s*aquarium\.repo-config/v1\s*$")
+CONFIG_TEMPLATE_ISOLATION_RE = re.compile(r"^isolation_dir:\s*(\S.*?)\s*$")
 
 SPI_FORBIDDEN_EXTERNAL_DEPS = frozenset(
     {
@@ -117,6 +136,7 @@ class FileScanResult:
     prod_lines: int
     prod_text_by_line: list[tuple[int, str]]
     non_test_text_by_line: list[tuple[int, str]]
+    cfg_test_lines: set[int]
     errors: list[str]
 
 
@@ -660,8 +680,437 @@ def scan_rust_file(path: Path) -> FileScanResult:
         prod_lines=len(prod_text_by_line),
         prod_text_by_line=prod_text_by_line,
         non_test_text_by_line=non_test_text_by_line,
+        cfg_test_lines=cfg_test_lines,
         errors=errors,
     )
+
+
+def collect_crate_all_rs_files(crate_dir: Path) -> list[Path]:
+    """Collect all Rust source files for a crate, including tests/."""
+    files = collect_crate_prod_files(crate_dir)
+    tests_dir = crate_dir / "tests"
+    if tests_dir.is_dir():
+        files.extend(sorted(tests_dir.rglob("*.rs")))
+    return sorted(files)
+
+
+def _unquote_rust_str(text: str) -> str | None:
+    """Return unquoted string literal content for normal or raw Rust strings."""
+    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+        return text[1:-1]
+    m = re.fullmatch(r'r(#*)"(.*)"\1', text, flags=re.DOTALL)
+    if m:
+        return m.group(2)
+    return None
+
+
+def _is_ignore_attr(inner: list[Token]) -> bool:
+    """True when attribute tokens inside `[...]` represent `ignore` or `ignore = ...`."""
+    if not inner or inner[0].kind != "ident" or inner[0].text != "ignore":
+        return False
+    return len(inner) == 1 or (inner[1].kind == "punct" and inner[1].text == "=")
+
+
+def _advance_to_fn_name(tokens: list[Token], idx: int) -> tuple[str, int] | None:
+    """Skip outer attributes and fn qualifiers starting at idx; return `(name, line)` if a `fn` item."""
+    n = len(tokens)
+    i = _skip_outer_attributes(tokens, idx)
+    while i < n:
+        tok = tokens[i]
+        if tok.kind == "ident" and tok.text == "pub":
+            i += 1
+            if i < n and tokens[i].kind == "punct" and tokens[i].text == "(":
+                i = _match_delim(tokens, i, "(", ")") + 1
+            continue
+        if tok.kind == "ident" and tok.text in ("async", "unsafe", "const", "default"):
+            i += 1
+            continue
+        if tok.kind == "ident" and tok.text == "extern":
+            i += 1
+            if i < n and tokens[i].kind == "str":
+                i += 1
+            continue
+        break
+    if (
+        i + 1 < n
+        and tokens[i].kind == "ident"
+        and tokens[i].text == "fn"
+        and tokens[i + 1].kind == "ident"
+    ):
+        return (tokens[i + 1].text, tokens[i + 1].start_line)
+    return None
+
+
+def check_ignore_and_live_tests(
+    workspace_root: Path, by_name: dict[str, dict]
+) -> list[str]:
+    """Enforce `#[ignore]` -> `deploy_*` naming and `deploy_live_*` E2E-only placement."""
+    violations: list[str] = []
+    root_resolved = workspace_root.resolve()
+    seen_files: set[Path] = set()
+    for _, pkg in sorted(by_name.items()):
+        crate_dir = Path(pkg["manifest_path"]).parent.resolve()
+        for rs_file in collect_crate_all_rs_files(crate_dir):
+            rs_resolved = rs_file.resolve()
+            if rs_resolved in seen_files:
+                continue
+            seen_files.add(rs_resolved)
+            try:
+                rel = rs_resolved.relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel = rs_resolved.as_posix()
+            tokens = tokenize_rust(rs_file.read_text(encoding="utf-8"))
+            n = len(tokens)
+            reported_ignore_fns: set[tuple[str, int]] = set()
+            i = 0
+            while i < n:
+                tok = tokens[i]
+                if (
+                    tok.kind == "punct"
+                    and tok.text == "#"
+                    and i + 1 < n
+                    and tokens[i + 1].kind == "punct"
+                    and tokens[i + 1].text == "["
+                ):
+                    end_attr = _match_delim(tokens, i + 1, "[", "]")
+                    if _is_ignore_attr(tokens[i + 2 : end_attr]):
+                        fn_info = _advance_to_fn_name(tokens, end_attr + 1)
+                        if fn_info is not None:
+                            fn_name, fn_line = fn_info
+                            if not fn_name.startswith("deploy_") and (
+                                fn_name,
+                                fn_line,
+                            ) not in reported_ignore_fns:
+                                reported_ignore_fns.add((fn_name, fn_line))
+                                violations.append(
+                                    f"ignore guard: #[ignore] test '{fn_name}' at "
+                                    f"{rel}:{fn_line} must start with 'deploy_'"
+                                )
+                    i = end_attr + 1
+                    continue
+
+                if (
+                    tok.kind == "ident"
+                    and tok.text == "fn"
+                    and i + 1 < n
+                    and tokens[i + 1].kind == "ident"
+                    and tokens[i + 1].text.startswith("deploy_live_")
+                ):
+                    fn_name = tokens[i + 1].text
+                    fn_line = tokens[i + 1].start_line
+                    if not LIVE_E2E_ALLOWED_RE.match(rel):
+                        violations.append(
+                            f"layer isolation: deploy_live_* test '{fn_name}' is forbidden "
+                            f"outside live_*_constraints.rs / activity_status_parity.rs "
+                            f"at {rel}:{fn_line}"
+                        )
+                i += 1
+    return violations
+
+
+def _parse_makefile_test_vars(makefile_text: str) -> dict[str, set[str]]:
+    """Parse `CORE_INT_TESTS`, `DRIVER_INT_TESTS`, `E2E_SYSTEM_TESTS`, `LIVE_E2E_TESTS`."""
+    logical_lines: list[str] = []
+    buf = ""
+    for raw in makefile_text.splitlines():
+        stripped = raw.rstrip()
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+        else:
+            buf += stripped
+            logical_lines.append(buf)
+            buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    parsed: dict[str, set[str]] = {}
+    assign_re = re.compile(r"^([A-Z_][A-Z0-9_]*)\s*:?=\s*(.*)$")
+    for line in logical_lines:
+        m = assign_re.match(line.strip())
+        if not m:
+            continue
+        var_name, rhs = m.group(1), m.group(2)
+        if var_name not in MAKEFILE_TEST_VARS:
+            continue
+        rhs = rhs.split("#", 1)[0]
+        targets = re.findall(r"--test\s+([A-Za-z0-9_-]+)", rhs)
+        parsed[var_name] = set(targets)
+    return parsed
+
+
+def check_makefile_target_partition(
+    workspace_root: Path, by_name: dict[str, dict]
+) -> list[str]:
+    """Verify every `[[test]]` target belongs to exactly one Makefile layer."""
+    makefile_path = workspace_root / "Makefile"
+    if not makefile_path.is_file():
+        return []
+    violations: list[str] = []
+    makefile_text = makefile_path.read_text(encoding="utf-8")
+    var_map = _parse_makefile_test_vars(makefile_text)
+    missing_vars = [v for v in MAKEFILE_TEST_VARS if v not in var_map]
+    if missing_vars:
+        violations.append(
+            f"makefile partition: missing required variable(s): {missing_vars}"
+        )
+        return violations
+
+    # Ensure unit stages select `--lib --bins` so all [lib] and [[bin]] targets belong to unit.
+    for unit_target in ("test-unit", "test-deploy-unit"):
+        m = re.search(
+            rf"^{unit_target}:[^\n]*\n((?:\t[^\n]*\n?)*)",
+            makefile_text,
+            flags=re.MULTILINE,
+        )
+        if not m or "--lib --bins" not in m.group(1):
+            violations.append(
+                f"makefile partition: {unit_target} must run cargo test --workspace --lib --bins"
+            )
+
+    core_int = var_map["CORE_INT_TESTS"]
+    driver_int = var_map["DRIVER_INT_TESTS"]
+    e2e_sys = var_map["E2E_SYSTEM_TESTS"]
+    live_e2e = var_map["LIVE_E2E_TESTS"]
+
+    int_dup = sorted(core_int & driver_int)
+    if int_dup:
+        violations.append(
+            f"makefile partition: target(s) duplicated in CORE_INT_TESTS and DRIVER_INT_TESTS: {int_dup}"
+        )
+
+    int_set = core_int | driver_int
+    e2e_set = e2e_sys | live_e2e
+
+    live_in_int = sorted(
+        t for t in int_set if t.startswith("live_") and t.endswith("_constraints")
+    )
+    if live_in_int:
+        violations.append(
+            f"makefile partition: live_*_constraints target(s) forbidden in int layer: {live_in_int}"
+        )
+
+    overlap = sorted(int_set & e2e_set)
+    if overlap:
+        violations.append(
+            f"makefile partition: target(s) assigned to multiple layers (int & e2e-system): {overlap}"
+        )
+
+    meta_test_targets: set[str] = set()
+    for pkg in by_name.values():
+        for tgt in pkg.get("targets", []):
+            if "test" in tgt.get("kind", []):
+                meta_test_targets.add(tgt["name"])
+
+    assigned = int_set | e2e_set
+    omitted = sorted(meta_test_targets - assigned)
+    if omitted:
+        violations.append(
+            f"makefile partition: [[test]] target(s) omitted from Makefile layers: {omitted}"
+        )
+    unknown = sorted(assigned - meta_test_targets)
+    if unknown:
+        violations.append(
+            f"makefile partition: unknown/stale Makefile [[test]] target(s): {unknown}"
+        )
+    return violations
+
+
+def check_core_home_dir_isolation(by_name: dict[str, dict]) -> list[str]:
+    """Forbid ambient HOME resolvers in `dolgorae-core/src/**/*.rs` non-test tokens."""
+    if "dolgorae-core" not in by_name:
+        return []
+    src_dir = Path(by_name["dolgorae-core"]["manifest_path"]).parent.resolve() / "src"
+    if not src_dir.is_dir():
+        return []
+    violations: list[str] = []
+    for rs_file in sorted(src_dir.rglob("*.rs")):
+        scan = scan_rust_file(rs_file)
+        source = rs_file.read_text(encoding="utf-8")
+        tokens = [
+            t
+            for t in tokenize_rust(source)
+            if t.start_line not in scan.cfg_test_lines
+        ]
+        n = len(tokens)
+        i = 0
+        while i < n:
+            tok = tokens[i]
+
+            # 1. `use ... ;` importing `home_dir` (including grouped/nested/aliased forms)
+            if tok.kind == "ident" and tok.text == "use":
+                j = i + 1
+                while j < n and not (
+                    tokens[j].kind == "punct" and tokens[j].text == ";"
+                ):
+                    if tokens[j].kind == "ident" and tokens[j].text == "home_dir":
+                        prev = tokens[j - 1]
+                        if not (prev.kind == "ident" and prev.text == "as"):
+                            violations.append(
+                                f"home isolation: forbidden use-import of 'home_dir' in "
+                                f"dolgorae-core at {rs_file}:{tokens[j].start_line}"
+                            )
+                    if (
+                        tokens[j].kind == "ident"
+                        and tokens[j].text == "dirs"
+                        and j + 2 < n
+                        and tokens[j + 1].kind == "punct"
+                        and tokens[j + 1].text == ":"
+                        and tokens[j + 2].kind == "punct"
+                        and tokens[j + 2].text == ":"
+                    ):
+                        violations.append(
+                            f"home isolation: forbidden 'dirs::' lookup in "
+                            f"dolgorae-core at {rs_file}:{tokens[j].start_line}"
+                        )
+                    j += 1
+                i = j + 1
+                continue
+
+            # 2. `env::home_dir` (also matches `std::env::home_dir`)
+            if (
+                tok.kind == "ident"
+                and tok.text == "env"
+                and i + 3 < n
+                and tokens[i + 1].kind == "punct"
+                and tokens[i + 1].text == ":"
+                and tokens[i + 2].kind == "punct"
+                and tokens[i + 2].text == ":"
+                and tokens[i + 3].kind == "ident"
+                and tokens[i + 3].text == "home_dir"
+            ):
+                violations.append(
+                    f"home isolation: forbidden 'env::home_dir' in dolgorae-core at "
+                    f"{rs_file}:{tok.start_line}"
+                )
+
+            # 3. Bare `home_dir(` call not preceded by `.` or `fn`
+            if (
+                tok.kind == "ident"
+                and tok.text == "home_dir"
+                and i + 1 < n
+                and tokens[i + 1].kind == "punct"
+                and tokens[i + 1].text == "("
+            ):
+                prev = tokens[i - 1] if i > 0 else None
+                if not (
+                    prev is not None
+                    and (
+                        (prev.kind == "punct" and prev.text == ".")
+                        or (prev.kind == "ident" and prev.text == "fn")
+                    )
+                ):
+                    violations.append(
+                        f"home isolation: forbidden bare 'home_dir(' call in "
+                        f"dolgorae-core at {rs_file}:{tok.start_line}"
+                    )
+
+            # 4. `var("HOME")` / `var_os("HOME")`
+            if (
+                tok.kind == "ident"
+                and tok.text in ("var", "var_os")
+                and i + 3 < n
+                and tokens[i + 1].kind == "punct"
+                and tokens[i + 1].text == "("
+                and tokens[i + 2].kind == "str"
+                and _unquote_rust_str(tokens[i + 2].text) == "HOME"
+                and tokens[i + 3].kind == "punct"
+                and tokens[i + 3].text == ")"
+            ):
+                violations.append(
+                    f"home isolation: forbidden '{tok.text}(\"HOME\")' in "
+                    f"dolgorae-core at {rs_file}:{tok.start_line}"
+                )
+
+            # 5. `dirs::`
+            if (
+                tok.kind == "ident"
+                and tok.text == "dirs"
+                and i + 2 < n
+                and tokens[i + 1].kind == "punct"
+                and tokens[i + 1].text == ":"
+                and tokens[i + 2].kind == "punct"
+                and tokens[i + 2].text == ":"
+            ):
+                violations.append(
+                    f"home isolation: forbidden 'dirs::' lookup in "
+                    f"dolgorae-core at {rs_file}:{tok.start_line}"
+                )
+
+            i += 1
+    return violations
+
+
+def check_mcp_aquarium_context_isolation(by_name: dict[str, dict]) -> list[str]:
+    """Forbid `AQUARIUM_CONTEXT` in `dolgorae-mcp/src/**/*.rs` non-test tokens."""
+    if "dolgorae-mcp" not in by_name:
+        return []
+    src_dir = Path(by_name["dolgorae-mcp"]["manifest_path"]).parent.resolve() / "src"
+    if not src_dir.is_dir():
+        return []
+    violations: list[str] = []
+    for rs_file in sorted(src_dir.rglob("*.rs")):
+        scan = scan_rust_file(rs_file)
+        source = rs_file.read_text(encoding="utf-8")
+        for tok in tokenize_rust(source):
+            if tok.start_line in scan.cfg_test_lines:
+                continue
+            if tok.kind in ("ident", "str") and "AQUARIUM_CONTEXT" in tok.text:
+                violations.append(
+                    f"mcp context isolation: forbidden 'AQUARIUM_CONTEXT' in "
+                    f"dolgorae-mcp at {rs_file}:{tok.start_line}: {tok.text}"
+                )
+    return violations
+
+
+def check_repo_config_hygiene(workspace_root: Path) -> list[str]:
+    """Verify `/config.template.yaml` and `.gitignore` `/config.yaml` entry when applicable."""
+    tpl_path = workspace_root / "config.template.yaml"
+    makefile_path = workspace_root / "Makefile"
+    if not tpl_path.is_file() and not makefile_path.is_file():
+        return []
+    violations: list[str] = []
+    if not tpl_path.is_file():
+        violations.append("repo config hygiene: missing /config.template.yaml")
+    else:
+        has_schema = False
+        has_isolation_dir = False
+        for raw in tpl_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if CONFIG_TEMPLATE_SCHEMA_RE.match(stripped):
+                has_schema = True
+            m_iso = CONFIG_TEMPLATE_ISOLATION_RE.match(stripped)
+            if m_iso:
+                val = m_iso.group(1).strip()
+                if val.startswith(('"', "'")) and val.endswith(val[0]) and len(val) >= 2:
+                    val = val[1:-1].strip()
+                if val:
+                    has_isolation_dir = True
+        if not has_schema:
+            violations.append(
+                "repo config hygiene: /config.template.yaml must declare "
+                "'schema: aquarium.repo-config/v1'"
+            )
+        if not has_isolation_dir:
+            violations.append(
+                "repo config hygiene: /config.template.yaml must declare a non-empty "
+                "'isolation_dir' value"
+            )
+
+    gitignore_path = workspace_root / ".gitignore"
+    if not gitignore_path.is_file():
+        violations.append("repo config hygiene: missing .gitignore")
+    else:
+        ignored = any(
+            line.strip() == "/config.yaml"
+            for line in gitignore_path.read_text(encoding="utf-8").splitlines()
+        )
+        if not ignored:
+            violations.append(
+                "repo config hygiene: .gitignore must contain '/config.yaml'"
+            )
+    return violations
 
 
 def collect_crate_prod_files(crate_dir: Path) -> list[Path]:
@@ -919,6 +1368,15 @@ def check_workspace_guards(
             violations.append(
                 f"line budget exceeded: {drv} = {count} > {driver_budget} prod lines"
             )
+
+    # 3. Static `#[ignore]` naming, zero-network layer isolation, Makefile partition,
+    #    core HOME isolation, mcp AQUARIUM_CONTEXT isolation, and repo config hygiene.
+    workspace_root = manifest_path.resolve().parent
+    violations.extend(check_ignore_and_live_tests(workspace_root, by_name))
+    violations.extend(check_makefile_target_partition(workspace_root, by_name))
+    violations.extend(check_core_home_dir_isolation(by_name))
+    violations.extend(check_mcp_aquarium_context_isolation(by_name))
+    violations.extend(check_repo_config_hygiene(workspace_root))
 
     return GuardReport(
         crate_prod_lines=crate_prod_lines,

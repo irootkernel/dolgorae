@@ -37,6 +37,7 @@ def _write_minimal_workspace(
     driver_deps: str = 'dolgorae-spi = { path = "../../dolgorae-spi" }\n',
     driver_dev_deps: str = "",
     core_src: str = "pub fn ok() -> u32 { 1 }\n",
+    mcp_src: str = "pub fn mcp() {}\n",
     runtime_src: str = "pub fn frame() {}\n",
     driver_src: str = 'pub fn id() -> &\'static str { "mock" }\n',
     extra_crates: dict[str, tuple[str, str]] | None = None,
@@ -69,7 +70,7 @@ def _write_minimal_workspace(
         "crates/dolgorae-mcp": (
             '[package]\nname = "dolgorae-mcp"\nversion = "0.1.0"\nedition = "2024"\n\n'
             '[dependencies]\ndolgorae-core = { path = "../dolgorae-core" }\n',
-            "pub fn mcp() {}\n",
+            mcp_src,
         ),
         "crates/dolgorae-cli": (
             '[package]\nname = "dolgorae-cli"\nversion = "0.1.0"\nedition = "2024"\n\n'
@@ -794,6 +795,264 @@ mod tests {
                         any("banned term" in v and "dolgorae-driver-runtime" in v for v in report.violations),
                         f"expected banned term violation for {bad_src!r}, got {report.violations}",
                     )
+
+    def test_ignore_guard_and_deploy_live_layer_isolation(self) -> None:
+        # Allowed: #[ignore] fn deploy_* in any file, deploy_live_* in allowed E2E files.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                extra_files={
+                    "crates/dolgorae-core/tests/heavy.rs": (
+                        '#[test]\n#[ignore = "deploy-tier"]\nfn deploy_heavy_check() {}\n'
+                    ),
+                    "crates/drivers/driver-codex-app/tests/live_codex_constraints.rs": (
+                        '#[test]\n#[ignore = "deploy-tier"]\nfn deploy_live_codex_smoke() {}\n'
+                    ),
+                    "crates/dolgorae-cli/tests/activity_status_parity.rs": (
+                        '#[tokio::test]\n#[ignore = "deploy-tier"]\n'
+                        'async fn deploy_live_parity() {}\n'
+                    ),
+                },
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+        # Rejected: #[ignore] test without deploy_ prefix.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                extra_files={
+                    "crates/dolgorae-core/tests/bad_ignore.rs": (
+                        '#[tokio::test]\n#[ignore]\nasync fn orphaned_ignored_test() {}\n'
+                    ),
+                },
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            joined = "\n".join(report.violations)
+            self.assertIn("ignore guard: #[ignore] test 'orphaned_ignored_test'", joined)
+
+        # Rejected: deploy_live_* inside src/ (unit) or non-live integration tests.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                core_src='pub fn ok() -> u32 { 1 }\n#[test]\n#[ignore]\nfn deploy_live_in_unit() {}\n',
+                extra_files={
+                    "crates/drivers/driver-codex-app/tests/codex_constraints.rs": (
+                        '#[test]\n#[ignore]\nfn deploy_live_in_int() {}\n'
+                    ),
+                },
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            joined = "\n".join(report.violations)
+            self.assertIn("layer isolation: deploy_live_* test 'deploy_live_in_unit'", joined)
+            self.assertIn("layer isolation: deploy_live_* test 'deploy_live_in_int'", joined)
+
+        # Comment/string mentions of #[ignore] or fn deploy_live_ must not trigger false positives.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                core_src=(
+                    '// #[ignore]\n'
+                    '// fn deploy_live_fake_comment() {}\n'
+                    'pub const NOTE: &str = "#[ignore] fn deploy_live_in_str() {}";\n'
+                ),
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+    def test_makefile_target_partition_guard(self) -> None:
+        base_config = {
+            "config.template.yaml": (
+                "schema: aquarium.repo-config/v1\n"
+                "isolation_dir: /tmp/custom_scratch\n"
+            ),
+            ".gitignore": "/target/\n/config.yaml\n",
+        }
+        valid_makefile = (
+            "CORE_INT_TESTS := \\\n"
+            "\t--test core_it\n"
+            "DRIVER_INT_TESTS := \\\n"
+            "\t--test conformance\n"
+            "E2E_SYSTEM_TESTS := \\\n"
+            "\t--test cli_e2e \\\n"
+            "\t--test activity_status_parity\n"
+            "LIVE_E2E_TESTS := \\\n"
+            "\t--test live_codex_constraints \\\n"
+            "\t--test activity_status_parity\n"
+            "test-unit:\n"
+            "\tcargo test --workspace --lib --bins\n"
+            "test-deploy-unit:\n"
+            "\tcargo test --workspace --lib --bins -- --ignored deploy_\n"
+        )
+        base_tests = {
+            "crates/dolgorae-core/tests/core_it.rs": "#[test] fn ok() {}\n",
+            "crates/drivers/driver-codex-app/tests/conformance.rs": "#[test] fn ok() {}\n",
+            "crates/drivers/driver-claude-wire/tests/conformance.rs": "#[test] fn ok() {}\n",
+            "crates/dolgorae-cli/tests/cli_e2e.rs": "#[test] fn ok() {}\n",
+            "crates/dolgorae-cli/tests/activity_status_parity.rs": "#[test] fn ok() {}\n",
+            "crates/drivers/driver-codex-app/tests/live_codex_constraints.rs": "#[test] fn ok() {}\n",
+        }
+
+        # Valid partition (activity_status_parity appears in both E2E vars inside e2e-system).
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                extra_files={**base_config, **base_tests, "Makefile": valid_makefile},
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+        # Rejected: live_*_constraints in DRIVER_INT_TESTS + cross-layer overlap + omitted target.
+        bad_makefile = (
+            "CORE_INT_TESTS := --test core_it --test cli_e2e\n"
+            "DRIVER_INT_TESTS := --test live_codex_constraints\n"
+            "E2E_SYSTEM_TESTS := --test cli_e2e --test activity_status_parity\n"
+            "LIVE_E2E_TESTS := --test live_codex_constraints --test ghost_target\n"
+            "test-unit:\n"
+            "\tcargo test --workspace --lib --bins\n"
+            "test-deploy-unit:\n"
+            "\tcargo test --workspace --lib --bins -- --ignored deploy_\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                extra_files={**base_config, **base_tests, "Makefile": bad_makefile},
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            joined = "\n".join(report.violations)
+            self.assertIn("live_*_constraints target(s) forbidden in int layer: ['live_codex_constraints']", joined)
+            self.assertIn("target(s) assigned to multiple layers (int & e2e-system): ['cli_e2e', 'live_codex_constraints']", joined)
+            self.assertIn("omitted from Makefile layers: ['conformance']", joined)
+            self.assertIn("unknown/stale Makefile [[test]] target(s): ['ghost_target']", joined)
+
+        # Rejected: commented-out continued line in Makefile variable drops target(s).
+        commented_makefile = (
+            "CORE_INT_TESTS := --test core_it\n"
+            "DRIVER_INT_TESTS := \\\n"
+            "\t# --test conformance \\\n"
+            "\t--test extra_after_comment\n"
+            "E2E_SYSTEM_TESTS := --test cli_e2e --test activity_status_parity\n"
+            "LIVE_E2E_TESTS := --test live_codex_constraints --test activity_status_parity\n"
+            "test-unit:\n"
+            "\tcargo test --workspace --lib --bins\n"
+            "test-deploy-unit:\n"
+            "\tcargo test --workspace --lib --bins -- --ignored deploy_\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                extra_files={**base_config, **base_tests, "Makefile": commented_makefile},
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            joined = "\n".join(report.violations)
+            self.assertIn("omitted from Makefile layers: ['conformance']", joined)
+
+    def test_core_home_dir_isolation_positive_and_grouped_import_negative(self) -> None:
+        # Positive control: struct fields, params, method defs, comments, and #[cfg(test)] are allowed.
+        allowed_core_src = """pub struct CoreConfig {
+    pub home_dir: std::path::PathBuf,
+}
+impl CoreConfig {
+    pub fn home_dir(&self) -> &std::path::Path {
+        &self.home_dir
+    }
+}
+// var("HOME"), dirs::home_dir(), env::home_dir() in comments are ignored.
+pub fn open(config: &CoreConfig, home_dir: &std::path::Path) -> usize {
+    let _ = config.home_dir();
+    let _ = &config.home_dir;
+    home_dir.as_os_str().len()
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_code_may_inspect_env() {
+        let _ = std::env::var("HOME");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(Path(tmp), core_src=allowed_core_src)
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+        # Negative controls: grouped import, aliased import, env::home_dir, bare home_dir(, var("HOME"), dirs::
+        bad_cases = [
+            ("use std::env::{self, home_dir};\n", "forbidden use-import of 'home_dir'"),
+            ("use std::{env::{self, home_dir as hd}, fs};\n", "forbidden use-import of 'home_dir'"),
+            ("pub fn f() { let _ = std::env::home_dir(); }\n", "forbidden 'env::home_dir'"),
+            ("pub fn f() { let _ = home_dir(); }\n", "forbidden bare 'home_dir(' call"),
+            ('pub fn f() { let _ = std::env::var("HOME"); }\n', 'forbidden \'var("HOME")\''),
+            ('pub fn f() { let _ = std::env::var_os(r"HOME"); }\n', 'forbidden \'var_os("HOME")\''),
+            ("pub fn f() { let _ = dirs::home_dir(); }\n", "forbidden 'dirs::' lookup"),
+            ("use dirs::config_dir;\n", "forbidden 'dirs::' lookup"),
+        ]
+        for snippet, expected in bad_cases:
+            with self.subTest(snippet=snippet.strip()):
+                with tempfile.TemporaryDirectory() as tmp:
+                    manifest = _write_minimal_workspace(
+                        Path(tmp),
+                        extra_files={"crates/dolgorae-core/src/store/bad.rs": snippet},
+                    )
+                    report = guards.check_workspace_guards(manifest, offline=True)
+                    self.assertIn(expected, "\n".join(report.violations))
+
+    def test_mcp_aquarium_context_isolation_and_repo_config_hygiene(self) -> None:
+        # Comments mentioning AQUARIUM_CONTEXT and #[cfg(test)] usage are allowed.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                mcp_src=(
+                    "// Never read AQUARIUM_CONTEXT from process env.\n"
+                    "pub fn mcp() {}\n"
+                    "#[cfg(test)]\nmod tests { const K: &str = \"AQUARIUM_CONTEXT\"; }\n"
+                ),
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+        # Production string or identifier referencing AQUARIUM_CONTEXT fails.
+        for bad_mcp in (
+            'pub const K: &str = "AQUARIUM_CONTEXT";\n',
+            "pub fn f() { let _ = AQUARIUM_CONTEXT_ENV; }\n",
+        ):
+            with self.subTest(bad_mcp=bad_mcp.strip()):
+                with tempfile.TemporaryDirectory() as tmp:
+                    manifest = _write_minimal_workspace(Path(tmp), mcp_src=bad_mcp)
+                    report = guards.check_workspace_guards(manifest, offline=True)
+                    self.assertIn(
+                        "mcp context isolation: forbidden 'AQUARIUM_CONTEXT'",
+                        "\n".join(report.violations),
+                    )
+
+        # Repo config hygiene: accepts any non-empty isolation_dir value; rejects missing schema/value/.gitignore.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                extra_files={
+                    "config.template.yaml": (
+                        "schema: aquarium.repo-config/v1\n"
+                        "isolation_dir: /custom/any/scratch\n"
+                    ),
+                    ".gitignore": "/config.yaml\n",
+                },
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _write_minimal_workspace(
+                Path(tmp),
+                extra_files={
+                    "config.template.yaml": "schema: wrong/v0\nisolation_dir: \"\"\n",
+                    ".gitignore": "/target/\n",
+                },
+            )
+            report = guards.check_workspace_guards(manifest, offline=True)
+            joined = "\n".join(report.violations)
+            self.assertIn("must declare 'schema: aquarium.repo-config/v1'", joined)
+            self.assertIn("must declare a non-empty 'isolation_dir' value", joined)
+            self.assertIn(".gitignore must contain '/config.yaml'", joined)
 
 
 if __name__ == "__main__":

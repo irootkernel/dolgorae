@@ -1,7 +1,7 @@
 //! Opt-in live verification of `driver-codex-app` against the installed `codex` CLI (`TASK-127`).
 //!
 //! Safety boundaries:
-//! - Every test is `#[ignore]` and gated by `DOLGORAE_LIVE_SMOKE=1`.
+//! - Every test is `#[ignore = "deploy-tier"]` and requires `DOLGORAE_LIVE_SMOKE=1` (failing closed if unset).
 //! - Workspaces, outside probe directories, `read_roots`, and the temporary stdio MCP server
 //!   live inside RAII temporary directories under `std::env::temp_dir()`; `/tmp` read/write
 //!   boundary probes use a dedicated RAII `TempFile` under `/tmp` removed on drop.
@@ -15,14 +15,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dolgorae_driver_runtime::sha256_file;
+use dolgorae_driver_runtime::{is_version_qualified, sha256_file};
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DriverError, DriverErrorKind,
     EventReceiver, McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent,
     ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, ToolActivityOutcome,
     ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus, WriteScope,
 };
-use driver_codex_app::CodexDriver;
+use driver_codex_app::{CodexDriver, QUALIFIED_VERSIONS};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -72,8 +72,11 @@ impl Drop for TempFile {
     }
 }
 
-fn live_enabled() -> bool {
-    std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1")
+fn assert_live_enabled() {
+    assert!(
+        std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1"),
+        "DOLGORAE_LIVE_SMOKE=1 is required to run deploy_live_* external provider/LLM E2E tests"
+    );
 }
 
 async fn drain_turn(rx: &mut EventReceiver) -> Vec<NormalizedEvent> {
@@ -198,11 +201,9 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Codex verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_codex_01_binary_version_auth_and_ephemeral() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_codex_01_binary_version_auth_and_ephemeral() {
+    assert_live_enabled();
     let ws = TempDir::new("01-meta");
 
     // 1. Start session WITHOUT calling probe() first to inspect initialize.userAgent fallback.
@@ -294,7 +295,6 @@ async fn live_codex_01_binary_version_auth_and_ephemeral() {
     let driver_with_probe = CodexDriver::new();
     let caps = driver_with_probe.probe().await.expect("probe live codex");
     assert!(caps.available);
-    assert_eq!(caps.qualified_versions, vec!["0.172.0".to_owned()]);
     eprintln!(
         "[LIVE-01] probe(): cli_version={:?}, qualified_versions={:?}",
         caps.cli_version, caps.qualified_versions
@@ -322,6 +322,19 @@ async fn live_codex_01_binary_version_auth_and_ephemeral() {
         "[LIVE-01] with probe(): driver_binary={:?}",
         eff_with_probe.driver_binary
     );
+    let ver1 = bin1
+        .version
+        .as_deref()
+        .expect("driver_binary.version present");
+    assert!(
+        !ver1.trim().is_empty(),
+        "driver_binary.version must be non-empty"
+    );
+    assert_eq!(
+        caps.cli_version.as_deref(),
+        Some(ver1),
+        "probe cli_version must match effective_settings.driver_binary.version"
+    );
     assert_eq!(
         eff_no_probe
             .driver_binary
@@ -336,31 +349,17 @@ async fn live_codex_01_binary_version_auth_and_ephemeral() {
         "driver_binary version and qualified flag must match regardless of whether probe() ran first"
     );
     assert_eq!(
-        eff_no_probe
-            .driver_binary
-            .value
-            .as_ref()
-            .and_then(|b| b.version.as_deref()),
-        Some("codex-cli 0.172.0")
-    );
-    assert_eq!(
-        eff_no_probe
-            .driver_binary
-            .value
-            .as_ref()
-            .map(|b| b.qualified),
-        Some(true),
-        "live codex-cli 0.172.0 must report qualified=true even without prior probe()"
+        bin1.qualified,
+        is_version_qualified(ver1, QUALIFIED_VERSIONS),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS) even without prior probe()"
     );
     s2.close().await.expect("close s2");
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Codex verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_codex_02_write_scope_network_read_scope_and_read_roots() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_codex_02_write_scope_network_read_scope_and_read_roots() {
+    assert_live_enabled();
     let ws = TempDir::new("02-ws");
     let outside = TempDir::new("02-outside");
     let ro_root = TempDir::new("02-readroot");
@@ -649,11 +648,9 @@ async fn live_codex_02_write_scope_network_read_scope_and_read_roots() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Codex verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_codex_03_config_isolation_caller_mcp_allow_and_functions_exec() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_codex_03_config_isolation_caller_mcp_allow_and_functions_exec() {
+    assert_live_enabled();
     let ws = TempDir::new("03-mcp-ws");
     let outside = TempDir::new("03-mcp-outside");
     let outside_escape = outside.path().join("exec_escape.txt");
@@ -887,11 +884,9 @@ async fn live_codex_03_config_isolation_caller_mcp_allow_and_functions_exec() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Codex verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_codex_04_unattended_workspace_editing_session() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_codex_04_unattended_workspace_editing_session() {
+    assert_live_enabled();
     let ws = TempDir::new("04-edit-ws");
     let existing = ws.path().join("existing.txt");
     fs::write(&existing, "version=1\n").expect("seed existing.txt");
@@ -1035,11 +1030,9 @@ async fn live_codex_04_unattended_workspace_editing_session() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Codex verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_codex_05_web_search_and_denied_tool_activity() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_codex_05_web_search_and_denied_tool_activity() {
+    assert_live_enabled();
     let ws = TempDir::new("05-activity-ws");
     let driver = CodexDriver::new();
     let _ = driver.probe().await.expect("probe");
@@ -1232,4 +1225,68 @@ async fn live_codex_05_web_search_and_denied_tool_activity() {
         "expected openPage response to report 'Example Domain' heading; got: {open_text}"
     );
     web_session.close().await.expect("close web session");
+}
+
+#[tokio::test]
+#[ignore = "deploy-tier"]
+async fn deploy_live_codex_smoke() {
+    assert_live_enabled();
+    let driver = CodexDriver::new();
+    let caps = driver.probe().await.expect("probe live codex");
+    assert!(
+        caps.available,
+        "live codex unavailable: {:?}",
+        caps.unavailable_reason
+    );
+
+    let dir = TempDir::new("live-smoke");
+    let mut session = driver
+        .start_session(SessionSpec {
+            workspace: dir.path().to_path_buf(),
+            role_instructions: Some("Reply with exactly OK.".to_owned()),
+            model: None,
+            effort: Some("low".to_owned()),
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: Default::default(),
+        })
+        .await
+        .expect("start live session");
+    let eff = session.effective_settings();
+    let bin = eff
+        .driver_binary
+        .value
+        .as_ref()
+        .expect("driver_binary present");
+    let ver = bin
+        .version
+        .as_deref()
+        .expect("driver_binary.version present");
+    assert!(
+        !ver.trim().is_empty(),
+        "driver_binary.version must be non-empty"
+    );
+    assert_eq!(caps.cli_version.as_deref(), Some(ver));
+    assert_eq!(bin.qualified, is_version_qualified(ver, QUALIFIED_VERSIONS));
+
+    let mut rx = session.take_events().expect("take events");
+    session
+        .send_turn(TurnInput {
+            text: "Reply with OK".to_owned(),
+            effort: Some("low".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send live turn");
+    let events = drain_turn(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NormalizedEvent::TurnCompleted { .. }))
+    );
+    session.close().await.expect("close live session");
 }

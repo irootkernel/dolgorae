@@ -2085,54 +2085,37 @@ forbidden.
 
 ### TASK-157: Align Unified-`--workspace` Two-Tier `Makefile` and `gaori` Pipeline (`test` & `test-deploy`), Tier Heavy/Live E2E Targets, and Harden `test-prepare` Static Guards
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-040`.
 
-Fix `Makefile` (`format-check`, `test-prepare`, `test-unit`, `test-int`,
-`test-e2e-system` / `test-e2e`, `test`, and exclusive `test-deploy-unit` /
-`test-deploy-int` / `test-deploy-e2e-system` / `test-deploy-e2e` /
-`test-deploy`, with zero `test-offline` or separate `test-live` target) to use
-`cargo test --workspace` across every stage (zero `Compiling` lines across
-stages after `cargo test --workspace --no-run`), include all 8 `dolgorae-core`
-integration test targets in `CORE_INT_TESTS`, exclude all external-LLM
-`live_*_constraints` binaries from `test-int` and `test-deploy-int`, and align
-`.gaori/tester.yaml` (removing hardcoded `PYTHON_BIN=.venv/bin/python` and
-aligning `full`, `prepare`, `format-check`, `unit`, `integration`, `e2e`,
-`e2e-system`, `deploy`, `deploy-unit`, `deploy-integration`, `deploy-e2e`, and
-`deploy-e2e-system`). Move the 2 heavy offline 5-driver cross-product suites in
-`activity_status_parity.rs` (`deploy_five_driver_activity_status_parity`,
-`deploy_five_driver_caller_mcp_forwarding_and_capabilities`) into
-`test-deploy-e2e-system` right away, move the 3 Stage-1 live smoke tests into
-`live_{codex,claude,agy}_constraints.rs`, rename all 29 real provider CLI/LLM
-E2E tests to `deploy_live_*` wired under `test-deploy-e2e-system`
-(`DOLGORAE_LIVE_SMOKE=1` on the serial `--test-threads=1` target, replacing
-silent early returns with fail-closed `assert!` across `live_enabled()`,
-`live_zcode_constraints.rs::is_live_child`, the 3 smoke tests, and
-`activity_status_parity.rs`, updating child `--exact` re-exec filter strings in
-`live_claude_constraints.rs:223` [plus a `"1 passed"` check],
-`live_grok_constraints.rs:190`, and all 5 `is_live_child` callsites in
-`live_zcode_constraints.rs`, and aligning
-`live_{codex,claude,agy,grok}_constraints.rs` version & `qualified` assertions
-to `dolgorae_driver_runtime::is_version_qualified`), extend
-`tools/check_v2_guards.py` (and `tools/test_check_v2_guards.py`) to enforce
-`#[ignore]` `deploy_*` / `deploy_live_*` layer isolation, layer-level 1:1
-`cargo metadata` target partitioning in `Makefile`, grouped-import-safe static
-environment-symbol bans (`env::home_dir`, `use ... home_dir`, bare `home_dir(`
-calls, `var("HOME")`, `var_os("HOME")`, and `dirs::` in `dolgorae-core` while
-allowing `config.home_dir`; `AQUARIUM_CONTEXT` in `dolgorae-mcp`), and
-`/config.template.yaml` + `.gitignore` structural hygiene, and remove the three
-corresponding string-matching blocks from `dolgorae-core/src/lib.rs`,
+Result: Aligned `Makefile` and `.gaori/tester.yaml` (`version: 2`, stdlib
+`python3`, zero `.venv` hardcoding, all 12 commands) to unified-`--workspace`
+sequential `make test` (`test-prepare -> test-unit -> test-int -> test-e2e`) and
+exclusive `make test-deploy` (`test-deploy-unit -> test-deploy-int ->
+test-deploy-e2e`), with all 8 `dolgorae-core` integration tests in
+`CORE_INT_TESTS`, legacy driver targets retained in `DRIVER_INT_TESTS` until
+`TASK-161`, and `live_*_constraints` excluded from `int`. Tiered the 2 heavy
+offline parity suites in `activity_status_parity.rs` to `#[ignore =
+"deploy-tier"]` (`deploy_*`), moved the 3 Stage-1 live smoke tests into
+`live_{codex,claude,agy}_constraints.rs`, renamed all 29 live provider tests to
+`deploy_live_*` with fail-closed `DOLGORAE_LIVE_SMOKE=1` assertions (including
+`live_zcode_constraints.rs::is_live_child`), synced child `--exact` filters
+(`live_claude_constraints.rs` with `"1 passed"` check, `live_grok_constraints.rs`,
+and all 5 `is_live_child` callsites), and aligned `codex`/`claude`/`agy`/`grok`
+live version checks to `dolgorae_driver_runtime::is_version_qualified` (retaining
+`"0.18.4"` in `live_zcode_constraints.rs` per `ADR-005`). Added the 5 mechanical
+static guards and unit tests to `tools/check_v2_guards.py` and
+`tools/test_check_v2_guards.py` (`18/18` ok) and removed the 3 fragile
+source/config string-matching blocks from `dolgorae-core/src/lib.rs`,
 `dolgorae-mcp/tests/mcp_integration.rs`, and `dolgorae-cli/tests/cli_e2e.rs`.
-
-Verification: `python3 -m unittest discover -s tools -p 'test_*.py' -v` passes
-all guard, `config.home_dir` positive-control, grouped-import `home_dir`
-negative-control, zero-network-layer, and layer-partition tests; after
-`cargo test --workspace --no-run`, `make test-unit`, `make test-int`,
-`make test-e2e-system`, `make test-deploy-unit`, `make test-deploy-int`, and the
-non-live `deploy_*` command of `test-deploy-e2e-system` pass with zero
-`Compiling` lines and zero overlap, all 8 `dolgorae-core` integration targets
-running in `test-int`, and all 29 `deploy_live_*` E2E tests verified via
-`--ignored deploy_live_ --list` and fail-closed guard checks.
+Verified `fmt`, `clippy -D warnings`, `check_v2_guards.py` (all budgets
+unchanged: `CORE GROUP 20,710 / 22,000`, `dolgorae-driver-runtime 1,998 / 2,000`),
+zero `Compiling` lines after `cargo test --workspace --no-run` across the
+passing non-live stages (`test-unit`, `test-int`, `test-e2e-system`,
+`test-deploy-unit`, `test-deploy-int`, and non-live `deploy_*` in
+`test-deploy-e2e-system`), `29` listed `deploy_live_*` tests, and fail-closed
+panic when `DOLGORAE_LIVE_SMOKE` is unset (real external CLI/LLM execution
+deferred to authorized `TASK-162` closeout `make test-deploy`).
 
 ### TASK-158: Implement Shared `dolgorae-spi` `test-support` Doubles (`FakeDriver` & `FaultStub`) and Short-Path Failure-Preserving `TestTempDir`
 

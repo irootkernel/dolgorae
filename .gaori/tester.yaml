@@ -1,10 +1,15 @@
 version: 2
 commands:
   full:
-    command: ["make", "PYTHON_BIN=.venv/bin/python", "test"]
+    command: ["make", "test"]
     tags: [full, quality]
     parser: generic
     timeout_sec: 3600
+  prepare:
+    command: ["make", "test-prepare"]
+    tags: [prepare, lint, guards, rust, python, quality]
+    parser: generic
+    timeout_sec: 600
   format-check:
     command: ["make", "format-check"]
     tags: [format, rust, quality]
@@ -12,7 +17,7 @@ commands:
     timeout_sec: 300
   unit:
     command: ["make", "test-unit"]
-    tags: [unit, rust]
+    tags: [unit, rust, python]
     parser: generic
     timeout_sec: 1800
   integration:
@@ -21,7 +26,37 @@ commands:
     parser: generic
     timeout_sec: 1800
   e2e:
-    command: ["make", "PYTHON_BIN=.venv/bin/python", "test-e2e"]
-    tags: [e2e, rust, python]
+    command: ["make", "test-e2e"]
+    tags: [e2e, system, rust, python]
     parser: generic
     timeout_sec: 1800
+  e2e-system:
+    command: ["make", "test-e2e-system"]
+    tags: [e2e, system, rust, python]
+    parser: generic
+    timeout_sec: 1800
+  deploy:
+    command: ["make", "test-deploy"]
+    tags: [deploy, release, heavy, quality]
+    parser: generic
+    timeout_sec: 7200
+  deploy-unit:
+    command: ["make", "test-deploy-unit"]
+    tags: [deploy, unit, heavy, rust]
+    parser: generic
+    timeout_sec: 1800
+  deploy-integration:
+    command: ["make", "test-deploy-int"]
+    tags: [deploy, integration, heavy, rust]
+    parser: generic
+    timeout_sec: 1800
+  deploy-e2e:
+    command: ["make", "test-deploy-e2e"]
+    tags: [deploy, e2e, system, heavy, rust, python]
+    parser: generic
+    timeout_sec: 3600
+  deploy-e2e-system:
+    command: ["make", "test-deploy-e2e-system"]
+    tags: [deploy, e2e, system, heavy, rust, python]
+    parser: generic
+    timeout_sec: 3600

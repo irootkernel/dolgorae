@@ -79,8 +79,6 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::fs;
-    use std::path::Path;
 
     #[test]
     fn size_bounds_match_v2_contract() {
@@ -150,26 +148,5 @@ mod tests {
             "expected multiple errors, got {:?}",
             bad.errors
         );
-    }
-
-    #[test]
-    fn core_src_never_reads_home_env_or_dirs() {
-        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let forbidden = ["var(\"HOME\")", "var_os(\"HOME\")", "dirs::"];
-        for entry in fs::read_dir(&src_dir).expect("read src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let content = fs::read_to_string(&path).expect("read rs file");
-            let prod_only = content.split("#[cfg(test)]").next().unwrap_or(&content);
-            for needle in forbidden {
-                assert!(
-                    !prod_only.contains(needle),
-                    "forbidden home lookup '{needle}' found in {}",
-                    path.display()
-                );
-            }
-        }
     }
 }

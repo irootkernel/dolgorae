@@ -2,7 +2,7 @@
 //! Grok Build CLI v2.0 (`grok 2.0.21`) (`TASK-147`).
 //!
 //! Safety boundaries:
-//! - Every test is `#[ignore]` and gated by `DOLGORAE_LIVE_SMOKE=1`.
+//! - Every test is `#[ignore = "deploy-tier"]` and requires `DOLGORAE_LIVE_SMOKE=1` (failing closed if unset).
 //! - All workspaces and the temporary stdio MCP server live inside RAII temporary
 //!   directories removed on drop.
 //! - Never touches `~/.dolgorae` and never mutates `~/.grok` credentials or config;
@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
-use dolgorae_driver_runtime::{DENIED_API_KEY_ENV_VARS, sha256_file};
+use dolgorae_driver_runtime::{DENIED_API_KEY_ENV_VARS, is_version_qualified, sha256_file};
 use dolgorae_spi::{
     AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint,
     DriverError, EventReceiver, InteractionKind, McpServerInjection, NativeToolGroup,
     NormalizedEvent, PgidEmptyStatus, ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence,
     ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus, WriteScope,
 };
-use driver_grok_acp::GrokAcpDriver;
+use driver_grok_acp::{GrokAcpDriver, QUALIFIED_VERSIONS};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -48,8 +48,11 @@ impl Drop for TempDir {
     }
 }
 
-fn live_enabled() -> bool {
-    std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1")
+fn assert_live_enabled() {
+    assert!(
+        std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1"),
+        "DOLGORAE_LIVE_SMOKE=1 is required to run deploy_live_* external provider/LLM E2E tests"
+    );
 }
 
 async fn drain_turn(rx: &mut EventReceiver) -> Vec<NormalizedEvent> {
@@ -170,11 +173,9 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Grok Build CLI v2.0 verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing() {
+    assert_live_enabled();
     if std::env::var("DG_LIVE_GROK_01_SEEDED").as_deref() != Ok("1") {
         let marker_dir = TempDir::new("01-marker");
         let ran_file = marker_dir.path().join("child_ran");
@@ -188,12 +189,12 @@ async fn live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing() {
         }
         cmd.args([
             "--exact",
-            "live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing",
+            "deploy_live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing",
             "--ignored",
             "--nocapture",
         ]);
-        let status = cmd.status().expect("spawn seeded live_grok_01");
-        assert!(status.success(), "seeded live_grok_01 failed");
+        let status = cmd.status().expect("spawn seeded deploy_live_grok_01");
+        assert!(status.success(), "seeded deploy_live_grok_01 failed");
         assert!(
             ran_file.exists(),
             "seeded --exact child filter matched zero tests"
@@ -265,8 +266,21 @@ async fn live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing() {
 
     let b1 = eff1.driver_binary.value.expect("bin1");
     let b2 = eff2.driver_binary.value.expect("bin2");
+    let ver1 = b1
+        .version
+        .as_deref()
+        .expect("driver_binary.version present");
+    assert!(
+        !ver1.trim().is_empty(),
+        "driver_binary.version must be non-empty"
+    );
     assert_eq!(b1.version, caps.cli_version);
     assert_eq!(b1.version, b2.version);
+    assert_eq!(
+        b1.qualified,
+        is_version_qualified(ver1, QUALIFIED_VERSIONS),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS)"
+    );
     assert_eq!(b1.qualified, b2.qualified);
     let bin_path = PathBuf::from(b2.path.as_deref().expect("binary path"));
     assert_eq!(
@@ -276,11 +290,9 @@ async fn live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Grok Build CLI v2.0 verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_grok_02_turn_interrupt_close_exit_proof_and_resume() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_grok_02_turn_interrupt_close_exit_proof_and_resume() {
+    assert_live_enabled();
     let ws = TempDir::new("02-lifecycle");
     let driver = GrokAcpDriver::new();
 
@@ -433,11 +445,9 @@ async fn live_grok_02_turn_interrupt_close_exit_proof_and_resume() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Grok Build CLI v2.0 verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_grok_03_readonly_denial_and_unverified_constraints() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_grok_03_readonly_denial_and_unverified_constraints() {
+    assert_live_enabled();
     let ws = TempDir::new("03-readonly");
     let driver = GrokAcpDriver::new();
 
@@ -546,11 +556,9 @@ async fn live_grok_03_readonly_denial_and_unverified_constraints() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Grok Build CLI v2.0 verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_grok_04_unattended_workspace_edit_and_output_schema() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_grok_04_unattended_workspace_edit_and_output_schema() {
+    assert_live_enabled();
     let ws = TempDir::new("04-edit");
     let driver = GrokAcpDriver::new();
 
@@ -642,11 +650,9 @@ async fn live_grok_04_unattended_workspace_edit_and_output_schema() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Grok Build CLI v2.0 verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_grok_05_aquarium_context_and_mcp_allow() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_grok_05_aquarium_context_and_mcp_allow() {
+    assert_live_enabled();
     let ws = TempDir::new("05-mcp");
     let mcp_script = write_echo_mcp_server(ws.path());
     let driver = GrokAcpDriver::new();

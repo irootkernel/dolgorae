@@ -2,7 +2,7 @@
 //! (`TASK-151`).
 //!
 //! These tests use the login and the plan quota of the user who runs them.
-//! - Every test is `#[ignore]` and gated by `DOLGORAE_LIVE_SMOKE=1`.
+//! - Every test is `#[ignore = "deploy-tier"]` and requires `DOLGORAE_LIVE_SMOKE=1` (failing closed if unset).
 //! - All workspaces are temporary directories, and `~/.dolgorae` is never used.
 //! - Every test body runs in a child process without `HERDR_*` variables, because a hook of the
 //!   user could report to the terminal session of the test run. The parent then compares the
@@ -80,9 +80,10 @@ fn login_digests() -> [(&'static str, Option<String>); 3] {
 /// Whether the caller is the child process that runs the body of the test `name`. The parent
 /// starts that child, waits for it, and checks the digests.
 fn is_live_child(name: &str, extra_env: &[(&str, &str)]) -> bool {
-    if std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() != Ok("1") {
-        return false;
-    }
+    assert!(
+        std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1"),
+        "DOLGORAE_LIVE_SMOKE=1 is required to run deploy_live_* external provider/LLM E2E tests"
+    );
     if std::env::var_os(CHILD_ENV).is_some() {
         return true;
     }
@@ -247,10 +248,10 @@ async fn close(live: OpenSession) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "opt-in live ZCode verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_zcode_01_identity_login_clean_environment_and_first_turn() {
+#[ignore = "deploy-tier"]
+async fn deploy_live_zcode_01_identity_login_clean_environment_and_first_turn() {
     if !is_live_child(
-        "live_zcode_01_identity_login_clean_environment_and_first_turn",
+        "deploy_live_zcode_01_identity_login_clean_environment_and_first_turn",
         &POISON,
     ) {
         return;
@@ -315,9 +316,9 @@ async fn live_zcode_01_identity_login_clean_environment_and_first_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "opt-in live ZCode verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_zcode_02_turn_interrupt_close_and_resume() {
-    if !is_live_child("live_zcode_02_turn_interrupt_close_and_resume", &[]) {
+#[ignore = "deploy-tier"]
+async fn deploy_live_zcode_02_turn_interrupt_close_and_resume() {
+    if !is_live_child("deploy_live_zcode_02_turn_interrupt_close_and_resume", &[]) {
         return;
     }
     let workspace = TempDir::new("02");
@@ -393,10 +394,10 @@ async fn live_zcode_02_turn_interrupt_close_and_resume() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "opt-in live ZCode verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_zcode_03_allowlist_denied_write_and_unverified_constraints() {
+#[ignore = "deploy-tier"]
+async fn deploy_live_zcode_03_allowlist_denied_write_and_unverified_constraints() {
     if !is_live_child(
-        "live_zcode_03_allowlist_denied_write_and_unverified_constraints",
+        "deploy_live_zcode_03_allowlist_denied_write_and_unverified_constraints",
         &[],
     ) {
         return;
@@ -478,10 +479,10 @@ async fn live_zcode_03_allowlist_denied_write_and_unverified_constraints() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "opt-in live ZCode verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_zcode_04_unattended_edit_read_root_and_output_schema() {
+#[ignore = "deploy-tier"]
+async fn deploy_live_zcode_04_unattended_edit_read_root_and_output_schema() {
     if !is_live_child(
-        "live_zcode_04_unattended_edit_read_root_and_output_schema",
+        "deploy_live_zcode_04_unattended_edit_read_root_and_output_schema",
         &[],
     ) {
         return;
@@ -607,9 +608,12 @@ for line in sys.stdin:
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "opt-in live ZCode verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_zcode_05_mailbox_server_denylist_and_question() {
-    if !is_live_child("live_zcode_05_mailbox_server_denylist_and_question", &[]) {
+#[ignore = "deploy-tier"]
+async fn deploy_live_zcode_05_mailbox_server_denylist_and_question() {
+    if !is_live_child(
+        "deploy_live_zcode_05_mailbox_server_denylist_and_question",
+        &[],
+    ) {
         return;
     }
     let workspace = TempDir::new("05");

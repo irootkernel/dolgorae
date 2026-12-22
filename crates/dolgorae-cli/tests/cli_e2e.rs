@@ -2929,19 +2929,7 @@ fn cli_session_answer_optional_expected_session_revision() {
 
 #[test]
 fn task156_cli_session_turn_result_and_config_template() {
-    // 1. Verify tracked /config.template.yaml and .gitignore entry.
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let tpl = fs::read_to_string(repo_root.join("config.template.yaml"))
-        .expect("read config.template.yaml");
-    assert!(tpl.contains("schema: aquarium.repo-config/v1"));
-    assert!(tpl.contains("isolation_dir: /path/to/_scratch/dolgorae"));
-    let gitignore = fs::read_to_string(repo_root.join(".gitignore")).expect("read .gitignore");
-    assert!(
-        gitignore.lines().any(|l| l.trim() == "/config.yaml"),
-        ".gitignore must ignore /config.yaml"
-    );
-
-    // 2. End-to-end CLI `dolgorae session turn-result` (both --json and human-readable).
+    // End-to-end CLI `dolgorae session turn-result` (both --json and human-readable).
     let home = TempDir::new("t156-cli-home");
     let ws = TempDir::new("t156-cli-ws");
     let bins = TempDir::new("t156-cli-bins");

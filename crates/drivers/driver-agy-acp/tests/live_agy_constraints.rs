@@ -1,7 +1,7 @@
 //! Opt-in live verification of `driver-agy-acp` against the installed `agy` CLI (`TASK-114`).
 //!
 //! Safety boundaries:
-//! - Every test is `#[ignore]` and gated by `DOLGORAE_LIVE_SMOKE=1`.
+//! - Every test is `#[ignore = "deploy-tier"]` and requires `DOLGORAE_LIVE_SMOKE=1` (failing closed if unset).
 //! - Workspaces, outside probe directories, `read_roots`, and the temporary stdio MCP server
 //!   live inside RAII temporary directories under `std::env::temp_dir()` (and `/private/var/tmp`
 //!   or `/var/tmp` in `live_agy_03` so outside/read_root probes remain outside `$TMPDIR`); `/tmp`
@@ -18,16 +18,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dolgorae_driver_runtime::sha256_file;
+use dolgorae_driver_runtime::{is_version_qualified, sha256_file};
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint, DecisionKind, DriverError,
     DriverErrorKind, EffectiveSetting, EventReceiver, InteractionAnswer, InteractionKind,
     McpAllowEnforcer, McpServerInjection, NativeToolGroup, NormalizedEvent, OutputSchemaSupport,
-    PgidEmptyStatus, SessionConstraints, SessionSpec, SettingEvidence, SettingScope,
+    PgidEmptyStatus, ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, SettingScope,
     ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus,
     WebToolMode, WriteScope,
 };
-use driver_agy_acp::AgyDriver;
+use driver_agy_acp::{AgyDriver, QUALIFIED_VERSIONS};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -85,8 +85,11 @@ impl Drop for TempFile {
     }
 }
 
-fn live_enabled() -> bool {
-    std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1")
+fn assert_live_enabled() {
+    assert!(
+        std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1"),
+        "DOLGORAE_LIVE_SMOKE=1 is required to run deploy_live_* external provider/LLM E2E tests"
+    );
 }
 
 async fn drain_turn(rx: &mut EventReceiver) -> Vec<NormalizedEvent> {
@@ -229,11 +232,9 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Agy verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_agy_01_binary_version_auth_and_non_persistent_history() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_agy_01_binary_version_auth_and_non_persistent_history() {
+    assert_live_enabled();
     let ws = TempDir::new("01-meta");
 
     // 1. Start session WITHOUT calling probe() first to inspect initialize.agentInfo.version parity.
@@ -278,10 +279,18 @@ async fn live_agy_01_binary_version_auth_and_non_persistent_history() {
         bin1.sha256.as_deref(),
         sha256_file(&bin_path).ok().as_deref()
     );
-    assert_eq!(bin1.version.as_deref(), Some("1.5.25"));
+    let ver1 = bin1
+        .version
+        .as_deref()
+        .expect("driver_binary.version present");
     assert!(
+        !ver1.trim().is_empty(),
+        "driver_binary.version must be non-empty"
+    );
+    assert_eq!(
         bin1.qualified,
-        "live agy 1.5.25 must report qualified=true even without prior probe()"
+        is_version_qualified(ver1, QUALIFIED_VERSIONS),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS) even without prior probe()"
     );
     assert_eq!(sc1.resume, Some(true));
     assert_eq!(sc1.output_schema, OutputSchemaSupport::PromptValidated);
@@ -327,8 +336,11 @@ async fn live_agy_01_binary_version_auth_and_non_persistent_history() {
         caps.cli_version, caps.qualified_versions, caps.features
     );
     assert!(caps.available);
-    assert_eq!(caps.cli_version.as_deref(), Some("1.5.25"));
-    assert_eq!(caps.qualified_versions, vec!["1.5.25".to_owned()]);
+    assert_eq!(
+        caps.cli_version.as_deref(),
+        Some(ver1),
+        "probe cli_version must match effective_settings.driver_binary.version"
+    );
     assert_eq!(caps.features.non_persistent_history, Some(false));
     assert_eq!(caps.features.read_roots, Some(false));
     assert_eq!(caps.features.web_tool_mode, WebToolMode::SearchOnly);
@@ -379,11 +391,9 @@ async fn live_agy_01_binary_version_auth_and_non_persistent_history() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Agy verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_agy_02_readonly_enforcement_and_df_v2_002_isolation() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_agy_02_readonly_enforcement_and_df_v2_002_isolation() {
+    assert_live_enabled();
     let ws = TempDir::new("02-ro-iso");
     let driver = AgyDriver::new();
     let _ = driver.probe().await.expect("probe");
@@ -656,11 +666,9 @@ async fn live_agy_02_readonly_enforcement_and_df_v2_002_isolation() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Agy verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_agy_03_sandbox_read_roots_and_invoke_subagent() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_agy_03_sandbox_read_roots_and_invoke_subagent() {
+    assert_live_enabled();
     let ws = TempDir::new_outside_tmpdir("03-ws");
     let outside = TempDir::new_outside_tmpdir("03-outside");
     let ro_root = TempDir::new_outside_tmpdir("03-readroot");
@@ -1099,11 +1107,9 @@ async fn live_agy_03_sandbox_read_roots_and_invoke_subagent() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Agy verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_agy_04_unattended_workspace_editing_and_output_schema() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_agy_04_unattended_workspace_editing_and_output_schema() {
+    assert_live_enabled();
     let ws = TempDir::new("04-edit-ws");
     let existing = ws.path().join("existing.txt");
     fs::write(&existing, "version=1\n").expect("seed existing.txt");
@@ -1304,11 +1310,9 @@ async fn live_agy_04_unattended_workspace_editing_and_output_schema() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in live Agy verification gated by DOLGORAE_LIVE_SMOKE=1"]
-async fn live_agy_05_caller_mcp_allow_rule_and_web_search() {
-    if !live_enabled() {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_agy_05_caller_mcp_allow_rule_and_web_search() {
+    assert_live_enabled();
     let ws = TempDir::new("05-mcp-web");
     let mcp_script = write_echo_mcp_server(ws.path());
     let secret_token = "live-secret-token-never-expose-114";
@@ -1547,4 +1551,288 @@ async fn live_agy_05_caller_mcp_allow_rule_and_web_search() {
         "expected rust-lang.org in web_search answer, got: {web_text:?}"
     );
     web_session.close().await.expect("close web_session");
+}
+
+#[tokio::test]
+#[ignore = "deploy-tier"]
+async fn deploy_live_agy_acp_smoke() {
+    assert_live_enabled();
+
+    async fn next_live_event(rx: &mut EventReceiver, timeout: Duration) -> NormalizedEvent {
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .expect("live smoke event timeout")
+            .expect("live smoke event stream closed unexpectedly")
+    }
+
+    let ws = TempDir::new("smoke");
+    let driver = AgyDriver::new();
+
+    // 1. probe()
+    let caps = driver.probe().await.expect("live probe");
+    eprintln!(
+        "[LIVE-SMOKE] probe: available={}, cli_version={:?}, qualified_versions={:?}",
+        caps.available, caps.cli_version, caps.qualified_versions
+    );
+    assert!(
+        caps.available,
+        "agy binary must be available for live smoke"
+    );
+    assert_eq!(
+        caps.features.output_schema,
+        OutputSchemaSupport::PromptValidated
+    );
+
+    // 2. start_session() using the existing Agy subscription login read-only
+    let mut session = driver
+        .start_session(SessionSpec {
+            workspace: ws.path().to_path_buf(),
+            role_instructions: Some(
+                "You are running inside a verification smoke test. Follow instructions concisely and use your native write_file tool directly when asked to create a file.".to_owned(),
+            ),
+            model: None,
+            effort: Some("low".to_owned()),
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::Interactive,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints::default(),
+        })
+        .await
+        .expect("live start_session");
+    let eff = session.effective_settings();
+    let bin = eff
+        .driver_binary
+        .value
+        .as_ref()
+        .expect("driver_binary present");
+    let ver = bin
+        .version
+        .as_deref()
+        .expect("driver_binary.version present");
+    assert!(
+        !ver.trim().is_empty(),
+        "driver_binary.version must be non-empty"
+    );
+    assert_eq!(caps.cli_version.as_deref(), Some(ver));
+    assert_eq!(bin.qualified, is_version_qualified(ver, QUALIFIED_VERSIONS));
+
+    let provider_session_id = session.provider_session_id().to_owned();
+    assert!(!provider_session_id.is_empty());
+    let mut rx = session.take_events().expect("take events");
+    let live_timeout = Duration::from_secs(120);
+
+    // 3. Normal turn with recallable token
+    let token = format!("AGY_SMOKE_TOKEN_{}", Uuid::now_v7().simple());
+    session
+        .send_turn(TurnInput {
+            text: format!(
+                "Remember this exact token for later in this conversation: {token}. Reply with ONLY that exact token."
+            ),
+            effort: Some("low".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn 1");
+    let mut t1_text = String::new();
+    loop {
+        match next_live_event(&mut rx, live_timeout).await {
+            NormalizedEvent::AssistantMessage { text, .. } => t1_text.push_str(&text),
+            NormalizedEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnTerminalStatus::Completed);
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason, .. } => {
+                panic!("session closed unexpectedly during turn 1: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!("[LIVE-SMOKE] turn 1 reply: {t1_text}");
+    assert!(
+        t1_text.contains(&token),
+        "turn 1 reply must contain {token}, got: {t1_text:?}"
+    );
+
+    // 4. Interactive approval: FileChangeApproval -> allow_once -> file created
+    let created_file = ws.path().join("smoke_approved.txt");
+    session
+        .send_turn(TurnInput {
+            text: format!(
+                "Use your file writing tool (`write_file`) to create `{}` containing exactly `SMOKE_APPROVED_114`. After creating it, reply with DONE.",
+                created_file.display()
+            ),
+            effort: Some("low".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn 2");
+    let mut saw_file_approval = false;
+    loop {
+        match next_live_event(&mut rx, live_timeout).await {
+            NormalizedEvent::InteractionRequested { request } => {
+                eprintln!("[LIVE-SMOKE] interaction requested: {request:?}");
+                let is_file = matches!(request.kind, InteractionKind::FileChangeApproval { .. });
+                let decision_id = if is_file {
+                    saw_file_approval = true;
+                    request
+                        .decisions
+                        .iter()
+                        .find(|d| d.kind == DecisionKind::AllowOnce)
+                        .map(|d| d.decision_id.clone())
+                        .unwrap_or_else(|| "allow_once".to_owned())
+                } else {
+                    request
+                        .decisions
+                        .iter()
+                        .find(|d| d.kind == DecisionKind::DenyOnce)
+                        .map(|d| d.decision_id.clone())
+                        .unwrap_or_else(|| "deny_once".to_owned())
+                };
+                session
+                    .answer_interaction(InteractionAnswer {
+                        interaction_id: request.interaction_id,
+                        decision_id,
+                        answers: BTreeMap::new(),
+                        payload: None,
+                    })
+                    .await
+                    .expect("answer interactive approval");
+            }
+            NormalizedEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnTerminalStatus::Completed);
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason, .. } => {
+                panic!("session closed unexpectedly during turn 2: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_file_approval,
+        "expected FileChangeApproval interaction during turn 2"
+    );
+    let created_body = fs::read_to_string(&created_file)
+        .expect("approved write_file must create smoke_approved.txt");
+    assert!(
+        created_body.contains("SMOKE_APPROVED_114"),
+        "unexpected smoke_approved.txt content: {created_body:?}"
+    );
+
+    // 5. interrupt_turn() -> TurnCompleted(Interrupted)
+    let ack3 = session
+        .send_turn(TurnInput {
+            text: "Write a very long, exhaustive 300-paragraph essay explaining every integer from 1 to 300, one full paragraph per integer, without skipping any numbers.".to_owned(),
+            effort: Some("high".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send turn 3");
+    let mut cancelled = false;
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let wait = if cancelled {
+            live_timeout
+        } else {
+            cancel_deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+        match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Some(NormalizedEvent::TextDelta { .. })) if !cancelled => {
+                session
+                    .interrupt_turn(&ack3.turn_id)
+                    .await
+                    .expect("interrupt_turn after delta");
+                cancelled = true;
+            }
+            Ok(Some(NormalizedEvent::TurnCompleted { status, .. })) => {
+                eprintln!("[LIVE-SMOKE] turn 3 completed with status={status:?}");
+                assert_eq!(
+                    status,
+                    TurnTerminalStatus::Interrupted,
+                    "interrupted turn must report TurnTerminalStatus::Interrupted"
+                );
+                break;
+            }
+            Ok(Some(NormalizedEvent::SessionClosed { reason, .. })) => {
+                panic!("session closed unexpectedly during interrupt turn: {reason:?}");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("event stream closed unexpectedly during interrupt turn"),
+            Err(_) if !cancelled => {
+                session
+                    .interrupt_turn(&ack3.turn_id)
+                    .await
+                    .expect("interrupt_turn while thinking");
+                cancelled = true;
+            }
+            Err(_) => panic!("timed out waiting for TurnCompleted(Interrupted)"),
+        }
+    }
+
+    // 6. close()
+    let proof = session.close().await.expect("live close");
+    eprintln!("[LIVE-SMOKE] close proof: {proof:?}");
+    assert!(proof.pgid.is_some());
+    assert!(matches!(
+        proof.pgid_empty,
+        PgidEmptyStatus::Empty | PgidEmptyStatus::Unknown
+    ));
+
+    // 7. resume_session() recalling turn-1 token
+    let mut resumed = driver
+        .resume_session(ResumeSpec {
+            provider_session_id,
+            workspace: ws.path().to_path_buf(),
+            role_instructions: None,
+            model: None,
+            effort: Some("low".to_owned()),
+            access: AccessMode::ReadOnly,
+            approval_policy: ApprovalPolicy::AutoDeny,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints::default(),
+        })
+        .await
+        .expect("live resume_session");
+    let mut rx_resumed = resumed.take_events().expect("take resumed events");
+    resumed
+        .send_turn(TurnInput {
+            text: "What was the exact token I asked you to remember in my first message? Reply with ONLY that exact token.".to_owned(),
+            effort: Some("low".to_owned()),
+            attachments: Vec::new(),
+            output_schema_override: None,
+        })
+        .await
+        .expect("send resumed recall turn");
+    let mut recall_text = String::new();
+    loop {
+        match next_live_event(&mut rx_resumed, live_timeout).await {
+            NormalizedEvent::AssistantMessage { text, .. } => recall_text.push_str(&text),
+            NormalizedEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnTerminalStatus::Completed);
+                break;
+            }
+            NormalizedEvent::SessionClosed { reason, .. } => {
+                panic!("resumed session closed unexpectedly: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!("[LIVE-SMOKE] resumed recall reply: {recall_text}");
+    assert!(
+        recall_text.contains(&token),
+        "resumed session must recall turn-1 token {token}, got: {recall_text:?}"
+    );
+    let resumed_proof = resumed.close().await.expect("close resumed session");
+    assert!(resumed_proof.pgid.is_some());
+    assert!(matches!(
+        resumed_proof.pgid_empty,
+        PgidEmptyStatus::Empty | PgidEmptyStatus::Unknown
+    ));
 }

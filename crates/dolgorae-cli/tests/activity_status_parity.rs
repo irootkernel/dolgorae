@@ -621,7 +621,8 @@ async fn run_driver_parity_suite(
 }
 
 #[tokio::test]
-async fn five_driver_activity_status_parity_offline() {
+#[ignore = "deploy-tier"]
+async fn deploy_five_driver_activity_status_parity() {
     let home = TempDir::new("main-home");
     let ws = TempDir::new("ws");
     let bins = TempDir::new("bins");
@@ -827,11 +828,12 @@ async fn five_driver_activity_status_parity_offline() {
 /// `agy-acp`, and `grok-acp` CLIs inside isolated temporary homes. `zcode-app` reads its login
 /// from `HOME`, so its daemon uses the real one; only the Dolgorae home and socket are temporary.
 #[tokio::test]
-#[ignore = "opt-in live provider CLI parity test; requires DOLGORAE_LIVE_SMOKE=1"]
-async fn five_driver_activity_status_parity_live_opt_in() {
-    if std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() != Ok("1") {
-        return;
-    }
+#[ignore = "deploy-tier"]
+async fn deploy_live_five_driver_activity_status_parity() {
+    assert!(
+        std::env::var("DOLGORAE_LIVE_SMOKE").as_deref() == Ok("1"),
+        "DOLGORAE_LIVE_SMOKE=1 is required to run deploy_live_* external provider/LLM E2E tests"
+    );
     let home = TempDir::new("live-home");
     let ws = TempDir::new("live-ws");
     let sock = home.path().join("run").join("dolgorae.sock");
@@ -905,7 +907,8 @@ async fn five_driver_activity_status_parity_live_opt_in() {
 /// - `zcode-app` rejects invalid MCP server names (`400`) and enforces the `ToolList::Deny`
 ///   `config_isolation` requirement when caller `mcp_servers` are present.
 #[tokio::test]
-async fn task153_five_driver_caller_mcp_forwarding_and_capabilities_offline() {
+#[ignore = "deploy-tier"]
+async fn deploy_five_driver_caller_mcp_forwarding_and_capabilities() {
     let home = TempDir::new("t153-home");
     let ws = TempDir::new("t153-ws");
     let bins = TempDir::new("t153-bins");

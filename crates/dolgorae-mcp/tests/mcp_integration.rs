@@ -1061,21 +1061,6 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
     assert!(!is_err);
     assert!(closed.get("context_refs").is_none());
 
-    // D13 static check: dolgorae-mcp production source never reads AQUARIUM_CONTEXT.
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in fs::read_dir(&src_dir).expect("read mcp src") {
-        let p = entry.unwrap().path();
-        if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let content = fs::read_to_string(&p).unwrap();
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-            assert!(
-                !prod.contains("AQUARIUM_CONTEXT"),
-                "dolgorae-mcp must never read AQUARIUM_CONTEXT ({})",
-                p.display()
-            );
-        }
-    }
-
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
 }
