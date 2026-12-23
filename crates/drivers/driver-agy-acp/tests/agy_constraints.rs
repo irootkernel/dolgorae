@@ -2047,7 +2047,7 @@ async fn live_handshake_version_wins_over_probe_cache_and_qualified_is_true() {
     let driver = AgyDriver::with_binary(wrapper);
     let caps = driver.probe().await.expect("probe");
     assert_eq!(caps.cli_version.as_deref(), Some("1.5.25-probed"));
-    assert_eq!(caps.qualified_versions, vec!["1.5.25".to_owned()]);
+    assert_eq!(caps.minimum_version.as_deref(), Some("1.6.2"));
 
     let s = driver
         .start_session(base_spec(
@@ -2068,9 +2068,10 @@ async fn live_handshake_version_wins_over_probe_cache_and_qualified_is_true() {
     assert!(!val.qualified);
     s.close().await.expect("close s");
 
-    let qual_wrapper = make_agy_env_dump_wrapper(
+    // Versions below MINIMUM_VERSION (such as historical 1.5.25) are unqualified.
+    let old_wrapper = make_agy_env_dump_wrapper(
         dir.path(),
-        "fake-agy-qualified.py",
+        "fake-agy-old.py",
         &[
             ("FAKE_AGY_SCENARIO", "basic"),
             ("FAKE_AGY_VERSION", "1.5.25"),
@@ -2078,23 +2079,55 @@ async fn live_handshake_version_wins_over_probe_cache_and_qualified_is_true() {
         None,
         None,
     );
-    let qual_driver = AgyDriver::with_binary(qual_wrapper);
-    let qcaps = qual_driver.probe().await.expect("probe qualified");
-    assert_eq!(qcaps.cli_version.as_deref(), Some("1.5.25"));
-    let sq = qual_driver
+    let s_old = AgyDriver::with_binary(old_wrapper)
         .start_session(base_spec(
             dir.path().to_path_buf(),
             AccessMode::WorkspaceWrite,
             ApprovalPolicy::Interactive,
         ))
         .await
-        .expect("start qualified");
-    let qval = sq
+        .expect("start below floor");
+    let old_val = s_old
         .effective_settings()
         .driver_binary
         .value
-        .expect("qualified value");
-    assert_eq!(qval.version.as_deref(), Some("1.5.25"));
-    assert!(qval.qualified);
-    sq.close().await.expect("close sq");
+        .expect("below-floor value");
+    assert_eq!(old_val.version.as_deref(), Some("1.5.25"));
+    assert!(!old_val.qualified);
+    s_old.close().await.expect("close s_old");
+
+    for (script_name, ver_str) in [
+        ("fake-agy-qualified.py", "1.6.2"),
+        ("fake-agy-newer.py", "1.6.3"),
+    ] {
+        let qual_wrapper = make_agy_env_dump_wrapper(
+            dir.path(),
+            script_name,
+            &[
+                ("FAKE_AGY_SCENARIO", "basic"),
+                ("FAKE_AGY_VERSION", ver_str),
+            ],
+            None,
+            None,
+        );
+        let qual_driver = AgyDriver::with_binary(qual_wrapper);
+        let qcaps = qual_driver.probe().await.expect("probe qualified");
+        assert_eq!(qcaps.cli_version.as_deref(), Some(ver_str));
+        let sq = qual_driver
+            .start_session(base_spec(
+                dir.path().to_path_buf(),
+                AccessMode::WorkspaceWrite,
+                ApprovalPolicy::Interactive,
+            ))
+            .await
+            .expect("start qualified");
+        let qval = sq
+            .effective_settings()
+            .driver_binary
+            .value
+            .expect("qualified value");
+        assert_eq!(qval.version.as_deref(), Some(ver_str));
+        assert!(qval.qualified);
+        sq.close().await.expect("close sq");
+    }
 }

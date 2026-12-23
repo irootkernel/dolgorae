@@ -1098,7 +1098,7 @@ pub struct DriverCapabilities {
     #[serde(default)]
     pub models: Vec<ModelDescriptor>,
     #[serde(default)]
-    pub qualified_versions: Vec<String>,
+    pub minimum_version: Option<String>,
     #[serde(default)]
     pub features: DriverFeatures,
     #[serde(default)]
@@ -1142,7 +1142,7 @@ impl DriverCapabilities {
         cli_version: Option<String>,
         available: bool,
         unavailable_reason: Option<String>,
-        qualified_versions: &[&str],
+        minimum_version: Option<&str>,
         features: DriverFeatures,
     ) -> Self {
         let supports_effort = matches!(
@@ -1159,7 +1159,7 @@ impl DriverCapabilities {
             available,
             unavailable_reason,
             models: Vec::new(),
-            qualified_versions: qualified_versions.iter().map(|v| (*v).to_owned()).collect(),
+            minimum_version: minimum_version.map(str::to_owned),
             supports_effort,
             supports_interactive_approval: features.interactive_approval.unwrap_or(false),
             native_output_schema,
@@ -2683,7 +2683,7 @@ mod tests {
                 display_name: "Model One".to_owned(),
                 efforts: vec!["low".to_owned(), "high".to_owned()],
             }],
-            qualified_versions: Vec::new(),
+            minimum_version: None,
             features: DriverFeatures {
                 output_schema: OutputSchemaSupport::PromptValidated,
                 model_scope: SettingScope::Session,
@@ -3201,13 +3201,13 @@ mod tests {
             Some(false)
         );
 
-        // Legacy DriverCapabilities without `qualified_versions` defaults to empty vec.
+        // Legacy DriverCapabilities without `minimum_version` defaults to None.
         let legacy_caps: DriverCapabilities = serde_json::from_value(json!({
             "driver_id": "sample",
             "available": true
         }))
         .expect("legacy DriverCapabilities");
-        assert!(legacy_caps.qualified_versions.is_empty());
+        assert_eq!(legacy_caps.minimum_version, None);
     }
 
     #[test]

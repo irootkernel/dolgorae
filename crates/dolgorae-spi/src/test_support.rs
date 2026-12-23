@@ -1134,7 +1134,7 @@ impl FakeDriver {
             Some("1.0.0".to_owned()),
             true,
             None,
-            &["1.0.0"],
+            Some("1.0.0"),
             features,
         );
         let (state_tx, _rx) = watch::channel(0u64);

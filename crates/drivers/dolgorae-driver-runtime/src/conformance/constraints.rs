@@ -92,7 +92,7 @@ pub struct ConstraintConformanceExpectations {
     pub expected_caller_mcp_tool_count: usize,
     /// Expected `structured_output` returned in the unattended workspace-editing scenario.
     pub expected_workspace_edit_output: Value,
-    /// Whether the offline fake binary version is expected to match `qualified_versions`.
+    /// Whether the offline fake binary version is expected to satisfy `minimum_version`.
     pub fake_binary_qualified: bool,
 }
 
@@ -298,8 +298,8 @@ pub async fn scenario_11_effective_settings_baseline_and_binary_identity(
     })?;
     ensure(NAME, bin2.qualified == c_exp.fake_binary_qualified, || {
         format!(
-            "driver_binary.qualified={}, expected {} (qualified_versions={:?})",
-            bin2.qualified, c_exp.fake_binary_qualified, caps.qualified_versions
+            "driver_binary.qualified={}, expected {} (minimum_version={:?})",
+            bin2.qualified, c_exp.fake_binary_qualified, caps.minimum_version
         )
     })?;
     let bin_path = PathBuf::from(

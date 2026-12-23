@@ -404,7 +404,7 @@ impl AgentDriver for MockDriver {
                     Some("mock driver disabled".to_owned())
                 },
                 models: Vec::new(),
-                qualified_versions: Vec::new(),
+                minimum_version: None,
                 features: self.features.clone(),
                 supports_effort: true,
                 supports_interactive_approval: true,

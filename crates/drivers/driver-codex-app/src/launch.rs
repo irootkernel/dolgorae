@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 
 use crate::protocol::{build_initialize_params, build_thread_params};
 use crate::session::{CodexSession, SessionState, SharedState, run_stdout_reader};
-use crate::{DRIVER_ID, QUALIFIED_VERSIONS};
+use crate::{DRIVER_ID, MINIMUM_VERSION};
 
 const EVENT_CAP: usize = 256;
 const MAX_MCP_STATUS_PAGES: usize = 16;
@@ -500,7 +500,7 @@ pub(crate) async fn launch_session(
         let attached_mcps = verify_caller_mcps_attached(&shared, &thread_id, &spec).await?;
         let version = cached_version
             .or_else(|| json_str(&init, &["userAgent", "user_agent"]).map(version_from_user_agent));
-        let bin_id = binary_identity_for_path(binary, version, QUALIFIED_VERSIONS).await;
+        let bin_id = binary_identity_for_path(binary, version, MINIMUM_VERSION).await;
         let mut eff = build_effective(
             &res,
             &spec,

@@ -885,7 +885,7 @@ async fn session_capabilities_reflect_dynamic_resume_and_effort_advertisement() 
     let driver = AgyDriver::with_binary(no_resume_bin);
     let probe_caps = driver.probe().await.expect("probe");
     assert_eq!(probe_caps.features.resume, Some(true));
-    assert_eq!(probe_caps.qualified_versions, vec!["1.5.25".to_owned()]);
+    assert_eq!(probe_caps.minimum_version.as_deref(), Some("1.6.2"));
 
     let session = driver
         .start_session(AgyConformanceFactory::new().session_spec(

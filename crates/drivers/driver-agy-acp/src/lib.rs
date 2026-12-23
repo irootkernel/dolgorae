@@ -26,8 +26,8 @@ pub use session::AgySession;
 /// Stable driver identifier for the Agy ACP driver.
 pub const DRIVER_ID: &str = "agy-acp";
 
-/// Plain list of live-verified Agy CLI versions.
-pub const QUALIFIED_VERSIONS: &[&str] = &["1.5.25"];
+/// Minimum live-verified Agy CLI version floor (`TASK-114`, `TASK-162`).
+pub const MINIMUM_VERSION: Option<&str> = Some("1.6.2");
 
 /// Convenience alias for `AgyAcpDriver`.
 pub type AgyDriver = AgyAcpDriver;
@@ -96,7 +96,7 @@ impl AgentDriver for AgyAcpDriver {
             p.cli_version,
             p.available,
             p.unavailable_reason,
-            QUALIFIED_VERSIONS,
+            MINIMUM_VERSION,
             DriverFeatures {
                 output_schema: OutputSchemaSupport::PromptValidated,
                 model_scope: SettingScope::Session,

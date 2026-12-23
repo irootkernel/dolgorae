@@ -83,7 +83,7 @@ async fn unconstrained_session_sends_exact_legacy_thread_start_params_and_report
 
     let caps = driver.probe().await.expect("probe");
     assert!(caps.available);
-    assert_eq!(caps.qualified_versions, vec!["0.172.0".to_owned()]);
+    assert_eq!(caps.minimum_version.as_deref(), Some("0.179.0"));
 
     let spec = base_spec(
         tmp.path(),
@@ -2164,7 +2164,7 @@ async fn task127_config_read_plugin_filter_and_user_agent_version_parity() {
         .expect("start without probe");
     let drv_probed = CodexDriver::with_binary(bin);
     let caps = drv_probed.probe().await.expect("probe");
-    assert_eq!(caps.qualified_versions, vec!["0.172.0".to_owned()]);
+    assert_eq!(caps.minimum_version.as_deref(), Some("0.179.0"));
     let s_probed = drv_probed
         .start_session(base_spec(
             tmp.path(),

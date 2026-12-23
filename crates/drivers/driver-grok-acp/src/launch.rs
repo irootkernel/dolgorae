@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use crate::protocol::*;
 use crate::session::{EffortState, GrokSession, SessionShared, run_stdout_reader};
-use crate::{DRIVER_ID, PROBE_TIMEOUT, QUALIFIED_VERSIONS, normalize_grok_version};
+use crate::{DRIVER_ID, MINIMUM_VERSION, PROBE_TIMEOUT, normalize_grok_version};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -292,7 +292,7 @@ async fn run_handshake(
         .and_then(Value::as_str)
         .and_then(normalize_grok_version)
         .or(cached_version);
-    let bin_id = binary_identity_for_path(binary, ver, QUALIFIED_VERSIONS).await;
+    let bin_id = binary_identity_for_path(binary, ver, MINIMUM_VERSION).await;
     let cwd = res
         .pointer("/_meta/currentWorkingDirectory")
         .and_then(Value::as_str)

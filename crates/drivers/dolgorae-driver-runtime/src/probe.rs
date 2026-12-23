@@ -67,13 +67,8 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Probes `binary --version` under [`ChildEnvPolicy::for_probe()`].
 pub async fn probe_version(binary: &Path, timeout: Duration) -> ProbeResult {
-    probe_binary(
-        binary,
-        &["--version"],
-        timeout,
-        &ChildEnvPolicy::for_probe(),
-    )
-    .await
+    let pol = ChildEnvPolicy::for_probe();
+    probe_binary(binary, &["--version"], timeout, &pol).await
 }
 
 /// Probes `binary` with explicit `args`, timeout, and child environment policy.
@@ -133,11 +128,7 @@ fn first_non_empty(bytes: &[u8]) -> Option<String> {
 /// Computes the streaming lowercase hex SHA-256 digest of a file using a 64 KiB buffer.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let (mut file, mut hasher, mut buf) = (File::open(path)?, Sha256::new(), [0u8; SHA256_BUF_LEN]);
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+    while let n @ 1.. = file.read(&mut buf)? {
         hasher.update(&buf[..n]);
     }
     let mut hex = String::with_capacity(64);
@@ -157,29 +148,35 @@ fn extract_version_token(raw: &str) -> Option<&str> {
         })
 }
 
-/// Returns `true` when `version` matches an entry in `qualified_versions` by exact string
-/// or by extracted version token (for example, `"sample-cli 0.172.0"` matches `"0.172.0"`).
-pub fn is_version_qualified(version: &str, qualified_versions: &[&str]) -> bool {
-    let v = version.trim();
-    let v_tok = extract_version_token(v);
-    qualified_versions.iter().any(|q| {
-        let q = q.trim();
-        if q.is_empty() {
-            return false;
-        }
-        if q == v {
-            return true;
-        }
-        let q_norm = q.strip_prefix(['v', 'V']).unwrap_or(q);
-        v_tok.is_some_and(|t| t == q_norm)
-    })
+fn parse_strict_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim();
+    let mut it = s.strip_prefix(['v', 'V']).unwrap_or(s).split('.');
+    let part = |p: &str| {
+        (!p.is_empty()
+            && !(p.len() > 1 && p.starts_with('0'))
+            && p.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| p.parse::<u64>().ok())?
+    };
+    let ver = (part(it.next()?)?, part(it.next()?)?, part(it.next()?)?);
+    it.next().is_none().then_some(ver)
+}
+
+/// Returns `true` when `version` extracts a strict `MAJOR.MINOR.PATCH` token `>= minimum_version`.
+pub fn is_version_qualified(version: &str, minimum_version: Option<&str>) -> bool {
+    minimum_version
+        .and_then(parse_strict_semver)
+        .is_some_and(|min_ver| {
+            extract_version_token(version.trim())
+                .and_then(parse_strict_semver)
+                .is_some_and(|actual| actual >= min_ver)
+        })
 }
 
 /// Computes resolved path, streaming SHA-256, version, and `qualified` without spawning a process.
 pub async fn binary_identity_for_path(
     binary: &Path,
     version: Option<String>,
-    qualified_versions: &[&str],
+    minimum_version: Option<&str>,
 ) -> DriverBinaryIdentity {
     let canon = locate_binary_in_path(binary).map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     let sha256 = match canon.clone() {
@@ -191,7 +188,7 @@ pub async fn binary_identity_for_path(
     };
     let qualified = version
         .as_deref()
-        .is_some_and(|v| is_version_qualified(v, qualified_versions));
+        .is_some_and(|v| is_version_qualified(v, minimum_version));
     let path = canon.map(|p| p.to_string_lossy().into_owned());
     DriverBinaryIdentity {
         path,
@@ -205,10 +202,10 @@ pub async fn binary_identity_for_path(
 pub async fn probe_binary_identity(
     binary: &Path,
     timeout: Duration,
-    qualified_versions: &[&str],
+    minimum_version: Option<&str>,
 ) -> (ProbeResult, DriverBinaryIdentity) {
     let probed = probe_version(binary, timeout).await;
-    let id = binary_identity_for_path(binary, probed.cli_version.clone(), qualified_versions).await;
+    let id = binary_identity_for_path(binary, probed.cli_version.clone(), minimum_version).await;
     (probed, id)
 }
 
@@ -301,7 +298,7 @@ mod tests {
         };
         assert_eq!(sha256_file(&script).expect("sha256"), expected_sha);
 
-        let (probed, unqual) = probe_binary_identity(&script, Duration::from_secs(2), &[]).await;
+        let (probed, unqual) = probe_binary_identity(&script, Duration::from_secs(2), None).await;
         assert!(probed.available);
         assert_eq!(unqual.sha256.as_deref(), Some(expected_sha.as_str()));
         assert_eq!(unqual.version.as_deref(), Some("sample-cli 2.3.4"));
@@ -317,43 +314,66 @@ mod tests {
             dolgorae_spi::SettingEvidence::DolgoraeEnforced
         );
 
-        let (_, qual) =
-            probe_binary_identity(&script, Duration::from_secs(2), &["sample-cli 2.3.4"]).await;
-        assert!(qual.qualified);
-        let (_, qual_semver) =
-            probe_binary_identity(&script, Duration::from_secs(2), &["2.3.4"]).await;
-        assert!(qual_semver.qualified);
+        let (_, qual_exact) =
+            probe_binary_identity(&script, Duration::from_secs(2), Some("2.3.4")).await;
+        assert!(qual_exact.qualified);
+        let (_, qual_lower_floor) =
+            probe_binary_identity(&script, Duration::from_secs(2), Some("2.3.0")).await;
+        assert!(qual_lower_floor.qualified);
+        let (_, unqual_higher_floor) =
+            probe_binary_identity(&script, Duration::from_secs(2), Some("2.3.5")).await;
+        assert!(!unqual_higher_floor.qualified);
 
-        // Version qualification token matching across CLI & userAgent formats without false positives.
-        assert!(is_version_qualified("codex-cli 0.172.0", &["0.172.0"]));
+        // Strict 3-part SemVer minimum floor matching across CLI & userAgent formats.
+        assert!(is_version_qualified("codex-cli 0.179.0", Some("0.179.0")));
+        assert!(is_version_qualified("codex-cli 0.179.1", Some("0.179.0")));
+        assert!(is_version_qualified("codex-cli 0.180.0", Some("0.179.0")));
+        assert!(is_version_qualified("codex-cli 1.0.0", Some("0.179.0")));
+        assert!(!is_version_qualified("codex-cli 0.178.9", Some("0.179.0")));
+        assert!(!is_version_qualified("codex-cli 0.172.0", Some("0.179.0")));
         assert!(is_version_qualified(
-            "codex-cli 0.172.0",
-            &["codex-cli 0.172.0"]
+            "2.1.356 (Claude Code)",
+            Some("2.1.356")
         ));
-        assert!(is_version_qualified("2.1.332 (Claude Code)", &["2.1.332"]));
-        assert!(is_version_qualified("agy 1.5.20", &["1.5.20"]));
-        assert!(is_version_qualified("tool v0.172.0", &["0.172.0"]));
+        assert!(is_version_qualified("agy 1.6.2", Some("1.6.2")));
+        assert!(is_version_qualified("tool v0.179.0", Some("0.179.0")));
+        assert!(is_version_qualified("tool 0.179.0", Some("v0.179.0")));
         assert!(is_version_qualified(
-            "codex_cli_rs/0.172.0 (Mac OS 26.1.0)",
-            &["0.172.0"]
+            "codex_cli_rs/0.179.0 (Mac OS 26.1.0)",
+            Some("0.179.0")
         ));
         assert!(!is_version_qualified(
-            "codex_cli_rs/0.172.0 (Mac OS 26.1.0)",
-            &["26.1.0"]
+            "codex_cli_rs/0.179.0 (Mac OS 26.1.0)",
+            Some("26.1.0")
         ));
         assert!(!is_version_qualified(
-            "codex-cli 0.172.0-fake",
-            &["0.172.0"]
+            "codex_cli_rs/0.179.0-fake (Mac OS 26.1.0)",
+            Some("0.179.0")
         ));
         assert!(!is_version_qualified(
-            "codex-cli 0.172.0-beta",
-            &["0.172.0"]
+            "codex-cli 0.179.0-fake",
+            Some("0.179.0")
         ));
-        assert!(!is_version_qualified("codex-cli 0.172.1", &["0.172.0"]));
-        assert!(!is_version_qualified("codex-cli 10.172.0", &["0.172.0"]));
-        assert!(!is_version_qualified("codex-cli 0.172.01", &["0.172.0"]));
-        assert!(!is_version_qualified("codex-cli 0.1720.0", &["0.172.0"]));
-        assert!(!is_version_qualified("codex-cli 0.172.0", &[]));
+        assert!(!is_version_qualified(
+            "codex-cli 0.179.0-beta",
+            Some("0.179.0")
+        ));
+        assert!(!is_version_qualified(
+            "codex-cli 0.179.0+build1",
+            Some("0.179.0")
+        ));
+        assert!(!is_version_qualified("codex-cli 0.179.01", Some("0.179.0")));
+        assert!(!is_version_qualified("codex-cli 0.179", Some("0.179.0")));
+        assert!(!is_version_qualified(
+            "codex-cli 0.179.0.1",
+            Some("0.179.0")
+        ));
+        assert!(!is_version_qualified(
+            "codex-cli 0.179.0",
+            Some("codex-cli 0.179.0")
+        ));
+        assert!(!is_version_qualified("codex-cli 0.179.0", Some("")));
+        assert!(!is_version_qualified("codex-cli 0.179.0", None));
 
         // Multi-chunk streaming verification (> 64 KiB buffer boundary).
         let big = dir.join("big.bin");

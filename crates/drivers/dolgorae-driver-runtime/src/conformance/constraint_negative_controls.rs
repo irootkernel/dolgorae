@@ -197,7 +197,7 @@ impl AgentDriver for ConstraintMockDriver {
             Some("mock-cli 1.0.0".into()),
             true,
             None,
-            &["1.0.0"],
+            Some("1.0.0"),
             DriverFeatures {
                 output_schema: OutputSchemaSupport::NativePerTurn,
                 model_scope: SettingScope::PerTurn,

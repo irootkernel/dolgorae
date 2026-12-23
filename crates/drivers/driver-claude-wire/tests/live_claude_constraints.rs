@@ -25,7 +25,7 @@ use dolgorae_spi::{
     SettingEvidence, ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, TurnInput,
     TurnTerminalStatus, WriteScope,
 };
-use driver_claude_wire::{ClaudeWireDriver, QUALIFIED_VERSIONS};
+use driver_claude_wire::{ClaudeWireDriver, MINIMUM_VERSION};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -299,8 +299,8 @@ async fn deploy_live_claude_01_binary_version_auth_and_ephemeral() {
     );
     assert_eq!(
         bin1.qualified,
-        is_version_qualified(ver1, QUALIFIED_VERSIONS),
-        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS) even without prior probe()"
+        is_version_qualified(ver1, MINIMUM_VERSION),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, MINIMUM_VERSION) even without prior probe()"
     );
     let proof1 = s1.close().await.expect("close s1");
     assert_eq!(proof1.pgid_empty, PgidEmptyStatus::Empty);
@@ -339,8 +339,8 @@ async fn deploy_live_claude_01_binary_version_auth_and_ephemeral() {
         "probe cli_version must match effective_settings.driver_binary.version"
     );
     eprintln!(
-        "[LIVE-01] probe(): cli_version={:?}, qualified_versions={:?}",
-        caps.cli_version, caps.qualified_versions
+        "[LIVE-01] probe(): cli_version={:?}, minimum_version={:?}",
+        caps.cli_version, caps.minimum_version
     );
     let s2 = driver_with_probe
         .start_session(SessionSpec {
@@ -1090,8 +1090,8 @@ async fn deploy_live_claude_smoke() {
         caps.unavailable_reason
     );
     eprintln!(
-        "[LIVE-SMOKE] probe(): cli_version={:?}, qualified_versions={:?}",
-        caps.cli_version, caps.qualified_versions
+        "[LIVE-SMOKE] probe(): cli_version={:?}, minimum_version={:?}",
+        caps.cli_version, caps.minimum_version
     );
 
     let ws = TempDir::new("live-smoke");
@@ -1133,7 +1133,7 @@ async fn deploy_live_claude_smoke() {
         "driver_binary.version must be non-empty"
     );
     assert_eq!(caps.cli_version.as_deref(), Some(ver));
-    assert_eq!(bin.qualified, is_version_qualified(ver, QUALIFIED_VERSIONS));
+    assert_eq!(bin.qualified, is_version_qualified(ver, MINIMUM_VERSION));
 
     let sid = session.provider_session_id().to_owned();
     let mut rx = session.take_events().expect("take smoke events");

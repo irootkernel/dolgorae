@@ -469,7 +469,7 @@ impl CoreEngine {
                     available: false,
                     unavailable_reason: Some(err.to_string()),
                     models: Vec::new(),
-                    qualified_versions: Vec::new(),
+                    minimum_version: None,
                     features: DriverFeatures::default(),
                     supports_effort: false,
                     supports_interactive_approval: false,

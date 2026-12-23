@@ -15,16 +15,17 @@ details behind it:
 
 ## 1. Scope and How to Read
 
-The statements apply to these CLI versions, which are the qualified versions of
-each driver. Another version can behave differently.
+The statements apply to provider CLI versions meeting each driver's minimum
+qualified version (`>= minimum_version`). Older or pre-release versions are
+unqualified and can behave differently.
 
-| Provider | Driver | Version |
+| Provider | Driver | Minimum Version |
 | --- | --- | --- |
-| Codex | `codex-app` | `codex-cli 0.172.0` |
-| Agy | `agy-acp` | `agy 1.5.25` |
-| Claude | `claude-wire` | `claude 2.1.339` |
-| Grok | `grok-acp` | `grok 2.0.21` |
-| ZCode | `zcode-app` | `zcode 0.18.4` |
+| Codex | `codex-app` | `codex-cli >= 0.179.0` |
+| Agy | `agy-acp` | `agy >= 1.6.2` |
+| Claude | `claude-wire` | `claude >= 2.1.356` |
+| Grok | `grok-acp` | `grok >= 2.0.21` |
+| ZCode | `zcode-app` | `zcode >= 0.18.4` |
 
 A session reports each effective setting with one of these evidence levels:
 
@@ -51,7 +52,7 @@ Two more words describe what is known:
 
 **Maintenance rule**: update this document whenever any driver changes constraint
 enforcement, `DriverFeatures`, `supports_caller_mcp_attach_verification()`,
-`QUALIFIED_VERSIONS`, or a behavior listed in §4.
+`MINIMUM_VERSION`, or a behavior listed in §4.
 
 ## 2. At a Glance
 
@@ -312,9 +313,9 @@ Notes for the `driver-zcode-app` column, which is implemented under `ADR-005`
   settings plus a matching stored credential, because the protocol has no auth
   report.
 
-| Setting / Capability | `driver-codex-app` (`codex-cli 0.172.0`) | `driver-agy-acp` (`agy 1.5.25`) | `driver-claude-wire` (`claude 2.1.339`) | `driver-grok-acp` (`grok 2.0.21`) | `driver-zcode-app` (`zcode 0.18.4`) |
+| Setting / Capability | `driver-codex-app` (`codex-cli >= 0.179.0`) | `driver-agy-acp` (`agy >= 1.6.2`) | `driver-claude-wire` (`claude >= 2.1.356`) | `driver-grok-acp` (`grok >= 2.0.21`) | `driver-zcode-app` (`zcode >= 0.18.4`) |
 | --- | --- | --- | --- | --- | --- |
-| `qualified_versions` | `["0.172.0"]` | `["1.5.25"]` | `["2.1.339"]` | `["2.0.21"]` | `["0.18.4"]` |
+| `minimum_version` | `"0.179.0"` | `"1.6.2"` | `"2.1.356"` | `"2.0.21"` | `"0.18.4"` |
 | `auth_mode` (pre-creation) | `provider_reported` (`account/read`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `provider_reported` (`claude auth status --json`; rejects `usage_billed` pre-creation + post-creation `system/init` kill-switch with core snapshot persistence; `unknown`/`unverified` if unavailable/unrecognized) | `provider_reported` (`grok whoami --format json` + `grok about --json`; scrubs `XAI_API_KEY` + `CURSOR_API_KEY`; rejects `usage_billed`; `-32000` -> `Auth`; `unknown`/`unverified` if unavailable) | `provider_reported` (ZCode's selected plan and plan credential; every other login is rejected with `Auth`; an invalid key appears only on the first turn, and real expiry is `unobserved`) |
 | `write_scope` (`none`, `workspace_only`) | `provider_reported` (`readOnly`, or `workspaceWrite` with `excludeSlashTmp`, `excludeTmpdirEnvVar`, and `writableRoots` inside `cwd`) | `unverified` (`--sandbox` allows `/tmp` & `$TMPDIR` shell writes; native `write_file` runs outside terminal sandbox; ACP omits sandbox report) | `dolgorae_enforced` (`--restricted` confines file tools to workspace and refuses `/tmp` & outside writes + `--disallowedTools` for `none`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (top-level `--sandbox` does not enforce confinement inside `agent stdio`; under `ReadOnly`, selects the first advertised mode in order `read-only`, `read_only`, `ask`, `plan`, `default` (`ask` on live `2.0.21`) + driver hard-deny on `FileChangeApproval`) | `dolgorae_enforced` when isolated and without `Bash` and `Agent` (`none` also removes `Write` and `Edit`; `workspace_only` denies `Write` and `Edit` prompts outside the workspace by canonical path); otherwise `unverified` |
 | `read_scope` (`workspace_only`) | `unverified` (outside-workspace and `/tmp` reads follow OS permissions) | `unverified` (unisolated `~/.gemini` allowed prompt-free outside reads; `--gemini-dir` restores `acp:read` prompts, but no enforceable contract) | `dolgorae_enforced` (`--restricted` confines file reads to workspace + `--add-dir` and refuses outside reads; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable read-scope boundary under `agent stdio`) | `unverified` (outside reads never prompt) |
@@ -332,7 +333,7 @@ Notes for the `driver-zcode-app` column, which is implemented under `ADR-005`
 
 ## 6. Unverified and Unsupported Functions by Provider
 
-**`driver-codex-app` (`codex-cli 0.172.0`)**
+**`driver-codex-app` (`codex-cli >= 0.179.0`)**
 
 | Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
 | --- | --- | --- | --- |
@@ -341,7 +342,7 @@ Notes for the `driver-zcode-app` column, which is implemented under `ADR-005`
 | `config_isolation` Group 2 (`instructions`, `skills`) | `isolated: false` (`provider_reported` when `instructionSources` and `skills/list` succeed; else `unverified`) | Per-thread config removes hooks, plugins, memory, and user MCPs (Group 1 passes `required: true`), while `~/.codex/AGENTS.md` and shared skills stay loaded. | Reports `loaded_instruction_sources` and `remaining_skills` truthfully. Promote when Codex supports per-thread disabling of global instructions and skills without losing auth. |
 | Conditional `unverified` fallbacks | `unverified` on missing/failed provider RPC signals | `thread/start` omitting `sandbox`/`ephemeral`, `config/read` or `mcpServerStatus/list` failing/truncating, `tool_surface: none` under non-RO `write_scope` (`apply_patch` conflict), or `account/read` `-32601`/unrecognized `account.type`. | Fails closed under `required: true`; degrades truthfully to `unverified` under `required: false`. |
 
-**`driver-agy-acp` (`agy 1.5.25`)**
+**`driver-agy-acp` (`agy >= 1.6.2`)**
 
 | Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
 | --- | --- | --- | --- |
@@ -356,7 +357,7 @@ Notes for the `driver-zcode-app` column, which is implemented under `ADR-005`
 | Caller `mcp_servers` attach verification | `unverified` under `require_mcp_attach_verification: false`; default `501` (`features.caller_mcp_attach_verification = false`) | `session/new` silently accepts nonexistent MCP binaries, returns no attach status, and exposes only flat `mcp_<server>_<tool>` names without structured server identity. | Internal `"dolgorae"` mailbox MCP works by default; caller-declared MCPs forward at launch with `require_mcp_attach_verification: false` (`evidence: "unverified"`, flat prefix-collision residual without Group 1 isolation). Promote to verified when Agy reports structured per-server attach status and identity. |
 | Native `output_schema` & `workspace_file_deletion` | `prompt_validated` (`native_enforcement: false`); `workspace_file_deletion: false` | ACP v1 lacks a native `outputSchema` parameter and Agy has no native file-delete tool. | Enforces strict JSON schema via appended system-prompt instructions + core validation (`dolgorae_enforced`). |
 
-**`driver-claude-wire` (`claude 2.1.339`)**
+**`driver-claude-wire` (`claude >= 2.1.356`)**
 
 | Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
 | --- | --- | --- | --- |
@@ -366,7 +367,7 @@ Notes for the `driver-zcode-app` column, which is implemented under `ADR-005`
 | `web_search: false` when provider forces `WebSearch` | `unverified` mismatch (`required: true` → `501`) | If a provider version retains `WebSearch` despite `--tools`/`--disallowedTools`, `web_search: optional(false)` 3-way decoupling marks only `web_search` `unverified(true)` without downgrading `tool_surface`, `network_access`, or `config_isolation` (when `web_search` is omitted or `required: false` is not requested, undecoupled `tool_surface` and `network_access: false` also downgrade to `unverified`). | Fails closed under `required: true`; proceeds with honest `unverified` mismatch under `required: false`. |
 | `workspace_file_deletion`, per-turn native `output_schema`, & per-turn `effort` | `workspace_file_deletion: false`; `output_schema: native_session_only`; `effort_scope: session` | Claude has no native file-delete tool, binds `--json-schema` at process launch, and applies `--effort` per session. | Conflicting per-turn `output_schema_override` fails `400`; unbound sessions use prompt guidance + Core JSON Schema validation; per-turn `effort` reports `effort_applied: Some(false)` without failing. |
 
-**`driver-grok-acp` (`grok 2.0.21`)**
+**`driver-grok-acp` (`grok >= 2.0.21`)**
 
 | Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
 | --- | --- | --- | --- |
@@ -376,7 +377,7 @@ Notes for the `driver-zcode-app` column, which is implemented under `ADR-005`
 | Caller `mcp_servers` attach verification | `unverified` under `require_mcp_attach_verification: false`; default `501` (`features.caller_mcp_attach_verification = false`) | `session/new` starts MCP servers asynchronously and accepts nonexistent binaries without reporting attach status. | Internal `"dolgorae"` mailbox MCP works by default (with `AQUARIUM_CONTEXT` propagated into `mcpServers[].env`); caller-declared MCPs forward at launch with `require_mcp_attach_verification: false` (`evidence: "unverified"`). Promote to verified when Grok reports synchronous attach status. |
 | Native `output_schema` & `workspace_file_deletion` | `prompt_validated` (`native_enforcement: false`); `workspace_file_deletion: false` | ACP v1 lacks a native `outputSchema` parameter and Grok has no dedicated file-delete tool contract. | Prepends role and JSON schema instructions on turn 1 + Core JSON Schema validation (`dolgorae_enforced`). |
 
-**`driver-zcode-app` (`zcode 0.18.4`)**
+**`driver-zcode-app` (`zcode >= 0.18.4`)**
 
 | Function / Constraint | Current Status | Cause | Best-Effort Behavior (`required: false`) & Promotion Condition |
 | --- | --- | --- | --- |

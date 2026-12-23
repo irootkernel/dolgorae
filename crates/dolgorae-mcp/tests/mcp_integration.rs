@@ -27,7 +27,7 @@ fn mock_driver() -> Arc<FakeDriver> {
     let drv = FakeDriver::with_id("mock-drv");
     drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = Vec::new();
+        c.minimum_version = None;
         c.features = DriverFeatures::default();
         c.supports_effort = true;
         c.supports_interactive_approval = true;
@@ -1757,7 +1757,7 @@ async fn task128_external_host_mcp_turn_list_and_turn_get() {
     let nn_drv = FakeDriver::with_id("nn-schema-drv");
     nn_drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = Vec::new();
+        c.minimum_version = None;
         c.features = DriverFeatures::default();
         c.supports_effort = true;
         c.supports_interactive_approval = true;
@@ -2771,7 +2771,7 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
     drv.set_supports_caller_mcp_attach_verification(false);
     drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = vec!["1.0.0".to_owned()];
+        c.minimum_version = Some("1.0.0".to_owned());
         c.features = DriverFeatures {
             mcp_injection: Some(true),
             caller_mcp_attach_verification: Some(false),

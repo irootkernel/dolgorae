@@ -13,7 +13,7 @@ use dolgorae_driver_runtime::{
 use dolgorae_spi::{DriverBinaryIdentity, DriverError};
 use tokio::process::Command;
 
-use crate::QUALIFIED_VERSIONS;
+use crate::MINIMUM_VERSION;
 
 /// Names one executable that replaces the launched command. It is trusted: it runs without a
 /// signature check and receives the Coding Plan key when it asks for it.
@@ -207,7 +207,7 @@ impl LaunchCommand {
         DriverBinaryIdentity {
             path: Some(canonical.to_string_lossy().into_owned()),
             sha256: Some(sha256),
-            qualified: is_version_qualified(&version, QUALIFIED_VERSIONS),
+            qualified: is_version_qualified(&version, MINIMUM_VERSION),
             version: Some(version),
         }
     }

@@ -248,7 +248,7 @@ impl AgentDriver for ConfigurableDriver {
                 available: true,
                 unavailable_reason: None,
                 models: Vec::new(),
-                qualified_versions: Vec::new(),
+                minimum_version: None,
                 features: DriverFeatures {
                     read_roots,
                     ..DriverFeatures::default()
@@ -2810,7 +2810,7 @@ async fn post_creation_usage_billed_persists_effective_settings_fails_session_an
                     Some("1.0.0".into()),
                     true,
                     None,
-                    &[],
+                    None,
                     DriverFeatures::default(),
                 ))
             })
@@ -3069,7 +3069,7 @@ async fn effective_settings_refreshes_on_turn_completed_and_close_session() {
                     Some("1.0.0".into()),
                     true,
                     None,
-                    &[],
+                    None,
                     DriverFeatures {
                         read_roots: Some(true),
                         ..DriverFeatures::default()

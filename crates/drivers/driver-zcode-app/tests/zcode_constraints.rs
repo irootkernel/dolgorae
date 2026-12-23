@@ -430,6 +430,7 @@ async fn binary_identity_is_the_app_server_script_and_is_checked_again_after_an_
     live.close().await;
     assert_ne!(after.sha256, before.sha256);
     assert_eq!(after.version.as_deref(), Some("0.19.0"));
+    assert!(after.qualified);
     assert_eq!(version_probes(&fake), 2);
 }
 

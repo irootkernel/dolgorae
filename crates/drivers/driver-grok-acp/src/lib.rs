@@ -21,7 +21,7 @@ use dolgorae_spi::{
 pub use session::GrokSession;
 
 pub const DRIVER_ID: &str = "grok-acp";
-pub const QUALIFIED_VERSIONS: &[&str] = &["2.0.21"];
+pub const MINIMUM_VERSION: Option<&str> = Some("2.0.21");
 pub type GrokDriver = GrokAcpDriver;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -98,7 +98,7 @@ impl AgentDriver for GrokAcpDriver {
             ver,
             p.available,
             p.unavailable_reason,
-            QUALIFIED_VERSIONS,
+            MINIMUM_VERSION,
             DriverFeatures {
                 output_schema: OutputSchemaSupport::PromptValidated,
                 model_scope: SettingScope::Session,

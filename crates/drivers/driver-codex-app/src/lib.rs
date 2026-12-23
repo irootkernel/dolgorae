@@ -18,8 +18,8 @@ pub use session::CodexSession;
 /// Stable canonical driver identifier for Codex app-server.
 pub const DRIVER_ID: &str = "codex-app";
 
-/// Plain list of live-verified Codex CLI versions (`TASK-127`).
-pub const QUALIFIED_VERSIONS: &[&str] = &["0.172.0"];
+/// Minimum live-verified Codex CLI version floor (`TASK-127`, `TASK-162`).
+pub const MINIMUM_VERSION: Option<&str> = Some("0.179.0");
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -78,7 +78,7 @@ impl AgentDriver for CodexAppDriver {
             probe.cli_version,
             probe.available,
             probe.unavailable_reason,
-            QUALIFIED_VERSIONS,
+            MINIMUM_VERSION,
             DriverFeatures {
                 output_schema: OutputSchemaSupport::NativePerTurn,
                 model_scope: SettingScope::PerTurn,

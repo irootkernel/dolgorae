@@ -31,7 +31,7 @@ fn capture_driver(id: &'static str) -> Arc<FakeDriver> {
     let drv = FakeDriver::with_id(id);
     drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = Vec::new();
+        c.minimum_version = None;
         c.features = DriverFeatures {
             resume: Some(true),
             mcp_injection: Some(true),

@@ -24,7 +24,7 @@ use dolgorae_spi::{
     ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus,
     WriteScope,
 };
-use driver_grok_acp::{GrokAcpDriver, QUALIFIED_VERSIONS};
+use driver_grok_acp::{GrokAcpDriver, MINIMUM_VERSION};
 use serde_json::{Value, json};
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -271,8 +271,8 @@ async fn deploy_live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing() 
     assert_eq!(b1.version, b2.version);
     assert_eq!(
         b1.qualified,
-        is_version_qualified(ver1, QUALIFIED_VERSIONS),
-        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS)"
+        is_version_qualified(ver1, MINIMUM_VERSION),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, MINIMUM_VERSION)"
     );
     assert_eq!(b1.qualified, b2.qualified);
     let bin_path = PathBuf::from(b2.path.as_deref().expect("binary path"));

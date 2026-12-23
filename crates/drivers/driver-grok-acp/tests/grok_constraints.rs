@@ -1657,7 +1657,7 @@ async fn live_handshake_version_wins_over_probe_cache_and_qualified_is_true() {
     let qual_driver = GrokAcpDriver::with_binary(qual_wrapper);
     let qcaps = qual_driver.probe().await.expect("probe qualified");
     assert_eq!(qcaps.cli_version.as_deref(), Some("2.0.21"));
-    assert_eq!(qcaps.qualified_versions, vec!["2.0.21".to_owned()]);
+    assert_eq!(qcaps.minimum_version.as_deref(), Some("2.0.21"));
     let sq = qual_driver
         .start_session(base_spec(
             dir.path().to_path_buf(),

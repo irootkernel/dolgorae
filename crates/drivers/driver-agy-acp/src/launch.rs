@@ -14,7 +14,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use crate::protocol::*;
 use crate::session::{AgySession, EffortRpcError, EffortState, SessionShared, run_stdout_reader};
-use crate::{DRIVER_ID, QUALIFIED_VERSIONS};
+use crate::{DRIVER_ID, MINIMUM_VERSION};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
@@ -295,7 +295,7 @@ async fn run_handshake(
         .filter(|v| !v.trim().is_empty())
         .map(|v| v.trim().to_owned())
         .or(cached_version);
-    let bin_id = binary_identity_for_path(binary, ver, QUALIFIED_VERSIONS).await;
+    let bin_id = binary_identity_for_path(binary, ver, MINIMUM_VERSION).await;
     let read_roots = if no_read_roots {
         EffectiveSetting::dolgorae_enforced(Vec::new())
     } else {

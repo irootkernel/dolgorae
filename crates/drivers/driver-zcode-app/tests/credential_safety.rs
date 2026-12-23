@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use dolgorae_spi::{
     AgentDriver, DriverError, DriverErrorKind, NormalizedEvent, TurnTerminalStatus,
 };
-use driver_zcode_app::{QUALIFIED_VERSIONS, ZcodeAppDriver, ZcodeInstall};
+use driver_zcode_app::{MINIMUM_VERSION, ZcodeAppDriver, ZcodeInstall};
 use serde_json::{Value, json};
 use support::{
     CANARY, FakeInstall, Live, PLAN_ENTRY, answer_text, resume_spec, session_spec, test_file, turn,
@@ -43,7 +43,7 @@ async fn unsigned_bundle_is_refused_unless_the_test_switch_is_set() {
         .await
         .expect("a probe never fails");
     assert!(!refused.available);
-    assert_eq!(refused.qualified_versions, QUALIFIED_VERSIONS);
+    assert_eq!(refused.minimum_version.as_deref(), MINIMUM_VERSION);
     let reason = refused.unavailable_reason.expect("reason");
     assert!(reason.contains("code signature check"), "{reason}");
     let probed = ZcodeAppDriver::with_install(overridden.clone())

@@ -7,7 +7,7 @@ Tier-1 structured drivers in `crates/drivers/`. Every driver implements
 grant mappings private, and exposes only opaque `String` IDs and
 `NormalizedEvent` values across `dolgorae-spi`.
 
-## 1. `driver-codex-app` — Codex (`codex-cli 0.172.0`)
+## 1. `driver-codex-app` — Codex (`codex-cli >= 0.179.0`)
 
 - **Invocation**: `codex app-server --stdio`
 - **Framing**: Codex omits `"jsonrpc": "2.0"` on stdout responses and
@@ -63,7 +63,7 @@ grant mappings private, and exposes only opaque `String` IDs and
     via `dolgorae-driver-runtime` without extra subprocess spawns, validates
     requested constraints (failing `required: true` mismatches with
     `DriverError::Unsupported` and marking optional mismatches `unverified`),
-    and advertises `qualified_versions: ["0.172.0"]` (`TASK-127`).
+    and advertises `minimum_version: "0.179.0"` (`TASK-127`, `TASK-162`).
   - **Tool surface, configuration isolation, and web search (`TASK-125`,
     live-aligned in `TASK-127`)**:
     when `SessionConstraints` is empty, `driver-codex-app` skips `config/read`,
@@ -255,7 +255,7 @@ grant mappings private, and exposes only opaque `String` IDs and
     (`-c`). `driver-codex-app` sends `mcp_servers` over stdin JSON-RPC inside
     `thread/start` and `thread/resume` `config.mcp_servers`.
 
-## 2. `driver-claude-wire` — Claude Code (`2.1.339`)
+## 2. `driver-claude-wire` — Claude Code (`>= 2.1.356`)
 
 - **Invocation**:
   ```text
@@ -432,9 +432,9 @@ grant mappings private, and exposes only opaque `String` IDs and
     `tool_surface`, `network_access`, or `config_isolation`. `ToolActivity`
     populates `mcp_server`, `paths_read`, `paths_written`, `query`, deduplicated
     `urls`, and `outcome: Denied` (with `denied: Some(...)`) vs `Failed`
-    (`denied: None`). `QUALIFIED_VERSIONS` registers `&["2.1.339"]` (`TASK-117` / `EPIC-030`).
+    (`denied: None`). `MINIMUM_VERSION` registers `Some("2.1.356")` (`TASK-117` / `EPIC-030`, `TASK-162`).
 
-## 3. `driver-agy-acp` — Agy (`1.5.25`)
+## 3. `driver-agy-acp` — Agy (`>= 1.6.2`)
 
 - **Invocation**: `agy acp --stdio --process-per-session` with child
   `current_dir(&spec.workspace)` (`TASK-114`)
@@ -496,7 +496,7 @@ grant mappings private, and exposes only opaque `String` IDs and
       `resume = Some(true)`, `non_persistent_history = Some(false)`,
       `read_roots = Some(false)` confirmed live in `TASK-114`, `web_tool_mode =
       SearchOnly`, `workspace_file_deletion = Some(false)`, and
-      `qualified_versions = ["1.5.25"]` after `TASK-114`).
+      `minimum_version = "1.6.2"` after `TASK-114` and `TASK-162`).
     - `DriverSession::session_capabilities()` reports dynamic per-session
       capabilities parsed from `initialize` (`agentCapabilities.sessionCapabilities`
       camelCase or snake_case, so `resume` is `Some(true)` or `Some(false)` per
@@ -676,7 +676,7 @@ grant mappings private, and exposes only opaque `String` IDs and
      appends schema instructions via `_meta.antigravity.systemPrompt.append`,
      and `dolgorae-core` validates the final output.
 
-## 3a. `driver-grok-acp` — Grok Build CLI v2.0 (`grok 2.0.21`)
+## 3a. `driver-grok-acp` — Grok Build CLI v2.0 (`grok >= 2.0.21`)
 
 - **Invocation**: `grok --permission-mode default agent --no-leader stdio` (with child `current_dir(&spec.workspace)`). Supersedes legacy `cursor-agent` after the 2026-11-30 Grok Build v2.0 unification (`ADR-004`).
 - **Environment hygiene**: `dolgorae-driver-runtime` strips `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CLAUDE_API_KEY`, `XAI_API_KEY`, `CURSOR_API_KEY`, `DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT` on every `probe()`, auth-check, `start_session()`, and `resume_session()` spawn. Live `TASK-144` probes verified that `CURSOR_API_KEY` immediately overrides cached OAuth credentials on `grok 2.0.21`.
@@ -695,9 +695,9 @@ grant mappings private, and exposes only opaque `String` IDs and
   - **MCP tool calls**: `session/request_permission` carries `toolCall.rawInput: {"variant": "MCPTool", "tool_name": "<server>__<tool>", "tool_input": {...}}` and completed `tool_call_update` carries `rawOutput: {"type": "MCP", "server_name": "<server>", "tool_name": "<tool>"}`. Because `session/new` connects MCP servers asynchronously and succeeds even on nonexistent binaries, `supports_caller_mcp_attach_verification()` remains `false` (default `require_mcp_attach_verification: true` fails closed with `501`; passing `require_mcp_attach_verification: false` forwards caller `mcp_servers` at launch with `effective_settings.mcp_servers.evidence = "unverified"` per `TASK-153`). Rather than relying on implicit parent `AQUARIUM_CONTEXT` inheritance into spawned stdio MCP servers (unobserved separately in §6), `driver-grok-acp` propagates session `AQUARIUM_CONTEXT` into each `mcpServers[i].env` entry when not explicitly overridden.
   - **Tool metadata carry-over**: `grok 2.0.21` omits `kind` and `title` on terminal `tool_call_update(status: "completed")` frames; `driver-grok-acp` retains `(kind, tool_name)` per `toolCallId` within the active turn so `paths_read` and `paths_written` remain populated on completed `ToolActivity` events.
   - **Resume and close**: `session/resume` (`{sessionId, cwd, mcpServers}`) resumes persisted sessions across fresh processes. `session/close` (`{sessionId}`) returns `{_meta: {"x.ai/closeOutcome": "closed"}}` (typically ~0.6–0.9 s; `CLOSE_RPC_TIMEOUT = 3s`). `CLOSE_GRACE` is `2s` so `grok 2.0.21` can exit cleanly on stdin EOF after `session/close`. If a forced `SIGKILL` still leaves Grok's local `quitting_grok` session lease active for up to ~30 s (`-32600` with `data.code = "held_by_other_process"`), `driver-grok-acp` retries `session/resume` up to 60 times with 500 ms backoff (up to 30 s) when `held_by_other_process` is returned, while `SupervisedProcess` enforces PGID teardown and `ExitProof` on `close()`.
-  - **Constraints**: Live `TASK-144` / `TASK-147` probes showed that top-level `--tools`, `--sandbox`, `--disable-web-search`, `--no-subagents`, `--no-memory`, and `GROK_HOME` do not remove built-in tools, user hooks, or ambient user MCP servers inside `grok agent --no-leader stdio`. `driver-grok-acp` therefore fails closed (`DriverError::Unsupported`) when `required: true` is requested for those constraints and reports `unverified` when `required: false`. `QUALIFIED_VERSIONS` registers `&["2.0.21"]` (`TASK-147` / `EPIC-038`).
+  - **Constraints**: Live `TASK-144` / `TASK-147` probes showed that top-level `--tools`, `--sandbox`, `--disable-web-search`, `--no-subagents`, `--no-memory`, and `GROK_HOME` do not remove built-in tools, user hooks, or ambient user MCP servers inside `grok agent --no-leader stdio`. `driver-grok-acp` therefore fails closed (`DriverError::Unsupported`) when `required: true` is requested for those constraints and reports `unverified` when `required: false`. `MINIMUM_VERSION` registers `Some("2.0.21")` (`TASK-147` / `EPIC-038`).
 
-## 3b. `driver-zcode-app` — ZCode App-Server (`zcode 0.18.4`, `ADR-005`)
+## 3b. `driver-zcode-app` — ZCode App-Server (`zcode >= 0.18.4`, `ADR-005`)
 
 > `TASK-148` characterized the app-server directly, `TASK-149` and `TASK-150` implemented the driver against an offline fake (§5.5), and `TASK-151` verified it live and qualified `0.18.4` with the five tests of `tests/live_zcode_constraints.rs`. Facts marked "static" were read from `zcode.cjs` and not exercised.
 
@@ -830,7 +830,7 @@ grant mappings private, and exposes only opaque `String` IDs and
 - **Tool surface**: names must match exactly; patterns such as `mcp__echo__*` match nothing and unknown names are accepted silently.
   - **An allowlist also switches off the approval of its tools.** Live, with `Write` in `toolAllowlist`, ZCode wrote a file in the workspace and one in a read root without asking the host, although the session was in `build` mode. With a `toolDenylist` in the same session, it asked for both. Static: ZCode copies `toolAllowlist` into its `permission.allowedTools`, which it checks before the rules of the mode. The driver therefore sends an allowlist only when every named tool runs without a prompt anyway: `Glob`, `Grep`, `Read`, and `WebSearch`.
   - When only those tools remain and there are no MCP servers: use `toolAllowlist`. An empty list leaves no tools at all (`toolCount: 0`, with and without bundled plugins), which is `native_tools: none`. Live, in a private `HOME`, it removed built-in, plugin, and injected MCP tools alike. With the real `HOME`, the user's own MCP servers ran, and the tool-count check did not stop a turn with the allowlist `Glob`, `Grep`, `Read` (live); the count itself was not recorded.
-  - When another tool remains, such as `Write`, or with any injected MCP server (the `"dolgorae"` mailbox or caller-declared `mcp_servers` forwarded via `require_mcp_attach_verification: false`): use `toolDenylist`. With an MCP server, an allowlist would also hide its tools, and `mcp/list` does not return tool names. This case needs `config_isolation` **and the characterized version `0.18.4`**, because a denylist cannot stop a tool that a later version adds (so enforced `tool_surface`, `network_access: false`, or `web_search: false` requires `config_isolation: { value: true, required: true }`, and enforced `write_scope` or `read_roots` requires both `config_isolation: { value: true, required: true }` and `Bash` removal, with `Agent` removed automatically). On any other version, `required: true` fails with `Unsupported` before the session is created, and `required: false` reports `unverified`. The check compares the `--version` result with a constant in the driver, not with `QUALIFIED_VERSIONS`. Disable bundled plugins with `{"plugins":{"enabled":false}}` in the private `HOME` at `.zcode/cli/config.json`, and put the unwanted built-in tools in `toolDenylist`. Live in `TASK-148`, `Edit`, `Glob`, `Grep`, `Read`, `Write`, and the injected server's tool were exactly what remained; the driver now also keeps `WaitForMcpServers`.
+  - When another tool remains, such as `Write`, or with any injected MCP server (the `"dolgorae"` mailbox or caller-declared `mcp_servers` forwarded via `require_mcp_attach_verification: false`): use `toolDenylist`. With an MCP server, an allowlist would also hide its tools, and `mcp/list` does not return tool names. This case needs `config_isolation` **and the characterized version `0.18.4`**, because a denylist cannot stop a tool that a later version adds (so enforced `tool_surface`, `network_access: false`, or `web_search: false` requires `config_isolation: { value: true, required: true }`, and enforced `write_scope` or `read_roots` requires both `config_isolation: { value: true, required: true }` and `Bash` removal, with `Agent` removed automatically). On any other version, `required: true` fails with `Unsupported` before the session is created, and `required: false` reports `unverified`. The check compares the `--version` result with `CHARACTERIZED_VERSION` in the driver, not with `MINIMUM_VERSION`. Disable bundled plugins with `{"plugins":{"enabled":false}}` in the private `HOME` at `.zcode/cli/config.json`, and put the unwanted built-in tools in `toolDenylist`. Live in `TASK-148`, `Edit`, `Glob`, `Grep`, `Read`, `Write`, and the injected server's tool were exactly what remained; the driver now also keeps `WaitForMcpServers`.
   - `WaitForMcpServers` stays available whenever a server is injected. ZCode connects servers in the background, so their tools can be missing at the start of the first turn. Live, the model did not call the injected server in the one run whose denylist named this tool, and it called the server in every run without it.
   - Subagents inherit both lists: under `toolAllowlist: ["Agent", "Read"]` a subagent had only `Read` and its report tool, and under a denylist it had neither `Bash` nor `Write`. Under the denylist it also named an MCP tool (`mcp__web_reader__webReader`) that was never seen in a parent session; the name comes from the model and its source is unknown. So remove `Agent` whenever a constraint relies on a denylist.
   - Built-in tools on `0.18.4`: `Agent`, `AskUserQuestion`, `Bash`, `CronCreate`, `CronDelete`, `CronList`, `CronUpdate`, `Edit`, `EnterPlanMode`, `ExitPlanMode`, `Read`, `ReadTopicResource`, `SendMessage`, `Skill`, `TaskStop`, `TodoRead`, `TodoWrite`, `WaitForMcpServers`, `WebFetch`, `WebSearch`, `Write`. `Glob` and `Grep` appear only when `Bash` is removed, so a denylist must name them too when they are unwanted. Plugins add `mcp__node_repl__js` and `mcp__plugin_*` tools.
@@ -963,6 +963,14 @@ temporary workspaces:
   requested `GLM-5-Turbo`, because ZCode does not offer that model on the plan
   (§3b). That part and the code it tested were removed, and the test then passed
   in a second run. The same three digests were equal before and after each run.
+- **2026-12-23 authorized live closeout round (`TASK-162`, `EPIC-041`, all five drivers)**:
+  full `29/29` opt-in `deploy_live_*` verification (`DOLGORAE_LIVE_SMOKE=1`)
+  across `codex-cli 0.179.0` (`6/6`), `claude 2.1.356` (`"2.1.356 (Claude Code)"`,
+  `6/6`), `agy 1.6.2` (`6/6`, including empty `{}` `session/set_mode` ACK
+  preservation), `grok 2.0.21` (`5/5`), `zcode 0.18.4` (`5/5`), and 5-driver
+  live activity-status parity (`deploy_live_five_driver_activity_status_parity`,
+  `1/1`), qualifying `0.179.0`, `2.1.356`, and `1.6.2` alongside the existing
+  qualified baselines.
 
 Account-disturbing failure states (forcing real credential expiry, quota
 exhaustion, or live rate limiting) were not provoked and are marked
@@ -978,7 +986,7 @@ The comparison between providers is maintained in
 and the list of `unverified` and unsupported functions in §6. The live
 observations behind it stay here in §4.1–§4.5.
 
-### 4.1 Codex (`codex-cli 0.172.0`)
+### 4.1 Codex (`codex-cli 0.172.0`, `0.179.0`; re-verified live on `0.179.0` in `TASK-162`)
 
 | Dimension | Version | Status | Verified behavior |
 | --- | --- | --- | --- |
@@ -1003,7 +1011,7 @@ observations behind it stay here in §4.1–§4.5.
 | 19. Extra read-only directories (`read_roots`) | `0.172.0` | `observed` | `thread/start` has no native read-only root attachment parameter (`sandbox_workspace_write.writable_roots` grants write access; `runtimeWorkspaceRoots` is response metadata). Reads outside the workspace follow OS sandbox and filesystem permissions with no explicit read-root allowlist; `driver-codex-app` (`TASK-135`, live-verified in `TASK-127`) fails `required: true` with `DriverError::Unsupported` and proceeds with `unverified` `read_roots` and `read_scope` on `required: false`. |
 | 20. Non-persistent provider history | `0.172.0` | `observed` | Supported natively via `thread/start` `"ephemeral": true` (live-verified end-to-end through `driver-codex-app` in `TASK-127`: `thread.ephemeral: true` reported, `session_capabilities.resume = false`, no rollout written, and `thread/resume` fails with `-32600` `no rollout found`). Note that sub-agent spawning failed on ephemeral threads. |
 
-### 4.2 Claude Code (`2.1.339`; re-verified live from `2.1.337` / `2.1.332` baselines)
+### 4.2 Claude Code (`2.1.339`, `2.1.356`; re-verified live from `2.1.337` / `2.1.332` baselines and on `2.1.356` in `TASK-162`)
 
 | Dimension | Version | Status | Verified behavior |
 | --- | --- | --- | --- |
@@ -1028,7 +1036,7 @@ observations behind it stay here in §4.1–§4.5.
 | 19. Extra read-only directories (`read_roots`) | `2.1.337` | `observed` | Live-verified (`TASK-117` on `2.1.337`, `live_claude_03` + direct CLI probe): `--restricted` + `--add-dir <dir>` permits prompt-free `Read` inside `<dir>` while blocking reads/writes outside workspace + `<dir>`, and `Write`/`Edit` targeting `<dir>` triggers `can_use_tool` (`tool_name: "Write"` / `"Edit"`), which `driver-claude-wire` hard-denies via `changes_touch_any_root` across all approval policies (`"writes to read_roots are denied"`, file not created/modified on disk). |
 | 20. Non-persistent provider history | `2.1.337` | `observed` | Live-verified (`TASK-117` on `2.1.337`, `live_claude_01`): `--no-session-persistence` writes no session transcript to disk, sets `session_capabilities.resume = Some(false)`, and a subsequent `--resume <id>` exits immediately before `initialize` with code `1` and stderr `No conversation found with session ID: <id>` (`DriverError::ProcessExited`). |
 
-### 4.3 Agy (`1.5.25`; re-verified live in `TASK-114` from `1.5.20` / `1.5.19` baselines)
+### 4.3 Agy (`1.5.25`, `1.6.2`; re-verified live in `TASK-114` from `1.5.20` / `1.5.19` baselines and on `1.6.2` in `TASK-162`)
 
 | Dimension | Version | Status | Verified behavior |
 | --- | --- | --- | --- |
@@ -1578,11 +1586,12 @@ after `TASK-149`/`TASK-150`) report structured features and unobserved signals t
   `session_id`, `'actor'` when distinct and non-null, and `'host'` otherwise)),
   and overlays the live session-wide
   `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
-  driver advertises `DriverCapabilities.qualified_versions: Vec<String>`
-  (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
-  `["1.5.25"]` after `TASK-114`, `claude-wire` lists `["2.1.339"]` after
-  `TASK-117` / `EPIC-030`, `grok-acp` lists `["2.0.21"]` after `TASK-147` /
-  `EPIC-038`, and `zcode-app` lists `["0.18.4"]` after `TASK-151` / `EPIC-039`),
+  driver advertises `DriverCapabilities.minimum_version: Option<String>`
+  (`codex-app` sets `"0.179.0"` after `TASK-127` / `TASK-162`,
+  `agy-acp` sets `"1.6.2"` after `TASK-114` / `TASK-162`,
+  `claude-wire` sets `"2.1.356"` after `TASK-117` / `EPIC-030` /
+  `TASK-162`, `grok-acp` sets `"2.0.21"` after `TASK-147` / `EPIC-038`, and
+  `zcode-app` sets `"0.18.4"` after `TASK-151` / `EPIC-039`),
   and `dolgorae-driver-runtime` provides shared streaming SHA-256 binary identity,
   constraint validation helpers, and the `test-support` base + constraint
   conformance suite.

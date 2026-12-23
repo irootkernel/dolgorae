@@ -40,8 +40,8 @@ pub use signature::ACCEPT_UNSIGNED_BUNDLE_ENV;
 
 pub const DRIVER_ID: &str = "zcode-app";
 
-/// Versions verified live (`TASK-151`).
-pub const QUALIFIED_VERSIONS: &[&str] = &["0.18.4"];
+/// Minimum live-verified ZCode CLI version floor (`TASK-151`).
+pub const MINIMUM_VERSION: Option<&str> = Some("0.18.4");
 
 /// Launches ZCode app-server sessions from a ZCode installation the user already has.
 #[derive(Debug, Clone)]
@@ -169,7 +169,7 @@ impl AgentDriver for ZcodeAppDriver {
             version,
             unavailable_reason.is_none(),
             unavailable_reason,
-            QUALIFIED_VERSIONS,
+            MINIMUM_VERSION,
             DriverFeatures {
                 output_schema: OutputSchemaSupport::PromptValidated,
                 model_scope: SettingScope::Session,

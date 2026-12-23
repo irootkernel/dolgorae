@@ -44,7 +44,7 @@ fn mock_driver() -> Arc<FakeDriver> {
     let drv = FakeDriver::with_id("mock-drv");
     drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = Vec::new();
+        c.minimum_version = None;
         c.features = DriverFeatures::default();
         c.supports_effort = true;
         c.supports_interactive_approval = true;
@@ -1112,7 +1112,7 @@ async fn capabilities_and_turn_responses_preserve_legacy_fields_with_additive_co
 }
 
 #[tokio::test]
-async fn constraints_effective_settings_and_qualified_versions_http_contract() {
+async fn constraints_effective_settings_and_minimum_version_http_contract() {
     let home = TestTempDir::new("c124-home");
     let ws = TestTempDir::new("c124-ws");
     let drv = mock_driver();
@@ -1120,9 +1120,9 @@ async fn constraints_effective_settings_and_qualified_versions_http_contract() {
     let srv = RunningServer::start(home.path(), drv, 64, 100, Duration::from_secs(30)).await;
     let client = UdsClient::new(srv.socket_path.clone());
 
-    // 1. Capabilities expose qualified_versions (empty by default) alongside all legacy fields.
+    // 1. Capabilities expose minimum_version (null by default) alongside all legacy fields.
     let caps: Value = client.get_json("/v2/capabilities").await.expect("caps");
-    assert_eq!(caps["drivers"][0]["qualified_versions"], json!([]));
+    assert_eq!(caps["drivers"][0]["minimum_version"], json!(null));
 
     // 2. Unknown constraint key and contradictory access / write_scope fail with wire HTTP 400 BAD_REQUEST.
     let unknown_body = serde_json::to_string(&json!({
@@ -1991,7 +1991,7 @@ async fn task128_turn_records_http_endpoints_and_precedence() {
     let drv = FakeDriver::with_id("prompt-drv");
     drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = Vec::new();
+        c.minimum_version = None;
         c.features = DriverFeatures {
             output_schema: OutputSchemaSupport::PromptValidated,
             ..Default::default()
@@ -2235,7 +2235,7 @@ async fn http_session_purge_and_persisted_exit_proof() {
     let drv = FakeDriver::with_id("exit-proof-drv");
     drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = Vec::new();
+        c.minimum_version = None;
         c.features = DriverFeatures::default();
         c.supports_effort = true;
         c.supports_interactive_approval = true;
@@ -2716,7 +2716,7 @@ async fn task131_http_mailbox_profiles_delegation_resume_and_kind_framing() {
     let drv = FakeDriver::with_id("framing-drv");
     drv.update_capabilities(|c| {
         c.models = Vec::new();
-        c.qualified_versions = Vec::new();
+        c.minimum_version = None;
         c.features = DriverFeatures::default();
         c.supports_effort = true;
         c.supports_interactive_approval = true;
@@ -3342,7 +3342,7 @@ async fn task153_http_require_mcp_attach_verification_and_capabilities() {
         drv.set_supports_caller_mcp_attach_verification(verifies);
         drv.update_capabilities(|c| {
             c.models = Vec::new();
-            c.qualified_versions = vec!["1.0.0".to_owned()];
+            c.minimum_version = Some("1.0.0".to_owned());
             c.features = DriverFeatures {
                 mcp_injection: Some(true),
                 caller_mcp_attach_verification: Some(verifies),

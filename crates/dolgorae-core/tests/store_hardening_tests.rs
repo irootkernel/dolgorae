@@ -262,7 +262,7 @@ impl AgentDriver for ScriptedDriver {
                 available: true,
                 unavailable_reason: None,
                 models: Vec::new(),
-                qualified_versions: Vec::new(),
+                minimum_version: None,
                 features: DriverFeatures::default(),
                 supports_effort: true,
                 supports_interactive_approval: true,

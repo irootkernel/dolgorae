@@ -28,7 +28,7 @@ use dolgorae_spi::{
     ToolActivityOutcome, ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus,
     WebToolMode, WriteScope,
 };
-use driver_agy_acp::{AgyDriver, QUALIFIED_VERSIONS};
+use driver_agy_acp::{AgyDriver, MINIMUM_VERSION};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -300,8 +300,8 @@ async fn deploy_live_agy_01_binary_version_auth_and_non_persistent_history() {
     );
     assert_eq!(
         bin1.qualified,
-        is_version_qualified(ver1, QUALIFIED_VERSIONS),
-        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS) even without prior probe()"
+        is_version_qualified(ver1, MINIMUM_VERSION),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, MINIMUM_VERSION) even without prior probe()"
     );
     assert_eq!(sc1.resume, Some(true));
     assert_eq!(sc1.output_schema, OutputSchemaSupport::PromptValidated);
@@ -343,8 +343,8 @@ async fn deploy_live_agy_01_binary_version_auth_and_non_persistent_history() {
     let driver_with_probe = AgyDriver::new();
     let caps = driver_with_probe.probe().await.expect("probe live agy");
     eprintln!(
-        "[LIVE-AGY-01] probe(): cli_version={:?}, qualified_versions={:?}, features={:?}",
-        caps.cli_version, caps.qualified_versions, caps.features
+        "[LIVE-AGY-01] probe(): cli_version={:?}, minimum_version={:?}, features={:?}",
+        caps.cli_version, caps.minimum_version, caps.features
     );
     assert!(caps.available);
     assert_eq!(
@@ -1582,8 +1582,8 @@ async fn deploy_live_agy_acp_smoke() {
     // 1. probe()
     let caps = driver.probe().await.expect("live probe");
     eprintln!(
-        "[LIVE-SMOKE] probe: available={}, cli_version={:?}, qualified_versions={:?}",
-        caps.available, caps.cli_version, caps.qualified_versions
+        "[LIVE-SMOKE] probe: available={}, cli_version={:?}, minimum_version={:?}",
+        caps.available, caps.cli_version, caps.minimum_version
     );
     assert!(
         caps.available,
@@ -1627,7 +1627,7 @@ async fn deploy_live_agy_acp_smoke() {
         "driver_binary.version must be non-empty"
     );
     assert_eq!(caps.cli_version.as_deref(), Some(ver));
-    assert_eq!(bin.qualified, is_version_qualified(ver, QUALIFIED_VERSIONS));
+    assert_eq!(bin.qualified, is_version_qualified(ver, MINIMUM_VERSION));
 
     let provider_session_id = session.provider_session_id().to_owned();
     assert!(!provider_session_id.is_empty());

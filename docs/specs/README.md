@@ -381,14 +381,13 @@ flags from Stage 1:
     `zcode-app`, which accept launch-time forwarding only when the caller
     explicitly sets `require_mcp_attach_verification: false` per Section 13.6;
     `TASK-153`).
-  - `qualified_versions`: plain list of verified provider CLI version strings
-    (no semver ranges or compatibility profiles). Starts empty in `TASK-124`
-    and receives versions only after end-to-end live driver verification passes
-    (`codex-app` lists `["0.172.0"]` after `TASK-127`, `agy-acp` lists
-    `["1.5.25"]` after `TASK-114`, `claude-wire` lists `["2.1.339"]` after
-    `TASK-117` / `EPIC-030` live re-verification, `grok-acp` lists
-    `["2.0.21"]` after `TASK-147`, and `zcode-app` lists `["0.18.4"]` after
-    `TASK-151`).
+  - `minimum_version`: optional minimum verified provider CLI version string
+    (strict `MAJOR.MINOR.PATCH` floor; `null` until end-to-end live driver
+    verification passes; `DriverBinaryIdentity.qualified` is `true` when the
+    observed CLI version is strict 3-part SemVer `>= minimum_version`,
+    rejecting pre-release and build suffixes; current floors: `codex-app`
+    `"0.179.0"`, `agy-acp` `"1.6.2"`, `claude-wire` `"2.1.356"`, `grok-acp`
+    `"2.0.21"`, and `zcode-app` `"0.18.4"`).
 
 ### 11.2 Driver Invariants
 
@@ -609,9 +608,10 @@ surface, config isolation, web search on Codex), `TASK-126` (MCP servers and
       `TASK-134`)
   14. `non_persistent_history` (`TASK-124`, `TASK-133`, `TASK-134`)
   15. `driver_binary` (`path`, `sha256`, `version`, and `qualified` boolean
-      matching the driver's published qualified version list; `path` and
-      `sha256` computed in `dolgorae-driver-runtime` starting `TASK-124`,
-      inherited by Agy in `TASK-112` and Claude in `TASK-115`)
+      comparing strict 3-part SemVer `version >= minimum_version` against the
+      driver's published minimum version floor; `path` and `sha256` computed in
+      `dolgorae-driver-runtime` starting `TASK-124`, inherited by Agy in
+      `TASK-112` and Claude in `TASK-115`)
   16. `output_schema` enforcement (`evidence` — `provider_reported` for native
       driver enforcement or `dolgorae_enforced` for core prompt+validation —
       and `native_enforcement: bool`, as specified in Section 9; `TASK-124`,

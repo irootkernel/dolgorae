@@ -23,7 +23,7 @@ use dolgorae_spi::{
     ResumeSpec, SessionConstraints, SessionSpec, SettingEvidence, ToolActivityOutcome,
     ToolActivityStatus, ToolSurfaceConstraint, TurnInput, TurnTerminalStatus, WriteScope,
 };
-use driver_codex_app::{CodexDriver, QUALIFIED_VERSIONS};
+use driver_codex_app::{CodexDriver, MINIMUM_VERSION};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -288,8 +288,8 @@ async fn deploy_live_codex_01_binary_version_auth_and_ephemeral() {
     let caps = driver_with_probe.probe().await.expect("probe live codex");
     assert!(caps.available);
     eprintln!(
-        "[LIVE-01] probe(): cli_version={:?}, qualified_versions={:?}",
-        caps.cli_version, caps.qualified_versions
+        "[LIVE-01] probe(): cli_version={:?}, minimum_version={:?}",
+        caps.cli_version, caps.minimum_version
     );
     let s2 = driver_with_probe
         .start_session(SessionSpec {
@@ -342,8 +342,8 @@ async fn deploy_live_codex_01_binary_version_auth_and_ephemeral() {
     );
     assert_eq!(
         bin1.qualified,
-        is_version_qualified(ver1, QUALIFIED_VERSIONS),
-        "driver_binary.qualified must match is_version_qualified({ver1:?}, QUALIFIED_VERSIONS) even without prior probe()"
+        is_version_qualified(ver1, MINIMUM_VERSION),
+        "driver_binary.qualified must match is_version_qualified({ver1:?}, MINIMUM_VERSION) even without prior probe()"
     );
     s2.close().await.expect("close s2");
 }
@@ -1262,7 +1262,7 @@ async fn deploy_live_codex_smoke() {
         "driver_binary.version must be non-empty"
     );
     assert_eq!(caps.cli_version.as_deref(), Some(ver));
-    assert_eq!(bin.qualified, is_version_qualified(ver, QUALIFIED_VERSIONS));
+    assert_eq!(bin.qualified, is_version_qualified(ver, MINIMUM_VERSION));
 
     let mut rx = session.take_events().expect("take events");
     session

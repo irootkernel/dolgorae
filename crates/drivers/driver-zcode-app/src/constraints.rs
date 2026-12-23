@@ -17,7 +17,7 @@ use dolgorae_spi::{
 };
 
 /// The version whose built-in tools are known. A denylist cannot stop a tool that another version
-/// adds. This is separate from `QUALIFIED_VERSIONS`.
+/// adds. This is separate from `MINIMUM_VERSION`.
 const CHARACTERIZED_VERSION: &str = "0.18.4";
 
 /// Built-in tools of the characterized version.

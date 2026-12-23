@@ -78,15 +78,16 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   (`TASK-126`, `TASK-153`), `read_roots`
   validation, canonicalization, effective reporting, and `required`/`optional`
   handling (`TASK-135`), extended durable `tool_activity` records (`TASK-136`),
-  and shared constraint conformance plus isolated live `codex-cli 0.172.0`
-  verification and version qualification (`qualified_versions: ["0.172.0"]`,
-  `TASK-127`).
+  and shared constraint conformance plus isolated live `codex-cli >= 0.179.0`
+  verification and minimum version qualification
+  (`minimum_version: "0.179.0"`, `TASK-127`, `TASK-162`).
 - `agy-acp`: offline fake-stdio tests, direct live CLI protocol
   characterization (`TASK-105`), shared runtime port (`TASK-112`), base
   contract conformance (`TASK-113`), session constraint contract and shared
-  constraint conformance (`TASK-133`), and authorized live `agy 1.5.25`
-  verification and version qualification (`qualified_versions: ["1.5.25"]`,
-  `TASK-114`; `write_scope`, `read_scope`, `read_roots`, `network_access`,
+  constraint conformance (`TASK-133`), and authorized live `agy >= 1.6.2`
+  verification and minimum version qualification
+  (`minimum_version: "1.6.2"`, `TASK-114`, `TASK-162`;
+  `write_scope`, `read_scope`, `read_roots`, `network_access`,
   `non_persistent_history`, `config_isolation` — with optional `-32000 Auth`
   unisolated fallback reporting all-`false`/`unverified` — `tool_surface`, and
   `supports_caller_mcp_attach_verification() == false` remain honestly
@@ -109,9 +110,10 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   unconstrained parity, pre-turn `mcp_status` attach verification +
   `--allowedTools` provider `allow`, `read_roots` write-denial across all
   approval policies, extended `ToolActivity`, and all 8 shared constraint
-  conformance scenarios + negative controls), and authorized live `claude
-  2.1.339` verification and version qualification (`qualified_versions:
-  ["2.1.339"]`, `TASK-117` / `EPIC-030`: bounded pre-turn `mcp_status` polling
+  conformance scenarios + negative controls), and authorized live `claude >=
+  2.1.356` verification and minimum version qualification
+  (`minimum_version: "2.1.356"`, `TASK-117` / `EPIC-030`,
+  `TASK-162`: bounded pre-turn `mcp_status` polling
   past `"pending"`, promoted `config_isolation` Group 1 `dolgorae_enforced`
   after confirming removal of hooks, user MCPs, user/marketplace plugins, and
   hosted `claude.ai` connectors with post-turn `system/init` cross-check,
@@ -126,8 +128,8 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   scrubbing including `XAI_API_KEY` and `CURSOR_API_KEY` (`TASK-145`), all 10
   shared base conformance scenarios plus all 8 shared constraint conformance
   scenarios and 8 negative controls (`TASK-145` / `TASK-146`), 4-driver CLI
-  parity and E2E wiring, and authorized live `grok 2.0.21` verification and
-  version qualification (`qualified_versions: ["2.0.21"]`, `TASK-147` /
+  parity and E2E wiring, and authorized live `grok >= 2.0.21` verification and
+  minimum version qualification (`minimum_version: "2.0.21"`, `TASK-147` /
   `EPIC-038`; `write_scope`, `read_scope`, `read_roots`, `network_access`,
   `non_persistent_history`, `config_isolation`, `tool_surface`, `web_search`,
   and `supports_caller_mcp_attach_verification() == false` remain honestly
@@ -136,8 +138,8 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   launch with `effective_settings.mcp_servers.evidence = "unverified"`).
 
 - `zcode-app`: all 10 shared base and all 8 shared constraint conformance scenarios,
-  5-driver activity status parity, and authorized live `zcode 0.18.4` verification
-  and version qualification (`qualified_versions: ["0.18.4"]`, `TASK-151` /
+  5-driver activity status parity, and authorized live `zcode >= 0.18.4` verification
+  and minimum version qualification (`minimum_version: "0.18.4"`, `TASK-151` /
   `EPIC-039`). `config_isolation`, `tool_surface`, `network_access: false`, and
   `web_search` can be enforced. `write_scope` and `read_roots` need
   `config_isolation` and a tool surface without the shell and subagents. Every tool

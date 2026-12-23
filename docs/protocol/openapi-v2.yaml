@@ -1035,7 +1035,7 @@ components:
       required:
         - driver_id
         - available
-        - qualified_versions
+        - minimum_version
         - features
         - supports_effort
         - supports_interactive_approval
@@ -1058,11 +1058,10 @@ components:
               efforts:
                 type: array
                 items: { type: string }
-        qualified_versions:
-          type: array
-          items: { type: string }
-          default: []
-          description: Provider CLI versions verified by a live qualification task (empty until qualified).
+        minimum_version:
+          type: [string, "null"]
+          default: null
+          description: Minimum verified provider CLI version (strict MAJOR.MINOR.PATCH floor; null until qualified).
         features: { $ref: "#/components/schemas/DriverFeatures" }
         supports_effort:
           type: boolean

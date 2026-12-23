@@ -1,7 +1,7 @@
 //! Subprocess launch, private `--mcp-config` lifecycle, child env hygiene, and constraint wiring.
 
 use crate::session::{ClaudeSession, SharedState, lock_std, run_stdout_reader};
-use crate::{CLAUDE_ENV_DENYLIST, DRIVER_ID, PROBE_TIMEOUT, QUALIFIED_VERSIONS};
+use crate::{CLAUDE_ENV_DENYLIST, DRIVER_ID, MINIMUM_VERSION, PROBE_TIMEOUT};
 use dolgorae_driver_runtime::*;
 use dolgorae_spi::*;
 use serde_json::{Map, Value, json};
@@ -590,7 +590,7 @@ pub(crate) async fn launch_session(
                 *lock_std(probed_version) = Some(s.clone());
             }
         }
-        let bin_id = binary_identity_for_path(binary, ver, QUALIFIED_VERSIONS).await;
+        let bin_id = binary_identity_for_path(binary, ver, MINIMUM_VERSION).await;
         let mut eff = build_effective_settings(
             &spec,
             (&rr_display, &rr_canon),
