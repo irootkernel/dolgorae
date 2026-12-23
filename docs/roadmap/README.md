@@ -2055,9 +2055,8 @@ approval answer omitting `--expected-session-revision` under `irev < srev` on
 
 ## EPIC-041: Test Pyramid Optimization and Testability Hardening
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-040`.
-Detailed SOT: [docs/todo/TODO-TEST-PYRAMID-HARDENING.md](../todo/TODO-TEST-PYRAMID-HARDENING.md)
 
 Goal: Eliminate duplicate target execution, cross-stage feature-split
 recompilation, repeated subprocess/bundle setup, fragile prose/source/indentation
@@ -2326,3 +2325,51 @@ each `driver-* <= 5,000`), layer-level target-partition, and `#[ignore]`
 `Makefile` running unified-`--workspace` sequential `make test` and exclusive
 closeout/release `make test-deploy` without overlap, `test-offline` aliasing, or
 `.venv` assumptions, and zero quantitative wall-clock timing gates.
+
+Canonical Outcomes:
+- **Two-tier zero-overlap pipeline**: `Makefile` and `.gaori/tester.yaml`
+  (`version: 2`, stdlib `python3`, zero `.venv`) run unified-`--workspace`
+  sequential `make test` (`test-prepare -> test-unit -> test-int ->
+  test-e2e-system`) and exclusive `make test-deploy` (`test-deploy-unit ->
+  test-deploy-int -> test-deploy-e2e-system`) with `0` cross-stage `Compiling`
+  lines after `cargo test --workspace --no-run`, network-free `unit`/`int`, and
+  fail-closed `DOLGORAE_LIVE_SMOKE=1` gating for all `29` `deploy_live_*` tests.
+- **Shared doubles & narrow seams**: `dolgorae-spi` `feature = "test-support"`
+  provides `FakeDriver`, `FaultStub`, `TurnScript`, and short-path
+  failure-preserving `TestTempDir` (line-1 `#![cfg(feature = "test-support")]`);
+  `dolgorae-cli` exposes async `run_cli_with_io` + `CliEnv` inside its single
+  `[[bin]]` target; `dolgorae-api` exposes `build_app_router`; `driver-grok-acp`
+  and `driver-zcode-app` add targeted `test-support` timing overrides (`0`
+  `probe()` cache, `dolgorae-driver-runtime` untouched at `1,998 / 2,000`).
+- **Consolidated suite & diagnostics**: `8` redundant driver test binaries
+  retired (`48 -> 40` workspace test binaries: `10 [lib] + 1 [[bin]] + 29
+  [[test]]`), OpenAPI validated via `serde_yaml_ng` AST + `build_app_router`
+  `oneshot`, 5 mechanical static guards added in `tools/check_v2_guards.py`
+  replacing prose/source/indentation matching checks, shared `DaemonHarness`
+  drains `stderr` to `<home>/daemon-stderr.log` with `/v2/health` readiness
+  polling and panic artifact retention, and `OnceLock<FakeZcodeTemplate>`
+  materializes isolated per-test bundles in pure Rust.
+- **Closeout driver fixes (`TASK-162`)**: `driver-agy-acp` preserves `mid` on
+  empty `{}` `session/set_mode` ACK (`.or(Some(mid))`); `driver-grok-acp` sets
+  `CLOSE_GRACE = 2s` and `MAX_RESUME_RETRIES = 60` (`60x500ms / 30s`), synced
+  across `docs/protocol/drivers-v2.md` and
+  `docs/protocol/provider-differences.md`; `deploy_live_five_driver_activity_status_parity`
+  requests `non_persistent_history` for `codex-app` and `claude-wire`.
+
+Result: accepted by Master at `epic-master-acceptance` (including `M4` combined
+live E2E evidence) across commits `4564293` (`TASK-157`), `479a126`
+(`TASK-158`), `0d4c4bc` (`TASK-159`), `f960585` (`TASK-160`), `3bd8c31`
+(`TASK-161`), `73a15e2` (`TASK-162`), and `e3ff4ac` (`M1`–`M3`/`L4` validation
+remediation). Verified `make test-prepare` (`fmt`, `clippy -D warnings`,
+`check_v2_guards.py`: `CORE GROUP 20,936 / 22,000`, `dolgorae-driver-runtime
+1,998 / 2,000`, `driver-agy-acp 2,197`, `driver-claude-wire 2,201`,
+`driver-codex-app 2,012`, `driver-grok-acp 2,216`, `driver-zcode-app 4,139`),
+`make test` (`test-unit` `204` Rust + `18` Python, `test-int` `233` runner
+passes, `test-e2e-system` `5` passed, `0` cross-stage `Compiling` lines),
+non-live `make test-deploy` (`17/17`: `3` unit + `11` int + `3` e2e), combined
+`DOLGORAE_LIVE_SMOKE=1` live E2E (`29/29` PASS: `grok_03` fresh on `e3ff4ac`
+tree, `agy_02`/`grok_02`/5-driver live parity post-fix on `73a15e2`, `25` prior
+passes), `EE.EPIC-041.continuous` `PASS`, Whole-Epic `herdr-review(claude opus
+high)` remediated via `e3ff4ac` (`M1`–`M3`, `L4`), and clean `/tmp/dgt-*`.
+Single-consumer work dossier retired during closeout; `CHANGELOG.md`:
+`intentional no-note`.
