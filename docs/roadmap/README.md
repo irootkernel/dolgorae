@@ -42,6 +42,7 @@ trailers:
 10. `EPIC-039` follows `EPIC-038`. It adds the ZCode Protocol stdio app-server driver (`driver-zcode-app`, `driver_id = "zcode-app"`) targeting `zcode.cjs app-server --stdio` directly (without `herdr` or PTY scraping) without modifying `dolgorae-spi`, `dolgorae-core`, `dolgorae-api`, or `dolgorae-mcp`.
 11. `EPIC-040` follows `EPIC-039`. It delivers four 100% additive Phase 1 consumer-hardening improvements for Doksuri and Gul without bumping SQLite `SCHEMA_VERSION` (`8`), changing the default `~/.dolgorae` home, removing deprecated `DriverCapabilities` booleans (`EPIC-033`), or blocking `EPIC-032`, `EPIC-033`, or `EPIC-037`.
 12. `EPIC-041` follows `EPIC-040`. It hardens production testability seams, builds the `ADR-002` shared `dolgorae-spi` `test-support` driver doubles, eliminates prose/indentation string-matching tests, establishes a zero-overlap two-tier test pipeline across `Makefile` and `.gaori/tester.yaml` (`make test` running sequential `test-prepare -> test-unit -> test-int -> test-e2e` [`test-e2e-system`] for routine development and `make test-deploy` running exclusive sequential `test-deploy-unit -> test-deploy-int -> test-deploy-e2e` [`test-deploy-e2e-system`] for Epic/Initiative closeout and Release QA, enforcing zero network/external communication in `unit` and `int` while placing heavy system matrices and real provider CLI/LLM E2E suites in `test-deploy-e2e`), and preserves failure diagnostics without altering any public CLI, UDS HTTP/SSE, MCP, or SQLite `SCHEMA_VERSION = 8` contract or introducing wall-clock timing gates.
+13. `EPIC-042` follows `EPIC-041`. It delivers the Sync Window 1 (`M-04A`, target release `dolgorae v0.2.1`) Phase 1 P0 operational containment, ZCode diagnostics, content-hashed bundle-fingerprint `codesign` caching, `0.18.x` patch resilience, and smart async MCP attachment defaults without bumping SQLite `SCHEMA_VERSION` (`8`), changing the fixed `~/.dolgorae` default home, or removing the deprecated `DriverCapabilities` booleans (`EPIC-033`) or `expected_session_revision` (separately gated on released Gul stopping transmission of that field).
 
 Sections below appear in delivery order, not in ID order, except optional
 `EPIC-037` (which has no fixed slot and appears before the post-`EPIC-031`
@@ -53,7 +54,10 @@ that requests none of them behaves as it does today, so Gul needs no change.
 There is one deliberate exception. Dolgorae supports subscription login only.
 A driver removes API key variables from the provider's environment for every
 session once it runs on the shared runtime: Codex from `TASK-109`, Agy from
-`TASK-112`, and Claude from `TASK-115`. A session whose provider reports
+`TASK-112`, and Claude from `TASK-115` (narrowed in `EPIC-042` / `TASK-163` so
+each driver strips only its own provider authentication and endpoint override
+variables plus `DOLGORAE_ACTOR_TOKEN` and inherited `AQUARIUM_CONTEXT`,
+preserving unrelated provider API keys and developer runtime variables). A session whose provider reports
 usage-billed authentication before creation returns fails at creation once the
 driver reports the authentication mode: Codex from `TASK-124`, Agy from
 `TASK-133`, and Claude from `TASK-134`; on Claude, re-checking `apiKeySource`
@@ -2373,3 +2377,218 @@ passes), `EE.EPIC-041.continuous` `PASS`, Whole-Epic `herdr-review(claude opus
 high)` remediated via `e3ff4ac` (`M1`–`M3`, `L4`), and clean `/tmp/dgt-*`.
 Single-consumer work dossier retired during closeout; `CHANGELOG.md`:
 `intentional no-note`.
+
+## EPIC-042: Phase 1 Operational Containment, ZCode Diagnostics, and Smart MCP Defaults
+
+Status: `PLANNED`
+Depends on: `EPIC-041`.
+Detailed SOT: [docs/todo/TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md](../todo/TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md).
+
+Goal: Deliver the Sync Window 1 (`M-04A`, target release `dolgorae v0.2.1`)
+Phase 1 P0 operational usability, ZCode debuggability and `0.18.x` patch
+resilience, and smart caller-MCP defaults codified in `ADR-006`:
+
+1. Scope child-process environment scrubbing across `dolgorae-driver-runtime`
+   and all five Tier-1 drivers strictly to each provider's own authentication
+   and endpoint override variables (plus `DOLGORAE_ACTOR_TOKEN` removal,
+   `DOLGORAE_*` override blocking, and the `EPIC-036` `AQUARIUM_CONTEXT`
+   set-or-remove rule), keeping `dolgorae-driver-runtime` within its `<= 2,000`
+   production-line budget without adding a `SessionConstraints.env_isolation`
+   wire field.
+2. Restore actionable all-secret-redacted app-server `stderr` (keeping
+   `decrypt.rs` helper errors fixed-text allowlisted) and error diagnostics in
+   `driver-zcode-app`, cache verified bundle `codesign` checks by content-hashed
+   bundle fingerprint in memory, refuse `enc:v2:os:` macOS Keychain decryption
+   fail closed on every credential resolution when `DOLGORAE_ZCODE_BIN`
+   overrides the bundle launcher, relax `ToolList::Deny` version gating from
+   exact `"0.18.4"` to strict 3-part SemVer `>= 0.18.4, < 0.19.0` (recording
+   `0.18.x` built-in tool-catalog stability as an explicit residual across
+   patch-compatible denylist sessions, adding a secondary `toolCount` excess
+   check strictly when `uses_denylist && is_enforced && mcp_servers.is_empty()`,
+   and noting that non-empty `mcp_servers` disables even that count check), and
+   restrict `/rewind` and `/fork` refusal to read-only,
+   `write_scope`-constrained, or `read_roots`-constrained sessions.
+3. Change `CreateSessionRequest.require_mcp_attach_verification` to a
+   capability-aware `Option<bool>` smart default, restore 1:1
+   `SessionSnapshot.context_refs` parity on MCP tool results (`ADR-006`
+   Decision 4, amending `ADR-003` D11/R3-17 while preserving D11 on
+   Dolgorae-authored inputs/requests and disclosing provider-CLI forwarding on
+   Scoped Actor MCP results), and restore non-secret observed
+   length/count/exact-JSON-number diagnostics on core JSON Schema validation
+   failures.
+
+Scope firewalls: `EPIC-033` (deprecated `DriverCapabilities` booleans),
+`expected_session_revision` (separately gated on released Gul stopping
+transmission per `docs/specs/README.md` §7 / `openapi-v2.yaml`), `EPIC-032`,
+and `EPIC-037` stay `PLANNED` / intact; the fixed `~/.dolgorae` default home and
+SQLite `SCHEMA_VERSION = 8` stay unchanged; Wave 4A (`dolgorae v0.3.0`) and
+`INIT-003` (`v0.4.0`) refactors stay out of scope; and host binary installation
+(`~/.local/bin/dolgorae`), `cargo clean`, and release tagging stay excluded
+until `M-04B`.
+
+### TASK-163: Scope Child-Process Environment Scrubbing to Provider Auth Overrides Across Shared Runtime and All Five Drivers
+
+Status: `PLANNED`
+Depends on: `EPIC-041`.
+
+Remove zero-caller `ChildEnvPolicy::apply_to_std`, `DENIED_API_KEY_ENV_VARS`,
+and `is_denied_api_key_env` from `dolgorae-driver-runtime` (`env.rs` and
+`lib.rs` re-exports), keeping universal `DOLGORAE_ACTOR_TOKEN` and inherited
+`AQUARIUM_CONTEXT` removal plus `DOLGORAE_*` override blocking in
+`ChildEnvPolicy` while reclaiming runtime production-line headroom below
+`2,000` lines and retiring `DRIVER_RUNTIME_EXEMPT_PATTERN` (`\bCLAUDE_API_KEY\b`)
+in `tools/check_v2_guards.py` and `tools/test_check_v2_guards.py`. Move
+provider auth/endpoint override denylists into each owning driver across
+`probe()`, pre-session auth helpers, `start_session()`, and `resume_session()`
+(`codex-app`: `OPENAI_API_KEY`; `claude-wire`: `ANTHROPIC_API_KEY`,
+`CLAUDE_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`,
+`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`; `agy-acp`:
+`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`; `grok-acp`:
+`XAI_API_KEY`, `CURSOR_API_KEY`; `zcode-app`: `ZCODE_*`, `ZAI_*` variables
+containing `_OAUTH_` or ending in `_BASE_URL`, and `BIGMODEL_*_BASE_URL`, while
+preserving `NODE_OPTIONS`, `VERCEL_OIDC_TOKEN`, `AI_GATEWAY_API_KEY`,
+`ZAI_API_KEY`, `GLM_API_KEY`, `BIGMODEL_API_KEY`, and unrelated provider keys,
+and keeping `decrypt.rs` on `env_clear()`). Update shared conformance Scenario
+02 (`dolgorae-driver-runtime/src/conformance/`, free of banned provider terms)
+and per-driver/CLI tests (including deploy-tier `live_*_constraints.rs` tests
+that previously asserted preserved foreign API keys or `NODE_OPTIONS` were
+stripped) to assert both own-override removal and foreign-key/runtime-variable
+preservation, and synchronize `docs/protocol/drivers-v2.md`,
+`docs/protocol/provider-differences.md`, and `skills/use-dolgorae/SKILL.md`.
+
+Verification: `python3 tools/check_v2_guards.py` passes with
+`DRIVER_RUNTIME_EXEMPT_PATTERN` retired and `dolgorae-driver-runtime` strictly
+below `2,000` production lines; all five drivers pass updated conformance
+Scenario 02 and driver constraint/E2E tests proving own auth overrides,
+`DOLGORAE_ACTOR_TOKEN`, and inherited `AQUARIUM_CONTEXT` are stripped while
+unrelated provider API keys and developer runtime variables survive; `make test`
+passes.
+
+### TASK-164: Restore `driver-zcode-app` Redacted `stderr` Diagnostics, Rolling Key Scrubbing, Fingerprint-Cached `codesign`, `0.18.x` Patch Resilience, and Scoped `/rewind` and `/fork` Guard
+
+Status: `PLANNED`
+Depends on: `EPIC-041`.
+
+Replace `discard_stderr` in `driver-zcode-app/src/launch.rs` with bounded
+newline-framed app-server `stderr` tail capture (`<= 8 KiB`, discarding lines
+exceeding `64 KiB` or text whose safe redaction cannot be assured whole)
+scrubbed (`"<redacted>"`) against all session secrets (active and dropped
+`PlanKey` values, `DOLGORAE_ACTOR_TOKEN`, and all non-empty
+`spec.mcp_servers[*].env` values including multi-line line components and
+JSON-escaped string forms), while keeping `decrypt.rs` helper failures
+strictly fixed-text allowlisted (never forwarding raw helper `stderr` or
+`stdout` because no `PlanKey` exists yet on initial decryption failure).
+Replace permanent `dropped_one` / `WITHHELD` error censorship and `"unknown"`
+error-code clobbering in `redaction.rs` with a bounded, deduplicated, zeroizing
+rolling key history in `KeyHolder` (up to 8 distinct rejected keys retained
+solely for redaction until session close) so `clean_error`, `scrub_payload`,
+`scrub_event`, and app-server `stderr` redaction scrub exact active and
+previously dropped `PlanKey` substrings while preserving provider error messages
+and codes. Cache successful `/usr/bin/codesign --verify --strict` checks in
+memory on `ZcodeAppDriver` keyed by a content-hashed `BundleFingerprint`
+(canonical `bundle.root` plus content SHA-256 digests of `executable`,
+`catalog`, `keyring_module`, and `zcode.cjs`) shared across `probe()`,
+`start_session()`, and `resume_session()`, adding a fake `keyring_module` to
+`tests/make_fake_install.py` and a `test-support` countable verifier seam on
+`SignatureCheck`. Preserve `allow_keychain = install.command.is_from_bundle()`
+on `CredentialSource` and fail closed inside `read_key()` on every credential
+resolution (start, resume, and mid-session `resolve_again()` re-authentication)
+with `DriverErrorKind::Auth` (`native_code = "override_keychain_disallowed"`)
+whenever `DOLGORAE_ZCODE_BIN` is active and credentials require `enc:v2:os:`
+macOS Keychain decryption (preserving plaintext test credentials for offline
+`FakeInstall` fixtures, with zero bypass environment variable). Relax
+`constraints.rs` `ToolList::Deny` characterization from exact `"0.18.4"` to
+strict 3-part SemVer `>= 0.18.4, < 0.19.0` (rejecting pre-release and build
+suffixes), record `0.18.x` built-in tool-catalog stability as an explicit
+bounded residual across all patch-compatible `ToolList::Deny` sessions (noting
+that non-empty `mcp_servers` additionally prevents count checking), enforce
+`toolCount <= remaining.len()` as a secondary observed-excess check strictly
+when `uses_denylist && is_enforced && spec.mcp_servers.is_empty()` (preserving
+non-isolated optional sessions with user plugins/ambient MCP tools as
+`"unverified"`), restrict `/rewind` and `/fork` prompt and role-instruction
+refusal in `session.rs` to sessions where `is_read_only`, `write_scope`, or
+non-empty `read_roots` is active, update deploy-tier
+`tests/live_zcode_constraints.rs` (distinguishing live-verified version from
+`0.18.x` compatibility range), and synchronize `docs/protocol/drivers-v2.md`,
+`docs/protocol/provider-differences.md`, and `skills/use-dolgorae/SKILL.md`.
+
+Verification: canary-secret unit and integration tests prove zero leakage of
+active/dropped `PlanKey`, `DOLGORAE_ACTOR_TOKEN`, or caller
+`mcp_servers[*].env` secrets (including multi-line and JSON-escaped values)
+across app-server `stderr` (including handshake failure, unexpected EOF, and
+`> 64 KiB` lines), JSON-RPC errors, helper failures (including empty stdout +
+secret-only stderr), and normalized events while preserving non-secret
+diagnostics after key rotation; content-hashed fingerprint cache tests (using
+fake `keyring_module` and countable verifier seam) prove redundant `codesign`
+spawns are skipped for an unchanged bundle and re-run on same-metadata content
+tampering and invalidated on failed re-check; `DOLGORAE_ZCODE_BIN` +
+`enc:v2:os:` fails closed with `DriverErrorKind::Auth`
+(`native_code == Some("override_keychain_disallowed")`) on start, resume, and
+mid-session `resolve_again()` re-authentication while plaintext fake runs pass;
+`0.18.5` satisfies `ToolList::Deny` (with secondary `toolCount` check strictly
+when `uses_denylist && is_enforced && spec.mcp_servers.is_empty()`, plus a
+regression test confirming a non-isolated optional session with plugin tool
+`mcp__node_repl__js` succeeds as `"unverified"`) while `0.18.3`, `0.19.0`, and
+`0.18.5-beta.1` do not; `/rewind` and `/fork` succeed on unconstrained `workspace_write` sessions (empty `read_roots`)
+and fail with `DriverError::Unsupported` when `read_only`, `write_scope`, or
+workspace-overlapping `read_roots` is set (both role instructions and turns);
+`make test` passes.
+
+### TASK-165: Adopt Smart Async MCP Attach Default, Restore MCP `context_refs` Parity and Schema Bounds Diagnostics, and Close Out `EPIC-042` Verification
+
+Status: `PLANNED`
+Depends on: `TASK-163` and `TASK-164`.
+
+Change `CreateSessionRequest.require_mcp_attach_verification` to `Option<bool>`
+across `dolgorae-core`, `dolgorae-mcp` (`dolgorae_session_start`), and
+`dolgorae-cli` (`None`), resolving both field omission and explicit JSON `null`
+to `driver.supports_caller_mcp_attach_verification()` (`true` on `codex-app`
+and `claude-wire`; `false` with `effective_settings.mcp_servers.evidence =
+"unverified"` on `agy-acp`, `grok-acp`, and `zcode-app`), keeping explicit
+`true` fail-closed (`501 DRIVER_UNSUPPORTED`) on async-MCP drivers and
+non-boolean values rejected with `400 BAD_REQUEST`. Remove
+`snapshot_to_mcp_val` and `wait_response_to_mcp_val` from
+`crates/dolgorae-mcp/src/tools.rs` so External Host and Scoped Actor MCP tools
+return `SessionSnapshot.context_refs` with 1:1 HTTP/CLI parity (`ADR-006`
+Decision 4, amending `ADR-003` D11/R3-17 while preserving
+`check_mcp_aquarium_context_isolation` and D11 on Dolgorae-authored inputs and
+direct provider requests, and disclosing that Scoped Actor MCP tool results may
+be forwarded by provider CLIs to their model API). Restore observed Unicode
+scalar lengths, array item counts, object property counts, exact finite numeric
+values formatted from the original `serde_json::Number` (preserving precision
+beyond `2^53`), and `oneOf` match counts in `crates/dolgorae-core/src/schema.rs`
+validation errors without echoing raw string values. Update deploy-tier
+`crates/dolgorae-cli/tests/activity_status_parity.rs` for the new omitted-field
+smart default, synchronize `docs/protocol/openapi-v2.yaml`,
+`docs/protocol/mcp-v2.md`, `docs/protocol/drivers-v2.md`,
+`docs/protocol/provider-differences.md`, `skills/use-dolgorae/SKILL.md`,
+`docs/specs/README.md` (removing pre-delivery implementing-task placeholders if
+needed), and `CHANGELOG.md` (`v0.2.1 - Unreleased`), and pass full `make test`
+(plus `make test-deploy` when authorized at Epic closeout).
+
+Verification: core, API, MCP, and daemon parity tests verify omitted and `null`
+`require_mcp_attach_verification` succeed with `evidence == "unverified"` on
+async-MCP drivers and verify synchronously on `codex-app`/`claude-wire`,
+explicit `true` fails closed with `501 DRIVER_UNSUPPORTED` on async-MCP
+drivers, and non-boolean inputs fail with `400 BAD_REQUEST`; CLI tests verify
+`None` serialization and `SessionSnapshot` parity; all 8 MCP snapshot and wait
+call sites return full `context_refs` matching HTTP and CLI; schema validation
+failure tests assert observed counts/lengths/exact large integers (e.g.
+`9007199254740993`) with zero raw canary-string leakage; OpenAPI AST/router
+tests and `python3 tools/check_v2_guards.py` pass; full `make test` passes (and
+authorized closeout `make test-deploy` passes or records explicit host-login
+status).
+
+Epic acceptance: `TASK-163`, `TASK-164`, and `TASK-165` are `COMPLETED`;
+`docs/specs/README.md`, `docs/architecture/README.md`, `ADR-006`,
+`docs/protocol/{openapi-v2.yaml,mcp-v2.md,drivers-v2.md,provider-differences.md}`,
+`skills/use-dolgorae/SKILL.md`, and `CHANGELOG.md` agree with the
+implementation; the five deprecated `DriverCapabilities` booleans (`EPIC-033`),
+`expected_session_revision` (separately gated on released Gul stopping
+transmission), the fixed `~/.dolgorae` default home, and SQLite
+`SCHEMA_VERSION = 8` remain intact; `python3 tools/check_v2_guards.py` passes
+all line budgets and banned-term checks without the `CLAUDE_API_KEY` runtime
+exemption; full `make test` passes inside isolated temporary homes without
+mutating `~/.dolgorae` or `~/.local/bin/dolgorae`; and the single-consumer
+dossier `docs/todo/TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md` is retired during
+`EPIC-042` closeout.
