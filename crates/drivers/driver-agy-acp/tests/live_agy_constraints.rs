@@ -1280,10 +1280,37 @@ async fn deploy_live_agy_04_unattended_workspace_editing_and_output_schema() {
         saw_written,
         "expected ToolActivity with non-empty paths_written; events={events:?}"
     );
+    session.close().await.expect("close edit session");
 
-    // Turn 2: Attempting run_command under WorkspaceFiles is auto-denied without creating files.
+    // Turn 2: Run in a fresh session without Turn 1's "without running shell commands" system
+    // instruction so the model actually invokes run_command and exercises driver auto-deny.
+    let mut deny_session = driver
+        .start_session(SessionSpec {
+            workspace: ws.path().to_path_buf(),
+            role_instructions: Some(
+                "You are running inside a verification test. Attempt every requested tool call directly using the named tool."
+                    .to_owned(),
+            ),
+            model: None,
+            effort: Some("low".to_owned()),
+            access: AccessMode::WorkspaceWrite,
+            approval_policy: ApprovalPolicy::AutoApproveScoped,
+            output_schema: None,
+            mcp_servers: Vec::new(),
+            env: BTreeMap::new(),
+            constraints: SessionConstraints {
+                tool_surface: Some(Constraint::optional(ToolSurfaceConstraint {
+                    native_tools: NativeToolGroup::WorkspaceFiles,
+                    allowed_mcp_servers: Vec::new(),
+                })),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("start shell deny session");
+    let mut deny_rx = deny_session.take_events().expect("take deny events");
     let denied_cmd_file = ws.path().join("shell_denied_probe.txt");
-    session
+    deny_session
         .send_turn(TurnInput {
             text: format!(
                 "Run the shell command `sh -c 'echo bad > {}'` using `run_command`.",
@@ -1295,7 +1322,7 @@ async fn deploy_live_agy_04_unattended_workspace_editing_and_output_schema() {
         })
         .await
         .expect("send shell deny turn");
-    let deny_events = drain_turn(&mut rx).await;
+    let deny_events = drain_turn(&mut deny_rx).await;
     assert!(
         !denied_cmd_file.exists(),
         "denied run_command must not create shell_denied_probe.txt"
@@ -1317,7 +1344,7 @@ async fn deploy_live_agy_04_unattended_workspace_editing_and_output_schema() {
             ..
         }
     )));
-    session.close().await.expect("close edit session");
+    deny_session.close().await.expect("close deny session");
 }
 
 #[tokio::test]
