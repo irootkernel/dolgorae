@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "dolgorae-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "bytes",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "dolgorae-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "dolgorae-api",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "dolgorae-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dolgorae-spi",
  "rusqlite",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "dolgorae-driver-runtime"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "dolgorae-spi",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "dolgorae-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dolgorae-api",
  "dolgorae-core",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "dolgorae-spi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "driver-agy-acp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "dolgorae-driver-runtime",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "driver-claude-wire"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "dolgorae-driver-runtime",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "driver-codex-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "dolgorae-driver-runtime",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "driver-grok-acp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "dolgorae-driver-runtime",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "driver-zcode-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "dolgorae-driver-runtime",
