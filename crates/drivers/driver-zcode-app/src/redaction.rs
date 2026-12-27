@@ -194,6 +194,16 @@ impl KeyHolder {
         if needles.is_empty() {
             return Some(event);
         }
+        let mut key_needles: Vec<&str> = self.key_secrets().collect();
+        key_needles.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+        let scrub_key = |s: &mut String| {
+            if !key_needles.is_empty() {
+                let next = replace_all_longest_first(s, &key_needles);
+                if next != *s {
+                    *s = next;
+                }
+            }
+        };
         let scrub = |s: &mut String| {
             let next = replace_all_longest_first(s, &needles);
             if next != *s {
@@ -210,7 +220,12 @@ impl KeyHolder {
             NormalizedEvent::TurnStarted { .. }
             | NormalizedEvent::InteractionResolved { .. }
             | NormalizedEvent::Usage { .. } => {}
-            NormalizedEvent::TextDelta { delta, .. } => scrub(delta),
+            NormalizedEvent::TextDelta { item_id, delta, .. } => {
+                if let Some(id) = item_id {
+                    scrub_key(id);
+                }
+                scrub(delta);
+            }
             NormalizedEvent::AssistantMessage {
                 text,
                 structured_output,
@@ -222,6 +237,7 @@ impl KeyHolder {
                 }
             }
             NormalizedEvent::ToolActivity {
+                item_id,
                 tool_name,
                 summary,
                 command,
@@ -234,6 +250,7 @@ impl KeyHolder {
                 denied,
                 ..
             } => {
+                scrub_key(item_id);
                 scrub(tool_name);
                 scrub_opt(summary);
                 scrub_opt(command);
@@ -758,6 +775,70 @@ mod tests {
             };
             assert_eq!(request.original_kind, expected);
         }
+    }
+
+    #[test]
+    fn scrub_event_scrubs_plan_keys_in_provider_item_ids_only() {
+        const OLD: &str = "canary-dropped-item-id-key";
+        let mut holder = KeyHolder::with_secrets(plan_key(OLD), vec![Zeroizing::new("7".into())]);
+        holder.drop_key().expect("drop old key");
+        holder.replace(plan_key(KEY));
+
+        let delta = holder
+            .scrub_event(NormalizedEvent::text_delta(
+                "t1".into(),
+                Some(format!("msg-{OLD}-{KEY}-7")),
+                "ok".into(),
+            ))
+            .expect("delta");
+        assert_eq!(
+            delta,
+            NormalizedEvent::text_delta(
+                "t1".into(),
+                Some("msg-<redacted>-<redacted>-7".into()),
+                "ok".into()
+            )
+        );
+
+        let clean_delta = holder
+            .scrub_event(NormalizedEvent::text_delta(
+                "t1".into(),
+                Some("msg_7".into()),
+                "ok".into(),
+            ))
+            .expect("clean delta");
+        assert_eq!(
+            clean_delta,
+            NormalizedEvent::text_delta("t1".into(), Some("msg_7".into()), "ok".into())
+        );
+
+        let tool_ev = |id: String| {
+            NormalizedEvent::tool_activity(
+                "t1".into(),
+                id,
+                "Read",
+                dolgorae_spi::ToolActivityStatus::Started,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+        };
+        let NormalizedEvent::ToolActivity { item_id, .. } = holder
+            .scrub_event(tool_ev(format!("call-{OLD}-{KEY}-7")))
+            .expect("tool")
+        else {
+            panic!("expected ToolActivity");
+        };
+        assert_eq!(item_id, "call-<redacted>-<redacted>-7");
+
+        let NormalizedEvent::ToolActivity { item_id, .. } = holder
+            .scrub_event(tool_ev("call_7".into()))
+            .expect("clean tool")
+        else {
+            panic!("expected ToolActivity");
+        };
+        assert_eq!(item_id, "call_7");
     }
 
     #[test]
