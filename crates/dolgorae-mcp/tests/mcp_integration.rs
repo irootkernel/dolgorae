@@ -654,7 +654,7 @@ async fn deploy_mcp_large_artifact_and_self_only_multipage_soak() {
                 context_refs: Vec::new(),
                 constraints: Default::default(),
                 mcp_servers: Vec::new(),
-                require_mcp_attach_verification: true,
+                require_mcp_attach_verification: None,
             },
         )
         .await
@@ -859,7 +859,7 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
                 context_refs: Vec::new(),
                 constraints: Default::default(),
                 mcp_servers: Vec::new(),
-                require_mcp_attach_verification: true,
+                require_mcp_attach_verification: None,
             },
         )
         .await
@@ -1068,15 +1068,15 @@ async fn scoped_actor_mode_fail_closed_delegation_sse_approvals_and_boundaries()
 }
 
 #[tokio::test]
-async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
+async fn mcp_context_refs_input_and_snapshot_parity() {
     let home = TestTempDir::new("mcp-ctx-home");
     let ws = TestTempDir::new("mcp-ctx-ws");
     let drv = mock_driver();
     let (sock, engine, stop_tx, srv_handle) = start_daemon(home.path(), drv).await;
 
     // External Host MCP accepts context_refs input on dolgorae_session_start,
-    // stores them in SQLite (visible on HTTP), and omits context_refs from all
-    // model-facing MCP SessionSnapshot tool results (R3-17 strict D11).
+    // stores them in SQLite, and returns exact 1:1 context_refs parity across all
+    // 8 External Host and Scoped Actor SessionSnapshot / wait MCP tool calls (TASK-165).
     let mut ext = McpTestHarness::spawn(
         McpServer::new(McpServerConfig {
             mode: McpMode::ExternalHost,
@@ -1103,13 +1103,17 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
         )
         .await;
     assert!(!is_err, "start failed: {started}");
-    assert!(
-        started.get("context_refs").is_none(),
-        "R3-17 strict D11: dolgorae_session_start MCP result must omit context_refs: {started}"
+    assert_eq!(
+        started["context_refs"],
+        json!([
+            "aq:dolgorae:session:sess-launcher-9",
+            "aq:podway:task:t-138"
+        ]),
+        "TASK-165: dolgorae_session_start MCP result must return context_refs parity: {started}"
     );
     let root_id = started["session_id"].as_str().unwrap().to_owned();
 
-    // HTTP / core snapshot STILL exposes full stored context_refs.
+    // HTTP / core snapshot matches MCP 1:1.
     let http_root = engine
         .get_session(&CallerContext::ExternalHost, &root_id)
         .await
@@ -1121,16 +1125,17 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
             "aq:podway:task:t-138"
         ]
     );
+    assert_eq!(started["context_refs"], json!(http_root.context_refs));
 
-    // dolgorae_session_get omits context_refs.
+    // dolgorae_session_get returns exact context_refs parity.
     let (is_err, got) = ext
         .call_tool("dolgorae_session_get", json!({ "session_id": root_id }))
         .await;
     assert!(!is_err);
-    assert!(got.get("context_refs").is_none());
+    assert_eq!(got["context_refs"], json!(http_root.context_refs));
 
     // Scoped Actor MCP actor_delegate inherits non-Dolgorae parent refs in SQLite
-    // and omits context_refs from actor_delegate, actor_child_status, actor_child_wait, actor_child_cancel.
+    // and returns exact context_refs parity on actor_delegate, actor_child_status, actor_child_wait, actor_child_cancel.
     let root_tok = engine
         .mint_actor_token(&CallerContext::ExternalHost, &root_id)
         .await
@@ -1149,9 +1154,10 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
         .call_tool("actor_delegate", json!({ "prompt": "check inheritance" }))
         .await;
     assert!(!is_err, "delegate failed: {delegated}");
-    assert!(
-        delegated["session"].get("context_refs").is_none(),
-        "actor_delegate MCP result must omit context_refs"
+    assert_eq!(
+        delegated["session"]["context_refs"],
+        json!(["aq:podway:task:t-138"]),
+        "actor_delegate MCP result must return inherited context_refs parity"
     );
     let child_id = delegated["session"]["session_id"]
         .as_str()
@@ -1163,6 +1169,10 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
         .await
         .expect("http get child");
     assert_eq!(http_child.context_refs, vec!["aq:podway:task:t-138"]);
+    assert_eq!(
+        delegated["session"]["context_refs"],
+        json!(http_child.context_refs)
+    );
 
     let (is_err, child_st) = scoped
         .call_tool(
@@ -1171,7 +1181,10 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
         )
         .await;
     assert!(!is_err);
-    assert!(child_st["session"].get("context_refs").is_none());
+    assert_eq!(
+        child_st["session"]["context_refs"],
+        json!(http_child.context_refs)
+    );
 
     let (is_err, waited) = ext
         .call_tool(
@@ -1181,7 +1194,7 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
         .await;
     assert!(!is_err);
     for s in waited["sessions"].as_array().unwrap() {
-        assert!(s.get("context_refs").is_none());
+        assert_eq!(s["context_refs"], json!(http_child.context_refs));
     }
 
     let (is_err, scoped_waited) = scoped
@@ -1192,7 +1205,7 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
         .await;
     assert!(!is_err);
     for s in scoped_waited["sessions"].as_array().unwrap() {
-        assert!(s.get("context_refs").is_none());
+        assert_eq!(s["context_refs"], json!(http_child.context_refs));
     }
 
     let (is_err, canceled) = scoped
@@ -1202,13 +1215,13 @@ async fn mcp_context_refs_input_and_r3_17_strict_d11_omission() {
         )
         .await;
     assert!(!is_err);
-    assert!(canceled.get("context_refs").is_none());
+    assert_eq!(canceled["context_refs"], json!(http_child.context_refs));
 
     let (is_err, closed) = ext
         .call_tool("dolgorae_session_close", json!({ "session_id": root_id }))
         .await;
     assert!(!is_err);
-    assert!(closed.get("context_refs").is_none());
+    assert_eq!(closed["context_refs"], json!(http_root.context_refs));
 
     let _ = stop_tx.send(());
     let _ = srv_handle.await;
@@ -1261,7 +1274,7 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
         json!(false)
     );
 
-    // 2. Optional unenforceable constraint succeeds with unverified evidence and omits context_refs.
+    // 2. Optional unenforceable constraint succeeds with unverified evidence and empty context_refs.
     let (is_err, ok_body) = ext
         .call_tool(
             "dolgorae_session_start",
@@ -1283,7 +1296,7 @@ async fn external_host_session_start_advertises_and_enforces_constraints() {
         ok_body["effective_settings"]["auth_mode"]["value"],
         "unknown"
     );
-    assert!(ok_body.get("context_refs").is_none());
+    assert_eq!(ok_body["context_refs"], json!([]));
 
     // 3. Required unenforceable constraint returns MCP tool error with 501 DRIVER_UNSUPPORTED.
     let (is_err, err_body) = ext
@@ -1987,7 +2000,7 @@ async fn mcp_session_purge_and_exit_proof_external_only() {
         .await;
     assert!(!is_err, "start failed: {sess}");
     assert!(sess.get("exit_proof").is_none());
-    assert!(sess.get("context_refs").is_none());
+    assert_eq!(sess["context_refs"], json!(["aq:podway:task:t129-mcp"]));
     let sid = sess["session_id"].as_str().unwrap().to_owned();
 
     // Scoped actor mode must NOT expose or allow dolgorae_session_purge.
@@ -2023,20 +2036,20 @@ async fn mcp_session_purge_and_exit_proof_external_only() {
         .await;
     assert!(active_err && active_val["error"]["code"] == "SNAPSHOT_CONFLICT");
 
-    // Close returns persisted exit_proof (while omitting context_refs under D11).
+    // Close returns persisted exit_proof and context_refs parity.
     let (close_err, closed) = ext
         .call_tool("dolgorae_session_close", json!({ "session_id": sid }))
         .await;
     assert!(!close_err, "close failed: {closed}");
     assert!(closed.get("exit_proof").is_some());
-    assert!(closed.get("context_refs").is_none());
+    assert_eq!(closed["context_refs"], json!(["aq:podway:task:t129-mcp"]));
 
     let (get_err, fetched) = ext
         .call_tool("dolgorae_session_get", json!({ "session_id": sid }))
         .await;
     assert!(!get_err);
     assert_eq!(fetched["exit_proof"], closed["exit_proof"]);
-    assert!(fetched.get("context_refs").is_none());
+    assert_eq!(fetched["context_refs"], json!(["aq:podway:task:t129-mcp"]));
 
     // Purge returns explicit confirmation payload, and repeat returns NOT_FOUND.
     let (purge_err, purged) = ext
@@ -2093,7 +2106,7 @@ async fn mcp_session_start_inline_instructions_and_rejections() {
     assert_eq!(inline_schema["additionalProperties"], json!(false));
     assert_eq!(inline_schema["required"], json!(["name", "text"]));
 
-    // 2. Start inline session via MCP -> returns instruction_name and exact SHA-256 (omits context_refs).
+    // 2. Start inline session via MCP -> returns instruction_name, exact SHA-256, and context_refs parity.
     let text = "Maintain workspace wiki without prompting.";
     let expected_sha = dolgorae_core::parse_inline_instructions("wiki-agent", text).unwrap();
     let (is_err, started) = ext
@@ -2114,7 +2127,7 @@ async fn mcp_session_start_inline_instructions_and_rejections() {
     assert!(started["role"].is_null());
     assert_eq!(started["instruction_name"], "wiki-agent");
     assert_eq!(started["instruction_sha256"], expected_sha);
-    assert!(started.get("context_refs").is_none());
+    assert_eq!(started["context_refs"], json!(["aq:podway:task:t130-mcp"]));
 
     let sid = started["session_id"].as_str().unwrap().to_owned();
     let (get_err, fetched) = ext
@@ -2123,7 +2136,7 @@ async fn mcp_session_start_inline_instructions_and_rejections() {
     assert!(!get_err, "session_get failed: {fetched}");
     assert_eq!(fetched["instruction_name"], "wiki-agent");
     assert_eq!(fetched["instruction_sha256"], expected_sha);
-    assert!(fetched.get("context_refs").is_none());
+    assert_eq!(fetched["context_refs"], json!(["aq:podway:task:t130-mcp"]));
 
     // 3. Role-file session continues working unchanged.
     let (role_err, role_started) = ext
@@ -2661,7 +2674,7 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
         .unwrap(),
     );
 
-    // External Host `dolgorae_session_start`: returns `activity_status` (`idle`), omits `context_refs` (D11)
+    // External Host `dolgorae_session_start`: returns `activity_status` (`idle`) and `context_refs` parity.
     let (se, sv) = ext
         .call_tool(
             "dolgorae_session_start",
@@ -2677,7 +2690,7 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
     let root_sid = sv["session_id"].as_str().unwrap().to_owned();
     assert_eq!(sv["status"], "active");
     assert_eq!(sv["activity_status"]["state"], "idle");
-    assert!(sv.get("context_refs").is_none());
+    assert_eq!(sv["context_refs"], json!(["aq:podway:session:t120"]));
 
     // Submit turn -> `dolgorae_session_get` reports `working`, then completion reports `done`
     let (te, tv) = ext
@@ -2694,7 +2707,7 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
         .await;
     assert!(!ge1);
     assert_eq!(gv1["activity_status"]["state"], "working");
-    assert!(gv1.get("context_refs").is_none());
+    assert_eq!(gv1["context_refs"], json!(["aq:podway:session:t120"]));
 
     drv.last_session()
         .emit(NormalizedEvent::TurnCompleted {
@@ -2712,9 +2725,12 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
         .await;
     assert!(!we, "wait failed: {wv}");
     assert_eq!(wv["sessions"][0]["activity_status"]["state"], "done");
-    assert!(wv["sessions"][0].get("context_refs").is_none());
+    assert_eq!(
+        wv["sessions"][0]["context_refs"],
+        json!(["aq:podway:session:t120"])
+    );
 
-    // Scoped Actor `actor_delegate` & `actor_child_status` expose `activity_status` and omit `context_refs`
+    // Scoped Actor `actor_delegate` & `actor_child_status` expose `activity_status` and `context_refs` parity.
     let root_token = drv.started_specs()[0].mcp_servers[0]
         .env
         .get("DOLGORAE_ACTOR_TOKEN")
@@ -2739,7 +2755,10 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
     assert!(!de, "delegate failed: {dv}");
     let child_sid = dv["session"]["session_id"].as_str().unwrap().to_owned();
     assert_eq!(dv["session"]["activity_status"]["state"], "idle");
-    assert!(dv["session"].get("context_refs").is_none());
+    assert_eq!(
+        dv["session"]["context_refs"],
+        json!(["aq:podway:session:t120"])
+    );
 
     let (ce, cv) = scoped
         .call_tool(
@@ -2749,7 +2768,10 @@ async fn task120_mcp_session_tools_expose_activity_status_and_preserve_d11() {
         .await;
     assert!(!ce, "child_status failed: {cv}");
     assert_eq!(cv["session"]["activity_status"]["state"], "working");
-    assert!(cv["session"].get("context_refs").is_none());
+    assert_eq!(
+        cv["session"]["context_refs"],
+        json!(["aq:podway:session:t120"])
+    );
 
     // External Host `dolgorae_session_close` retains `done` on root
     let (cle, clv) = ext
@@ -2820,7 +2842,7 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
     )
     .await;
 
-    // 1. tools/list advertises require_mcp_attach_verification schema with default: true.
+    // 1. tools/list advertises nullable boolean require_mcp_attach_verification (no default: true).
     let tools_list = ext.rpc("tools/list", json!({})).await;
     let start_tool = tools_list["result"]["tools"]
         .as_array()
@@ -2828,13 +2850,12 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
         .iter()
         .find(|t| t["name"] == "dolgorae_session_start")
         .expect("dolgorae_session_start");
-    assert_eq!(
-        start_tool["inputSchema"]["properties"]["require_mcp_attach_verification"],
-        json!({ "type": "boolean", "default": true })
-    );
+    let req_prop = &start_tool["inputSchema"]["properties"]["require_mcp_attach_verification"];
+    assert_eq!(req_prop["type"], json!(["boolean", "null"]));
+    assert!(req_prop.get("default").is_none());
 
-    // 2. Explicit JSON null and non-boolean values fail with BAD_REQUEST (400).
-    for bad_val in [json!(null), json!("false"), json!(1), json!([])] {
+    // 2. Non-boolean, non-null values fail with BAD_REQUEST (400).
+    for bad_val in [json!("false"), json!(1), json!([])] {
         let (is_err, resp) = ext
             .call_tool(
                 "dolgorae_session_start",
@@ -2852,7 +2873,27 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
         );
     }
 
-    // 3. Omitted and explicit true fail with DRIVER_UNSUPPORTED (501) pre-spawn.
+    // 3. Explicit true fails with DRIVER_UNSUPPORTED (501) pre-spawn.
+    {
+        let (is_err, resp) = ext
+            .call_tool(
+                "dolgorae_session_start",
+                json!({
+                    "workspace": ws.path().to_str().unwrap(),
+                    "driver": "unverified-drv",
+                    "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+                    "require_mcp_attach_verification": true
+                }),
+            )
+            .await;
+        assert!(
+            is_err && resp["error"]["code"] == "DRIVER_UNSUPPORTED",
+            "explicit true must fail DRIVER_UNSUPPORTED: {resp}"
+        );
+    }
+    assert!(drv.started_specs().is_empty());
+
+    // 3b. Omitted and explicit null smart-default to false on unverified-drv.
     for args in [
         json!({
             "workspace": ws.path().to_str().unwrap(),
@@ -2863,19 +2904,25 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
             "workspace": ws.path().to_str().unwrap(),
             "driver": "unverified-drv",
             "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
-            "require_mcp_attach_verification": true
+            "require_mcp_attach_verification": null
         }),
     ] {
-        let (is_err, resp) = ext.call_tool("dolgorae_session_start", args).await;
-        assert!(
-            is_err && resp["error"]["code"] == "DRIVER_UNSUPPORTED",
-            "default/true must fail DRIVER_UNSUPPORTED: {resp}"
+        let (is_err, s) = ext.call_tool("dolgorae_session_start", args).await;
+        assert!(!is_err, "smart-default MCP forwarding failed: {s}");
+        assert_eq!(
+            s["effective_settings"]["mcp_servers"]["evidence"],
+            "unverified"
         );
+        let sid = s["session_id"].as_str().unwrap();
+        let (cerr, _) = ext
+            .call_tool("dolgorae_session_close", json!({ "session_id": sid }))
+            .await;
+        assert!(!cerr);
     }
-    assert!(drv.started_specs().is_empty());
+    assert_eq!(drv.started_specs().len(), 2);
 
     // 4. Explicit false forwards on unverified-drv, injects AQUARIUM_CONTEXT, reports
-    //    evidence="unverified", hides env secrets, and omits context_refs (D11).
+    //    evidence="unverified", hides env secrets, and returns context_refs parity.
     let secret = "MCP_T153_SECRET_CANARY_42";
     let (is_err, snap) = ext
         .call_tool(
@@ -2906,11 +2953,11 @@ async fn task153_mcp_require_mcp_attach_verification_strict_bool_and_forwarding(
             "evidence": "unverified"
         })
     );
-    assert!(snap.get("context_refs").is_none());
+    assert_eq!(snap["context_refs"], json!(["aq:doksuri:task:t153"]));
     assert!(!serde_json::to_string(&snap).unwrap().contains(secret));
     let specs = drv.started_specs();
-    assert_eq!(specs.len(), 1);
-    let injected = specs[0]
+    assert_eq!(specs.len(), 3);
+    let injected = specs[2]
         .mcp_servers
         .iter()
         .find(|s| s.name == "docs")

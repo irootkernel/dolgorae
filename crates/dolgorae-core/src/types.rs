@@ -408,10 +408,6 @@ pub struct InlineInstructions {
     pub text: String,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Request to start a root session or delegated child actor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
@@ -445,8 +441,8 @@ pub struct CreateSessionRequest {
     pub constraints: SessionConstraints,
     #[serde(default)]
     pub mcp_servers: Vec<dolgorae_spi::McpServerInjection>,
-    #[serde(default = "default_true")]
-    pub require_mcp_attach_verification: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_mcp_attach_verification: Option<bool>,
 }
 
 /// Request to resume an idle/detached session.

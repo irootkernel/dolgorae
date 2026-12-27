@@ -44,8 +44,13 @@ opt-in profile with `effective_settings.mailbox_output_available`, typed
 filters, `workspace lease|transfer|release`, `artifact read`) are
 implemented. Only `dolgorae session start` reads ambient
 `AQUARIUM_CONTEXT` (merging explicit `--context-ref` values first);
-`dolgorae serve` and `dolgorae mcp` never read it, and model-facing MCP tool
-results omit `context_refs` under `ADR-003` (`D11`). When answering a pending
+`dolgorae serve` and `dolgorae mcp` never read it (`ADR-003` `D13`). All 8
+External Host and Scoped Actor MCP `SessionSnapshot`/wait tools return full
+`context_refs` with 1:1 HTTP/CLI parity (`TASK-165`, `ADR-006` Decision 4,
+amending `ADR-003` `D11`/`R3-17`); note that Scoped Actor MCP tool results
+returned to a provider CLI include `context_refs` in `content[].text` and may
+be forwarded by that provider CLI to its model API. `dolgorae_turn_result` still
+omits `context_refs`, and Dolgorae-authored prompts/requests never carry them. When answering a pending
 interaction (`POST /v2/sessions/{id}/interactions/{iid}/answer`,
 `dolgorae_interaction_answer`, or `dolgorae session answer`), echo `turn_id`,
 `session_generation`, `expected_interaction_revision`, and `decision_id`;
@@ -72,8 +77,8 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   replayed across `resume`, which retains only Dolgorae's internal `"dolgorae"`
   mailbox server and reports `effective_settings.mcp_servers.value = []`) with
   pre-turn attach verification (`features.caller_mcp_attach_verification = true`;
-  `require_mcp_attach_verification` defaults to `true`, and passing `false`
-  still fails closed on observed attach failures), tool count and
+  `require_mcp_attach_verification` omitted/`null` defaults to `true`, and
+  passing `false` still fails closed on observed attach failures), tool count and
   sandbox-boundary reporting, the MCP `allow` rule, and `env` secret redaction
   (`TASK-126`, `TASK-153`), `read_roots`
   validation, canonicalization, effective reporting, and `required`/`optional`
@@ -91,10 +96,11 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `non_persistent_history`, `config_isolation` — with optional `-32000 Auth`
   unisolated fallback reporting all-`false`/`unverified` — `tool_surface`, and
   `supports_caller_mcp_attach_verification() == false` remain honestly
-  unverified/fail-closed on `agy 1.5.25` by default — pass
-  `require_mcp_attach_verification: false` on `POST /v2/sessions` or
-  `dolgorae_session_start` (strict boolean; explicit `null`/non-boolean fails
-  `400`) to forward caller `mcp_servers` at launch with
+  unverified/fail-closed on `agy 1.5.25` — omitting
+  `require_mcp_attach_verification` (or passing `null`/`false`) on
+  `POST /v2/sessions` or `dolgorae_session_start` (nullable boolean;
+  non-boolean non-`null` fails `400`, explicit `true` fails `501`) forwards
+  caller `mcp_servers` at launch with
   `effective_settings.mcp_servers.evidence = "unverified"`; residual saved
   permission grants and file-backed OAuth isolation are tracked in `DF-V2-008`).
 - `claude-wire`: offline fake-stdio tests, direct live CLI protocol
@@ -134,9 +140,10 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `EPIC-038`; `write_scope`, `read_scope`, `read_roots`, `network_access`,
   `non_persistent_history`, `config_isolation`, `tool_surface`, `web_search`,
   and `supports_caller_mcp_attach_verification() == false` remain honestly
-  unverified/fail-closed on `grok 2.0.21` by default — pass
-  `require_mcp_attach_verification: false` to forward caller `mcp_servers` at
-  launch with `effective_settings.mcp_servers.evidence = "unverified"`).
+  unverified/fail-closed on `grok 2.0.21` — omitting
+  `require_mcp_attach_verification` (or passing `null`/`false`; explicit `true`
+  fails `501`) forwards caller `mcp_servers` at launch with
+  `effective_settings.mcp_servers.evidence = "unverified"`).
 
 - `zcode-app`: all 10 shared base and all 8 shared constraint conformance scenarios,
   5-driver activity status parity, and authorized live `zcode >= 0.18.4` verification
@@ -145,8 +152,9 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `web_search` can be enforced. `write_scope` and `read_roots` need
   `config_isolation` and a tool surface without the shell and subagents. Every tool
   restriction also needs `config_isolation` when mailbox tools or caller-supplied
-  `mcp_servers` (forwarded via `require_mcp_attach_verification: false` with
-  `evidence = "unverified"`, requiring `[A-Za-z0-9_-]+` names without `__` or
+  `mcp_servers` (forwarded by default when `require_mcp_attach_verification` is
+  omitted, `null`, or `false` with `evidence = "unverified"`; explicit `true`
+  fails `501`, requiring `[A-Za-z0-9_-]+` names without `__` or
   leading/trailing `_`) are injected or when more than read and search tools
   remain, such as `Write`. `read_scope` and
   `non_persistent_history` always fail with `501` when required. An isolated session

@@ -2536,7 +2536,7 @@ workspace-overlapping `read_roots` is set (both role instructions and turns);
 
 ### TASK-165: Adopt Smart Async MCP Attach Default, Restore MCP `context_refs` Parity and Schema Bounds Diagnostics, and Close Out `EPIC-042` Verification
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `TASK-163` and `TASK-164`.
 
 Change `CreateSessionRequest.require_mcp_attach_verification` to `Option<bool>`

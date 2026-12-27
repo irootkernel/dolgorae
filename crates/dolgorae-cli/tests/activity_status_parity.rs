@@ -737,14 +737,14 @@ async fn deploy_live_five_driver_activity_status_parity() {
     daemon.stop_sigterm();
 }
 
-/// Offline 5-driver end-to-end verification for `TASK-153`:
+/// Offline 5-driver end-to-end verification for `TASK-153` / `TASK-165`:
 /// - `GET /v2/capabilities` advertises `features.caller_mcp_attach_verification` accurately
 ///   across all five drivers (`true` on `codex-app` & `claude-wire`, `false` on `agy-acp`,
 ///   `grok-acp`, and `zcode-app`).
-/// - Default / `true` rejects caller `mcp_servers` with `501 DRIVER_UNSUPPORTED` on
-///   `agy-acp`, `grok-acp`, and `zcode-app`.
-/// - Explicit `require_mcp_attach_verification: false` launches, forwards `AQUARIUM_CONTEXT`
-///   into `mcpServers[].env`, applies the silent `allow` rule under `auto_deny`, and reports
+/// - Explicit `require_mcp_attach_verification: true` rejects caller `mcp_servers` with
+///   `501 DRIVER_UNSUPPORTED` on `agy-acp`, `grok-acp`, and `zcode-app`.
+/// - Omitted, `null`, and explicit `false` launch, forward `AQUARIUM_CONTEXT`
+///   into `mcpServers[].env`, apply the silent `allow` rule under `auto_deny`, and report
 ///   `effective_settings.mcp_servers.evidence == "unverified"` (`attached: true, tool_count: 0,
 ///   runs_outside_provider_sandbox: true`).
 /// - `zcode-app` rejects invalid MCP server names (`400`) and enforces the `ToolList::Deny`
@@ -831,15 +831,32 @@ async fn deploy_five_driver_caller_mcp_forwarding_and_capabilities() {
         );
     }
 
-    // 2. Verify all 3 unverified drivers: default/true -> 501; false -> launch + AQUARIUM_CONTEXT
-    //    forwarding + silent allow rule + evidence == "unverified".
+    // 2. Verify all 3 unverified drivers: explicit true -> 501; omitted / null / false ->
+    //    launch + AQUARIUM_CONTEXT forwarding + silent allow rule + evidence == "unverified".
     let canary_secret = "T153_E2E_SECRET_CANARY_991";
     for (driver_id, log_path) in [
         ("agy-acp", &agy_log),
         ("grok-acp", &grok_log),
         ("zcode-app", &zcode_log),
     ] {
-        // Default (omitted) and explicit true must fail with 501 DRIVER_UNSUPPORTED.
+        // Explicit true must fail with 501 DRIVER_UNSUPPORTED.
+        let body_true = json!({
+            "workspace": ws.path(),
+            "driver": driver_id,
+            "mcp_servers": [{ "name": "caller_mcp", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": true
+        });
+        let err = client
+            .post_json::<_, Value>("/v2/sessions", &body_true)
+            .await
+            .expect_err("explicit true must fail closed");
+        assert_eq!(
+            err.code,
+            dolgorae_core::ErrorCode::DriverUnsupported,
+            "driver={driver_id} err={err:?}"
+        );
+
+        // Omitted and explicit null smart-default to false and succeed with evidence == "unverified".
         for body in [
             json!({
                 "workspace": ws.path(),
@@ -850,21 +867,27 @@ async fn deploy_five_driver_caller_mcp_forwarding_and_capabilities() {
                 "workspace": ws.path(),
                 "driver": driver_id,
                 "mcp_servers": [{ "name": "caller_mcp", "command": "/bin/echo" }],
-                "require_mcp_attach_verification": true
+                "require_mcp_attach_verification": null
             }),
         ] {
-            let err = client
-                .post_json::<_, Value>("/v2/sessions", &body)
+            let s: Value = client
+                .post_json("/v2/sessions", &body)
                 .await
-                .expect_err("default/true must fail closed");
+                .unwrap_or_else(|e| {
+                    panic!("driver={driver_id} smart-default forward failed: {e:?}")
+                });
             assert_eq!(
-                err.code,
-                dolgorae_core::ErrorCode::DriverUnsupported,
-                "driver={driver_id} err={err:?}"
+                s["effective_settings"]["mcp_servers"]["evidence"], "unverified",
+                "driver={driver_id} expected unverified evidence"
             );
+            let sid = s["session_id"].as_str().unwrap();
+            let _: Value = client
+                .delete_json(&format!("/v2/sessions/{sid}"))
+                .await
+                .expect("close smart-default session");
         }
 
-        // Opt-in require_mcp_attach_verification: false succeeds.
+        // Explicit require_mcp_attach_verification: false succeeds.
         let snap: Value = client
             .post_json(
                 "/v2/sessions",

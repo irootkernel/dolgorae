@@ -270,7 +270,7 @@ Artifacts are immutable, SHA-256 content-addressed, and readable in bounded byte
       exact finite numeric values formatted from the original JSON number
       (preserving precision for integers beyond `2^53`), and `oneOf` match
       counts alongside the violated schema bound while never echoing raw string
-      values (*Implementing Task: `TASK-165` / `EPIC-042`*).
+      values (`TASK-165`, `EPIC-042`).
   - Because `claude-wire` binds `--json-schema` at process launch, supplying a
     different per-turn `output_schema_override` on a `claude-wire` session that
     already has a session-level `output_schema` cannot replace the active
@@ -285,7 +285,7 @@ All HTTP/SSE endpoints (`docs/protocol/openapi-v2.yaml`) and MCP tools
 
 | Error Code | HTTP Status | Meaning |
 | --- | --- | --- |
-| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints`, `mcp_servers`, or `inline_instructions` fields, non-boolean `require_mcp_attach_verification` (prior to `TASK-165`, explicit `null` also returns `400 BAD_REQUEST`; from `TASK-165`, both omitted and `null` resolve to the driver's `caller_mcp_attach_verification` capability default; *Implementing Task: `TASK-165` / `EPIC-042`*), supplying both `role` and `inline_instructions` (or invalid `inline_instructions` name, empty/whitespace text, `> 64 KiB` text, or missing `driver`), disallowed `mailbox_tools` profile combinations (`none`/`self_only` on a delegating root or child, or `full` on a non-delegating root), External Host mailbox `from_session_id == session_id` spoofing, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
+| `BAD_REQUEST` | `400` | Malformed request body, unknown `constraints`, `mcp_servers`, or `inline_instructions` fields, non-boolean, non-`null` `require_mcp_attach_verification` (both omitted and explicit `null` resolve to the driver's `caller_mcp_attach_verification` capability default; `TASK-165`), supplying both `role` and `inline_instructions` (or invalid `inline_instructions` name, empty/whitespace text, `> 64 KiB` text, or missing `driver`), disallowed `mailbox_tools` profile combinations (`none`/`self_only` on a delegating root or child, or `full` on a non-delegating root), External Host mailbox `from_session_id == session_id` spoofing, empty or whitespace-only `constraints.tool_surface.value.allowed_mcp_servers` entries, invalid `mcp_servers` entries (empty/padded or duplicate `name`, reserved `"dolgorae"`, empty `command`, invalid `env` keys), invalid cursor, empty `turn_id`, `session_generation == 0`, contradictory `access` / `constraints.write_scope` on session creation or resume, or a conflicting per-turn `output_schema_override` on a session-scoped (`NativeSessionOnly`) session with a bound `output_schema` |
 | `UNAUTHORIZED` | `401` | Peer credential mismatch or missing/invalid `DOLGORAE_ACTOR_TOKEN` |
 | `FORBIDDEN_SCOPE` | `403` | Privilege escalation, workspace escape, cross-tree access, disallowed sibling mailbox delivery, `self_only` actor calling any non-mailbox route/tool or another session's mailbox, or scoped actor attempting to purge sessions or attach caller-supplied `mcp_servers` |
 | `NOT_FOUND` | `404` | Unknown role, session, turn, interaction, or artifact |
@@ -385,13 +385,13 @@ flags from Stage 1:
   - `caller_mcp_attach_verification`: whether the driver synchronously verifies
     caller-declared `mcp_servers` attachment before a turn runs (`true` on
     `codex-app` and `claude-wire`; `false` on `agy-acp`, `grok-acp`, and
-    `zcode-app`; `TASK-153`). From `TASK-165` (`EPIC-042`, `ADR-006` Decision
+    `zcode-app`; `TASK-153`). Under `TASK-165` (`EPIC-042`, `ADR-006` Decision
     3), omitting `require_mcp_attach_verification` (or passing JSON `null`)
     defaults to this capability flag (`true` on `codex-app` and `claude-wire`;
     `false` with `effective_settings.mcp_servers.evidence = "unverified"` on
     `agy-acp`, `grok-acp`, and `zcode-app`), while explicit `true` continues to
     fail closed with `501 DRIVER_UNSUPPORTED` on drivers where this flag is
-    `false` (Section 13.6; *Implementing Task: `TASK-165` / `EPIC-042`*).
+    `false` (Section 13.6).
   - `minimum_version`: optional minimum verified provider CLI version string
     (strict `MAJOR.MINOR.PATCH` floor; `null` until end-to-end live driver
     verification passes; `DriverBinaryIdentity.qualified` is `true` when the
@@ -645,7 +645,7 @@ Keychain refusal, and redacted diagnostics).*
   inherited `AQUARIUM_CONTEXT` unless supplied by the session specification,
   reject `DOLGORAE_*` overrides, and strip the active provider's own
   authentication and endpoint override variables while preserving
-  OS/`HOME`/`PATH`/keychain variables needed for OAuth logins. From `TASK-163`
+  OS/`HOME`/`PATH`/keychain variables needed for OAuth logins. Under `TASK-163`
   (`EPIC-042`, `ADR-006` Decision 1; replacing the earlier shared 7-key
   denylist across all drivers), each driver strips only its own provider
   overrides (`codex-app`: `OPENAI_API_KEY`; `claude-wire`: `ANTHROPIC_API_KEY`,
@@ -656,8 +656,7 @@ Keychain refusal, and redacted diagnostics).*
   containing `_OAUTH_` or ending in `_BASE_URL`, and `BIGMODEL_*_BASE_URL`)
   so unrelated provider API keys and developer runtime variables (such as
   `NODE_OPTIONS`, `VERCEL_OIDC_TOKEN`, `AI_GATEWAY_API_KEY`, `ZAI_API_KEY`, and
-  `GLM_API_KEY`) remain available to child workspace commands (*Implementing
-  Task: `TASK-163` / `EPIC-042`*).
+  `GLM_API_KEY`) remain available to child workspace commands.
 - **Host-supplied provider credentials (`ADR-005`, `TASK-149`)**: the ZCode
   app-server does not log itself in and asks its host for the subscription key.
   `driver-zcode-app` is the only driver that may read a provider credential, under
@@ -671,7 +670,7 @@ Keychain refusal, and redacted diagnostics).*
     after a `codesign` check that pins its identifier and Team ID. The check is a
     sanity check with a TOCTOU gap, not a trust boundary. It verifies the bundle
     before the bundled provider catalog, decryption helper, or bundled launcher
-    is used (*Implementing Task: `TASK-164` / `EPIC-042`*: caches a verified
+    is used (`TASK-164`, `EPIC-042`: caches a verified
     content-hashed bundle fingerprint—canonical `bundle.root` plus content
     SHA-256 digests of `executable`, `catalog`, `keyring_module`, and
     `zcode.cjs`—in memory on `ZcodeAppDriver` across `probe()`,
@@ -683,15 +682,14 @@ Keychain refusal, and redacted diagnostics).*
     reports the driver as unavailable. `enc:v1:`, `enc:v2:env:`, and unknown
     `enc:` formats are refused.
   - A program named by `DOLGORAE_ZCODE_BIN` replaces only the launched command
-    and runs without a signature check on that override executable. From
-    `TASK-164` (*Implementing Task: `TASK-164` / `EPIC-042`*, `ADR-006` Decision
-    2), setting `DOLGORAE_ZCODE_BIN` accepts only plaintext Coding Plan
-    credentials (such as offline test fixtures) and refuses `enc:v2:os:` macOS
-    Keychain decryption fail closed inside `read_key()` on every credential
-    resolution (session start, resume, and mid-session re-authentication) before
-    spawning the helper with a classified `auth` error
-    (`native_code = "override_keychain_disallowed"`) and no bypass variable;
-    signed custom bundles use `DOLGORAE_ZCODE_APP_BUNDLE`.
+    and runs without a signature check on that override executable (`TASK-164`,
+    `EPIC-042`, `ADR-006` Decision 2). Setting `DOLGORAE_ZCODE_BIN` accepts only
+    plaintext Coding Plan credentials (such as offline test fixtures) and
+    refuses `enc:v2:os:` macOS Keychain decryption fail closed inside
+    `read_key()` on every credential resolution (session start, resume, and
+    mid-session re-authentication) before spawning the helper with a classified
+    `auth` error (`native_code = "override_keychain_disallowed"`) and no bypass
+    variable; signed custom bundles use `DOLGORAE_ZCODE_APP_BUNDLE`.
   - The credential travels only over private pipes. Dolgorae never writes it to
     `argv`, environment variables, files, logs, events, errors, SQLite, or
     artifacts. This promise does not cover ZCode's own files. ZCode keeps a log of
@@ -702,23 +700,23 @@ Keychain refusal, and redacted diagnostics).*
     failing helper step returns a fixed allowlisted error classification and
     text, and helper `stderr` / `stdout` bytes are never forwarded into errors,
     logs, or events (because no `PlanKey` exists yet when initial Keychain
-    decryption fails). For the ZCode app-server subprocess, from `TASK-164`
-    (*Implementing Task: `TASK-164` / `EPIC-042`*, `ADR-006` Decision 2),
-    newline-framed app-server `stderr` (`<= 8 KiB` tail, discarding lines
-    exceeding `64 KiB` or any text whose safe redaction cannot be assured whole)
-    is scrubbed (`"<redacted>"`) against all session secrets—active and dropped
-    `PlanKey` values in `KeyHolder`, `DOLGORAE_ACTOR_TOKEN`, and all non-empty
-    `spec.mcp_servers[*].env` values (covering raw values, non-empty line
-    components of multi-line values, and their JSON-escaped string forms)—before
-    retention so startup or runtime crashes surface non-secret diagnostics
-    without violating Section 13.6 secret protection.
+    decryption fails). For the ZCode app-server subprocess (`TASK-164`,
+    `EPIC-042`, `ADR-006` Decision 2), newline-framed app-server `stderr`
+    (`<= 8 KiB` tail, discarding lines exceeding `64 KiB` or any text whose safe
+    redaction cannot be assured whole) is scrubbed (`"<redacted>"`) against all
+    session secrets—active and dropped `PlanKey` values in `KeyHolder`,
+    `DOLGORAE_ACTOR_TOKEN`, and all non-empty `spec.mcp_servers[*].env` values
+    (covering raw values, non-empty line components of multi-line values, and
+    their JSON-escaped string forms)—before retention so startup or runtime
+    crashes surface non-secret diagnostics without violating Section 13.6 secret
+    protection.
   - The active credential is used for authentication only until the session
     closes or the provider rejects it; rejected keys stop being used for
     authentication immediately. Only the driver's own zeroizing buffers are
     overwritten on drop; copies in JSON and I/O buffers are not covered.
-  - The driver removes the credential from provider text. From `TASK-164`
-    (*Implementing Task: `TASK-164` / `EPIC-042`*, `ADR-006` Decision 2;
-    replacing earlier blanket post-drop error withholding), `driver-zcode-app`
+  - The driver removes the credential from provider text (`TASK-164`,
+    `EPIC-042`, `ADR-006` Decision 2; replacing earlier blanket post-drop error
+    withholding): `driver-zcode-app`
     retains a bounded, deduplicated, zeroizing in-memory redaction-only history
     of up to 8 rejected keys alongside the active key until session close
     (failing closed with a classified `auth` error rather than evicting if >8
@@ -810,15 +808,15 @@ Keychain refusal, and redacted diagnostics).*
     2 as all-`false` and `"evidence": "unverified"` (`required: true` stays
     fail-closed without retrying; residual saved user permission grants and
     file-backed OAuth isolation are tracked in `DF-V2-008`).
-  - On ZCode (`0.18.4`; broadened to strict 3-part SemVer `>= 0.18.4, < 0.19.0`
-    in `TASK-164` / `EPIC-042`), `driver-zcode-app` sends an exact `toolAllowlist`
+  - On ZCode (strict 3-part SemVer `>= 0.18.4, < 0.19.0`, `TASK-164` /
+    `EPIC-042`), `driver-zcode-app` sends an exact `toolAllowlist`
     only when nothing but read and search tools remains and no MCP server is
     injected, because ZCode runs every tool that an allowlist names without asking
     for approval. When `Write`, `Edit`, or another tool that needs approval
     remains, or when the mailbox server or any caller-declared `mcp_servers` entry
     is injected, it sends a `toolDenylist` instead, which is enforced only with
-    `config_isolation` on characterized `0.18.x` releases (`0.18.4` prior to
-    `TASK-164`; strict SemVer `>= 0.18.4, < 0.19.0` from `TASK-164`). Across
+    `config_isolation` on characterized `0.18.x` releases (strict SemVer
+    `>= 0.18.4, < 0.19.0`). Across
     all patch-compatible `toolDenylist` sessions, assuming that `0.18.x` patch
     releases preserve the characterized 23-tool built-in catalog is an explicit
     bounded residual risk (`toolCount` arrives only after the first turn starts,
@@ -842,10 +840,9 @@ Keychain refusal, and redacted diagnostics).*
     is refused with `DRIVER_UNSUPPORTED` whenever the session is read-only,
     carries a `write_scope` constraint, or carries a non-empty `read_roots`
     constraint, because ZCode would restore or delete workspace files without
-    asking for approval (prior to `TASK-164`, unconstrained `workspace_write`
-    sessions also refused `/rewind` and `/fork`; from `TASK-164`, unconstrained
-    `workspace_write` sessions with no `write_scope` and empty `read_roots`
-    allow them). ZCode
+    asking for approval; unconstrained `workspace_write` sessions with no
+    `write_scope` and empty `read_roots` allow `/rewind` and `/fork`
+    (`TASK-164`). ZCode
     also approves `Write` and `Edit` under `.zcode/workflow-drafts` in the
     workspace by itself, so every read-only session starts without these two
     tools.
@@ -1022,20 +1019,19 @@ capability-aware `Option<bool>` smart default).*
   injects the session's composed `AQUARIUM_CONTEXT` into every
   `McpServerInjection.env` entry (overwriting any caller-supplied
   `AQUARIUM_CONTEXT` key).
-- **Attachment verification, opt-in unverified forwarding, and sandbox
+- **Attachment verification, unverified launch-time forwarding, and sandbox
   metadata**:
   - If the driver does not support MCP injection (`!mcp_injection_supported()`),
     session creation always fails pre-spawn with `501 DRIVER_UNSUPPORTED`,
     regardless of `require_mcp_attach_verification`.
-  - When `require_mcp_attach_verification` is explicitly `true` (or omitted
-    prior to `TASK-165`), drivers with
+  - When `require_mcp_attach_verification` is explicitly `true`, drivers with
     `supports_caller_mcp_attach_verification() == false` (`agy-acp`, `grok-acp`,
     `zcode-app`) fail closed pre-spawn with `501 DRIVER_UNSUPPORTED`, and any
     session whose post-handshake `effective_settings.mcp_servers.evidence` is
     `"unverified"` fails with `501 DRIVER_UNSUPPORTED` before a turn runs.
   - When `require_mcp_attach_verification` resolves to `false` (explicit
-    `false`, or omitted / `null` on async-MCP drivers from `TASK-165`;
-    *Implementing Task: `TASK-165` / `EPIC-042`*), drivers that support MCP
+    `false`, or omitted / `null` on async-MCP drivers; `TASK-165` / `EPIC-042`),
+    drivers that support MCP
     injection without synchronous attach verification (`agy-acp`, `grok-acp`,
     `zcode-app`) launch and forward `mcp_servers`
     (including injected `AQUARIUM_CONTEXT`) onto their session-open wire
@@ -1064,8 +1060,8 @@ capability-aware `Option<bool>` smart default).*
   there (or when `tool_surface` is omitted), attaching a caller-declared MCP
   server does **not** downgrade `write_scope`, `network_access`, or
   `tool_surface` to `"evidence": "unverified"` or fail `required: true`, with
-  one characterized exception on `zcode-app` `0.18.x` (`0.18.4` prior to
-  `TASK-164`; `>= 0.18.4, < 0.19.0` from `TASK-164`, per `ADR-002` Decision 5,
+  one characterized exception on `zcode-app` `0.18.x` (strict SemVer
+  `>= 0.18.4, < 0.19.0`, `TASK-164`, per `ADR-002` Decision 5,
   `ADR-005` Decision 9, and `ADR-006` Decision 2): non-empty `mcp_servers`
   switches ZCode tool filtering
   from `ToolList::Allow` to `ToolList::Deny`, so enforced (`required: true`)
@@ -1454,11 +1450,10 @@ D31, and D35).
   (returning `[]` when none were supplied or for sessions created before
   `SCHEMA_VERSION = 2`). All existing response fields remain unchanged.
 - **MCP `SessionSnapshot` parity (`ADR-006` Decision 4, amending `ADR-003`
-  D11 / R3-17; *Implementing Task: `TASK-165` / `EPIC-042`*)**: From `TASK-165`,
-  External Host and Scoped Actor MCP session and wait tools return the full
-  `SessionSnapshot` (including `context_refs`) identically to HTTP
-  `/v2/sessions*` and CLI `dolgorae session *` (prior to `TASK-165`, MCP tool
-  results omitted `context_refs` under `R3-17`). `ADR-003` D11 remains enforced
+  D11 / R3-17; `TASK-165` / `EPIC-042`)**: External Host and Scoped Actor MCP
+  session and wait tools return the full `SessionSnapshot` (including
+  `context_refs`) identically to HTTP `/v2/sessions*` and CLI
+  `dolgorae session *`. `ADR-003` D11 remains enforced
   on Dolgorae-authored inputs and direct provider requests (prompts, role
   instructions, digests, idempotency keys, and Dolgorae-initiated outbound
   provider API requests never carry correlation references), while Scoped Actor

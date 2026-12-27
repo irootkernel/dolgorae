@@ -301,7 +301,7 @@ fn create_req(ws: &Path, parent: Option<String>) -> CreateSessionRequest {
         context_refs: vec!["aq:podway:task:t129".to_owned()],
         constraints: SessionConstraints::default(),
         mcp_servers: Vec::new(),
-        require_mcp_attach_verification: true,
+        require_mcp_attach_verification: None,
     }
 }
 

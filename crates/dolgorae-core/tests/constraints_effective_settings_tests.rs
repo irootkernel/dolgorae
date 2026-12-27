@@ -338,7 +338,7 @@ fn base_req(ws: &Path, driver: &str, access: AccessMode) -> CreateSessionRequest
         context_refs: Vec::new(),
         constraints: SessionConstraints::default(),
         mcp_servers: Vec::new(),
-        require_mcp_attach_verification: true,
+        require_mcp_attach_verification: None,
     }
 }
 
@@ -1440,15 +1440,16 @@ async fn task126_core_caller_mcp_validation_attach_scoped_actor_and_zero_secret_
     {
         let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
         r.mcp_servers = vec![valid_entry.clone()];
+        r.require_mcp_attach_verification = Some(true);
         let err = engine
             .create_session(&CallerContext::ExternalHost, r)
             .await
-            .expect_err("no attach verification");
+            .expect_err("explicit true without attach verification");
         assert_eq!(err.code, ErrorCode::DriverUnsupported);
         assert_eq!(
             drv_no_attach_ver.starts.load(Ordering::SeqCst),
             0,
-            "driver without caller MCP attach verification must fail 501 before spawning child"
+            "driver without caller MCP attach verification must fail 501 before spawning child when explicitly required"
         );
     }
     {
@@ -3260,23 +3261,39 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
     let ws = TestTempDir::new("core-t153-ws");
     let secret = "CORE_T153_SECRET_SENTINEL_7e1c9d";
 
-    // Serde strict-bool validation on CreateSessionRequest: omitted -> true, false -> false,
-    // explicit null or non-boolean -> error.
+    // Serde nullable-bool validation on CreateSessionRequest (TASK-165):
+    // omitted or explicit null -> None (omitted on serialize),
+    // true -> Some(true), false -> Some(false), non-boolean non-null -> error.
     let omitted: CreateSessionRequest = serde_json::from_value(serde_json::json!({
         "workspace": ws.path(),
         "driver": "drv-noattach"
     }))
-    .expect("omitted require_mcp_attach_verification defaults to true");
-    assert!(omitted.require_mcp_attach_verification);
+    .expect("omitted require_mcp_attach_verification defaults to None");
+    assert_eq!(omitted.require_mcp_attach_verification, None);
+    let reencoded = serde_json::to_value(&omitted).expect("serialize omitted");
+    assert!(reencoded.get("require_mcp_attach_verification").is_none());
+    let explicit_null: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+        "workspace": ws.path(),
+        "driver": "drv-noattach",
+        "require_mcp_attach_verification": null
+    }))
+    .expect("null require_mcp_attach_verification deserializes as None");
+    assert_eq!(explicit_null.require_mcp_attach_verification, None);
+    let explicit_true: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+        "workspace": ws.path(),
+        "driver": "drv-noattach",
+        "require_mcp_attach_verification": true
+    }))
+    .expect("explicit true deserializes");
+    assert_eq!(explicit_true.require_mcp_attach_verification, Some(true));
     let explicit_false: CreateSessionRequest = serde_json::from_value(serde_json::json!({
         "workspace": ws.path(),
         "driver": "drv-noattach",
         "require_mcp_attach_verification": false
     }))
     .expect("explicit false deserializes");
-    assert!(!explicit_false.require_mcp_attach_verification);
+    assert_eq!(explicit_false.require_mcp_attach_verification, Some(false));
     for bad in [
-        serde_json::Value::Null,
         serde_json::json!("false"),
         serde_json::json!(1),
         serde_json::json!([]),
@@ -3288,7 +3305,7 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
         }));
         assert!(
             res.is_err(),
-            "non-boolean require_mcp_attach_verification must fail deserialization"
+            "non-boolean non-null require_mcp_attach_verification must fail deserialization"
         );
     }
 
@@ -3387,30 +3404,31 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
         ]),
     };
 
-    // 1. Default require_mcp_attach_verification=true still fails pre-spawn with 501.
+    // 1. Explicit require_mcp_attach_verification=Some(true) fails pre-spawn with 501.
     {
         let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
         r.mcp_servers = vec![entry.clone()];
+        r.require_mcp_attach_verification = Some(true);
         let err = engine
             .create_session(&CallerContext::ExternalHost, r)
             .await
-            .expect_err("default fail-closed");
+            .expect_err("explicit true fail-closed");
         assert_eq!(err.code, ErrorCode::DriverUnsupported);
         assert_eq!(drv_noattach.starts.load(Ordering::SeqCst), 0);
     }
 
-    // 2. Opt-in require_mcp_attach_verification=false forwards on drv-noattach and preserves
+    // 2. Omitted / None on drv-noattach smart-defaults to false, forwards, and preserves
     //    SettingEvidence::Unverified + AQUARIUM_CONTEXT overwrite + zero secret leak.
     let snap = {
         let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
         r.approval_policy = Some(ApprovalPolicy::AutoDeny);
         r.context_refs = vec!["aq:doksuri:task:t153".into()];
         r.mcp_servers = vec![entry.clone()];
-        r.require_mcp_attach_verification = false;
+        r.require_mcp_attach_verification = None;
         engine
             .create_session(&CallerContext::ExternalHost, r)
             .await
-            .expect("opt-in unverified forward succeeds")
+            .expect("smart-default unverified forward succeeds")
     };
     assert_eq!(drv_noattach.starts.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -3453,7 +3471,7 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
     {
         let mut r = base_req(ws.path(), "drv-unv-null", AccessMode::ReadOnly);
         r.mcp_servers = vec![entry.clone()];
-        r.require_mcp_attach_verification = false;
+        r.require_mcp_attach_verification = Some(false);
         let s = engine
             .create_session(&CallerContext::ExternalHost, r)
             .await
@@ -3469,21 +3487,27 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
         );
     }
 
-    // 4. Observed attach failures on verifying drivers STAY fail-closed (501) even when
-    //    require_mcp_attach_verification=false.
+    // 4. Observed attach failures on verifying drivers STAY fail-closed (501) across
+    //    None (smart-default true), Some(true), and Some(false).
     for (drv_id, drv) in [
         ("drv-reported-fail", &drv_reported_fail),
         ("drv-reported-missing", &drv_reported_missing),
     ] {
-        let mut r = base_req(ws.path(), drv_id, AccessMode::ReadOnly);
-        r.mcp_servers = vec![entry.clone()];
-        r.require_mcp_attach_verification = false;
-        let err = engine
-            .create_session(&CallerContext::ExternalHost, r)
-            .await
-            .expect_err("observed attach failure must stay fail-closed");
-        assert_eq!(err.code, ErrorCode::DriverUnsupported, "driver={drv_id}");
-        assert_eq!(drv.closes.load(Ordering::SeqCst), 1, "driver={drv_id}");
+        for flag in [None, Some(true), Some(false)] {
+            let mut r = base_req(ws.path(), drv_id, AccessMode::ReadOnly);
+            r.mcp_servers = vec![entry.clone()];
+            r.require_mcp_attach_verification = flag;
+            let err = engine
+                .create_session(&CallerContext::ExternalHost, r)
+                .await
+                .expect_err("observed attach failure must stay fail-closed");
+            assert_eq!(
+                err.code,
+                ErrorCode::DriverUnsupported,
+                "driver={drv_id} flag={flag:?}"
+            );
+        }
+        assert_eq!(drv.closes.load(Ordering::SeqCst), 3, "driver={drv_id}");
     }
 
     // 5. Unconditional guards remain enforced when require_mcp_attach_verification=false:
@@ -3494,7 +3518,7 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
     {
         let mut r = base_req(ws.path(), "drv-nomcp", AccessMode::ReadOnly);
         r.mcp_servers = vec![entry.clone()];
-        r.require_mcp_attach_verification = false;
+        r.require_mcp_attach_verification = Some(false);
         let err = engine
             .create_session(&CallerContext::ExternalHost, r)
             .await
@@ -3507,7 +3531,7 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
         let mut bad = entry.clone();
         bad.name = INTERNAL_MAILBOX_MCP_SERVER.into();
         r.mcp_servers = vec![bad];
-        r.require_mcp_attach_verification = false;
+        r.require_mcp_attach_verification = Some(false);
         let err = engine
             .create_session(&CallerContext::ExternalHost, r)
             .await
@@ -3529,7 +3553,7 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
         let mut scoped_req = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
         scoped_req.parent_session_id = Some(parent.session_id);
         scoped_req.mcp_servers = vec![entry.clone()];
-        scoped_req.require_mcp_attach_verification = false;
+        scoped_req.require_mcp_attach_verification = Some(false);
         let err = engine
             .create_session(&CallerContext::ScopedActor(scope), scoped_req)
             .await
@@ -3539,7 +3563,7 @@ async fn task153_opt_in_unverified_caller_mcp_forwarding_and_fail_closed_invaria
     {
         let mut r = base_req(ws.path(), "drv-noattach", AccessMode::ReadOnly);
         r.mcp_servers = vec![entry];
-        r.require_mcp_attach_verification = false;
+        r.require_mcp_attach_verification = Some(false);
         r.constraints.tool_surface = Some(Constraint {
             value: ToolSurfaceConstraint {
                 native_tools: NativeToolGroup::WorkspaceFiles,

@@ -180,7 +180,7 @@ fn create_req(ws: &Path) -> CreateSessionRequest {
         context_refs: Vec::new(),
         constraints: Default::default(),
         mcp_servers: Vec::new(),
-        require_mcp_attach_verification: true,
+        require_mcp_attach_verification: None,
     }
 }
 
@@ -3427,8 +3427,8 @@ async fn task153_http_require_mcp_attach_verification_and_capabilities() {
         json!(false)
     );
 
-    // 2. Explicit JSON null and non-boolean values fail closed with 400 BAD_REQUEST.
-    for bad_val in [json!(null), json!("false"), json!(0), json!({})] {
+    // 2. Non-boolean, non-null values fail closed with 400 BAD_REQUEST.
+    for bad_val in [json!("false"), json!(0), json!({})] {
         let payload = serde_json::to_string(&json!({
             "workspace": ws.path(),
             "driver": "drv-unverified",
@@ -3449,21 +3449,15 @@ async fn task153_http_require_mcp_attach_verification_and_capabilities() {
         assert_eq!(body["error"]["code"], "BAD_REQUEST");
     }
 
-    // 3. Omitted and explicit true fail with 501 DRIVER_UNSUPPORTED on drv-unverified.
-    for req_body in [
-        json!({
-            "workspace": ws.path(),
-            "driver": "drv-unverified",
-            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }]
-        }),
-        json!({
+    // 3. Explicit true fails with 501 DRIVER_UNSUPPORTED on drv-unverified.
+    {
+        let payload = serde_json::to_string(&json!({
             "workspace": ws.path(),
             "driver": "drv-unverified",
             "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
             "require_mcp_attach_verification": true
-        }),
-    ] {
-        let payload = serde_json::to_string(&req_body).unwrap();
+        }))
+        .unwrap();
         let (st, body) = raw_http(
             &sock,
             &format!(
@@ -3475,6 +3469,46 @@ async fn task153_http_require_mcp_attach_verification_and_capabilities() {
         .await;
         assert_eq!(st, 501, "body={body}");
         assert_eq!(body["error"]["code"], "DRIVER_UNSUPPORTED");
+    }
+
+    // 3b. Omitted and explicit null smart-default to false on drv-unverified.
+    for req_body in [
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-unverified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }]
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-unverified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": null
+        }),
+    ] {
+        let payload = serde_json::to_string(&req_body).unwrap();
+        let (st, snap) = raw_http(
+            &sock,
+            &format!(
+                "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(st, 201, "snap={snap}");
+        assert_eq!(
+            snap["effective_settings"]["mcp_servers"]["evidence"],
+            "unverified"
+        );
+        let sid = snap["session_id"].as_str().unwrap();
+        let (dst, _) = raw_http(
+            &sock,
+            &format!(
+                "DELETE /v2/sessions/{sid} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(dst, 200);
     }
 
     // 4. Explicit false forwards on drv-unverified and reports evidence="unverified".
@@ -3537,25 +3571,46 @@ async fn task153_http_require_mcp_attach_verification_and_capabilities() {
     assert_eq!(st_scoped, 403);
     assert_eq!(body_scoped["error"]["code"], "FORBIDDEN_SCOPE");
 
-    // 6. Observed attach failure on verifying driver STILL returns 501 with flag=false.
-    let fail_payload = serde_json::to_string(&json!({
-        "workspace": ws.path(),
-        "driver": "drv-verified",
-        "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
-        "require_mcp_attach_verification": false
-    }))
-    .unwrap();
-    let (st_fail, body_fail) = raw_http(
-        &sock,
-        &format!(
-            "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            fail_payload.len(),
-            fail_payload
-        ),
-    )
-    .await;
-    assert_eq!(st_fail, 501, "body_fail={body_fail}");
-    assert_eq!(body_fail["error"]["code"], "DRIVER_UNSUPPORTED");
+    // 6. Observed attach failure on verifying driver STILL returns 501 across
+    //    omitted, null, true, and false.
+    for fail_body in [
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-verified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }]
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-verified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": null
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-verified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": true
+        }),
+        json!({
+            "workspace": ws.path(),
+            "driver": "drv-verified",
+            "mcp_servers": [{ "name": "docs", "command": "/bin/echo" }],
+            "require_mcp_attach_verification": false
+        }),
+    ] {
+        let fail_payload = serde_json::to_string(&fail_body).unwrap();
+        let (st_fail, body_fail) = raw_http(
+            &sock,
+            &format!(
+                "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                fail_payload.len(),
+                fail_payload
+            ),
+        )
+        .await;
+        assert_eq!(st_fail, 501, "body_fail={body_fail}");
+        assert_eq!(body_fail["error"]["code"], "DRIVER_UNSUPPORTED");
+    }
 
     srv.stop().await;
 }

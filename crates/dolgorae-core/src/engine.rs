@@ -742,15 +742,16 @@ impl CoreEngine {
         check_read_roots_driver_support(&driver_id, caps.features.read_roots, &req.constraints)?;
         dolgorae_spi::validate_caller_mcp_servers(&req.mcp_servers)
             .map_err(CoreError::bad_request)?;
+        let require_attach_verify = req
+            .require_mcp_attach_verification
+            .unwrap_or_else(|| driver.supports_caller_mcp_attach_verification());
         if !req.mcp_servers.is_empty() {
             if !caps.mcp_injection_supported() {
                 return Err(CoreError::driver_unsupported(format!(
                     "driver '{driver_id}' does not support caller-supplied MCP servers"
                 )));
             }
-            if req.require_mcp_attach_verification
-                && !driver.supports_caller_mcp_attach_verification()
-            {
+            if require_attach_verify && !driver.supports_caller_mcp_attach_verification() {
                 return Err(CoreError::driver_unsupported(format!(
                     "driver '{driver_id}' does not support caller-supplied MCP server attach verification"
                 )));
@@ -881,7 +882,7 @@ impl CoreEngine {
             driver_session.effective_settings(),
             &req.constraints,
             &req.mcp_servers,
-            req.require_mcp_attach_verification,
+            require_attach_verify,
             &canon_ws_str,
             model.as_deref(),
             effort.as_deref(),

@@ -111,7 +111,7 @@ fn validate_string_bounds(
     {
         push_error(
             errors,
-            format!("{path}: string length is less than minLength {min_len}"),
+            format!("{path}: string length {char_len} is less than minLength {min_len}"),
         );
     }
     if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
@@ -119,7 +119,7 @@ fn validate_string_bounds(
     {
         push_error(
             errors,
-            format!("{path}: string length exceeds maxLength {max_len}"),
+            format!("{path}: string length {char_len} exceeds maxLength {max_len}"),
         );
     }
 }
@@ -130,7 +130,10 @@ fn validate_number_bounds(
     path: &str,
     errors: &mut Vec<String>,
 ) {
-    let Some(n) = instance.as_f64() else {
+    let Some(num) = instance.as_number() else {
+        return;
+    };
+    let Some(n) = num.as_f64() else {
         return;
     };
     if !n.is_finite() {
@@ -139,19 +142,22 @@ fn validate_number_bounds(
     if let Some(min) = obj.get("minimum").and_then(Value::as_f64)
         && n < min
     {
-        push_error(errors, format!("{path}: value is less than minimum {min}"));
+        push_error(
+            errors,
+            format!("{path}: value {num} is less than minimum {min}"),
+        );
     }
     if let Some(max) = obj.get("maximum").and_then(Value::as_f64)
         && n > max
     {
-        push_error(errors, format!("{path}: value exceeds maximum {max}"));
+        push_error(errors, format!("{path}: value {num} exceeds maximum {max}"));
     }
     if let Some(ex_min) = obj.get("exclusiveMinimum").and_then(Value::as_f64)
         && n <= ex_min
     {
         push_error(
             errors,
-            format!("{path}: value must be > exclusiveMinimum {ex_min}"),
+            format!("{path}: value {num} must be > exclusiveMinimum {ex_min}"),
         );
     }
     if let Some(ex_max) = obj.get("exclusiveMaximum").and_then(Value::as_f64)
@@ -159,7 +165,7 @@ fn validate_number_bounds(
     {
         push_error(
             errors,
-            format!("{path}: value must be < exclusiveMaximum {ex_max}"),
+            format!("{path}: value {num} must be < exclusiveMaximum {ex_max}"),
         );
     }
     if let Some(div) = obj.get("multipleOf").and_then(Value::as_f64)
@@ -168,7 +174,10 @@ fn validate_number_bounds(
     {
         let ratio = n / div;
         if !ratio.is_finite() || (ratio - ratio.round()).abs() > 1e-9 {
-            push_error(errors, format!("{path}: value is not a multiple of {div}"));
+            push_error(
+                errors,
+                format!("{path}: value {num} is not a multiple of {div}"),
+            );
         }
     }
 }
@@ -188,7 +197,10 @@ fn validate_object_constraints(
     {
         push_error(
             errors,
-            format!("{path}: object property count is less than minProperties {min_props}"),
+            format!(
+                "{path}: object property count {} is less than minProperties {min_props}",
+                inst_obj.len()
+            ),
         );
     }
     if let Some(max_props) = obj.get("maxProperties").and_then(Value::as_u64)
@@ -196,7 +208,10 @@ fn validate_object_constraints(
     {
         push_error(
             errors,
-            format!("{path}: object property count exceeds maxProperties {max_props}"),
+            format!(
+                "{path}: object property count {} exceeds maxProperties {max_props}",
+                inst_obj.len()
+            ),
         );
     }
     if let Some(req) = obj.get("required").and_then(Value::as_array) {
@@ -265,7 +280,10 @@ fn validate_array_constraints(
     {
         push_error(
             errors,
-            format!("{path}: array length is less than minItems {min_items}"),
+            format!(
+                "{path}: array length {} is less than minItems {min_items}",
+                inst_arr.len()
+            ),
         );
     }
     if let Some(max_items) = obj.get("maxItems").and_then(Value::as_u64)
@@ -273,7 +291,10 @@ fn validate_array_constraints(
     {
         push_error(
             errors,
-            format!("{path}: array length exceeds maxItems {max_items}"),
+            format!(
+                "{path}: array length {} exceeds maxItems {max_items}",
+                inst_arr.len()
+            ),
         );
     }
     if obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
@@ -336,7 +357,9 @@ fn validate_combinators(
         if match_count != 1 {
             push_error(
                 errors,
-                format!("{path}: value must match exactly one oneOf schema"),
+                format!(
+                    "{path}: value must match exactly one schema in oneOf (matched {match_count})"
+                ),
             );
         }
     }
@@ -450,36 +473,67 @@ mod tests {
         assert!(validate_json_schema(&json!({"enum": [5, "x"]}), &json!(5.0)).validated);
         assert!(!validate_json_schema(&json!({"uniqueItems": true}), &json!([1, 1.0])).validated);
 
-        // String minLength / maxLength negative + F4 zero instance number leak
-        let s_min = validate_json_schema(&json!({"type": "string", "minLength": 4}), &json!("abc"));
+        // String minLength / maxLength report observed length without echoing raw contents.
+        let canary = "CANARY_SECRET_XYZ_987";
+        let s_min =
+            validate_json_schema(&json!({"type": "string", "minLength": 25}), &json!(canary));
         assert!(!s_min.validated);
-        assert!(!s_min.errors[0].contains('3'));
-        let s_max = validate_json_schema(&json!({"type": "string", "maxLength": 2}), &json!("abc"));
+        assert!(s_min.errors[0].contains("21") && s_min.errors[0].contains("25"));
+        assert!(!s_min.errors[0].contains(canary));
+        let s_max =
+            validate_json_schema(&json!({"type": "string", "maxLength": 5}), &json!(canary));
         assert!(!s_max.validated);
-        assert!(!s_max.errors[0].contains('3'));
+        assert!(s_max.errors[0].contains("21") && s_max.errors[0].contains("5"));
+        assert!(!s_max.errors[0].contains(canary));
+        let const_str = validate_json_schema(&json!({"const": "expected"}), &json!(canary));
+        assert!(!const_str.validated && !const_str.errors[0].contains(canary));
+        let enum_str = validate_json_schema(&json!({"enum": ["a", "b"]}), &json!(canary));
+        assert!(!enum_str.validated && !enum_str.errors[0].contains(canary));
 
-        // Number bounds & F2 unscaled multipleOf
+        // Number bounds & F2 unscaled multipleOf report exact observed numbers.
         let n_min = validate_json_schema(&json!({"minimum": 10}), &json!(7));
         assert!(!n_min.validated);
-        assert!(!n_min.errors[0].contains('7'));
+        assert!(n_min.errors[0].contains("value 7 is less than minimum 10"));
         let n_max = validate_json_schema(&json!({"maximum": 10}), &json!(17));
         assert!(!n_max.validated);
-        assert!(!n_max.errors[0].contains("17"));
-        assert!(!validate_json_schema(&json!({"exclusiveMinimum": 5}), &json!(5)).validated);
-        assert!(!validate_json_schema(&json!({"exclusiveMaximum": 5}), &json!(5)).validated);
+        assert!(n_max.errors[0].contains("value 17 exceeds maximum 10"));
+        let ex_min = validate_json_schema(&json!({"exclusiveMinimum": 5}), &json!(5));
+        assert!(!ex_min.validated);
+        assert!(ex_min.errors[0].contains("value 5 must be > exclusiveMinimum 5"));
+        let ex_max = validate_json_schema(&json!({"exclusiveMaximum": 5}), &json!(5));
+        assert!(!ex_max.validated);
+        assert!(ex_max.errors[0].contains("value 5 must be < exclusiveMaximum 5"));
         assert!(validate_json_schema(&json!({"multipleOf": 0.1}), &json!(0.3)).validated);
         assert!(!validate_json_schema(&json!({"multipleOf": 1}), &json!(1000000000.5)).validated);
         let mul_bad = validate_json_schema(&json!({"multipleOf": 3}), &json!(10));
         assert!(!mul_bad.validated);
-        assert!(!mul_bad.errors[0].contains("10"));
+        assert!(mul_bad.errors[0].contains("value 10 is not a multiple of 3"));
 
-        // Array & object length/property bounds
-        assert!(!validate_json_schema(&json!({"minItems": 2}), &json!([1])).validated);
-        assert!(!validate_json_schema(&json!({"maxItems": 1}), &json!([1, 2])).validated);
-        assert!(!validate_json_schema(&json!({"minProperties": 2}), &json!({"a": 1})).validated);
-        assert!(
-            !validate_json_schema(&json!({"maxProperties": 1}), &json!({"a": 1, "b": 2})).validated
+        // Integers beyond 2^53 preserve exact precision in error messages.
+        let big_max = validate_json_schema(&json!({"maximum": 100}), &json!(9007199254740993_i64));
+        assert!(!big_max.validated);
+        assert!(big_max.errors[0].contains("9007199254740993"));
+        assert!(!big_max.errors[0].contains("9007199254740992"));
+        let big_min = validate_json_schema(
+            &json!({"minimum": 10000000000000000_i64}),
+            &json!(9007199254740993_i64),
         );
+        assert!(!big_min.validated);
+        assert!(big_min.errors[0].contains("9007199254740993"));
+
+        // Array & object length/property bounds report observed counts.
+        let arr_min = validate_json_schema(&json!({"minItems": 2}), &json!([1]));
+        assert!(!arr_min.validated);
+        assert!(arr_min.errors[0].contains("array length 1 is less than minItems 2"));
+        let arr_max = validate_json_schema(&json!({"maxItems": 1}), &json!([1, 2]));
+        assert!(!arr_max.validated);
+        assert!(arr_max.errors[0].contains("array length 2 exceeds maxItems 1"));
+        let obj_min = validate_json_schema(&json!({"minProperties": 2}), &json!({"a": 1}));
+        assert!(!obj_min.validated);
+        assert!(obj_min.errors[0].contains("object property count 1 is less than minProperties 2"));
+        let obj_max = validate_json_schema(&json!({"maxProperties": 1}), &json!({"a": 1, "b": 2}));
+        assert!(!obj_max.validated);
+        assert!(obj_max.errors[0].contains("object property count 2 exceeds maxProperties 1"));
 
         // Combinators: allOf / anyOf / oneOf (0 matches & 2 matches) / not
         assert!(
@@ -496,19 +550,18 @@ mod tests {
             )
             .validated
         );
-        assert!(
-            !validate_json_schema(
-                &json!({"oneOf": [{"type": "integer"}, {"minimum": 1}]}),
-                &json!(5)
-            )
-            .validated
+        let one_of_two = validate_json_schema(
+            &json!({"oneOf": [{"type": "integer"}, {"minimum": 1}]}),
+            &json!(5),
         );
+        assert!(!one_of_two.validated);
+        assert!(one_of_two.errors[0].contains("(matched 2)"));
         let one_of_err = validate_json_schema(
             &json!({"oneOf": [{"const": "a"}, {"const": "b"}]}),
             &json!("c"),
         );
         assert!(!one_of_err.validated);
-        assert!(!one_of_err.errors[0].contains("matched 0"));
+        assert!(one_of_err.errors[0].contains("(matched 0)"));
 
         // L6: >2^53 integers must not collide under f64 coercion
         assert!(!json_values_equal(

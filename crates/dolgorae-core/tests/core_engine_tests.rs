@@ -547,7 +547,7 @@ fn base_create_req(workspace: &Path, driver: &str) -> CreateSessionRequest {
         context_refs: Vec::new(),
         constraints: Default::default(),
         mcp_servers: Vec::new(),
-        require_mcp_attach_verification: true,
+        require_mcp_attach_verification: None,
     }
 }
 

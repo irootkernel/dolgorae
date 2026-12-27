@@ -171,17 +171,22 @@ paths:
         than `allowed_mcp_servers`.
         External-host callers may also declare launch-time stdio `mcp_servers`
         (unknown fields, empty/padded/duplicate names, reserved `"dolgorae"`,
-        empty commands, invalid `env` keys, or explicit `null`/non-boolean
+        empty commands, invalid `env` keys, or non-boolean, non-`null`
         `require_mcp_attach_verification` fail with `400 BAD_REQUEST`; scoped
         actors fail with `403 FORBIDDEN_SCOPE`; missing MCP injection support,
-        unverified attachment when `require_mcp_attach_verification` is omitted
-        or `true`, or any observed attachment failure before the first turn
-        fails with `501 DRIVER_UNSUPPORTED`). Setting
-        `require_mcp_attach_verification: false` permits best-effort launch-time
-        forwarding on drivers without synchronous attach verification, reporting
-        `effective_settings.mcp_servers.evidence = "unverified"` (where
+        explicit `require_mcp_attach_verification: true` on drivers without
+        synchronous attach verification, or any observed attachment failure
+        before the first turn fails with `501 DRIVER_UNSUPPORTED`). Omitting
+        `require_mcp_attach_verification` or passing JSON `null` defaults to the
+        selected driver's `features.caller_mcp_attach_verification` capability
+        (`true` on `codex-app` and `claude-wire`; `false` on `agy-acp`,
+        `grok-acp`, and `zcode-app`, reporting
+        `effective_settings.mcp_servers.evidence = "unverified"` where
         `attached: true` means declared-and-forwarded and `tool_count: 0` means
-        unknown) while still failing closed on observed attach failures. MCP
+        unknown). Explicit `require_mcp_attach_verification: false` also permits
+        best-effort launch-time forwarding on async-MCP drivers while sync
+        drivers still run their native attach check (`provider_reported`,
+        failing closed on observed attach failures). MCP
         `env` values are never persisted in SQLite or returned in snapshots,
         events, or logs.
         Attached servers, tool counts, and `runs_outside_provider_sandbox` are
@@ -1472,10 +1477,11 @@ components:
       required: [value, evidence]
       description: >
         Effective caller-declared MCP server attachment report. Under
-        `evidence: "unverified"` (when the caller opts in with
-        `require_mcp_attach_verification: false` on a driver without synchronous
-        attach verification), `attached: true` indicates declared-and-forwarded
-        at launch and `tool_count: 0` indicates unknown tool count.
+        `evidence: "unverified"` (when `require_mcp_attach_verification`
+        resolves to `false` on a driver without synchronous attach
+        verification—either omitted/`null` or explicit `false`), `attached: true`
+        indicates declared-and-forwarded at launch and `tool_count: 0` indicates
+        unknown tool count.
       properties:
         value:
           oneOf:
@@ -1582,16 +1588,19 @@ components:
           items:
             $ref: "#/components/schemas/McpServerInjection"
         require_mcp_attach_verification:
-          type: boolean
-          default: true
+          type: [boolean, "null"]
           description: >
-            When true (default), reject caller-supplied `mcp_servers` with
-            `501 DRIVER_UNSUPPORTED` if the selected driver cannot synchronously
-            verify attachment before the first turn. When explicitly false,
-            allow launch-time forwarding with
-            `effective_settings.mcp_servers.evidence = "unverified"` while still
-            failing closed on observed attach failures. Strict boolean: explicit
-            `null` or non-boolean values fail with `400 BAD_REQUEST`.
+            When omitted or JSON `null`, defaults to the selected driver's
+            `features.caller_mcp_attach_verification` capability (`true` on
+            sync-verify drivers `codex-app` and `claude-wire`; `false` with
+            `effective_settings.mcp_servers.evidence = "unverified"` on
+            async-MCP drivers `agy-acp`, `grok-acp`, and `zcode-app`). Explicit
+            `true` rejects caller-supplied `mcp_servers` with
+            `501 DRIVER_UNSUPPORTED` when synchronous verification is
+            unsupported; explicit `false` forwards on async-MCP drivers while
+            sync drivers still run their native attach check (`provider_reported`,
+            failing closed on observed attach failures). Non-boolean, non-`null`
+            values fail with `400 BAD_REQUEST`.
 
     SessionSnapshot:
       type: object

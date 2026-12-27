@@ -393,7 +393,7 @@ pub async fn run_session_start(
         context_refs,
         constraints: Default::default(),
         mcp_servers: Vec::new(),
-        require_mcp_attach_verification: true,
+        require_mcp_attach_verification: None,
     };
     let snap: SessionSnapshot = client
         .post_json("/v2/sessions", &req)
@@ -2310,5 +2310,33 @@ mod tests {
         assert_eq!(closed["status"], "closed");
 
         daemon.stop().await;
+    }
+
+    #[test]
+    fn create_session_request_omits_none_require_mcp_attach_verification() {
+        let req = CreateSessionRequest {
+            workspace: PathBuf::from("/tmp/ws"),
+            driver: Some("mock-drv".to_owned()),
+            role: None,
+            inline_instructions: None,
+            parent_session_id: None,
+            model: None,
+            effort: None,
+            access: None,
+            approval_policy: None,
+            output_schema: None,
+            allow_delegation: false,
+            mailbox_tools: None,
+            policy: None,
+            context_refs: vec!["aq:podway:task:t165".to_owned()],
+            constraints: Default::default(),
+            mcp_servers: Vec::new(),
+            require_mcp_attach_verification: None,
+        };
+        let encoded = serde_json::to_value(&req).expect("serialize request");
+        assert!(encoded.get("require_mcp_attach_verification").is_none());
+        let decoded: CreateSessionRequest =
+            serde_json::from_value(encoded).expect("deserialize request");
+        assert_eq!(decoded.require_mcp_attach_verification, None);
     }
 }
