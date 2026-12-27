@@ -13,4 +13,4 @@ dossiers (`Detailed SOT`) created or adopted for active roadmap epics.
 
 ## Active Work Dossiers
 
-- [TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md](TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md): Detailed execution SOT for [EPIC-042](../roadmap/README.md#epic-042-phase-1-operational-containment-zcode-diagnostics-and-smart-mcp-defaults).
+- None currently active.

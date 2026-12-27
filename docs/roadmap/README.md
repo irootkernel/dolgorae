@@ -2380,9 +2380,8 @@ Single-consumer work dossier retired during closeout; `CHANGELOG.md`:
 
 ## EPIC-042: Phase 1 Operational Containment, ZCode Diagnostics, and Smart MCP Defaults
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-041`.
-Detailed SOT: [docs/todo/TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md](../todo/TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md).
 
 Goal: Deliver the Sync Window 1 (`M-04A`, target release `dolgorae v0.2.1`)
 Phase 1 P0 operational usability, ZCode debuggability and `0.18.x` patch
@@ -2592,3 +2591,52 @@ exemption; full `make test` passes inside isolated temporary homes without
 mutating `~/.dolgorae` or `~/.local/bin/dolgorae`; and the single-consumer
 dossier `docs/todo/TODO-PHASE1-P0-OPERATIONAL-REMEDIES.md` is retired during
 `EPIC-042` closeout.
+
+Canonical Outcomes:
+
+- **Per-driver environment scrubbing (`TASK-163`)**: deleted
+  `DENIED_API_KEY_ENV_VARS`, `is_denied_api_key_env`, and
+  `ChildEnvPolicy::apply_to_std` from `dolgorae-driver-runtime` (`1,971 / 2,000`
+  production lines), retired `DRIVER_RUNTIME_EXEMPT_PATTERN` in
+  `tools/check_v2_guards.py`, moved provider auth/endpoint override denylists
+  into all five Tier-1 drivers (preserving foreign keys and runtime variables),
+  and parameterized conformance Scenario 02 and CLI E2E checks.
+- **ZCode diagnostics, caching, Keychain guard, and `0.18.x` compatibility
+  (`TASK-164`, `F1` fix `31eaa48`)**: bounded newline-framed redacted
+  app-server `stderr` capture (`<= 8 KiB` tail, `> 64 KiB` lines discarded
+  whole) with fixed-text `decrypt.rs` errors preserved, rolling zeroizing
+  `PlanKey` history (cap `8`, fail-closed `Auth` past `8`), content-hashed
+  `BundleFingerprint` `codesign` cache, fail-closed `DOLGORAE_ZCODE_BIN` +
+  `enc:v2:os:` Keychain guard, strict 3-part SemVer `>= 0.18.4, < 0.19.0`
+  `ToolList::Deny` with secondary isolated empty-MCP `toolCount` check,
+  constrained-only `/rewind` and `/fork` refusal, and active/dropped `PlanKey`
+  scrubbing on provider-supplied `TextDelta`/`ToolActivity` `item_id` values
+  (`driver-zcode-app`: `4,849 / 5,000` production lines).
+- **Smart async-MCP defaults, MCP `context_refs` parity, and schema bounds
+  diagnostics (`TASK-165`)**: `CreateSessionRequest.require_mcp_attach_verification`
+  is `Option<bool>` (omitted/`null` resolves to driver capability while explicit
+  `true` fails `501` on async-MCP drivers and non-booleans fail `400`), all 8
+  External Host and Scoped Actor MCP snapshot/wait call sites return full
+  `SessionSnapshot.context_refs` (`dolgorae_turn_result` intentionally omits
+  `context_refs`; `D13` ambient isolation intact; narrowed `D11` discloses
+  Scoped Actor CLI forwarding), and `dolgorae-core/src/schema.rs` reports
+  non-secret observed lengths, counts, exact `serde_json::Number` values, and
+  `oneOf` match counts.
+
+Result: accepted by Master after confirming full `make test` and
+`make test-deploy` pass across commits `49e6dd1` (`TASK-163`), `cb5c877`
+(`TASK-164`), `e6eceae` (`TASK-165`), `31eaa48` (`F1` redaction fix,
+`Aquarium-Task: none`), and `cc854a0` (`deploy_live_agy_04` session isolation,
+`Aquarium-Task: none`). Verified `gaori run full` (`make test`, exit `0`,
+`80,191 ms`), `python3 tools/check_v2_guards.py` (`CORE GROUP 20,923 / 22,000`,
+`dolgorae-driver-runtime 1,971 / 2,000`, `driver-agy-acp 2,205 / 5,000`,
+`driver-claude-wire 2,201 / 5,000`, `driver-codex-app 2,019 / 5,000`,
+`driver-grok-acp 2,217 / 5,000`, `driver-zcode-app 4,849 / 5,000`), non-live
+deploy-tier (`17/17`: `3` unit + `11` int + `3` e2e) plus post-`F1` ZCode
+conformance (`1/1`), live E2E (`29/29` across all 5 providers:
+`activity_status_parity` `1/1`, `agy` `5/5` + fixed `04` `1/1`, `claude` `6/6`,
+`codex` `6/6`, `grok` `5/5`, `zcode` `5/5`, plus Master-confirmed full
+`make test-deploy`), Whole-Epic `herdr-review(codex, gpt-6.3-astra, high)` `r2
+APPROVE` (`6/6 met`), `EE.EPIC-042.continuous` `PASS`, and clean `/tmp/dgt-*`.
+Single-consumer work dossier retired during closeout; `CHANGELOG.md` entries
+recorded under `v0.2.1 - Unreleased`.
