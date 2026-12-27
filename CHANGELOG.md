@@ -5,6 +5,8 @@ Dolgorae. Releases receive a version and date only when the repository has
 corresponding release authority; historical releases are not inferred from
 development commits.
 
+## v0.2.2 - Unreleased
+
 ## v0.2.1 - 2026-12-28
 
 ### Added
