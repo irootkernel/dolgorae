@@ -1592,7 +1592,10 @@ after `TASK-149`/`TASK-150`) report structured features and unobserved signals t
   delegating roots and child sessions to `'full'` and non-delegating roots to
   `'none'`) and `mailbox_messages.{kind, sender_kind, delivered_in_turn_id}`
   (backfilling `sender_kind` from `from_session_id`: `'self'` when matching
-  `session_id`, `'actor'` when distinct and non-null, and `'host'` otherwise)),
+  `session_id`, `'actor'` when distinct and non-null, and `'host'` otherwise);
+  and `SCHEMA_VERSION = 8` adds
+  `sessions.{activity_state, activity_blocked_kind, activity_tracker_json}` for
+  durable session activity status),
   and overlays the live session-wide
   `denied_interactions_count` onto `effective_settings.approval_behavior`. Each
   driver advertises `DriverCapabilities.minimum_version: Option<String>`
