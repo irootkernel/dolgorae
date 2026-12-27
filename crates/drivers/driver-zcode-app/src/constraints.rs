@@ -16,9 +16,29 @@ use dolgorae_spi::{
     ToolSurfaceEnforcer, ToolSurfaceForm, ToolSurfaceReport, WriteScope,
 };
 
-/// The version whose built-in tools are known. A denylist cannot stop a tool that another version
-/// adds. This is separate from `MINIMUM_VERSION`.
-const CHARACTERIZED_VERSION: &str = "0.18.4";
+/// Strict 3-part SemVer check for `0.18.x` patches `>= 0.18.4` (`ADR-006` Decision 2).
+/// Built-in tool-catalog stability across `0.18.x` patches is a bounded residual risk: `toolCount`
+/// arrives only after the first turn starts, cannot detect same-count 1-for-1 replacement, and
+/// cannot alone prove enforcement. Separate from `MINIMUM_VERSION`.
+fn is_characterized_0_18_patch(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let parse = |part: Option<&str>| {
+        let p = part?;
+        (!p.is_empty()
+            && !(p.len() > 1 && p.starts_with('0'))
+            && p.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| p.parse::<u64>().ok())?
+    };
+    let (Some(major), Some(minor), Some(patch), None) = (
+        parse(parts.next()),
+        parse(parts.next()),
+        parse(parts.next()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    major == 0 && minor == 18 && patch >= 4
+}
 
 /// Built-in tools of the characterized version.
 const BUILT_IN_TOOLS: [&str; 23] = [
@@ -73,6 +93,9 @@ pub(crate) struct SessionPlan {
     pub(crate) isolated: bool,
     pub(crate) tools: Option<ToolList>,
     pub(crate) writes: WriteLimits,
+    /// Secondary upper bound on reported `toolCount` for allowlists and isolated empty-MCP
+    /// denylists.
+    tool_limit: Option<usize>,
     /// What is known before ZCode starts; `launch` adds what ZCode itself reports.
     pub(crate) settings: EffectiveSettings,
 }
@@ -100,8 +123,8 @@ impl SessionPlan {
         let is_removed = |tool: &str| {
             has_list && (is_excluded(spec, tool) || (uses_denylist && tool == "Agent"))
         };
-        let is_enforced =
-            has_list && (!uses_denylist || (isolated && zcode_version == CHARACTERIZED_VERSION));
+        let is_enforced = has_list
+            && (!uses_denylist || (isolated && is_characterized_0_18_patch(zcode_version)));
         let remaining: Vec<&'static str> = BUILT_IN_TOOLS
             .into_iter()
             .filter(|tool| !is_removed(tool))
@@ -159,6 +182,13 @@ impl SessionPlan {
             ..EffectiveSettings::default()
         };
         validate_constraints(constraints, &mut settings)?;
+        let tool_limit = match &tools {
+            Some(ToolList::Allow(allowed)) => Some(allowed.len()),
+            Some(ToolList::Deny(_)) if is_enforced && spec.mcp_servers.is_empty() => {
+                Some(remaining.len())
+            }
+            _ => None,
+        };
         Ok(Self {
             isolated,
             tools,
@@ -168,16 +198,15 @@ impl SessionPlan {
                     .is_some_and(|scope| scope.value == WriteScope::WorkspaceOnly),
                 read_roots,
             },
+            tool_limit,
             settings,
         })
     }
 
-    /// The most tools that ZCode may report. Only an allowlist gives such a number.
+    /// Most tools that ZCode may report: exact for allowlists, and a secondary count check for
+    /// enforced isolated denylist sessions with no injected MCP servers.
     pub(crate) fn tool_limit(&self) -> Option<usize> {
-        match &self.tools {
-            Some(ToolList::Allow(tools)) => Some(tools.len()),
-            _ => None,
-        }
+        self.tool_limit
     }
 }
 
@@ -416,10 +445,17 @@ mod tests {
         for (name, values, holds) in cases {
             for isolated in [false, true] {
                 for with_mailbox in [false, true] {
-                    for version in ["0.18.4", "0.18.5"] {
+                    for version in [
+                        "0.18.3",
+                        "0.18.4",
+                        "0.18.5",
+                        "0.19.0",
+                        "0.18.4-fake",
+                        "0.18.5-beta.1",
+                    ] {
                         let setup =
                             format!("{values} isolated={isolated} {with_mailbox} {version}");
-                        let denylist_holds = isolated && version == "0.18.4";
+                        let denylist_holds = isolated && is_characterized_0_18_patch(version);
                         let expected = match holds {
                             Holds::WithAllowlist => !with_mailbox || denylist_holds,
                             Holds::IsolatedWithAllowlist => {

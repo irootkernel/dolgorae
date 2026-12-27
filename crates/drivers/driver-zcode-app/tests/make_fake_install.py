@@ -53,6 +53,16 @@ def main():
         contents / "Resources" / "config" / "provider" / "zcode-builtin.json",
         json.dumps(CATALOG),
     )
+    write(
+        contents
+        / "Resources"
+        / "app.asar.unpacked"
+        / "node_modules"
+        / "@napi-rs"
+        / "keyring-darwin-arm64"
+        / "keyring.darwin-arm64.node",
+        "// fake keyring.darwin-arm64.node\n",
+    )
 
     state = root / "home" / ".zcode" / "v2"
     settings = {

@@ -1,5 +1,6 @@
-//! Opt-in live verification of `driver-zcode-app` against the installed `zcode 0.18.4`
-//! (`TASK-151`).
+//! Opt-in live verification of `driver-zcode-app` against the live-verified `zcode 0.18.4`
+//! baseline (`TASK-151`); `ToolList::Deny` compatibility covers strict `0.18.x (>= 0.18.4, < 0.19.0)`
+//! (`TASK-164`).
 //!
 //! These tests use the login and the plan quota of the user who runs them.
 //! - Every test is `#[ignore = "deploy-tier"]` and requires `DOLGORAE_LIVE_SMOKE=1` (failing closed if unset).
@@ -31,7 +32,8 @@ use driver_zcode_app::{ACCEPT_UNSIGNED_BUNDLE_ENV, BIN_ENV, ZcodeAppDriver};
 use serde_json::{Value, json};
 use support::{Live, answer_text, decision_for, resume_spec, session_spec, turn};
 
-const VERSION: &str = "0.18.4";
+/// Live-verified baseline version (`TASK-151`); `ToolList::Deny` accepts strict `0.18.x >= 0.18.4`.
+const LIVE_VERIFIED_VERSION: &str = "0.18.4";
 const LIVE_MODEL: &str = "GLM-5.3-Flash";
 const EVENT_PAUSE: Duration = Duration::from_secs(120);
 const CHILD_ENV: &str = "DG_LIVE_ZCODE_CHILD";
@@ -152,11 +154,40 @@ impl Drop for OpenSession {
     }
 }
 
-/// Checks the version before any turn is sent.
+fn is_compatible_0_18_patch(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let parse = |part: Option<&str>| {
+        let p = part?;
+        (!p.is_empty()
+            && !(p.len() > 1 && p.starts_with('0'))
+            && p.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| p.parse::<u64>().ok())?
+    };
+    let (Some(major), Some(minor), Some(patch), None) = (
+        parse(parts.next()),
+        parse(parts.next()),
+        parse(parts.next()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    major == 0 && minor == 18 && patch >= 4
+}
+
+/// Checks the version is within the `0.18.x (>= 0.18.4)` compatibility range before any turn is sent.
 fn ready(live: Live) -> OpenSession {
     let mut live = OpenSession(live);
     let binary = live.session.effective_settings().driver_binary.value;
-    assert_eq!(binary.and_then(|b| b.version).as_deref(), Some(VERSION));
+    let version = binary.and_then(|b| b.version).expect("binary version");
+    assert!(
+        is_compatible_0_18_patch(&version),
+        "installed ZCode version {version} is outside the 0.18.x (>= {LIVE_VERIFIED_VERSION}) compatibility range"
+    );
+    if version != LIVE_VERIFIED_VERSION {
+        eprintln!(
+            "note: running against patch {version} (live-verified baseline is {LIVE_VERIFIED_VERSION})"
+        );
+    }
     live.timeout = EVENT_PAUSE;
     live
 }
@@ -263,7 +294,11 @@ async fn deploy_live_zcode_01_identity_login_clean_environment_and_first_turn() 
     let driver = ZcodeAppDriver::new();
     let probed = driver.probe().await.expect("probe");
     assert!(probed.available, "{probed:?}");
-    assert_eq!(probed.cli_version.as_deref(), Some(VERSION));
+    let probed_version = probed.cli_version.as_deref().expect("cli version");
+    assert!(
+        is_compatible_0_18_patch(probed_version),
+        "probed ZCode version {probed_version} is outside 0.18.x (>= {LIVE_VERIFIED_VERSION})"
+    );
 
     // A new driver, so that the session does not use the version that the probe found.
     let isolated = json!({"config_isolation": {"value": true, "required": true}});

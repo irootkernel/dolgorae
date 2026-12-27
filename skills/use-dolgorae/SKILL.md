@@ -151,12 +151,21 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   remain, such as `Write`. `read_scope` and
   `non_persistent_history` always fail with `501` when required. An isolated session
   cannot be resumed. The driver needs ZCode Desktop with a Z.AI Individual Coding
-  Plan login. It reads that login and checks the app's code signature on every start.
-  When that check fails, `driver list` shows the driver as unavailable with the reason.
-  An `auth` error names the step that failed; fix it in the ZCode app, and never read
-  or edit `~/.zcode` yourself. Set `DOLGORAE_ZCODE_BIN` only to a
-  program that the user trusts with the plan key, because it replaces the
-  signed app-server.
+  Plan login. It reads that login, caches a content-hashed code-signature
+  fingerprint in memory with live digest revalidation before reuse, and refuses
+  `enc:v2:os:` Keychain decryption when `DOLGORAE_ZCODE_BIN` is set
+  (`override_keychain_disallowed`; use `DOLGORAE_ZCODE_APP_BUNDLE` for custom
+  signed bundles). Denylist enforcement covers strict `0.18.x (>= 0.18.4, < 0.19.0)`
+  with a secondary `toolCount` check on isolated empty-MCP sessions; `/rewind` and
+  `/fork` are refused only in write- or `read_roots`-constrained sessions.
+  App-server `stderr` tails are scrubbed against all session secrets (including
+  up to 8 deduplicated dropped keys, `DOLGORAE_ACTOR_TOKEN`, and
+  multi-line/JSON-escaped MCP env values) while helper errors stay fixed-text
+  allowlisted (`TASK-164`). When the signature check fails, `driver list` shows
+  the driver as unavailable with the reason. An `auth` error names the step that
+  failed; fix it in the ZCode app, and never read or edit `~/.zcode` yourself.
+  Set `DOLGORAE_ZCODE_BIN` only to a program that the user trusts with the plan
+  key, because it replaces the signed app-server.
 
 Use only the drivers that `dolgorae driver list` reports as available.
 

@@ -145,6 +145,11 @@ class Config:
         self.refuse_level = values.get("refuse_level")
         self.slow_close = values.get("slow_close", False)
         self.version = values.get("version", "0.18.4-fake")
+        self.stderr_on_start = values.get("stderr_on_start")
+        self.exit_on_start = values.get("exit_on_start")
+        self.stderr_on_reject = values.get("stderr_on_reject")
+        self.stderr_on_crash = values.get("stderr_on_crash")
+        self.error_extra = values.get("error_extra", "")
 
     def record(self, kind, **fields):
         if self.record_path:
@@ -215,6 +220,11 @@ class AppServer:
         return f"zcode-builtin:{json.loads(builtin_text)['revision']}:{digest}"
 
     def run(self):
+        if self.config.stderr_on_start:
+            sys.stderr.write(self.config.stderr_on_start)
+            sys.stderr.flush()
+        if self.config.exit_on_start is not None:
+            os._exit(int(self.config.exit_on_start))
         self.write({"method": "startup/storageState", "params": {"state": "ready"}})
         for line in sys.stdin:
             while self.deaf:
@@ -289,6 +299,10 @@ class AppServer:
             if "sessionId" in params and method != "session/resume":
                 if params["sessionId"] != self.session_id:
                     raise RpcError(-32004, "session not found")
+            if method == "session/send" and "reject_and_exit" in params["content"].split():
+                msg = f"eof boom {self.previous_key} {self.key}{self.config.error_extra}".strip()
+                self.write({"id": frame["id"], "error": {"code": -32603, "message": msg}})
+                os._exit(1)
             handler = getattr(self, "on_" + method.replace("/", "_"))
             result = handler(params)
         except (RpcError, ContractViolation) as error:
@@ -423,7 +437,12 @@ class AppServer:
             self.unrelated_events()
             raise RpcError(-32010, "A prompt is already running for this session")
         if "reject_turn" in words:
-            raise RpcError(-32603, f"cannot start the turn {self.key}".strip())
+            if self.config.stderr_on_reject:
+                sys.stderr.write(self.config.stderr_on_reject)
+                sys.stderr.flush()
+            raise RpcError(
+                -32603, f"cannot start the turn {self.key}{self.config.error_extra}".strip()
+            )
 
     def unrelated_events(self):
         """Events that say nothing about the submitted turn."""
@@ -635,10 +654,10 @@ class AppServer:
         done = {"kind": "result", "toolCallId": call_id, "duration": 3, "result": result}
         self.event("tool.updated", done)
 
-    def permission(self, name, tool_input, announcements=1, **extra):
+    def permission(self, name, tool_input, announcements=1, call_id=None, **extra):
         """Asks for one tool call and returns whether it was allowed."""
         self.seq += 1
-        call_id = f"call-{self.seq}"
+        call_id = call_id or f"call-{self.seq}"
         self.tool_call(call_id, name, tool_input)
         if self.mode != "build" or name in (self.allowed_tools or ()):
             # ZCode asks for nothing in `yolo`, and never for a tool that an allowlist names.
@@ -819,6 +838,14 @@ class AppServer:
         self.text("about to crash")
         os._exit(1)
 
+    def turn_stderr_and_crash(self, _content):
+        extra = (self.config.stderr_on_crash or "").replace("{KEY}", self.key).replace(
+            "{PREV}", self.previous_key
+        )
+        sys.stderr.write(extra)
+        sys.stderr.flush()
+        os._exit(1)
+
     def turn_approval_all(self, _content):
         self.permission("Bash", {"command": "cargo test && rm -rf target"})
         self.permission("Write", {"file_path": self.inside("a.txt"), "content": "secret body"})
@@ -929,6 +956,10 @@ class AppServer:
 
     def turn_ask_once(self, _content):
         return json.dumps(self.permission("Bash", {"command": "ls"}))
+
+    def turn_ask_call7(self, _content):
+        self.permission("mcp__srv_secret__tool", {"x": 1}, call_id="call-7")
+        return "done"
 
     def turn_ask_repeatedly(self, _content):
         return json.dumps(self.permission("Bash", {"command": "ls"}, announcements=3))
@@ -1056,9 +1087,14 @@ class AppServer:
 
     def turn_leak_previous_key(self, _content):
         self.tool_call("call-leak", "Bash", {"command": "env"})
-        error = {"type": "E", "code": "C", "message": f"tool failed with {self.previous_key}"}
+        extra = self.config.error_extra
+        error = {
+            "type": "E",
+            "code": "C",
+            "message": f"tool failed with {self.previous_key}{extra}",
+        }
         self.event("tool.updated", {"kind": "error", "toolCallId": "call-leak", "error": error})
-        self.fail("rate_limited", f"429 for key {self.previous_key}")
+        self.fail("rate_limited", f"429 for key {self.previous_key}{extra}")
 
 
 def run_helper(config, arguments):

@@ -71,6 +71,9 @@ pub(crate) struct CredentialSource {
     home: PathBuf,
     bundle: AppBundle,
     signature: SignatureCheck,
+    /// Only the signed bundle launcher may decrypt `enc:v2:os:` Keychain values (`ADR-006`
+    /// Decision 2).
+    allow_keychain: bool,
 }
 
 impl CredentialSource {
@@ -79,6 +82,7 @@ impl CredentialSource {
             home: install.home.clone(),
             bundle: install.bundle.clone(),
             signature,
+            allow_keychain: install.command.is_from_bundle(),
         }
     }
 
@@ -94,8 +98,8 @@ impl CredentialSource {
         settings.require_individual_coding_plan()
     }
 
-    pub(crate) async fn verify_bundle(&self) -> Result<(), DriverError> {
-        self.signature.verify(&self.bundle.root).await
+    pub(crate) async fn verify_bundle(&self) -> Result<Option<String>, DriverError> {
+        self.signature.verify(&self.bundle, None).await
     }
 
     /// Reads and, when needed, decrypts the stored key. The caller has already verified the bundle.
@@ -106,6 +110,12 @@ impl CredentialSource {
         let key = match CredentialFormat::of(&stored)? {
             CredentialFormat::Plaintext => stored,
             CredentialFormat::OsKeychain => {
+                if !self.allow_keychain {
+                    return Err(auth_error(
+                        "override_keychain_disallowed",
+                        "Keychain-encrypted credentials cannot be decrypted when DOLGORAE_ZCODE_BIN is set",
+                    ));
+                }
                 decrypt_os_value(&self.bundle, &self.home, &path, &stored).await?
             }
         };

@@ -2466,7 +2466,7 @@ passes.
 
 ### TASK-164: Restore `driver-zcode-app` Redacted `stderr` Diagnostics, Rolling Key Scrubbing, Fingerprint-Cached `codesign`, `0.18.x` Patch Resilience, and Scoped `/rewind` and `/fork` Guard
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-041`.
 
 Replace `discard_stderr` in `driver-zcode-app/src/launch.rs` with bounded

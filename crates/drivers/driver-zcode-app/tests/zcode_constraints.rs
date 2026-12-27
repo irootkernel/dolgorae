@@ -131,8 +131,16 @@ async fn tool_lists_and_directories_are_sent_on_start_and_resume() {
 }
 
 #[tokio::test]
-async fn denylist_is_trusted_only_on_the_characterized_version() {
-    for (version, is_enforced) in [("0.18.4", true), ("0.18.5", false)] {
+async fn denylist_is_trusted_on_strict_0_18_patches_from_0_18_4() {
+    for (version, is_enforced) in [
+        ("0.18.3", false),
+        ("0.18.4", true),
+        ("0.18.5", true),
+        ("0.19.0", false),
+        ("0.18.4-fake", false),
+        ("0.18.5-beta.1", false),
+        ("0.18.5+build.1", false),
+    ] {
         let fake = FakeInstall::new();
         fake.configure(json!({"version": version}));
         let mut spec = session_spec(fake.workspace());
@@ -225,11 +233,57 @@ async fn turn_with_more_tools_than_the_allowlist_fails() {
     assert_eq!(fake.requests("session/stop").len(), 1);
     live.close().await;
 
-    // A denylist gives no number to compare with.
+    // A denylist with injected MCP servers gives no exact count to compare with.
     let fake = FakeInstall::new();
     let mut live = Live::start(&fake.driver(), spec(&fake, mailbox())).await;
     let events = live.run("count_tools 1").await;
     assert_eq!(end_status(&events), TurnTerminalStatus::Completed);
+    live.close().await;
+
+    // An enforced isolated denylist with no MCP servers applies the secondary toolCount check.
+    let fake = FakeInstall::new();
+    fake.configure(json!({"version": "0.18.5"}));
+    let mut isolated = spec(&fake, Vec::new());
+    isolated.access = AccessMode::WorkspaceWrite;
+    isolated.constraints.config_isolation = Some(Constraint::required(true));
+    let mut live = Live::start(&fake.driver(), isolated).await;
+    assert_eq!(
+        live.session.effective_settings().tool_surface.evidence,
+        SettingEvidence::DolgoraeEnforced
+    );
+    assert_eq!(
+        end_status(&live.run("count_tools 0").await),
+        TurnTerminalStatus::Completed
+    );
+    let excess = live.run("count_tools 1").await;
+    assert_eq!(end_status(&excess), TurnTerminalStatus::Failed);
+    assert!(excess.iter().any(|event| matches!(
+        event,
+        NormalizedEvent::Error { error_kind: DriverErrorKind::Protocol, message, .. }
+            if message.contains("more tools")
+    )));
+    assert_eq!(fake.requests("session/stop").len(), 1);
+    live.close().await;
+
+    // Non-isolated optional denylist with plugin tool (`mcp__node_repl__js`) stays "unverified"
+    // without false turn failure.
+    let fake = FakeInstall::new();
+    fake.configure(json!({"version": "0.18.5"}));
+    let mut optional = spec(&fake, Vec::new());
+    optional.access = AccessMode::WorkspaceWrite;
+    optional.constraints.tool_surface = Some(Constraint::optional(ToolSurfaceConstraint {
+        native_tools: NativeToolGroup::WorkspaceFiles,
+        allowed_mcp_servers: Vec::new(),
+    }));
+    let mut live = Live::start(&fake.driver(), optional).await;
+    assert_eq!(
+        live.session.effective_settings().tool_surface.evidence,
+        SettingEvidence::Unverified
+    );
+    assert_eq!(
+        end_status(&live.run("count_tools 0").await),
+        TurnTerminalStatus::Completed
+    );
     live.close().await;
 }
 
@@ -451,8 +505,7 @@ async fn binary_identity_is_the_app_server_script_and_is_checked_again_after_an_
 #[tokio::test]
 async fn bin_override_replaces_only_the_launched_command() {
     let fake = FakeInstall::new();
-    fake.store_key("enc:v2:os:stored");
-    fake.configure(json!({"helper": {"key": CANARY}}));
+    fake.store_key(CANARY);
     let bin = test_file("fake_zcode_app.py");
     let driver = ZcodeAppDriver::with_install(ZcodeInstall {
         bin: Some(bin.clone()),
@@ -474,7 +527,122 @@ async fn bin_override_replaces_only_the_launched_command() {
     let starts = fake.records_of("start");
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0]["argv"], json!(["app-server", "--stdio"]));
-    assert_eq!(fake.records_of("helper").len(), 1, "the bundle decrypts");
+    assert!(fake.records_of("helper").is_empty());
+}
+
+#[tokio::test]
+async fn codesign_cache_reuses_pass_invalidates_on_same_metadata_tamper_and_on_failure() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let fake = FakeInstall::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let calls_cb = Arc::clone(&calls);
+    let fail_cb = Arc::clone(&fail);
+    let driver = ZcodeAppDriver::with_install(fake.install()).with_signature_verifier(move |_| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        if fail_cb.load(Ordering::SeqCst) {
+            return Err(DriverError::classified(
+                DriverErrorKind::Auth,
+                "ZCode Coding Plan login: code signature check failed",
+                Some("signature_check_failed".into()),
+            ));
+        }
+        Ok(())
+    });
+
+    assert!(driver.probe().await.expect("probe").available);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Live::start(&driver, session_spec(fake.workspace()))
+        .await
+        .close()
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "start reuses probe");
+    Live::resume(&driver, resume_spec("session-1", fake.workspace()))
+        .await
+        .close()
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "resume reuses cache");
+
+    // In-place same-inode, same-length, same-mtime tamper on each fingerprinted file.
+    let tamper_same_meta = |path: &Path| {
+        let before = fs::metadata(path).expect("meta before");
+        let mut bytes = fs::read(path).expect("read");
+        let idx = bytes.len() - 1;
+        bytes[idx] = if bytes[idx] == b'X' { b'Y' } else { b'X' };
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open in-place");
+        std::io::Write::write_all(&mut &file, &bytes).expect("write in-place");
+        file.set_modified(before.modified().expect("mtime"))
+            .expect("restore mtime");
+        drop(file);
+        let after = fs::metadata(path).expect("meta after");
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    };
+
+    let bundle = fake.bundle();
+    let mut expected = 1;
+    for rel in [
+        "Contents/Resources/glm/zcode.cjs",
+        "Contents/Resources/config/provider/zcode-builtin.json",
+        "Contents/MacOS/ZCode",
+        "Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/keyring-darwin-arm64/keyring.darwin-arm64.node",
+    ] {
+        let orig = (rel == "Contents/MacOS/ZCode")
+            .then(|| fs::read(bundle.join(rel)).expect("save wrapper"));
+        tamper_same_meta(&bundle.join(rel));
+        // Avoid executing the tampered shell wrapper: verify failure invalidates and leaves cache None.
+        if let Some(orig) = orig {
+            fail.store(true, Ordering::SeqCst);
+            let res = driver.probe().await.expect("probe");
+            assert!(!res.available);
+            expected += 1;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            let res = driver.probe().await.expect("probe after failure");
+            assert!(!res.available);
+            expected += 1;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            fail.store(false, Ordering::SeqCst);
+            let _ = driver.probe().await;
+            expected += 1;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            fs::write(bundle.join(rel), orig).expect("restore wrapper");
+            assert!(
+                driver
+                    .probe()
+                    .await
+                    .expect("probe restored wrapper")
+                    .available
+            );
+            expected += 1;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+        } else {
+            let _ = driver.probe().await.expect("probe");
+            expected += 1;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                expected,
+                "tamper of {rel} did not invalidate cache"
+            );
+        }
+    }
+
+    // Removing a fingerprinted file so install.resolve() fails invalidates the cache, so
+    // restoring identical bytes forces a fresh verification.
+    let script = bundle.join("Contents/Resources/glm/zcode.cjs");
+    let saved = fs::read(&script).expect("save zcode.cjs");
+    fs::remove_file(&script).expect("remove zcode.cjs");
+    assert!(!driver.probe().await.expect("probe missing").available);
+    fs::write(&script, saved).expect("restore zcode.cjs");
+    assert!(driver.probe().await.expect("probe restored").available);
+    expected += 1;
+    assert_eq!(calls.load(Ordering::SeqCst), expected);
 }
 
 #[tokio::test]

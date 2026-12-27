@@ -16,7 +16,6 @@ use dolgorae_spi::{
     SessionCapabilities, SessionSpec, SettingScope, event_channel, mcp_allow_rule_servers,
 };
 use serde_json::json;
-use tokio::process::ChildStderr;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use crate::ZcodeAppDriver;
@@ -26,8 +25,10 @@ use crate::credentials::CredentialSource;
 use crate::protocol::{
     MODE, SessionSnapshot, account_config, model_ref, open_session_params, requested_model,
 };
+use crate::redaction::session_secrets;
 use crate::session::{
-    SessionInstructions, SessionPolicy, SessionShared, ZcodeSession, run_stdout_reader,
+    SessionInstructions, SessionPolicy, SessionShared, ZcodeSession, run_stderr_reader,
+    run_stdout_reader,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -39,7 +40,6 @@ pub(crate) async fn launch_session(
     spec: SessionSpec,
 ) -> Result<ZcodeSession, DriverError> {
     let requested_model = requested_model(spec.model.as_deref())?;
-    let instructions = SessionInstructions::new(&spec)?;
     validate_mcp_server_names(&spec.mcp_servers)?;
     if resume_id.is_some() && spec.constraints.isolates_config() {
         return Err(DriverError::Unsupported(
@@ -52,12 +52,24 @@ pub(crate) async fn launch_session(
         Some(roots) => validate_read_roots(&roots.value)?.1,
         None => Vec::new(),
     };
-    let install = driver.install.resolve()?;
+    let writes_constrained = spec.constraints.is_read_only(spec.access)
+        || spec.constraints.write_scope.is_some()
+        || !read_roots.is_empty();
+    let instructions = SessionInstructions::new(&spec, writes_constrained)?;
+    let secrets = session_secrets(&spec);
+    let install = match driver.install.resolve() {
+        Ok(install) => install,
+        Err(err) => {
+            driver.signature.invalidate();
+            return Err(err);
+        }
+    };
 
-    let credentials = CredentialSource::new(&install, driver.signature);
+    let credentials = CredentialSource::new(&install, driver.signature.clone());
     credentials.check_login()?;
-    credentials.verify_bundle().await?;
-    let identity = driver.binary_identity(&install).await?;
+    let script_sha256 = credentials.verify_bundle().await?;
+    let known_sha256 = script_sha256.filter(|_| install.command.is_from_bundle());
+    let identity = driver.binary_identity(&install, known_sha256).await?;
     let version = identity.version.as_deref().unwrap_or_default();
     let plan = SessionPlan::new(&spec, read_roots, version)?;
     let key = credentials.read_key().await?;
@@ -80,6 +92,7 @@ pub(crate) async fn launch_session(
         approval: spec.approval_policy,
         allowed_mcp_servers: mcp_allow_rule_servers(&spec.mcp_servers),
         writes: plan.writes.clone(),
+        writes_constrained,
         tool_limit: plan.tool_limit(),
     };
     let handshake = Handshake {
@@ -95,6 +108,7 @@ pub(crate) async fn launch_session(
         stdio.stdin,
         event_tx,
         key,
+        secrets,
         credentials,
         instructions,
         driver.answer_limit,
@@ -104,7 +118,11 @@ pub(crate) async fn launch_session(
         stdio.stdout,
         Arc::clone(&shared),
     ))];
-    tasks.extend(stdio.stderr.map(|s| tokio::spawn(discard_stderr(s))));
+    if let Some(stderr) = stdio.stderr {
+        tasks.push(tokio::spawn(run_stderr_reader(stderr, Arc::clone(&shared))));
+    } else {
+        shared.mark_stderr_done();
+    }
 
     let (session_id, snapshot) = match handshake.run(&shared).await {
         Ok(opened) => opened,
@@ -112,7 +130,10 @@ pub(crate) async fn launch_session(
             shared.mark_closed();
             shared.close_stdin();
             let _ = process.shutdown(CLOSE_GRACE).await;
+            shared.wait_stderr_done().await;
+            let err = shared.with_stderr(err);
             tasks.iter().for_each(|task| task.abort());
+            shared.zeroize_secrets();
             return Err(err);
         }
     };
@@ -132,12 +153,6 @@ pub(crate) async fn launch_session(
         close_requested: OnceCell::new(),
         tasks: AsyncMutex::new(tasks),
     })
-}
-
-/// Reads and drops the app-server's stderr. It can contain provider text, and the shared
-/// `StderrTail` would write it to the debug log.
-async fn discard_stderr(mut stderr: ChildStderr) {
-    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
 }
 
 struct Handshake<'a> {

@@ -21,11 +21,13 @@ use dolgorae_spi::{
     TurnTerminalStatus, evaluate_interaction, is_mcp_allow_rule_match,
 };
 use serde_json::{Value, json};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::AsyncReadExt;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::oneshot::{self, error::TryRecvError};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::DRIVER_ID;
 use crate::catalog::PrivateProviderFiles;
@@ -40,7 +42,9 @@ use crate::protocol::{
     SessionSnapshot, provider_headers, reply, request, rpc_error, runtime_preferences,
     unsupported_method_reply,
 };
-use crate::redaction::KeyHolder;
+use crate::redaction::{
+    KeyHolder, STDERR_LINE_LIMIT, StderrTail, append_stderr, rotation_limit_error,
+};
 use crate::translate::Translated;
 use crate::turns::{ActiveTurn, RequestClaim, TurnSlot};
 
@@ -54,6 +58,7 @@ const UNBOUND_TURN_WAIT: Duration = Duration::from_secs(2);
 /// Covers everything that `close()` does before it ends the process.
 pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(3);
 const TASK_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+const STDERR_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 /// `session/resume` and `session/setThoughtLevel` return the whole stored history in one line. The
 /// reader drops a longer line, so with the shared limit of 16 MiB a long session could not be
 /// opened again.
@@ -107,10 +112,12 @@ pub(crate) struct SessionInstructions {
 }
 
 impl SessionInstructions {
-    pub(crate) fn new(spec: &SessionSpec) -> Result<Self, DriverError> {
+    pub(crate) fn new(spec: &SessionSpec, writes_constrained: bool) -> Result<Self, DriverError> {
         let role = spec.role_instructions.as_deref().map(str::trim);
         let role = role.filter(|role| !role.is_empty()).map(str::to_owned);
-        refuse_file_command(role.as_deref().unwrap_or_default())?;
+        if writes_constrained {
+            refuse_file_command(role.as_deref().unwrap_or_default())?;
+        }
         Ok(Self {
             role,
             output_schema: spec.output_schema.clone(),
@@ -143,6 +150,10 @@ pub(crate) struct SessionShared {
     output_schema: Option<Value>,
     /// The key is dropped when the provider rejected it and when the session is over.
     key: Mutex<KeyHolder>,
+    /// Bounded ring buffer of already-redacted app-server `stderr` lines.
+    stderr: Mutex<StderrTail>,
+    stderr_done_tx: watch::Sender<bool>,
+    stderr_done_rx: watch::Receiver<bool>,
     credentials: CredentialSource,
     submitting: AtomicBool,
     closed: AtomicBool,
@@ -159,20 +170,25 @@ pub(crate) struct SessionPolicy {
     pub(crate) approval: ApprovalPolicy,
     pub(crate) allowed_mcp_servers: Vec<String>,
     pub(crate) writes: WriteLimits,
+    /// `true` when `read_only`, `write_scope`, or canonical `read_roots` constrains writes.
+    pub(crate) writes_constrained: bool,
     /// The most tools that ZCode may have, if the session was started with an exact list.
     pub(crate) tool_limit: Option<usize>,
 }
 
 impl SessionShared {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         stdin: ChildStdin,
         event_tx: EventSender,
         key: PlanKey,
+        secrets: Vec<Zeroizing<String>>,
         credentials: CredentialSource,
         instructions: SessionInstructions,
         answer_limit: Duration,
         policy: SessionPolicy,
     ) -> Self {
+        let (stderr_done_tx, stderr_done_rx) = watch::channel(false);
         Self {
             writer: SharedNdjsonWriter::new(stdin, "session stdin is closed"),
             rpc: RpcCorrelator::new(),
@@ -184,7 +200,10 @@ impl SessionShared {
             effort: Mutex::new(EffortState::default()),
             role: Mutex::new(instructions.role),
             output_schema: instructions.output_schema,
-            key: Mutex::new(KeyHolder::new(key)),
+            key: Mutex::new(KeyHolder::with_secrets(key, secrets)),
+            stderr: Mutex::new(StderrTail::default()),
+            stderr_done_tx,
+            stderr_done_rx,
             credentials,
             submitting: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -238,9 +257,41 @@ impl SessionShared {
     }
 
     /// The only way in which text from a JSON-RPC error gets into a `DriverError`.
+    /// Error payloads are already scrubbed in `handle_frame` before `rpc.resolve()`.
     fn rpc_error(&self, method: &str, mut error: Value) -> DriverError {
         lock(&self.key).clean_error(&mut error);
-        rpc_error(method, &error)
+        self.with_stderr(rpc_error(method, &error))
+    }
+
+    pub(crate) fn zeroize_secrets(&self) {
+        lock(&self.key).zeroize_all();
+    }
+
+    pub(crate) fn push_stderr_line(&self, line: &str) {
+        let Some(scrubbed) = lock(&self.key).scrub_stderr_line(line) else {
+            return;
+        };
+        lock(&self.stderr).push_line(scrubbed);
+    }
+
+    pub(crate) fn mark_stderr_done(&self) {
+        let _ = self.stderr_done_tx.send(true);
+    }
+
+    pub(crate) async fn wait_stderr_done(&self) {
+        let mut rx = self.stderr_done_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(STDERR_FLUSH_TIMEOUT, rx.wait_for(|done| *done)).await;
+    }
+
+    pub(crate) fn stderr_tail(&self) -> String {
+        lock(&self.stderr).text()
+    }
+
+    pub(crate) fn with_stderr(&self, err: DriverError) -> DriverError {
+        append_stderr(err, &self.stderr_tail())
     }
 
     fn check_open(&self) -> Result<(), DriverError> {
@@ -268,7 +319,14 @@ impl SessionShared {
 
     async fn handle_frame(self: &Arc<Self>, frame: JsonRpcFrame) {
         match frame {
-            JsonRpcFrame::Response { id, result } => {
+            JsonRpcFrame::Response { id, mut result } => {
+                // Scrub before `rpc.resolve()` so callers never race with EOF `zeroize_all()`.
+                if let Err(ref mut error) = result
+                    && !lock(&self.key).clean_error(error)
+                {
+                    let code = error.get("code").cloned().unwrap_or(Value::Null);
+                    *error = json!({"code": code, "message": "session closed"});
+                }
                 self.settle_submission(&id, result.is_ok());
                 let stopped = lock(&self.turns).stopped_by(&id);
                 if let Some(turn_id) = stopped.filter(|_| result.is_ok()) {
@@ -521,7 +579,7 @@ impl SessionShared {
         if json_str(&params, &["sessionId"]) != Some(self.session_id()) {
             return;
         }
-        let mut payload = params
+        let payload = params
             .get_mut("payload")
             .map(Value::take)
             .unwrap_or_default();
@@ -538,7 +596,8 @@ impl SessionShared {
             self.check_tool_count(&payload).await;
         }
 
-        lock(&self.key).withhold_text(&mut payload);
+        // Event fields are scrubbed field-by-field via `scrub_event` after translation so IDs
+        // such as `toolCallId` and protocol discriminators (`reason`, `resultType`) stay intact.
         let (events, has_ended) = {
             let mut turns = lock(&self.turns);
             let Some(turn) = turns.active.as_mut() else {
@@ -552,15 +611,13 @@ impl SessionShared {
                         events,
                         auth_failed,
                     } => {
-                        // The order matters: only the rejected key itself can be found in the text,
-                        // and the next turn looks for a key as soon as the slot is free.
                         let mut key = lock(&self.key);
                         let events = events
                             .into_iter()
                             .filter_map(|event| key.scrub_event(event))
                             .collect();
                         if auth_failed {
-                            key.drop_key();
+                            let _ = key.drop_key();
                         }
                         turns.active = None;
                         (events, true)
@@ -579,13 +636,19 @@ impl SessionShared {
 
     /// Reads the stored key again after the provider rejected the previous one.
     async fn ensure_key(&self) -> Result<(), DriverError> {
-        if lock(&self.key).key().is_some() {
-            return Ok(());
+        {
+            let holder = lock(&self.key);
+            if holder.is_exhausted() {
+                return Err(rotation_limit_error());
+            }
+            if holder.key().is_some() {
+                return Ok(());
+            }
         }
         let key = self.credentials.resolve_again().await?;
         lock(&self.key).replace(key);
         if self.is_closed() {
-            lock(&self.key).drop_key();
+            lock(&self.key).zeroize_all();
         }
         self.check_open()
     }
@@ -772,10 +835,15 @@ impl DriverSession for ZcodeSession {
     async fn send_turn(&self, mut input: TurnInput) -> Result<TurnAck, DriverError> {
         let shared = &*self.shared;
         shared.check_open()?;
-        refuse_file_command(&input.text)?;
+        if shared.policy.writes_constrained {
+            refuse_file_command(&input.text)?;
+        }
         // The answer is checked against exactly one schema, so the prompt names only that one.
-        // ZCode recognizes its own command `/compact` only at the start of the text.
-        if input.output_schema_override.is_none() && first_word(&input.text) != Some("/compact") {
+        // ZCode recognizes its slash commands only at the start of the text.
+        let command = first_word(&input.text);
+        if matches!(command, Some("/rewind" | "/fork")) {
+            input.output_schema_override = None;
+        } else if input.output_schema_override.is_none() && command != Some("/compact") {
             input.output_schema_override = shared.output_schema.clone();
         }
         let prompt = build_turn_prompt_text(&input);
@@ -925,7 +993,7 @@ impl DriverSession for ZcodeSession {
         if !tasks.is_empty() {
             join_or_abort_tasks(&mut tasks, TASK_JOIN_TIMEOUT).await;
         }
-        lock(&self.shared.key).drop_key();
+        lock(&self.shared.key).zeroize_all();
         Ok(proof)
     }
 }
@@ -937,8 +1005,64 @@ impl Drop for ZcodeSession {
         if let Ok(mut tasks) = self.tasks.try_lock() {
             tasks.drain(..).for_each(|task| task.abort());
         }
-        lock(&self.shared.key).drop_key();
+        lock(&self.shared.key).zeroize_all();
     }
+}
+
+fn flush_stderr_line(shared: &SessionShared, raw: &[u8]) {
+    let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(text) = std::str::from_utf8(trimmed) {
+        shared.push_stderr_line(text);
+    }
+}
+
+/// Reads newline-framed app-server `stderr` lines, discarding lines longer than
+/// [`STDERR_LINE_LIMIT`] or invalid UTF-8 whole so secrets cannot split across truncation bounds.
+pub(crate) async fn run_stderr_reader(mut stderr: ChildStderr, shared: Arc<SessionShared>) {
+    let mut buf = Zeroizing::new([0u8; 4096]);
+    let mut line_buf = Zeroizing::new(Vec::<u8>::new());
+    let mut discarding = false;
+    loop {
+        match stderr.read(&mut *buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                let mut start = 0;
+                while let Some(rel) = chunk[start..].iter().position(|&b| b == b'\n') {
+                    let end = start + rel;
+                    if !discarding {
+                        let seg = &chunk[start..end];
+                        if line_buf.len().saturating_add(seg.len()) <= STDERR_LINE_LIMIT {
+                            line_buf.extend_from_slice(seg);
+                            flush_stderr_line(&shared, &line_buf);
+                        }
+                    }
+                    line_buf.zeroize();
+                    line_buf.clear();
+                    discarding = false;
+                    start = end + 1;
+                }
+                if start < chunk.len() && !discarding {
+                    let tail = &chunk[start..];
+                    if line_buf.len().saturating_add(tail.len()) <= STDERR_LINE_LIMIT {
+                        line_buf.extend_from_slice(tail);
+                    } else {
+                        line_buf.zeroize();
+                        line_buf.clear();
+                        discarding = true;
+                    }
+                }
+            }
+        }
+    }
+    if !discarding && !line_buf.is_empty() {
+        flush_stderr_line(&shared, &line_buf);
+    }
+    line_buf.zeroize();
+    shared.mark_stderr_done();
 }
 
 /// Reads frames until the app-server closes stdout, then ends the open turn and the session.
@@ -953,8 +1077,15 @@ pub(crate) async fn run_stdout_reader(stdout: ChildStdout, shared: Arc<SessionSh
     let reason = Some(if shared.is_closed() {
         "session closed".to_owned()
     } else {
+        shared.wait_stderr_done().await;
         let reason = shared.exit_reason.get();
-        (*reason.unwrap_or(&"the ZCode app-server exited unexpectedly")).to_owned()
+        let base = *reason.unwrap_or(&"the ZCode app-server exited unexpectedly");
+        let tail = shared.stderr_tail();
+        if tail.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}; stderr: {tail}")
+        }
     });
     let _order = shared.emit_order.lock().await;
     shared.emit_turn_started().await;
@@ -974,7 +1105,7 @@ pub(crate) async fn run_stdout_reader(stdout: ChildStdout, shared: Arc<SessionSh
             .await;
     }
     shared.emit(NormalizedEvent::SessionClosed { reason }).await;
-    lock(&shared.key).drop_key();
+    lock(&shared.key).zeroize_all();
 }
 
 #[cfg(test)]
@@ -1022,12 +1153,14 @@ mod tests {
             approval: ApprovalPolicy::AutoDeny,
             allowed_mcp_servers: Vec::new(),
             writes: WriteLimits::default(),
+            writes_constrained: true,
             tool_limit: None,
         };
         let shared = Arc::new(SessionShared::new(
             cat.stdin.take().expect("stdin"),
             event_tx,
             key,
+            Vec::new(),
             credentials,
             SessionInstructions::default(),
             Duration::from_millis(100),

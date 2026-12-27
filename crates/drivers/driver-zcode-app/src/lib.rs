@@ -81,7 +81,17 @@ impl ZcodeAppDriver {
     /// Replaces the bundle signature check, so that offline tests can use a fake bundle.
     #[cfg(feature = "test-support")]
     pub fn accept_unsigned_bundle(mut self) -> Self {
-        self.signature = SignatureCheck::AcceptUnsignedBundle;
+        self.signature = SignatureCheck::accept_unsigned_bundle();
+        self
+    }
+
+    /// Replaces the bundle signature check with a countable verifier for cache tests.
+    #[cfg(feature = "test-support")]
+    pub fn with_signature_verifier(
+        mut self,
+        verifier: impl Fn(&std::path::Path) -> Result<(), DriverError> + Send + Sync + 'static,
+    ) -> Self {
+        self.signature = SignatureCheck::custom(verifier);
         self
     }
 
@@ -104,8 +114,12 @@ impl ZcodeAppDriver {
     async fn binary_identity(
         &self,
         install: &ResolvedInstall,
+        known_sha256: Option<String>,
     ) -> Result<DriverBinaryIdentity, DriverError> {
-        let sha256 = install.command.sha256().await?;
+        let sha256 = match known_sha256 {
+            Some(digest) => digest,
+            None => install.command.sha256().await?,
+        };
         let cached = self
             .lock_version_cache()
             .as_ref()
@@ -136,11 +150,21 @@ impl ZcodeAppDriver {
     }
 
     async fn probe_installed_version(&self) -> Result<String, DriverError> {
-        let install = self.install.resolve()?;
-        if install.command.is_from_bundle() {
-            self.signature.verify(&install.bundle.root).await?;
-        }
-        let sha256 = install.command.sha256().await?;
+        let install = match self.install.resolve() {
+            Ok(install) => install,
+            Err(err) => {
+                self.signature.invalidate();
+                return Err(err);
+            }
+        };
+        let sha256 = if install.command.is_from_bundle() {
+            match self.signature.verify(&install.bundle, None).await? {
+                Some(digest) => digest,
+                None => install.command.sha256().await?,
+            }
+        } else {
+            install.command.sha256().await?
+        };
         self.run_version_probe(&install, sha256).await
     }
 }

@@ -693,43 +693,97 @@ async fn resume_applies_a_requested_reasoning_level_to_the_stored_model() {
 }
 
 #[tokio::test]
-async fn prompts_that_zcode_runs_as_file_commands_are_refused() {
-    let fake = FakeInstall::new();
-    let mut live = start(&fake).await;
-    for (text, command) in [
-        ("/rewind latest", "/rewind"),
-        (" \n\u{feff}/rewind\u{feff}", "/rewind"),
-        ("/fork", "/fork"),
-        ("/fork\tsimple_ok", "/fork"),
-    ] {
-        let input = TurnInput {
-            effort: Some("low".into()),
-            ..turn(text)
-        };
-        let err = live.session.send_turn(input).await.expect_err(text);
-        assert!(matches!(err, DriverError::Unsupported(_)), "{err:?}");
-        assert!(err.to_string().contains(command), "{err}");
-    }
-    assert!(fake.requests("session/setThoughtLevel").is_empty());
-    assert!(fake.requests("session/send").is_empty());
+async fn prompts_that_zcode_runs_as_file_commands_are_scoped_to_constrained_sessions() {
+    use dolgorae_spi::{AccessMode, WriteScope};
 
-    let allowed = ["/compact", "simple_ok /rewind latest", "/rewinds"];
-    for text in allowed {
+    let fake = FakeInstall::new();
+    // Unconstrained workspace_write allows /rewind and /fork (in roles and turns) without
+    // prepending output_schema ahead of slash commands.
+    let mut unconstrained = session_spec(fake.workspace());
+    unconstrained.role_instructions = Some("/rewind role".into());
+    unconstrained.output_schema = Some(json!({"title": "session schema"}));
+    let mut live = Live::start(&fake.driver(), unconstrained).await;
+    for text in ["/compact", "/rewind latest", "/fork"] {
         let events = live.run(text).await;
         assert_eq!(end_status(&events), TurnTerminalStatus::Completed, "{text}");
+        let sent = fake.requests("session/send").pop().expect("sent");
+        let content = sent["content"].as_str().expect("content");
+        assert!(!content.contains("JSON Schema"), "{text}: {content}");
     }
-    let sent = fake.requests("session/send");
-    let sent: Vec<&Value> = sent.iter().map(|params| &params["content"]).collect();
-    assert_eq!(sent, allowed);
+    // Explicit output_schema_override is also cleared ahead of allowed /rewind and /fork.
+    for (text, prefix) in [("/rewind latest", "/rewind"), ("/fork", "/fork")] {
+        let input = TurnInput {
+            output_schema_override: Some(json!({"title": "explicit schema"})),
+            ..turn(text)
+        };
+        live.session.send_turn(input).await.expect("send turn");
+        assert_eq!(
+            end_status(&live.until_turn_end().await),
+            TurnTerminalStatus::Completed
+        );
+        let sent = fake.requests("session/send").pop().expect("sent");
+        let content = sent["content"].as_str().expect("content");
+        assert!(content.starts_with(prefix), "{text}: {content}");
+        assert!(!content.contains("JSON Schema"), "{text}: {content}");
+    }
     live.close().await;
 
-    // ZCode would read the role and the first prompt as one command.
-    let starts = fake.records().len();
-    let mut spec = session_spec(fake.workspace());
-    spec.role_instructions = Some("/rewind code".into());
-    let err = fake.driver().start_session(spec).await.err();
-    assert!(matches!(err, Some(DriverError::Unsupported(_))), "{err:?}");
-    assert_eq!(fake.records().len(), starts, "nothing may start");
+    // Constrained sessions refuse /rewind and /fork in both role instructions and turns:
+    // read_only, write_scope (WorkspaceOnly / None), and standalone workspace-overlapping read_roots.
+    type SpecCase = (&'static str, fn(&mut SessionSpec));
+    let cases: [SpecCase; 4] = [
+        ("read_only", |s| s.access = AccessMode::ReadOnly),
+        ("write_scope_workspace_only", |s| {
+            s.constraints.write_scope = Some(Constraint::optional(WriteScope::WorkspaceOnly));
+        }),
+        ("write_scope_none", |s| {
+            s.constraints.write_scope = Some(Constraint::optional(WriteScope::None));
+        }),
+        ("read_roots_overlapping_workspace", |s| {
+            s.access = AccessMode::WorkspaceWrite;
+            s.constraints.write_scope = None;
+            let root = s.workspace.to_str().unwrap().to_owned();
+            s.constraints.read_roots = Some(Constraint::optional(vec![root]));
+        }),
+    ];
+    for (label, apply) in cases {
+        let fake = FakeInstall::new();
+        let mut spec = session_spec(fake.workspace());
+        apply(&mut spec);
+        let live = Live::start(&fake.driver(), spec.clone()).await;
+        for (text, command) in [
+            ("/rewind latest", "/rewind"),
+            (" \n\u{feff}/rewind\u{feff}", "/rewind"),
+            ("/fork", "/fork"),
+            ("/fork\tsimple_ok", "/fork"),
+        ] {
+            let input = TurnInput {
+                effort: Some("low".into()),
+                ..turn(text)
+            };
+            let err = live.session.send_turn(input).await.expect_err(label);
+            assert!(
+                matches!(err, DriverError::Unsupported(_)),
+                "{label}: {err:?}"
+            );
+            assert!(err.to_string().contains(command), "{label}: {err}");
+        }
+        assert!(
+            fake.requests("session/setThoughtLevel").is_empty(),
+            "{label}"
+        );
+        assert!(fake.requests("session/send").is_empty(), "{label}");
+        live.close().await;
+
+        let starts = fake.records().len();
+        spec.role_instructions = Some("/rewind code".into());
+        let err = fake.driver().start_session(spec).await.err();
+        assert!(
+            matches!(err, Some(DriverError::Unsupported(_))),
+            "{label}: {err:?}"
+        );
+        assert_eq!(fake.records().len(), starts, "{label}: nothing may start");
+    }
 }
 
 #[tokio::test]

@@ -80,7 +80,7 @@ pub(crate) struct AppBundle {
     pub(crate) root: PathBuf,
     /// Electron launcher; also runs the decryption helper, because the Keychain item trusts it.
     pub(crate) executable: PathBuf,
-    app_server_script: PathBuf,
+    pub(crate) app_server_script: PathBuf,
     pub(crate) catalog: PathBuf,
     /// Native Keychain module loaded by the decryption helper.
     pub(crate) keyring_module: PathBuf,
@@ -256,9 +256,10 @@ fn is_denied_env_key(key: &str) -> bool {
 }
 
 /// Adds the ZCode-specific auth and endpoint override rules to `base` (`ADR-006` Decision 1).
-/// Covers inherited variables and `session_env`, because `ZCODE_*`, `ZAI_*_OAUTH_*`,
-/// `ZAI_*_BASE_URL`, and `BIGMODEL_*_BASE_URL` redirect where ZCode reads configuration,
-/// credentials, or service endpoints, while preserving foreign provider keys and runtime vars.
+/// Covers inherited variables and `session_env`, because `ZCODE_*`, `ZAI_*` containing `_OAUTH_`
+/// or ending in `_BASE_URL`, and `BIGMODEL_*` ending in `_BASE_URL` redirect where ZCode reads
+/// configuration, credentials, or service endpoints, while preserving foreign provider keys and
+/// runtime vars.
 fn child_env(
     base: ChildEnvPolicy,
     session_env: Option<&BTreeMap<String, String>>,
