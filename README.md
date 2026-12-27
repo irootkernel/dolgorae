@@ -58,7 +58,7 @@ See [docs/README.md](docs/README.md) for the canonical authority map:
 
 - [docs/specs/README.md](docs/specs/README.md) — Product specification
 - [docs/architecture/README.md](docs/architecture/README.md) — Workspace architecture and invariants
-- [docs/architecture-decision-records/README.md](docs/architecture-decision-records/README.md) — Architecture decision records (ADR-001 through ADR-005)
+- [docs/architecture-decision-records/README.md](docs/architecture-decision-records/README.md) — Architecture decision records (ADR-001 through ADR-006)
 - [docs/protocol/openapi-v2.yaml](docs/protocol/openapi-v2.yaml) — UDS HTTP/1.1 JSON + SSE OpenAPI 3.1 contract
 - [docs/protocol/mcp-v2.md](docs/protocol/mcp-v2.md) — External Host and Scoped Actor MCP contract
 - [docs/protocol/drivers-v2.md](docs/protocol/drivers-v2.md) — Tier-1 CLI protocol mappings

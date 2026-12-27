@@ -9,436 +9,74 @@ development commits.
 
 ### Added
 
-- Add `GET /v2/sessions/{session_id}/turns/{turn_id}/result`, External Host MCP `dolgorae_turn_result`, CLI `dolgorae session turn-result`, and tracked `/config.template.yaml` (gitignoring `/config.yaml`) while keeping status-only turn routes and `SCHEMA_VERSION = 8` unchanged (`TASK-156`).
-- Add `DriverFeatures.caller_mcp_attach_verification` and opt-in `require_mcp_attach_verification` (default `true`, strict boolean) on `POST /v2/sessions` and `dolgorae_session_start` so `agy-acp`, `grok-acp`, and `zcode-app` can forward caller `mcp_servers` at launch with `evidence = "unverified"` while keeping default fail-closed rejection and observed attach failures fail-closed (`TASK-153`).
-- Add `docs/protocol/provider-differences.md`, which shows what works on each of the
-  five providers, how their behavior differs, and which one to choose.
-- Add `driver-zcode-app` (`driver_id = "zcode-app"`, `ADR-005`, `EPIC-039`) as
-  the fifth Tier-1 structured CLI driver. It runs the app-server of an installed
-  ZCode Desktop (characterized on `zcode 0.18.4`) with the user's Z.AI Individual
-  Coding Plan login. It reads that login without changing it, checks the app's code
-  signature on every start and resume, and Dolgorae itself keeps the plan key in
-  memory only; ZCode's own request log under `~/.zcode` is not covered.
-  Sessions support resume, interrupts, approvals, questions, MCP forms, mailbox
-  tools, and the shared session constraints, with these limits: `write_scope` and
-  `read_roots` need `config_isolation` and a tool surface without the shell and
-  subagents; a tool restriction that leaves more than read and search tools also
-  needs `config_isolation`, because ZCode asks for no approval of a tool that its
-  allowlist names; `read_scope` and `non_persistent_history` cannot be enforced; an
-  isolated session cannot be resumed; caller-supplied MCP servers are refused by
-  default unless `require_mcp_attach_verification` is `false`;
-  read-only sessions have no `Write` or `Edit` tool; and
-  prompts that start with `/rewind` or `/fork` are refused, because ZCode would
-  change workspace files without asking for approval.
-  `qualified_versions` lists `0.18.4` after live verification.
-- Add `driver-grok-acp` (`driver_id = "grok-acp"`, `ADR-004`, `EPIC-038`:
-  `TASK-144`–`TASK-147`) as Dolgorae v2's fourth Tier-1 structured CLI driver
-  targeting unified Grok Build CLI v2.0 (`grok 2.0.21 [unified]`, invoked via
-  `grok --permission-mode default agent --no-leader stdio`, superseding legacy
-  `cursor-agent`) without modifying `dolgorae-spi`, `dolgorae-core`,
-  `dolgorae-api`, or `dolgorae-mcp`: expand `dolgorae-driver-runtime` API-key
-  scrubbing with `XAI_API_KEY` and `CURSOR_API_KEY` (7 denied keys total) and
-  expand `tools/check_v2_guards.py` to 10 workspace crates plus `grok`
-  banned-term scanning; support subscription-only auth checks (`grok whoami
-  --format json` + `grok about --json` + `-32000 Auth`), session-scoped model
-  and `reasoning_effort` selection, denial-vs-interrupt `stopReason: "cancelled"`
-  distinction, caller MCP silent `allow` (`MCPTool` `<server>__<tool>`),
-  `AQUARIUM_CONTEXT` forwarding into injected stdio MCP servers, per-turn
-  `toolCallId` metadata carry-over for `ToolActivity`, `session/close` +
-  `held_by_other_process` retry on `session/resume`, PGID `ExitProof`, and
-  truthful `unverified`/fail-closed constraint reporting; register
-  `QUALIFIED_VERSIONS = &["2.0.21"]` after isolated live verification; and
-  extend shared conformance, `activity_status_parity`, and `cli_e2e` suites to
-  all four drivers.
-- Derive and expose provider-neutral session `activity_status` (`idle`,
-  `working`, `done`, `blocked` with `blocked_kind` in
-  `auth | quota | rate_limit | permission | question`, `error`) across
-  `dolgorae-core`, HTTP JSON/SSE, `dolgorae-mcp`, and `dolgorae-cli`
-  (`EPIC-031`: `TASK-119`, `TASK-120`, `TASK-121`): persist derived activity
-  state via an atomic, idempotent SQLite `v7 -> v8` migration
-  (`SCHEMA_VERSION = 8`) with strict concurrent blocker precedence
-  (`auth > quota > rate_limit > question > permission`), deterministic `done`
-  persistence, parent-vs-child delegation isolation, and daemon restart /
-  `resume_failed` rollback recovery; include `activity_status` additively on
-  `SessionSnapshot` (leaving lifecycle `status` and MCP D11 `context_refs`
-  omission unchanged); emit durable cursor-advancing `activity_status_changed`
-  events (ordered before `session_closed` on close-from-`working`/`blocked`,
-  aligned with `InteractionRecord.session_revision`, and protected by SSE live
-  cursor-gap durable catchup); add `dolgorae session activity <session_id>` and
-  human-readable `activity=...` output; synchronize OpenAPI, MCP, spec, and
-  skill documentation; and verify cross-driver parity across `codex-app`,
-  `claude-wire`, and `agy-acp` offline fakes without modifying driver production
-  code.
-- Reinforce session mailboxes for unattended notes (`TASK-131`) across
-  `dolgorae-core`, HTTP API, `dolgorae-mcp`, and `dolgorae-cli`: add
-  `MailboxMessageKind` (`message`, `note`, `instruction`, `result`, `alert`),
-  `MailboxSenderKind` (`host`, `self`, `actor`), and `MailboxToolProfile`
-  (`none`, `self_only`, `full`); frame pending mailbox messages by kind into a
-  session's first turn input with atomic rollback only on un-interrupted
-  synchronous non-timeout `send_turn` failure (`at-most-once`
-  reservation-window claim preservation across timeout, concurrent close/fail,
-  daemon shutdown/detach, and resume) and record `delivered_mailbox_message_ids` on `TurnRecord` (plus
-  `delivered_in_turn_id` on `MailboxMessage`); support opt-in `mailbox_tools`
-  profiles (`none` or `self_only` on non-delegating roots, preserving `full`
-  scoped tools on delegating roots and delegated children across start and
-  resume, rejecting disallowed combinations with `400 BAD_REQUEST` and missing
-  MCP injection or `mcp_bin_path` with `501 DRIVER_UNSUPPORTED`, and enforcing
-  `SelfOnly` `403 FORBIDDEN_SCOPE` defense-in-depth in core and `--scoped
-  --mailbox-profile self-only` in MCP); report
-  `effective_settings.mailbox_output_available` on `SessionSnapshot`; enforce
-  per-message byte and per-bucket pending-host / per-sender non-host message
-  count limits (`413 PAYLOAD_TOO_LARGE` with `details.limit_kind`); and persist
-  the new columns via an atomic, idempotent SQLite `v6 -> v7` migration
-  (`SCHEMA_VERSION = 7`).
-- Add inline instructions (`InlineInstructions { name, text }`) to session
-  creation across `dolgorae-core`, HTTP `POST /v2/sessions`, External Host MCP
-  `dolgorae_session_start`, and CLI `session start` (`--instructions-name` and
-  `--instructions-text`, required as a pair), reporting `instruction_name` and
-  `instruction_sha256` on `SessionSnapshot` (and preserving role-file and plain
-  sessions unchanged). Validate instruction names (`[a-zA-Z0-9_-]+`), non-empty
-  trimmed text, `<= 64 KiB` size, explicit `driver`, unknown fields, and mutual
-  exclusion with `role` (`400 BAD_REQUEST`), enforce ancestor delegation cycle
-  detection across role and inline instruction names, deliver inline text on
-  both start and resume, and persist `sessions.instruction_name` via an atomic,
-  idempotent SQLite `v5 -> v6` migration (`SCHEMA_VERSION = 6`).
-- Add session purge (`POST /v2/sessions/{id}/purge`, External Host MCP
-  `dolgorae_session_purge`, CLI `session purge`) returning an explicit
-  `PurgeSessionResponse` (`403 FORBIDDEN_SCOPE` for scoped actors,
-  `409 SNAPSHOT_CONFLICT` for non-closed sessions or parents with unpurged
-  children, `404 NOT_FOUND` on missing or repeated purge) that permanently
-  deletes session records, events, turns, interactions, mailbox messages, and
-  unshared artifact blobs while preserving artifacts referenced by other
-  sessions; persist `exit_proof` on closed/failed `SessionSnapshot`s (across
-  graceful close, unexpected driver exit, timeout, idempotent re-close, and
-  recovered idle close, and on `session_closed` events) via an atomic SQLite
-  `v4 -> v5` migration (`exit_proof_json` and `session_artifacts`).
-- Expose status-only turn records (`GET /v2/sessions/{id}/turns`,
-  `GET /v2/sessions/{id}/turns/{turn_id}`, MCP
-  `dolgorae_turn_list`/`dolgorae_turn_get`, CLI `session turns`/`session turn-get`)
-  with SQLite `v3 -> v4` migration, per-turn `denied_interactions_count`,
-  denial-ended (`completed_after_denial`/`DENIED_INTERACTION`) and core
-  non-native `output_schema` enforcement (`OUTPUT_SCHEMA_MISMATCH` failure on
-  invalid or missing final answers, preserving session-level schema prompt
-  delivery across `PromptValidated`/`Unknown` drivers),
-  `effective_settings.output_schema` reporting, and additive `turn_completed`
-  event fields (`record_status`, `denied_interactions_count`, optional
-  `error_code`/`record_error_message`/`error_details`) preserving legacy
-  `status`/`error`.
-- Record Aquarium correlation context references (`context_refs`, I5 grammar and
-  16-ref / 256-byte / 4,096-byte bounds) on session creation via HTTP JSON body,
-  the `Aquarium-Context` HTTP header, External Host MCP `dolgorae_session_start`,
-  and `dolgorae session start --context-ref` (with CLI-only ambient
-  `AQUARIUM_CONTEXT` merging and server-side delegated child inheritance),
-  persisted in indexed SQLite storage (`SCHEMA_VERSION = 2`) and advertised on
-  `GET /v2/capabilities`.
-- Add indexed `workspace` and `context_ref` filters to `GET /v2/sessions` and
-  `dolgorae session list` (`--workspace`, `--context-ref`), supporting deleted
-  workspace paths via longest-existing-ancestor canonicalization, while omitting
-  `context_refs` from model-facing MCP tool results under D11.
-- Export composed `AQUARIUM_CONTEXT` (session and root-session references plus
-  a contiguous prefix of up to 14 stored non-Dolgorae references within 4,096
-  UTF-8 bytes) to provider subprocesses and injected MCP server entries on
-  session start and resume, while scrubbing inherited `AQUARIUM_CONTEXT` and
-  `DOLGORAE_ACTOR_TOKEN` on every driver spawn (including probes) and never
-  adding `DOLGORAE_*` variables to provider environments.
-- Extract shared driver runtime mechanics (`env`, `framing`, `rpc`, `process`,
-  `probe`) into `dolgorae-driver-runtime` (subscription-only API-key
-  environment scrubbing for `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-  `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `CLAUDE_API_KEY`, a single shared
-  background `PGID` reaper thread, and `RecordedExitProof` capture), and port
-  `driver-codex-app` to the five-module `ADR-002` layout.
-- Implement the revised `dolgorae-spi` and `dolgorae-core` driver contract:
-  structured `DriverFeatures` (including `workspace_file_deletion`), dynamic
-  `SessionCapabilities`, normalized `DriverErrorKind` classification preserving
-  provider `native_code` with `provider_error_unknown` fallback, `ExitProof`
-  returned by `DriverSession::close()`, Core session-resume capability gating,
-  non-failing `effort_applied` reporting for unapplied per-turn effort, and
-  `driver-codex-app` base contract conformance including closing open turns with
-  `TurnCompleted(Failed)` before `SessionClosed` on unexpected process exit.
-- Add session constraints (`write_scope`, `read_scope`, `network_access`,
-  `non_persistent_history`, each `{value, required}`) to HTTP `POST /v2/sessions`
-  and External Host MCP `dolgorae_session_start`, the `effective_settings` report
-  on `SessionSnapshot` (with `provider_reported`, `dolgorae_enforced`, and
-  `unverified` evidence levels, non-nullable `auth_mode`, live session-wide
-  `denied_interactions_count`, and streaming SHA-256 `driver_binary` identity
-  from `dolgorae-driver-runtime`), and `qualified_versions` on
-  `DriverCapabilities` (empty until live qualification). Reject contradictory
-  `access`/`write_scope` combinations on creation or resume with `400
-  BAD_REQUEST`, unenforceable `required: true` constraints and ephemeral session
-  resume with `501 DRIVER_UNSUPPORTED`, and `usage_billed` authentication before
-  creation or resume returns (`500 INTERNAL_ERROR`, `details.driver_error_kind =
-  "auth"`). Persist constraints, effective settings, and backfilled interaction
-  denial flags via an atomic, idempotent SQLite `v2 -> v3` migration
-  (`SCHEMA_VERSION = 3`). Wire `driver-codex-app` to call `account/read` before
-  every `thread/start` and `thread/resume`, send `config.sandbox_workspace_write`
-  (`exclude_slash_tmp`, `exclude_tmpdir_env_var`, `network_access`) and
-  `ephemeral: true` when constrained while keeping unconstrained `thread/start`
-  parameters unchanged, and read `sandbox` and `thread.ephemeral` from provider
-  responses.
-- Add launch-time caller-supplied stdio `mcp_servers` to HTTP `POST /v2/sessions`
-  and External Host MCP `dolgorae_session_start` (`#[serde(deny_unknown_fields)]`,
-  redacted `Debug` on `McpServerInjection`, `400 BAD_REQUEST` on invalid/duplicate
-  or reserved `"dolgorae"` names, `403 FORBIDDEN_SCOPE` for scoped actors, and
-  `501 DRIVER_UNSUPPORTED` when a driver cannot inject or attach a declared
-  server before the first turn), keeping `env` values out of CLI `argv`, SQLite
-  tables, events, logs, artifacts, and `SessionSnapshot`. Report attached
-  caller-declared servers, tool counts, and `runs_outside_provider_sandbox` in
-  `effective_settings.mcp_servers`, add the MCP `allow` approval-bypass rule in
-  `dolgorae-spi` (`evaluate_interaction_with_mcp_allow`) and `driver-codex-app`
-  (silent auto-accept on approval-only caller-declared and `"dolgorae"` mailbox
-  MCP requests with `effective_settings.approval_behavior.value.mcp_allow_enforcer =
-  "dolgorae"`), verify post-start attachment via paginated `mcpServerStatus/list`
-  (`threadId`) on Codex while preserving unconstrained parity, and fail closed
-  on unparseable Codex `webSearch` values and non-classified `skills/list`
-  errors.
-- Add the `read_roots` session constraint (`{ value: string[], required: bool }`)
-  and `effective_settings.read_roots` report across SPI, core, HTTP
-  `POST /v2/sessions`, External Host MCP `dolgorae_session_start`, and
-  `driver-codex-app` (preserving SQLite `SCHEMA_VERSION = 3` compatibility with
-  existing rows). Validate, canonicalize, and deduplicate requested directories
-  in `dolgorae-core` before driver spawn (`400 BAD_REQUEST` on empty/whitespace,
-  missing, or non-directory paths; `403 FORBIDDEN_SCOPE` when a scoped actor
-  escapes its bound workspace via direct path or symlink), fail fast with `501
-  DRIVER_UNSUPPORTED` on `required: true` when a driver advertises
-  `features.read_roots = false` or cannot enforce attachment (on both session
-  creation and resume), report `dolgorae_enforced([])` when omitted or empty
-  `[]`, and proceed with `unverified` `read_roots` and `read_scope` on
-  `required: false` without altering Codex `thread/start` or `thread/resume`
-  parameters.
-- Add `tool_surface` (`native_tools` group `none | workspace_files | full` plus
-  `allowed_mcp_servers`), two-group `config_isolation`, and `web_search`
-  constraints and effective settings reports across SPI, core, HTTP API, MCP
-  `dolgorae_session_start`, and `driver-codex-app` (preserving SQLite
-  `SCHEMA_VERSION = 3` compatibility with existing rows). Enforce Group 1 only
-  (user hooks, plugin/connector tools, user MCP servers) when
-  `config_isolation: { value: true, required: true }`, report Group 2
-  (loaded `instructionSources`, memory, remaining skills) independently so
-  Codex's partial Group 2 isolation does not fail creation, and decouple an
-  unremovable `web_search` tool from `tool_surface` and `network_access` when
-  `web_search: { value: false, required: false }`. Wire `driver-codex-app` to
-  query `mcpServerStatus/list` and best-effort `skills/list` only when
-  constrained, merge per-thread `features`, `agents.enabled`, `apps._default`,
-  `web_search`, and `mcp_servers` overrides into a single `config` object on
-  `thread/start` and `thread/resume`, keep unconstrained requests unchanged,
-  exclude Dolgorae's auto-injected internal `"dolgorae"` mailbox server from
-  `allowed_mcp_servers` filtering, keep caller-declared MCP attachments from
-  downgrading `tool_surface`, and fail closed to `unverified` on MCP listing
-  RPC errors or 16-page truncation or `native_tools: none` under
-  `workspace_write`.
-- Extend `NormalizedEvent::ToolActivity` in `dolgorae-spi` and durable
-  `tool_activity` events in `dolgorae-core` with additive tolerant-reader fields
-  (`mcp_server`, `paths_read`, `paths_written`, `query`, `urls`, `outcome`,
-  `timestamp`, and `denied`) while preserving all existing fields and SQLite
-  `SCHEMA_VERSION = 3`. Persist a durable `tool_activity` record with
-  `outcome: "denied"` and non-secret `denied` request details whenever an
-  interaction is denied by a driver or external host (updating session revision
-  and cursor stamps atomically in the same transaction without leaking user
-  answers, MCP secrets, file diffs, or raw unsupported payloads). Update
-  `driver-codex-app` to populate the extended fields across `commandExecution`
-  (`commandActions` read/list/search paths and queries), `fileChange`
-  (`paths_written` including `move_path`), `mcpToolCall` (`mcp_server`),
-  `webSearch` (`search`, `openPage`, `findInPage`, and deduplicated result
-  URLs), `imageView`, and `declined` items.
-- Extend the shared `dolgorae-driver-runtime` conformance suite (`test-support`)
-  with 8 provider-neutral session-constraint scenarios (`11`–`18`) and matching
-  negative-control tests covering effective settings, binary identity,
-  subscription-only auth, write/network/ephemeral constraints, tool surface,
-  two-group config isolation, three-way `web_search` decoupling, `read_roots`,
-  caller MCP attachment + silent `allow` + secret redaction, extended
-  `ToolActivity`, and the unattended workspace-editing contract. Align
-  `driver-codex-app` with live `codex-cli 0.172.0` (`config/read` user MCP
-  discovery avoiding invalid-transport failures on bundled plugin/app entries,
-  restricted-surface plugin/app disabling, `initialize.userAgent` version
-  normalization matching `probe()`, and `WebToolMode::SearchAndFetch`), verify
-  all constraint dimensions and an unattended workspace-editing session live in
-  isolated temporary directories (`DOLGORAE_LIVE_SMOKE=1`), and register
-  `"0.172.0"` in `driver-codex-app` `QUALIFIED_VERSIONS`.
-- Port `driver-agy-acp` onto `dolgorae-driver-runtime` in the five-module
-  `ADR-002` layout, adding subscription-only API-key environment scrubbing,
-  `SupervisedProcess` `ExitProof` capture with concurrent/idempotent `close()`
-  and shared background `PGID` reaping, and streaming SHA-256 `driver_binary`
-  identity reporting while preserving Stage-1 ACP conformance behavior and
-  adopting shared runtime framing and error diagnostics.
-- Conform `driver-agy-acp` to the base driver contract: align default fake
-  behavior with observed `agy 1.5.20` frames (plus `usage_update` on first
-  prompt), populate structured `DriverFeatures` and dynamic per-session
-  `SessionCapabilities` (including agent-advertised per-session `resume`,
-  `models`, `modes`, and `default_effort`), restore persistent `thought_level`
-  effort across turns when subsequent turns omit `effort`, classify RPC and
-  streaming errors into `DriverErrorKind` preserving `native_code`, gate
-  `TurnStarted` on confirmed submission delivery without synchronous
-  rejection, cancel pending permissions on interrupt and completion, extract
-  unstreamed final answers from `session/prompt` responses (and non-chunk
-  `agent_message` updates) while reporting denied zero-output turns as
-  `Completed`, and pass all 10 shared `dolgorae-driver-runtime` base
-  conformance scenarios plus negative controls.
-- Add the session constraint contract to `driver-agy-acp` while preserving
-  unconstrained legacy launch arguments, session parameters, and default mode
-  under workspace-write sessions: ephemeral `0700` `--gemini-dir` plus
-  `--include-default-customizations=false` configuration isolation (intended to
-  close `DF-V2-002`, cleaned up via RAII guard on close, drop, spawn failure,
-  cancellation, and handshake error, and reported `unverified` until live CLI
-  verification), pre-creation subscription-only authentication checks via
-  `_meta.antigravity.tier` (failing immediately on any `usage_billed` signal,
-  reporting `unknown`/`unverified` when missing or conflicting, and stripping
-  `GOOGLE_GENAI_USE_VERTEXAI` on all spawns including `probe()`), `--add-dir`
-  `read_roots` wiring with driver-side `FileChangeApproval` write denial across
-  all approval policies (including symlinks, `..`, non-existent targets, and
-  dangling symlinks; reported `{ value: null, evidence: "unverified" }` with
-  `features.read_roots = false` until live CLI verification of
-  `invoke_subagent` and `--sandbox`), driver-side `tool_surface` prompt denials
-  (all non-MCP native prompts under `none` — while still reporting
-  prompt-free workspace/`--add-dir` `read`, `search_web`, and
-  `invoke_subagent` in `remaining_native_tools` — and `execute` under
-  `workspace_files`) across all policies, provider-sourced `mcpServers`
-  attachment reporting, non-lifecycle RPC attach error mapping, and silent
-  `allow_once` approval bypass for declared and internal mailbox MCP calls
-  (ignoring model-controlled `rawInput`/`args`, subject to the documented
-  flat-prefix ambient collision residual in `specs` §13.6, and keeping
-  `supports_caller_mcp_attach_verification() == false` so `CoreEngine` continues
-  failing caller `mcp_servers` pre-spawn with `501 DRIVER_UNSUPPORTED` by
-  default (unless `require_mcp_attach_verification` is `false`, `TASK-153`)
-  until live verification), truthful `unverified` reporting for unverified
-  write/read/network/ephemeral/surface/isolation boundaries and unremovable
-  `search_web` decoupling, extended `ToolActivity` fields, and shared constraint
-  conformance suite coverage (scenarios `11`–`18` and negative controls,
-  honoring Agy's currently unverified capability flags).
-- Qualify `agy 1.5.25` in `driver-agy-acp` (`QUALIFIED_VERSIONS = &["1.5.25"]`)
-  after authorized opt-in live verification (`live_agy_acp_smoke` across
-  `probe`, turn, interactive approval, interrupt, and resume plus
-  `tests/live_agy_constraints.rs` covering `driver_binary` parity, `ReadOnly`
-  and `DF-V2-002` isolation/hooks, `--sandbox` `/tmp`/`$TMPDIR`/network
-  boundaries, `read_roots`, `invoke_subagent` parent-ACP permission
-  propagation, unattended workspace editing with strict raw prompt-validated
-  `output_schema`, caller MCP silent `allow_once`, and `search_web` activity):
-  set child `current_dir(&spec.workspace)` (absolutizing multi-component
-  relative binary paths in `dolgorae-driver-runtime` and adding `cwd` context
-  to spawn errors) to prevent daemon-CWD `AGENTS.md` leakage, canonicalize
-  `workspace`, `--add-dir` paths, and `FileChangeApproval` target paths via
-  `canonicalize_longest_ancestor` / shared `canonicalize_interaction_paths` in
-  `dolgorae-driver-runtime` so symlinked workspaces (such as macOS `/var ->
-  /private/var`) auto-approve in-workspace edits under `auto_approve_scoped`,
-  align `initialize.agentInfo.version` with plain semver `agy --version`
-  (`"1.5.25"`), classify ACP `-32000: Authentication required` (excluding MCP
-  errors) as `DriverErrorKind::Auth`, add single-retry unisolated fallback for
-  `config_isolation: { value: true, required: false }` on `-32000 Auth`
-  (keeping `required: true` fail-closed), calibrate `fake_agy_acp.py` to
-  `1.5.25`, and document all live-confirmed `agy 1.5.25` limitations and
-  `DF-V2-008` residuals honestly (`--gemini-dir` file-backed OAuth `-32000`
-  limitation, unverified saved user permission grants, workspace
-  `.agents/hooks.json`, `--sandbox` `/tmp`/`$TMPDIR` writes, status-less
-  `session/new` MCP attach, and flat `mcp_<server>_<tool>` naming).
-- Port `driver-claude-wire` onto `dolgorae-driver-runtime` in the five-module
-  `ADR-002` layout, adding subscription-only API-key environment scrubbing,
-  `SupervisedProcess` `ExitProof` capture with concurrent/idempotent `close()`
-  and shared background `PGID` reaping, bounded NDJSON framing and `StderrTail`
-  diagnostics, and streaming SHA-256 `driver_binary` identity reporting (with
-  `probe_version` fallback when launching without prior `probe()`) while
-  preserving Stage-1 `stream-json` behavior.
-- Conform `driver-claude-wire` and `dolgorae-core` to the base driver contract:
-  align `fake_claude.py` with observed `claude 2.1.332` behavior (strict argv
-  validation rejecting unknown flags and `-p --output-format stream-json`
-  without `--verbose`, default `on_first_turn` `system/init` timing and fields,
-  `can_use_tool` `request_id`/`updatedInput` validation, `--json-schema`-gated
-  `structured_output`, `error_during_execution` interrupt results, and
-  `set_model`/`set_permission_mode`/`mcp_status`/`auth status --json` hooks),
-  populate structured `DriverFeatures` (`OutputSchemaSupport::NativeSessionOnly`,
-  session-scoped model/effort, `WebToolMode::SearchOnly`) and
-  `SessionCapabilities`, enforce the Section 9 `output_schema_override` rule
-  across both `dolgorae-core` (`400 BAD_REQUEST` on bound-session conflict
-  before turn reservation and Core JSON Schema validation on unbound sessions)
-  and `driver-claude-wire` (`InvalidConfig` on conflict and prompt-validated
-  guidance when unbound), report per-turn effort as `effort_applied: Some(false)`
-  without failing, extend `can_use_tool` interactions (`CommandApproval`,
-  canonicalized `FileChangeApproval`, `McpElicitation`, `UserQuestion`,
-  `PermissionRequest`), enforce single-active-turn, failed-submission,
-  process-exit and fatal-framing ordering (`TurnCompleted(Failed)` before
-  `SessionClosed`), pre-init EOF `ProcessExited` classification with
-  `stderr_tail`, guarded `error_during_execution` interrupt mapping,
-  denial-completed turns, and `DriverErrorKind` classification preserving
-  `native_code`, and pass all 10 shared `dolgorae-driver-runtime` base
-  conformance scenarios plus negative controls.
-- Implement the `EPIC-034` session constraint contract in `driver-claude-wire`
-  and post-creation `effective_settings` snapshot persistence in `dolgorae-core`:
-  scrub Claude billing/cloud override environment variables
-  (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
-  `CLAUDE_CODE_USE_FOUNDRY`) alongside the five shared API-key variables across
-  probe, `claude auth status --json`, start, and resume spawns; enforce
-  subscription-only auth pre-creation via `claude auth status --json` and add a
-  post-creation `system/init` `usage_billed` kill-switch that updates live
-  `effective_settings`, refuses further turns, emits `Error(Auth)` →
-  `TurnCompleted(Failed)` → `SessionClosed`, and persists live
-  `effective_settings` updates via `Store::update_session_effective_settings`
-  on `Error(Auth)`, `TurnCompleted`, `SessionClosed`, and `close_session`
-  (`SCHEMA_VERSION = 3` unchanged); preserve legacy unconstrained launch argv while mapping
-  constrained sessions to `--restricted`, `--setting-sources ""`,
-  `--no-session-persistence` (`session_capabilities.resume = false`),
-  `--add-dir` (`read_roots` with driver-side `FileChangeApproval` write denial
-  across all approval policies), `--tools`, `--allowedTools mcp__<server>__*`
-  (`mcp_allow_enforcer: provider` plus silent fallback excluding undeclared
-  ambient MCPs and form/URL elicitations), and `--disallowedTools`; flip
-  `supports_caller_mcp_attach_verification()` to `true` with pre-turn
-  `mcp_status` verification and full child/temp-dir cleanup on failure; report
-  unobserved pre-live `config_isolation` hosted connectors/auto-memory honestly
-  as `unverified` and keep 3-way `web_search` decoupling; populate extended
-  `ToolActivity` fields (`mcp_server`, `paths_read`, `paths_written`, `query`,
-  deduplicated `urls`, `outcome: Denied` vs `Failed`); and pass all 8 shared
-  constraint conformance scenarios (`11`–`18`), negative controls, and dedicated
-  Claude constraint tests.
-- Qualify `claude 2.1.339` in `driver-claude-wire` (`QUALIFIED_VERSIONS =
-  &["2.1.339"]`, promoted from `2.1.337` after CLI upgrade and re-verification)
-  after authorized opt-in live verification plus full-stack `dolgorae serve` /
-  CLI / `dolgorae mcp` manual E2E verification
-  (`live_claude_smoke_opt_in` covering `probe()`, turn, interactive
-  `FileChangeApproval` with `updatedInput`, `interrupt_turn()`, real
-  `ExitProof`, and `resume_session()` recall plus
-  `tests/live_claude_constraints.rs` `live_claude_01`–`live_claude_05` covering
-  binary identity parity, poisoned billing-env scrubbing,
-  `--no-session-persistence` resume rejection, `--restricted` `/tmp`/outside
-  confinement, `--setting-sources ""` + `--strict-mcp-config` +
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` isolation, `read_roots` write-denial,
-  unattended workspace editing with native `output_schema`, pre-turn
-  `mcp_status` + provider-enforced `--allowedTools` silent allow + missing MCP
-  binary rejection, and `WebSearch` URL extraction with `WebFetch` absent):
-  add bounded pre-turn `mcp_status` polling past `"pending"`, promote
-  `config_isolation` Group 1 to `dolgorae_enforced` with post-turn
-  `system/init` plugin/connector/MCP leak reconciliation while keeping Group 2
-  honestly `unverified` (actively disabling `CLAUDE.md`/`AGENTS.md`, skills,
-  and auto-memory via `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), scope isolated
-  `claude auth status --json` cwd to the private `0700` temp dir without
-  workspace settings, align
-  `fake_claude.py` to `2.1.339-fake`, and complete the three-provider
-  constraint and `unverified` support matrix in `docs/protocol/drivers-v2.md`.
+- Add the `grok-acp` Tier-1 driver for unified Grok Build CLI v2.0 (`grok >= 2.0.21`) with
+  subscription auth, session model/effort control, resume, and honest constraint reporting.
+- Add the `zcode-app` Tier-1 driver for ZCode Desktop (`zcode >= 0.18.4`, Apple Silicon macOS) with
+  read-only Z.AI Coding Plan auth, cached `codesign` checks, and secret-redacted diagnostics.
+- Guard `zcode-app` by refusing Keychain decryption under `DOLGORAE_ZCODE_BIN`, blocking `/rewind`
+  and `/fork` under write or `read_roots` constraints, and keeping isolated sessions non-resumable.
+- Add structured `DriverCapabilities.features`, per-driver `minimum_version` SemVer floors, dynamic
+  `SessionCapabilities`, and classified `DriverErrorKind` errors preserving provider `native_code`.
+- Add opt-in session constraints (`write_scope`, `read_scope`, `read_roots`, `network_access`,
+  `non_persistent_history`, `tool_surface`, two-group `config_isolation`, and `web_search`).
+- Report `effective_settings` on `SessionSnapshot` with `provider_reported`, `dolgorae_enforced`,
+  or `unverified` evidence, `driver_binary` SHA-256 qualification, and `denied_interactions_count`.
+- Add launch-time stdio `mcp_servers` with redacted `env`, silent `allow` bypass, and nullable
+  `require_mcp_attach_verification` (verified on Codex/Claude; unverified default on others).
+- Add provider-neutral session `activity_status` (`idle`, `working`, `done`, `blocked`, `error`) on
+  snapshots, durable `activity_status_changed` events, and `dolgorae session activity`.
+- Add status-only turn records (`/turns`, `/turns/{turn_id}`) and bounded final result retrieval
+  (`/turns/{turn_id}/result`, MCP `dolgorae_turn_*`, and CLI `turns`/`turn-get`/`turn-result`).
+- Add denial-ended turn status (`completed_after_denial`) and core non-native `output_schema`
+  validation (`OUTPUT_SCHEMA_MISMATCH`) with non-secret observed bounds diagnostics.
+- Add session purge (`POST /v2/sessions/{id}/purge`, `dolgorae_session_purge`, `session purge`) for
+  closed/failed sessions and persist `exit_proof` on closed snapshots and `session_closed` events.
+- Add `inline_instructions` (`--instructions-name`/`--instructions-text`, up to `64 KiB`) as an
+  alternative to role files, reporting `instruction_name` and `instruction_sha256` on snapshots.
+- Add typed mailbox messages (`kind`, `sender_kind`), first-turn framed delivery, and opt-in
+  `mailbox_tools` (`none`, `self_only`, `full`) with `mailbox_output_available` reporting.
+- Add Aquarium `context_refs` (body, `Aquarium-Context` header, `--context-ref`, child inheritance)
+  with `workspace`/`context_ref` filters, `/v2/capabilities` discovery, and HTTP/CLI/MCP parity.
+- Export composed `AQUARIUM_CONTEXT` to provider processes and injected MCP entries while keeping
+  `serve`/`mcp` free of ambient reads (Scoped Actor MCP results expose `context_refs` to providers).
+- Extend durable `tool_activity` events with `mcp_server`, `paths_read`, `paths_written`, `query`,
+  `urls`, `outcome`, `timestamp`, and non-secret `denied` records for denied requests.
+- Add a five-provider comparison guide documenting capabilities, behavior differences, and
+  `unverified` constraint boundaries across Codex, Claude, Agy, Grok, and ZCode.
 
 ### Changed
 
-- Implement smart async-MCP defaults, MCP `SessionSnapshot.context_refs` parity, and non-secret observed JSON Schema bounds diagnostics (`TASK-165`, `EPIC-042`, `ADR-006` Decisions 3 & 4): change `CreateSessionRequest.require_mcp_attach_verification` to `Option<bool>` (`skip_serializing_if = "Option::is_none"`, OpenAPI `type: [boolean, "null"]`, MCP `type: ["boolean", "null"]`, removing `default_true` and `opt_strict_bool`) so omitted/`null` resolves to the selected driver's `caller_mcp_attach_verification` capability (`true` on `codex-app`/`claude-wire`; `false` with `effective_settings.mcp_servers.evidence = "unverified"` on `agy-acp`/`grok-acp`/`zcode-app`) while explicit `true` still fails `501` on async-MCP drivers, explicit `false` still runs native attach verification on sync drivers, and non-boolean non-`null` values fail `400 BAD_REQUEST`; remove `snapshot_to_mcp_val` and `wait_response_to_mcp_val` so all 8 External Host and Scoped Actor MCP session/wait tools return full `SessionSnapshot.context_refs` with 1:1 HTTP/CLI parity (disclosing that Scoped Actor MCP results include `context_refs` in `content[].text` and may be forwarded by provider CLIs to their model API, while keeping `dolgorae_turn_result` omitting `context_refs` and keeping `D13` ambient `AQUARIUM_CONTEXT` isolation untouched); and include observed Unicode scalar lengths, array/object counts, exact `serde_json::Number` values (preserving precision beyond `2^53`), and `oneOf` match counts in `dolgorae-core/src/schema.rs` diagnostics without echoing raw string contents.
-- Harden `driver-zcode-app` diagnostics, caching, Keychain boundary, `0.18.x` patch compatibility, and slash-command guards (`TASK-164`, `ADR-006` Decision 2): replace `discard_stderr` with bounded newline-framed `stderr` tail capture (`<= 64 KiB` lines / `<= 8 KiB` tail, discarding oversized or invalid UTF-8 lines whole) scrubbed against active/dropped `PlanKey` values (and JSON-escaped forms), `DOLGORAE_ACTOR_TOKEN`, and multi-line/JSON-escaped `spec.mcp_servers[*].env` values while keeping `decrypt.rs` strictly fixed-text allowlisted; replace `WITHHELD` / `CODE_FIELDS` overwriting with a deduplicated zeroizing rolling history of up to `8` dropped `PlanKey` values (failing closed with `Auth` / `credential_rotation_limit` past 8 distinct rejected keys); cache content-hashed `BundleFingerprint` `codesign` passes in memory across `probe()`, `start_session()`, `resume_session()`, and `resolve_again()` with live SHA-256 revalidation (including `keyring.darwin-arm64.node` and reusing `zcode.cjs` digest); refuse `enc:v2:os:` Keychain decryption inside `CredentialSource::read_key()` on every resolution whenever `DOLGORAE_ZCODE_BIN` is set (`Auth` / `override_keychain_disallowed`, no bypass env var); accept strict 3-part SemVer `0.18.x (>= 0.18.4, < 0.19.0)` for `ToolList::Deny` with a secondary `toolCount` check strictly on enforced isolated empty-MCP sessions; and scope `/rewind` and `/fork` refusal to write- or `read_roots`-constrained sessions (`read_only`, `write_scope`, or non-empty canonical `read_roots`), skipping `output_schema` prefixing on `/compact`, `/rewind`, and `/fork`.
-- Scope child-process environment scrubbing to each driver's own auth and endpoint override variables (`TASK-163`, `ADR-006` Decision 1) while preserving foreign provider API keys and runtime variables (`NODE_OPTIONS`, `VERCEL_OIDC_TOKEN`, `AI_GATEWAY_API_KEY`) for child workspace commands: delete `DENIED_API_KEY_ENV_VARS`, `is_denied_api_key_env`, and `ChildEnvPolicy::apply_to_std` from `dolgorae-driver-runtime` (adding `ChildEnvPolicy::deny_keys`), retire the `CLAUDE_API_KEY` exemption from `tools/check_v2_guards.py`, apply per-driver denylists across `probe()`, pre-session auth helpers, `start_session()`, and `resume_session()` in all five drivers (`codex-app` switching `probe()` to `probe_binary`; `claude-wire` expanding `CLAUDE_ENV_DENYLIST` to 6 keys; `agy-acp` stripping `GEMINI_API_KEY`/`GOOGLE_API_KEY`/`GOOGLE_GENAI_USE_VERTEXAI`; `grok-acp` stripping `XAI_API_KEY`/`CURSOR_API_KEY`; `zcode-app` narrowing scrubbing to `ZCODE_*`, `ZAI_*` variables containing `_OAUTH_` or ending in `_BASE_URL` (covering `ZAI_OAUTH_ORIGIN` and `ZAI_PRODUCTION_OAUTH_*`), and `BIGMODEL_*` ending in `_BASE_URL` while keeping `decrypt.rs` on `env_clear()`), and parameterize Conformance Scenario 02 with `denied_env_vars()` / `preserved_env_vars()`.
-- Relax `expected_session_revision` on interaction answers to an optional, deprecated `Option<u64>` (omitted/`null` -> `None`, integer checked within `[stored_interaction_rev, session.snapshot.revision]`, non-`u64` -> `400 BAD_REQUEST`) across HTTP, MCP, and CLI while keeping `expected_interaction_revision`, `session_generation`, `turn_id`, and `AutoApproveScoped` strict (`TASK-155`, `DF-V2-006`).
-- Enforce defensive mailbox and resume bounds across sessions (`TASK-131`): reject per-message bodies above `1 MiB` (`1,048,576` bytes), undelivered External Host pending mailboxes above `256` messages (`delivered_in_turn_id IS NULL`; post-Turn-1 host messages stay bounded within `256` per session), and per-sender non-host (`self` or individual peer/child `actor`) mailboxes above `256` messages with `413 PAYLOAD_TOO_LARGE` (`details.limit_kind`), reject External Host `POST /v2/sessions/{id}/mailbox` requests whose `from_session_id` equals `session_id` (`400 BAD_REQUEST`), and reject unknown fields on `POST /v2/sessions/{id}/resume` (`400 BAD_REQUEST`).
-- Raise physical production line budgets in `ADR-002` Amendment 4
-  (`dolgorae-driver-runtime <= 2,000`, each `driver-* <= 2,200`, keeping the
-  core group at `<= 22,000` and `dolgorae-spi` strictly pure) in
-  `tools/check_v2_guards.py` and architecture documentation.
-- Return HTTP `501` (`DRIVER_UNSUPPORTED`) instead of `400` (`BAD_REQUEST`) for
-  unsupported driver operations (`DriverError::Unsupported`), including
-  `POST /v2/sessions` and `POST /v2/sessions/{session_id}/resume`.
-- Preserve classified `timeout` metadata (`details.driver_error_kind = "timeout"`)
-  on timed-out turn submissions (`specs` §11.2 #3) and reconcile them
-  atomically per session generation (marking a started turn `failed` on
-  post-start timeout or failing the session without fabricating `turn_completed`
-  on ambiguous timeout).
-- Deprecate the five stage-1 `DriverCapabilities` boolean fields
-  (`supports_effort`, `supports_interactive_approval`, `native_output_schema`,
-  `supports_mcp_injection`, and `supports_resume`) in favor of
-  `DriverCapabilities.features`; they remain populated and are eligible for
-  removal in `EPIC-033` (`TASK-123`) after a released Gul version reads
-  `features`.
+- Enforce subscription-only auth on all sessions (rejecting `usage_billed` logins) and scrub each
+  driver's own auth/endpoint env overrides while preserving foreign keys and runtime variables.
+- Return HTTP `501` (`DRIVER_UNSUPPORTED`) instead of `400` (`BAD_REQUEST`) for unsupported driver
+  operations across session creation, resume, constraints, and MCP injection.
+- Deprecate `DriverCapabilities` booleans (`supports_effort`, `supports_interactive_approval`,
+  `native_output_schema`, `supports_mcp_injection`, `supports_resume`) in favor of `features`.
+- Make `expected_session_revision` optional and deprecated on interaction answers (accepting `null`
+  or a range up to current revision) in favor of `expected_interaction_revision`.
+- Enforce mailbox size and count ceilings (`1 MiB` body, `256` pending-host or per-sender messages,
+  returning `413`), reject host `from_session_id` self-spoofing, and reject unknown `resume` fields.
+- Standardize Codex (`>= 0.179.0`), Claude (`>= 2.1.356`), and Agy (`>= 1.6.2`): gate resume on
+  capabilities, report `effort_applied`, and reject conflicting Claude `output_schema_override`.
+- Migrate existing `state.db` databases atomically in place from schema `v1` to `v8` on startup
+  for context refs, constraints, turns, exit proofs, inline instructions, mailboxes, and activity.
+- Split verification into routine network-free `make test` and closeout/release `make test-deploy`
+  (gating live provider CLI suites behind explicit `DOLGORAE_LIVE_SMOKE=1`).
+- Update the optional `use-dolgorae` skill for all five drivers, 19 External Host MCP tools,
+  `self-only` mailbox mode, and new CLI subcommands; reinstall the skill from v0.2.1 to update.
 
 ### Fixed
 
-- Poll past transient macOS zombie `EPERM` (`PgidEmptyStatus::Unknown`) during `PGID` teardown within a `300 ms` settle window in `dolgorae-driver-runtime` (`TASK-154`, resolving `DF-V2-010`).
+- Poll past transient macOS zombie `EPERM` signals within a `300 ms` settle window during `PGID`
+  teardown so clean driver shutdowns report empty process groups accurately.
+- Reconcile turn timeouts atomically without fabricating `turn_completed` on ambiguous timeouts,
+  and close open turns as `failed` before `session_closed` on unexpected driver process exit.
+- Catch up live SSE streams from SQLite when a durable cursor gap is detected (or emit
+  `refresh_required` if unrecoverable) instead of silently skipping missed events.
+- Set `agy-acp` child working directory to the workspace, canonicalize symlinked approval paths
+  (such as macOS `/var`), and classify live `call_mcp_tool` prompts as `mcp_elicitation`.
+- Roll back failed active-session resumes to `idle`, advancing `session_generation`, expiring
+  prior interactions, revoking actor tokens, and releasing held writer leases.
 
 ## v0.2.0 - 2026-11-28
 
