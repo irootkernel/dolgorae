@@ -15,9 +15,8 @@ Enforces mechanical invariants using Python 3 stdlib only:
    production item placed after a `#[cfg(test)] mod` block.
 3. Scoped banned-term isolation on non-`#[cfg(test)]` source (including
    `#[cfg(feature = "test-support")]`) in `dolgorae-spi`, `dolgorae-core`,
-   `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` (with an exact
-   case-sensitive `CLAUDE_API_KEY` env-denylist exemption limited to
-   `dolgorae-driver-runtime`).
+   `dolgorae-api`, `dolgorae-mcp`, and `dolgorae-driver-runtime` (with zero
+   provider-token exemptions after `TASK-163` / `ADR-006`).
 4. Static `#[ignore]` naming (`deploy_*`) and zero-network layer isolation
    (`deploy_live_*` restricted to `live_*_constraints.rs` and
    `activity_status_parity.rs`).
@@ -79,7 +78,6 @@ ISOLATED_FROM_DRIVERS = frozenset(
 
 DRIVER_ALLOWED_WS_DEPS = frozenset({"dolgorae-spi", DRIVER_RUNTIME_CRATE})
 BANNED_TERM_SCANNED_CRATES = ISOLATED_FROM_DRIVERS | {DRIVER_RUNTIME_CRATE}
-DRIVER_RUNTIME_EXEMPT_PATTERN = re.compile(r"\bCLAUDE_API_KEY\b")
 LIVE_E2E_ALLOWED_RE = re.compile(
     r"^(?:crates/drivers/driver-[^/]+/tests/live_[^/]+_constraints\.rs"
     r"|crates/dolgorae-cli/tests/activity_status_parity\.rs)$"
@@ -1334,13 +1332,8 @@ def check_workspace_guards(
 
             if name in BANNED_TERM_SCANNED_CRATES:
                 for line_no, line_text in scan.non_test_text_by_line:
-                    scan_text = (
-                        DRIVER_RUNTIME_EXEMPT_PATTERN.sub(" ", line_text)
-                        if name == DRIVER_RUNTIME_CRATE
-                        else line_text
-                    )
                     for term, pattern in BANNED_TERM_PATTERNS:
-                        if pattern.search(scan_text):
+                        if pattern.search(line_text):
                             violations.append(
                                 f"banned term '{term}' in {name} non-test code at "
                                 f"{rs_file}:{line_no}: {line_text.strip()}"

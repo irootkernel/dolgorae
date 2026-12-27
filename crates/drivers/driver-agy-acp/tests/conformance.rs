@@ -73,6 +73,22 @@ impl AgyConformanceFactory {
     }
 }
 
+const AGY_DENIED_ENV_VARS: [&str; 3] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+];
+const AGY_PRESERVED_ENV_VARS: [&str; 8] = [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "XAI_API_KEY",
+    "CURSOR_API_KEY",
+    "NODE_OPTIONS",
+    "VERCEL_OIDC_TOKEN",
+    "AI_GATEWAY_API_KEY",
+];
+
 impl ConformanceDriverFactory for AgyConformanceFactory {
     fn driver_id(&self) -> &'static str {
         DRIVER_ID
@@ -84,6 +100,14 @@ impl ConformanceDriverFactory for AgyConformanceFactory {
 
     fn driver_for_binary(&self, binary: PathBuf) -> Box<dyn AgentDriver> {
         Box::new(AgyDriver::with_binary(binary))
+    }
+
+    fn denied_env_vars(&self) -> &[&'static str] {
+        &AGY_DENIED_ENV_VARS
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        &AGY_PRESERVED_ENV_VARS
     }
 
     fn session_spec(
@@ -252,8 +276,12 @@ impl ConstraintConformanceFactory for AgyConformanceFactory {
 
 #[tokio::test]
 async fn agy_passes_full_shared_base_conformance_suite() {
-    if !run_seeded_env_subtest("agy_passes_full_shared_base_conformance_suite")
-        .expect("seeded env subtest")
+    if !run_seeded_env_subtest(
+        "agy_passes_full_shared_base_conformance_suite",
+        &AGY_DENIED_ENV_VARS,
+        &AGY_PRESERVED_ENV_VARS,
+    )
+    .expect("seeded env subtest")
     {
         return;
     }
@@ -318,6 +346,14 @@ impl ConformanceDriverFactory for SabotagedAgyFactory {
             inner: AgyDriver::with_binary(binary),
             fault: self.fault,
         })
+    }
+
+    fn denied_env_vars(&self) -> &[&'static str] {
+        self.inner.denied_env_vars()
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        self.inner.preserved_env_vars()
     }
 
     fn session_spec(

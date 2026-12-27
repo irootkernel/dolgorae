@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dolgorae_driver_runtime::{probe_version, resolve_binary, split_resume_spec};
+use dolgorae_driver_runtime::{probe_binary, resolve_binary, split_resume_spec};
 use dolgorae_spi::*;
 
 pub use session::CodexSession;
@@ -66,7 +66,8 @@ impl AgentDriver for CodexAppDriver {
     }
 
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let probe = probe_version(&self.binary, PROBE_TIMEOUT).await;
+        let env = launch::codex_env_policy(None);
+        let probe = probe_binary(&self.binary, &["--version"], PROBE_TIMEOUT, &env).await;
         if let Some(ref version) = probe.cli_version {
             *self
                 .probed_version

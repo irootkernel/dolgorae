@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
-use dolgorae_driver_runtime::{DENIED_API_KEY_ENV_VARS, is_version_qualified, sha256_file};
+use dolgorae_driver_runtime::{is_version_qualified, sha256_file};
 use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::{
     AQUARIUM_CONTEXT_ENV, AccessMode, AgentDriver, ApprovalPolicy, AuthMode, Constraint,
@@ -177,7 +177,7 @@ async fn deploy_live_grok_01_probe_binary_identity_and_poisoned_env_scrubbing() 
         cmd.env("DG_LIVE_GROK_01_SEEDED", "1")
             .env("DG_LIVE_GROK_01_RAN_MARKER", &ran_file)
             .env("DOLGORAE_LIVE_SMOKE", "1");
-        for key in DENIED_API_KEY_ENV_VARS {
+        for key in ["XAI_API_KEY", "CURSOR_API_KEY"] {
             cmd.env(key, format!("sk-poison-live-{key}"));
         }
         cmd.args([

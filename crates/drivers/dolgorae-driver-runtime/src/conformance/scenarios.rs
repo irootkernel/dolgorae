@@ -18,10 +18,9 @@ use dolgorae_spi::{
 };
 use serde_json::{Value, json};
 
-use crate::DENIED_API_KEY_ENV_VARS;
 use crate::conformance::{
     ConformanceDriverFactory, ConformanceFailure, PRESERVED_SENTINEL_ENV, PRESERVED_SENTINEL_VALUE,
-    TempDirGuard, make_env_inspector_wrapper,
+    TempDirGuard, make_env_inspector_wrapper, seeded_preserved_value,
 };
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -214,6 +213,8 @@ fn verify_env_batch(
     scenario: &'static str,
     phase: &str,
     added: &[Value],
+    denied_env_vars: &[&str],
+    preserved_env_vars: &[&str],
     expected_context: Option<&str>,
 ) -> Result<(), ConformanceFailure> {
     ensure(scenario, !added.is_empty(), || {
@@ -222,10 +223,19 @@ fn verify_env_batch(
 
     let mut matched_expected_context = false;
     for (idx, rec) in added.iter().enumerate() {
-        for key in DENIED_API_KEY_ENV_VARS {
+        for key in denied_env_vars {
             ensure(scenario, rec[key].is_null(), || {
                 format!(
-                    "{phase} spawn #{idx} leaked denied API key {key}={}",
+                    "{phase} spawn #{idx} leaked denied env var {key}={}",
+                    rec[key]
+                )
+            })?;
+        }
+        for key in preserved_env_vars {
+            let expected = seeded_preserved_value(key);
+            ensure(scenario, rec[key] == expected, || {
+                format!(
+                    "{phase} spawn #{idx} failed to preserve {key}: expected {expected:?}, got {}",
                     rec[key]
                 )
             })?;
@@ -555,14 +565,28 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
     factory: &dyn ConformanceDriverFactory,
 ) -> Result<(), ConformanceFailure> {
     const SCENARIO: &str = "02_env_hygiene_and_correlation_context";
+    let denied = factory.denied_env_vars();
+    let preserved = factory.preserved_env_vars();
 
-    // Require parent process to genuinely carry poisoned env vars so inherited stripping is proven.
-    for key in DENIED_API_KEY_ENV_VARS {
+    // Require parent process to genuinely carry poisoned & preserved env vars so scrubbing and preservation are proven.
+    for key in denied {
         ensure(SCENARIO, std::env::var(key).is_ok(), || {
             format!(
                 "parent test process is missing seeded {key}; invoke run_seeded_env_subtest() first"
             )
         })?;
+    }
+    for key in preserved {
+        let expected = seeded_preserved_value(key);
+        ensure(
+            SCENARIO,
+            std::env::var(key).as_deref() == Ok(expected.as_str()),
+            || {
+                format!(
+                    "parent test process is missing seeded {key}={expected}; invoke run_seeded_env_subtest() first"
+                )
+            },
+        )?;
     }
     ensure(
         SCENARIO,
@@ -588,11 +612,17 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
 
     let dir = TempDirGuard::new("env-hygiene")?;
     let dump_file = dir.path().join("env_records.jsonl");
-    let wrapper = make_env_inspector_wrapper(dir.path(), &dump_file, &factory.fake_binary())?;
+    let wrapper = make_env_inspector_wrapper(
+        dir.path(),
+        &dump_file,
+        &factory.fake_binary(),
+        denied,
+        preserved,
+    )?;
     let driver = factory.driver_for_binary(wrapper);
     let expectations = factory.expectations();
 
-    // 1. probe(): strips all 7 API keys (`DENIED_API_KEY_ENV_VARS`), AQUARIUM_CONTEXT, and DOLGORAE_ACTOR_TOKEN.
+    // 1. probe(): strips driver-denied vars, AQUARIUM_CONTEXT, and DOLGORAE_ACTOR_TOKEN while preserving non-driver vars.
     let before = read_env_records(SCENARIO, &dump_file)?.len();
     let caps = timed_op(SCENARIO, "probe via env wrapper", driver.probe())
         .await?
@@ -604,9 +634,16 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
         )
     })?;
     let records = read_env_records(SCENARIO, &dump_file)?;
-    verify_env_batch(SCENARIO, "probe()", &records[before..], None)?;
+    verify_env_batch(
+        SCENARIO,
+        "probe()",
+        &records[before..],
+        denied,
+        preserved,
+        None,
+    )?;
 
-    // 2. start_session() with explicit AQUARIUM_CONTEXT + attempted API-key & DOLGORAE_* injection.
+    // 2. start_session() with explicit AQUARIUM_CONTEXT + attempted denied-var & DOLGORAE_* injection.
     let before = records.len();
     let start_ctx =
         r#"{"v":1,"refs":["aq:dolgorae:session:sess-conf","aq:dolgorae:root-session:sess-conf"]}"#;
@@ -624,10 +661,10 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
     start_spec
         .env
         .insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
-    for key in DENIED_API_KEY_ENV_VARS {
+    for key in denied {
         start_spec
             .env
-            .insert(key.to_owned(), format!("sk-spec-{key}"));
+            .insert((*key).to_owned(), format!("sk-spec-{key}"));
     }
     let s1 = timed_op(
         SCENARIO,
@@ -644,10 +681,12 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
         SCENARIO,
         "start_session(with_context)",
         &records[before..],
+        denied,
+        preserved,
         Some(start_ctx),
     )?;
 
-    // 3. start_session() with empty env removes inherited AQUARIUM_CONTEXT and all 7 API keys (`DENIED_API_KEY_ENV_VARS`).
+    // 3. start_session() with empty env removes inherited AQUARIUM_CONTEXT and driver-denied vars while preserving non-driver vars.
     let before = records.len();
     let s2 = timed_op(
         SCENARIO,
@@ -673,6 +712,8 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
         SCENARIO,
         "start_session(empty_env)",
         &records[before..],
+        denied,
+        preserved,
         None,
     )?;
 
@@ -697,10 +738,10 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
         r_spec
             .env
             .insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
-        for key in DENIED_API_KEY_ENV_VARS {
+        for key in denied {
             r_spec
                 .env
-                .insert(key.to_owned(), format!("sk-resume-{key}"));
+                .insert((*key).to_owned(), format!("sk-resume-{key}"));
         }
         let s3 = timed_op(
             SCENARIO,
@@ -717,6 +758,8 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
             SCENARIO,
             "resume_session(with_context)",
             &records[before..],
+            denied,
+            preserved,
             Some(resume_ctx),
         )?;
 
@@ -747,6 +790,8 @@ pub async fn scenario_02_env_hygiene_and_correlation_context(
             SCENARIO,
             "resume_session(empty_env)",
             &records[before..],
+            denied,
+            preserved,
             None,
         )?;
     }

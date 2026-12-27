@@ -89,6 +89,14 @@ impl ConformanceDriverFactory for ConstraintMockFactory {
         })
     }
 
+    fn denied_env_vars(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        &[]
+    }
+
     fn prompts(&self) -> ConformancePrompts {
         ConformancePrompts {
             basic_stream: "basic_stream".into(),

@@ -25,8 +25,6 @@ use dolgorae_spi::{
 };
 use serde_json::Value;
 
-use crate::DENIED_API_KEY_ENV_VARS;
-
 pub use constraints::{
     CONFORMANCE_MCP_SECRET_KEY, CONFORMANCE_MCP_SECRET_VAL, ConstraintConformanceExpectations,
     ConstraintConformanceFactory, ConstraintConformancePrompts, ConstraintFaultMode,
@@ -258,6 +256,12 @@ pub trait ConformanceDriverFactory: Send + Sync {
         }
     }
 
+    /// Driver-specific auth/endpoint override variables stripped from every child spawn.
+    fn denied_env_vars(&self) -> &[&'static str];
+
+    /// Representative non-driver variables expected to survive child env hygiene verbatim.
+    fn preserved_env_vars(&self) -> &[&'static str];
+
     /// Returns the deterministic prompt triggers supported by this driver's fake executable.
     fn prompts(&self) -> ConformancePrompts;
 
@@ -298,8 +302,13 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Re-executes the current test binary with poisoned provider API keys,
-/// `AQUARIUM_CONTEXT`, `DOLGORAE_ACTOR_TOKEN`, and [`PRESERVED_SENTINEL_ENV`].
+/// Deterministic value seeded for each factory-declared preserved environment variable.
+pub(crate) fn seeded_preserved_value(key: &str) -> String {
+    format!("keep-env-{key}")
+}
+
+/// Re-executes the current test binary with poisoned driver-specific denied env vars,
+/// preserved env vars, `AQUARIUM_CONTEXT`, `DOLGORAE_ACTOR_TOKEN`, and [`PRESERVED_SENTINEL_ENV`].
 ///
 /// Returns:
 /// - `Ok(true)` when the current process is already the seeded child test process;
@@ -308,7 +317,11 @@ impl Drop for TempDirGuard {
 ///   callers should return immediately.
 /// - `Err(ConformanceFailure)` if spawning failed, zero tests matched `test_filter`,
 ///   or the seeded child exited non-zero.
-pub fn run_seeded_env_subtest(test_filter: &str) -> Result<bool, ConformanceFailure> {
+pub fn run_seeded_env_subtest(
+    test_filter: &str,
+    denied_env_vars: &[&str],
+    preserved_env_vars: &[&str],
+) -> Result<bool, ConformanceFailure> {
     if std::env::var(SEEDED_ENV_MARKER).as_deref() == Ok("1") {
         return Ok(true);
     }
@@ -321,8 +334,11 @@ pub fn run_seeded_env_subtest(test_filter: &str) -> Result<bool, ConformanceFail
         .env(PRESERVED_SENTINEL_ENV, PRESERVED_SENTINEL_VALUE)
         .env(AQUARIUM_CONTEXT_ENV, POISONED_INHERITED_CONTEXT)
         .env(ACTOR_TOKEN_ENV, POISONED_ACTOR_TOKEN);
-    for key in DENIED_API_KEY_ENV_VARS {
+    for key in denied_env_vars {
         cmd.env(key, format!("sk-poison-{key}"));
+    }
+    for key in preserved_env_vars {
+        cmd.env(key, seeded_preserved_value(key));
     }
     cmd.args(["--exact", test_filter, "--nocapture"])
         .stdin(Stdio::null())
@@ -409,10 +425,15 @@ pub fn make_env_inspector_wrapper(
     dir: &Path,
     dump_path: &Path,
     target_binary: &Path,
+    denied_env_vars: &[&str],
+    preserved_env_vars: &[&str],
 ) -> Result<PathBuf, ConformanceFailure> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut inspected_keys: Vec<&str> = DENIED_API_KEY_ENV_VARS.to_vec();
+    let mut inspected_keys: Vec<&str> =
+        Vec::with_capacity(denied_env_vars.len() + preserved_env_vars.len() + 4);
+    inspected_keys.extend_from_slice(denied_env_vars);
+    inspected_keys.extend_from_slice(preserved_env_vars);
     inspected_keys.extend([
         AQUARIUM_CONTEXT_ENV,
         ACTOR_TOKEN_ENV,

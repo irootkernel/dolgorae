@@ -2428,7 +2428,7 @@ until `M-04B`.
 
 ### TASK-163: Scope Child-Process Environment Scrubbing to Provider Auth Overrides Across Shared Runtime and All Five Drivers
 
-Status: `PLANNED`
+Status: `COMPLETED`
 Depends on: `EPIC-041`.
 
 Remove zero-caller `ChildEnvPolicy::apply_to_std`, `DENIED_API_KEY_ENV_VARS`,

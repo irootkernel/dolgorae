@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_driver_runtime::{
-    ChildEnvPolicy, absolutize_relative_binary, probe_binary, resolve_binary, split_resume_spec,
+    absolutize_relative_binary, probe_binary, resolve_binary, split_resume_spec,
 };
 use dolgorae_spi::{
     AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession,
@@ -79,13 +79,8 @@ impl AgentDriver for GrokAcpDriver {
         false
     }
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let p = probe_binary(
-            &self.binary,
-            &["--version"],
-            PROBE_TIMEOUT,
-            &ChildEnvPolicy::for_probe(),
-        )
-        .await;
+        let policy = launch::grok_env_policy(None);
+        let p = probe_binary(&self.binary, &["--version"], PROBE_TIMEOUT, &policy).await;
         let ver = p.cli_version.as_deref().and_then(normalize_grok_version);
         if let Some(ref v) = ver {
             *self

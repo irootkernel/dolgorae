@@ -90,6 +90,9 @@ fn mock_session_caps() -> SessionCapabilities {
     }
 }
 
+const MOCK_DENIED_ENV_VARS: [&str; 1] = ["MOCK_DENIED_API_KEY"];
+const MOCK_PRESERVED_ENV_VARS: [&str; 2] = ["MOCK_PRESERVED_API_KEY", "NODE_OPTIONS"];
+
 impl ConformanceDriverFactory for MockFactory {
     fn driver_id(&self) -> &'static str {
         "mock-provider"
@@ -104,6 +107,14 @@ impl ConformanceDriverFactory for MockFactory {
             binary,
             fault: self.fault,
         })
+    }
+
+    fn denied_env_vars(&self) -> &[&'static str] {
+        &MOCK_DENIED_ENV_VARS
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        &MOCK_PRESERVED_ENV_VARS
     }
 
     fn prompts(&self) -> ConformancePrompts {
@@ -831,6 +842,14 @@ impl ConformanceDriverFactory for LeakyEnvFactory {
         Box::new(LeakyEnvDriver { binary })
     }
 
+    fn denied_env_vars(&self) -> &[&'static str] {
+        &MOCK_DENIED_ENV_VARS
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        &MOCK_PRESERVED_ENV_VARS
+    }
+
     fn prompts(&self) -> ConformancePrompts {
         MockFactory::new(MockFault::None).prompts()
     }
@@ -966,6 +985,8 @@ async fn negative_control_probe_violations_fail_scenario_01() {
 async fn negative_control_leaked_api_key_fails_scenario_02() {
     if !run_seeded_env_subtest(
         "conformance::negative_controls::negative_control_leaked_api_key_fails_scenario_02",
+        &MOCK_DENIED_ENV_VARS,
+        &MOCK_PRESERVED_ENV_VARS,
     )
     .expect("seeded env subtest")
     {
@@ -986,7 +1007,7 @@ async fn negative_control_leaked_api_key_fails_scenario_02() {
         .expect_err("leaked API key must fail scenario 02");
     assert_eq!(err.scenario, "02_env_hygiene_and_correlation_context");
     assert!(
-        err.message.contains("leaked denied API key"),
+        err.message.contains("leaked denied env var"),
         "unexpected failure message: {err}"
     );
 }

@@ -10,7 +10,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dolgorae_driver_runtime::{DENIED_API_KEY_ENV_VARS, sha256_file};
+use dolgorae_driver_runtime::sha256_file;
 use dolgorae_spi::{
     AccessMode, AgentDriver, ApprovalPolicy, Constraint, DriverBinaryIdentity, DriverError,
     DriverErrorKind, INTERNAL_MAILBOX_MCP_SERVER, McpServerInjection, NativeToolGroup,
@@ -236,19 +236,17 @@ async fn turn_with_more_tools_than_the_allowlist_fails() {
 const SEEDED: &str = "DG_ZCODE_CONSTRAINTS_ENV_SEEDED";
 const INHERITED_CONTEXT: &str = r#"{"v":1,"refs":["aq:daemon:poison:inherited"]}"#;
 
-/// Variables that no ZCode process may receive (`ADR-005` Decision 8), besides the shared list.
-const ZCODE_DENIED: [&str; 11] = [
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "OPENAI_BASE_URL",
-    "GOOGLE_GENERATIVE_AI_API_KEY",
-    "AI_GATEWAY_API_KEY",
-    "VERCEL_OIDC_TOKEN",
-    "NODE_OPTIONS",
+/// Variables that no ZCode process may receive (`ADR-006` Decision 1).
+const ZCODE_DENIED: [&str; 9] = [
     "ZCODE_RUNTIME_ENV",
+    "ZCODE_BASE_URL",
     "ZAI_OAUTH_ORIGIN",
+    "ZAI_PRODUCTION_OAUTH_CLIENT_ID",
+    "ZAI_BUSINESS_BASE_URL",
+    "ZAI_TEST_BASE_URL",
     "BIGMODEL_API_BASE_URL",
-    "GLM_CUSTOM",
+    "BIGMODEL_PRODUCTION_API_BASE_URL",
+    "BIGMODEL_TEST_API_BASE_URL",
 ];
 /// Variables that the driver sets itself or must keep away from ZCode, whoever else sets them.
 const SEEDED_FOR_THE_DRIVER: [&str; 7] = [
@@ -260,15 +258,31 @@ const SEEDED_FOR_THE_DRIVER: [&str; 7] = [
     "DOLGORAE_LEAK",
     "DOLGORAE_ACTOR_TOKEN",
 ];
-/// Variables that must survive.
-const KEPT: [(&str, &str); 3] = [
+/// Variables that must survive verbatim for child workspace commands.
+const KEPT: [(&str, &str); 19] = [
     ("DG_ZCODE_SENTINEL", "kept"),
     ("HTTPS_PROXY", "http://proxy.invalid:1"),
     ("DOTENV_KEY", "kept"),
+    ("OPENAI_API_KEY", "keep-openai"),
+    ("OPENAI_BASE_URL", "http://127.0.0.1:9"),
+    ("ANTHROPIC_API_KEY", "keep-anthropic"),
+    ("ANTHROPIC_AUTH_TOKEN", "keep-anthropic-token"),
+    ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
+    ("GEMINI_API_KEY", "keep-gemini"),
+    ("GOOGLE_API_KEY", "keep-google"),
+    ("GOOGLE_GENERATIVE_AI_API_KEY", "keep-ggai"),
+    ("XAI_API_KEY", "keep-xai"),
+    ("CURSOR_API_KEY", "keep-cursor"),
+    ("ZAI_API_KEY", "keep-zai"),
+    ("GLM_API_KEY", "keep-glm"),
+    ("BIGMODEL_API_KEY", "keep-bigmodel"),
+    ("AI_GATEWAY_API_KEY", "keep-ai-gateway"),
+    ("VERCEL_OIDC_TOKEN", "keep-vercel-oidc"),
+    ("NODE_OPTIONS", "--max-old-space-size=4096"),
 ];
 
 fn denied_keys() -> impl Iterator<Item = &'static str> {
-    DENIED_API_KEY_ENV_VARS.iter().copied().chain(ZCODE_DENIED)
+    ZCODE_DENIED.into_iter()
 }
 
 fn run_in_poisoned_process(test: &str) -> bool {

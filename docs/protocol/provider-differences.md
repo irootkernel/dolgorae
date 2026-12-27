@@ -126,9 +126,20 @@ These differences are not visible in the constraint results of a session.
 ### 4.1 Setup and Login
 
 Dolgorae supports subscription logins only. Every driver rejects a login that it
-recognizes as usage-billed and removes provider API keys from the environment of
-the CLI. A login that a driver cannot classify is reported as `unknown`, except on
-ZCode, which accepts only the login named below.
+recognizes as usage-billed and strips only its own provider auth and endpoint
+override variables from the CLI environment (`TASK-163`, `ADR-006` Decision 1):
+`OPENAI_API_KEY` on Codex; `ANTHROPIC_API_KEY`, `CLAUDE_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, and
+`CLAUDE_CODE_USE_FOUNDRY` on Claude; `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and
+`GOOGLE_GENAI_USE_VERTEXAI` on Agy; `XAI_API_KEY` and `CURSOR_API_KEY` on Grok;
+and `ZCODE_*`, `ZAI_*` variables containing `_OAUTH_` or ending in `_BASE_URL`
+(covering `ZAI_OAUTH_ORIGIN` as well as `ZAI_PRODUCTION_OAUTH_*`), and
+`BIGMODEL_*` ending in `_BASE_URL` on ZCode (while ZCode's decryption helper
+keeps `env_clear()`). Other providers'
+keys and runtime variables such as `NODE_OPTIONS`, `VERCEL_OIDC_TOKEN`, and
+`AI_GATEWAY_API_KEY` are preserved for child workspace commands. A login that a
+driver cannot classify is reported as `unknown`, except on ZCode, which accepts
+only the login named below.
 
 | Provider | Login that is checked | Executable override |
 | --- | --- | --- |
@@ -316,7 +327,7 @@ Notes for the `driver-zcode-app` column, which is implemented under `ADR-005`
 | Setting / Capability | `driver-codex-app` (`codex-cli >= 0.179.0`) | `driver-agy-acp` (`agy >= 1.6.2`) | `driver-claude-wire` (`claude >= 2.1.356`) | `driver-grok-acp` (`grok >= 2.0.21`) | `driver-zcode-app` (`zcode >= 0.18.4`) |
 | --- | --- | --- | --- | --- | --- |
 | `minimum_version` | `"0.179.0"` | `"1.6.2"` | `"2.1.356"` | `"2.0.21"` | `"0.18.4"` |
-| `auth_mode` (pre-creation) | `provider_reported` (`account/read`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `provider_reported` (`claude auth status --json`; rejects `usage_billed` pre-creation + post-creation `system/init` kill-switch with core snapshot persistence; `unknown`/`unverified` if unavailable/unrecognized) | `provider_reported` (`grok whoami --format json` + `grok about --json`; scrubs `XAI_API_KEY` + `CURSOR_API_KEY`; rejects `usage_billed`; `-32000` -> `Auth`; `unknown`/`unverified` if unavailable) | `provider_reported` (ZCode's selected plan and plan credential; every other login is rejected with `Auth`; an invalid key appears only on the first turn, and real expiry is `unobserved`) |
+| `auth_mode` (pre-creation) | `provider_reported` (`account/read`; scrubs `OPENAI_API_KEY`; rejects `apiKey`; `unknown`/`unverified` on `-32601` or unrecognized type) | `provider_reported` (`session/new` `_meta.antigravity.tier` / auth keys; scrubs `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`; rejects `usage_billed`; `unknown`/`unverified` if omitted/ambiguous) | `provider_reported` (`claude auth status --json`; scrubs 6-key `CLAUDE_ENV_DENYLIST`; rejects `usage_billed` pre-creation + post-creation `system/init` kill-switch with core snapshot persistence; `unknown`/`unverified` if unavailable/unrecognized) | `provider_reported` (`grok whoami --format json` + `grok about --json`; scrubs `XAI_API_KEY` + `CURSOR_API_KEY`; rejects `usage_billed`; `-32000` -> `Auth`; `unknown`/`unverified` if unavailable) | `provider_reported` (ZCode's selected plan and plan credential; scrubs `ZCODE_*`, `ZAI_*` containing `_OAUTH_` or ending in `_BASE_URL`, and `BIGMODEL_*` ending in `_BASE_URL`; every other login is rejected with `Auth`; an invalid key appears only on the first turn, and real expiry is `unobserved`) |
 | `write_scope` (`none`, `workspace_only`) | `provider_reported` (`readOnly`, or `workspaceWrite` with `excludeSlashTmp`, `excludeTmpdirEnvVar`, and `writableRoots` inside `cwd`) | `unverified` (`--sandbox` allows `/tmp` & `$TMPDIR` shell writes; native `write_file` runs outside terminal sandbox; ACP omits sandbox report) | `dolgorae_enforced` (`--restricted` confines file tools to workspace and refuses `/tmp` & outside writes + `--disallowedTools` for `none`; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (top-level `--sandbox` does not enforce confinement inside `agent stdio`; under `ReadOnly`, selects the first advertised mode in order `read-only`, `read_only`, `ask`, `plan`, `default` (`ask` on live `2.0.21`) + driver hard-deny on `FileChangeApproval`) | `dolgorae_enforced` when isolated and without `Bash` and `Agent` (`none` also removes `Write` and `Edit`; `workspace_only` denies `Write` and `Edit` prompts outside the workspace by canonical path); otherwise `unverified` |
 | `read_scope` (`workspace_only`) | `unverified` (outside-workspace and `/tmp` reads follow OS permissions) | `unverified` (unisolated `~/.gemini` allowed prompt-free outside reads; `--gemini-dir` restores `acp:read` prompts, but no enforceable contract) | `dolgorae_enforced` (`--restricted` confines file reads to workspace + `--add-dir` and refuses outside reads; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (no enforceable read-scope boundary under `agent stdio`) | `unverified` (outside reads never prompt) |
 | `read_roots` (non-empty list) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; best-effort `--add-dir` + driver write deny under `required: false`) | `dolgorae_enforced` (`features.read_roots = true`; `--restricted` + `--add-dir` for prompt-free reads + driver-side `FileChangeApproval` hard-deny across all policies; `unverified` if `tool_surface: full` or sandbox fault) | `unverified` (`features.read_roots = false`; `[]` is `dolgorae_enforced([])`; driver hard-denies `FileChangeApproval` writes targeting `read_roots`) | `dolgorae_enforced` when isolated and without `Bash` and `Agent` (`additionalDirectories` + hard-deny of `Write` and `Edit` prompts; `[]` is `dolgorae_enforced([])`); otherwise `unverified` |

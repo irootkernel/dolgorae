@@ -26,6 +26,12 @@ const MAX_MCP_STATUS_PAGES: usize = 16;
 const RESTRICTED_TOOLS: &[&str] = &["apply_patch", "functions.exec"];
 const FULL_TOOLS: &[&str] = &["shell", "apply_patch", "functions.exec", "sub_agents"];
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const CODEX_ENV_DENYLIST: [&str; 1] = ["OPENAI_API_KEY"];
+
+pub(crate) fn codex_env_policy(session_env: Option<&BTreeMap<String, String>>) -> ChildEnvPolicy {
+    let base = session_env.map_or_else(ChildEnvPolicy::for_probe, ChildEnvPolicy::from_session_env);
+    base.deny_keys(CODEX_ENV_DENYLIST)
+}
 
 fn parse_auth(res: &Value) -> (EffectiveAuthMode, Option<&'static str>) {
     let rep = EffectiveAuthMode::provider_reported;
@@ -435,7 +441,7 @@ pub(crate) async fn launch_session(
 ) -> Result<CodexSession, DriverError> {
     let mut cmd = Command::new(binary);
     cmd.args(["app-server", "--stdio"]);
-    ChildEnvPolicy::from_session_env(&spec.env).apply_to_tokio(&mut cmd);
+    codex_env_policy(Some(&spec.env)).apply_to_tokio(&mut cmd);
     let (process, stdio) = spawn_process_group(&mut cmd)?;
 
     let (event_tx, event_rx) = event_channel(EVENT_CAP);

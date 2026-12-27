@@ -72,9 +72,7 @@ async fn poll_caller_mcp_status(
 }
 pub(crate) fn claude_env_policy(session_env: Option<&BTreeMap<String, String>>) -> ChildEnvPolicy {
     let base = session_env.map_or_else(ChildEnvPolicy::for_probe, ChildEnvPolicy::from_session_env);
-    CLAUDE_ENV_DENYLIST
-        .into_iter()
-        .fold(base, |p, k| p.deny_key(k))
+    base.deny_keys(CLAUDE_ENV_DENYLIST)
 }
 pub(crate) fn is_usage_billed_key_source(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();

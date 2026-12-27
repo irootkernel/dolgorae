@@ -30,7 +30,7 @@ use dolgorae_spi::{
     NormalizedEvent, OutputSchemaSupport, ResumeSpec, SessionCapabilities, SessionSpec,
     SettingScope, ToolActivityOutcome, TurnAck, TurnInput, TurnTerminalStatus, event_channel,
 };
-use driver_claude_wire::{ClaudeWireDriver, DRIVER_ID, driver_features};
+use driver_claude_wire::{CLAUDE_ENV_DENYLIST, ClaudeWireDriver, DRIVER_ID, driver_features};
 use serde_json::{Value, json};
 
 fn fake_claude_bin() -> PathBuf {
@@ -90,6 +90,17 @@ impl ClaudeConformanceFactory {
     }
 }
 
+const CLAUDE_PRESERVED_ENV_VARS: [&str; 8] = [
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "XAI_API_KEY",
+    "CURSOR_API_KEY",
+    "NODE_OPTIONS",
+    "VERCEL_OIDC_TOKEN",
+    "AI_GATEWAY_API_KEY",
+];
+
 impl ConformanceDriverFactory for ClaudeConformanceFactory {
     fn driver_id(&self) -> &'static str {
         DRIVER_ID
@@ -101,6 +112,14 @@ impl ConformanceDriverFactory for ClaudeConformanceFactory {
 
     fn driver_for_binary(&self, binary: PathBuf) -> Box<dyn AgentDriver> {
         Box::new(ClaudeWireDriver::with_binary(binary))
+    }
+
+    fn denied_env_vars(&self) -> &[&'static str] {
+        &CLAUDE_ENV_DENYLIST
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        &CLAUDE_PRESERVED_ENV_VARS
     }
 
     fn session_spec(
@@ -242,8 +261,12 @@ impl ConstraintConformanceFactory for ClaudeConformanceFactory {
 
 #[tokio::test]
 async fn claude_passes_all_ten_shared_base_conformance_scenarios() {
-    if !run_seeded_env_subtest("claude_passes_all_ten_shared_base_conformance_scenarios")
-        .expect("seeded env subtest must succeed")
+    if !run_seeded_env_subtest(
+        "claude_passes_all_ten_shared_base_conformance_scenarios",
+        &CLAUDE_ENV_DENYLIST,
+        &CLAUDE_PRESERVED_ENV_VARS,
+    )
+    .expect("seeded env subtest must succeed")
     {
         return;
     }
@@ -308,6 +331,14 @@ impl ConformanceDriverFactory for SabotagedClaudeFactory {
             inner: ClaudeWireDriver::with_binary(binary),
             fault: self.fault,
         })
+    }
+
+    fn denied_env_vars(&self) -> &[&'static str] {
+        self.inner.denied_env_vars()
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        self.inner.preserved_env_vars()
     }
 
     fn session_spec(

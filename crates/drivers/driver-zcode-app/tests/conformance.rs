@@ -65,6 +65,35 @@ impl ZcodeFactory {
     }
 }
 
+const ZCODE_DENIED_ENV_VARS: [&str; 8] = [
+    "ZCODE_RUNTIME_ENV",
+    "ZCODE_BASE_URL",
+    "ZAI_OAUTH_ORIGIN",
+    "ZAI_PRODUCTION_OAUTH_CLIENT_ID",
+    "ZAI_BUSINESS_BASE_URL",
+    "ZAI_TEST_BASE_URL",
+    "BIGMODEL_API_BASE_URL",
+    "BIGMODEL_TEST_API_BASE_URL",
+];
+const ZCODE_PRESERVED_ENV_VARS: [&str; 16] = [
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "XAI_API_KEY",
+    "CURSOR_API_KEY",
+    "ZAI_API_KEY",
+    "GLM_API_KEY",
+    "BIGMODEL_API_KEY",
+    "AI_GATEWAY_API_KEY",
+    "VERCEL_OIDC_TOKEN",
+    "NODE_OPTIONS",
+];
+
 impl ConformanceDriverFactory for ZcodeFactory {
     fn driver_id(&self) -> &'static str {
         DRIVER_ID
@@ -87,6 +116,14 @@ impl ConformanceDriverFactory for ZcodeFactory {
                 fault,
             }),
         }
+    }
+
+    fn denied_env_vars(&self) -> &[&'static str] {
+        &ZCODE_DENIED_ENV_VARS
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        &ZCODE_PRESERVED_ENV_VARS
     }
 
     fn session_spec(
@@ -251,8 +288,12 @@ async fn zcode_passes_full_shared_constraint_conformance_suite() {
 
 #[tokio::test]
 async fn zcode_passes_full_shared_base_conformance_suite() {
-    if !run_seeded_env_subtest("zcode_passes_full_shared_base_conformance_suite")
-        .expect("seeded env subtest")
+    if !run_seeded_env_subtest(
+        "zcode_passes_full_shared_base_conformance_suite",
+        &ZCODE_DENIED_ENV_VARS,
+        &ZCODE_PRESERVED_ENV_VARS,
+    )
+    .expect("seeded env subtest")
     {
         return;
     }

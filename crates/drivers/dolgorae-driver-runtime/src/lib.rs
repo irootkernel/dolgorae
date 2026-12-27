@@ -1,7 +1,7 @@
 //! Shared provider-neutral driver runtime for Dolgorae v2.
 //!
 //! Hosts reusable mechanics shared across Tier-1 structured CLI drivers:
-//! - [`env`]: Child process environment hygiene (API-key denylist, `AQUARIUM_CONTEXT`, `DOLGORAE_*`).
+//! - [`env`]: Child process environment hygiene (per-driver denylists, `AQUARIUM_CONTEXT`, `DOLGORAE_*`).
 //! - [`framing`]: Bounded NDJSON line reader and writer primitives.
 //! - [`rpc`]: Monotonic JSON-RPC ID allocation, response correlation, tolerant JSON-RPC parsing, and JSON field helpers.
 //! - [`process`]: `PGID` process-group supervision, `RecordedExitProof`, stderr tailing, and single shared reaper thread.
@@ -25,7 +25,7 @@ pub use constraints::{
     push_unique_path, push_unique_str, resolve_abs_cwd, validate_constraints, validate_read_roots,
     verify_attached_mcps_from_value, writable_roots_within_cwd,
 };
-pub use env::{ChildEnvPolicy, DENIED_API_KEY_ENV_VARS, is_denied_api_key_env, split_resume_spec};
+pub use env::{ChildEnvPolicy, split_resume_spec};
 pub use framing::{DEFAULT_MAX_LINE_BYTES, NdjsonReader, NdjsonWriter, SharedNdjsonWriter};
 pub use probe::{
     ProbeResult, absolutize_relative_binary, binary_identity_for_path, binary_identity_setting,

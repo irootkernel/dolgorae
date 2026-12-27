@@ -25,32 +25,15 @@ pub fn split_resume_spec(r: ResumeSpec) -> (String, SessionSpec) {
     )
 }
 
-/// Provider API-key variables stripped from every child process to enforce
-/// subscription-only execution (`ADR-002` §6 / `ADR-004` / spec §13.2).
-pub const DENIED_API_KEY_ENV_VARS: [&str; 7] = [
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "CLAUDE_API_KEY",
-    "XAI_API_KEY",
-    "CURSOR_API_KEY",
-];
-
-/// Returns `true` when `key` is in the built-in API-key denylist.
-pub fn is_denied_api_key_env(key: &str) -> bool {
-    DENIED_API_KEY_ENV_VARS.contains(&key)
-}
-
-/// Declarative child-process environment hygiene policy (denylist + managed overrides).
+/// Declarative child-process environment hygiene policy (per-driver denylist + managed overrides).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChildEnvPolicy {
-    extra_denied_keys: Vec<String>,
+    denied_keys: Vec<String>,
     overrides: BTreeMap<String, String>,
 }
 
 impl ChildEnvPolicy {
-    /// Policy for session-less probes: strips API keys, `AQUARIUM_CONTEXT`, and `DOLGORAE_ACTOR_TOKEN`.
+    /// Policy for session-less probes: strips `AQUARIUM_CONTEXT` and `DOLGORAE_ACTOR_TOKEN`.
     pub fn for_probe() -> Self {
         Self::default()
     }
@@ -59,21 +42,28 @@ impl ChildEnvPolicy {
     pub fn from_session_env(session_env: &BTreeMap<String, String>) -> Self {
         let overrides = sanitized_provider_env(session_env)
             .into_iter()
-            .filter(|(k, _)| !is_denied_api_key_env(k))
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
         Self {
-            extra_denied_keys: Vec::new(),
+            denied_keys: Vec::new(),
             overrides,
         }
     }
 
-    /// Adds an extra driver-specific API-key variable to strip.
+    /// Adds a driver-specific environment variable to strip from parent and override env.
     pub fn deny_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.overrides.remove(&key);
-        if !self.extra_denied_keys.contains(&key) {
-            self.extra_denied_keys.push(key);
+        if !self.denied_keys.contains(&key) {
+            self.denied_keys.push(key);
+        }
+        self
+    }
+
+    /// Adds driver-specific environment variables to strip from parent and override env.
+    pub fn deny_keys(mut self, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        for key in keys {
+            self = self.deny_key(key);
         }
         self
     }
@@ -97,23 +87,11 @@ impl ChildEnvPolicy {
         });
     }
 
-    /// Applies this policy to a `std::process::Command`.
-    pub fn apply_to_std(&self, cmd: &mut std::process::Command) {
-        self.keys_to_remove().into_iter().for_each(|k| {
-            cmd.env_remove(k);
-        });
-        self.effective_overrides().into_iter().for_each(|(k, v)| {
-            cmd.env(k, v);
-        });
-    }
-
     /// Keys unconditionally removed prior to applying overrides.
     pub fn keys_to_remove(&self) -> Vec<&str> {
-        let mut keys =
-            Vec::with_capacity(2 + DENIED_API_KEY_ENV_VARS.len() + self.extra_denied_keys.len());
+        let mut keys = Vec::with_capacity(2 + self.denied_keys.len());
         keys.extend([AQUARIUM_CONTEXT_ENV, ACTOR_TOKEN_ENV]);
-        keys.extend(DENIED_API_KEY_ENV_VARS);
-        keys.extend(self.extra_denied_keys.iter().map(String::as_str));
+        keys.extend(self.denied_keys.iter().map(String::as_str));
         keys
     }
 
@@ -127,9 +105,7 @@ impl ChildEnvPolicy {
     }
 
     fn is_forbidden_override(&self, key: &str) -> bool {
-        key.starts_with("DOLGORAE_")
-            || is_denied_api_key_env(key)
-            || self.extra_denied_keys.iter().any(|k| k == key)
+        key.starts_with("DOLGORAE_") || self.denied_keys.iter().any(|k| k == key)
     }
 }
 
@@ -138,23 +114,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn denylist_contains_all_seven_provider_api_keys() {
-        for key in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "CLAUDE_API_KEY",
-            "XAI_API_KEY",
-            "CURSOR_API_KEY",
-        ] {
-            assert!(is_denied_api_key_env(key), "missing {key} in denylist");
-        }
-        assert!(!is_denied_api_key_env("PATH"));
-    }
-
-    #[test]
-    fn from_session_env_filters_dolgorae_and_api_keys_while_keeping_context() {
+    fn from_session_env_filters_dolgorae_and_denied_keys_while_keeping_other_vars() {
         let mut env = BTreeMap::new();
         env.insert(
             AQUARIUM_CONTEXT_ENV.to_owned(),
@@ -162,67 +122,70 @@ mod tests {
         );
         env.insert(ACTOR_TOKEN_ENV.to_owned(), "secret".to_owned());
         env.insert("DOLGORAE_CUSTOM".to_owned(), "blocked".to_owned());
-        env.insert("OPENAI_API_KEY".to_owned(), "sk-test".to_owned());
-        env.insert("ANTHROPIC_API_KEY".to_owned(), "sk-ant".to_owned());
-        env.insert("CLAUDE_API_KEY".to_owned(), "sk-c".to_owned());
-        env.insert("GEMINI_API_KEY".to_owned(), "gk-test".to_owned());
-        env.insert("GOOGLE_API_KEY".to_owned(), "gg-test".to_owned());
-        env.insert("CUSTOM_SAFE_VAR".to_owned(), "ok".to_owned());
+        env.insert("DENIED_A".to_owned(), "strip-a".to_owned());
+        env.insert("DENIED_B".to_owned(), "strip-b".to_owned());
+        env.insert("FOREIGN_PROVIDER_KEY".to_owned(), "kept".to_owned());
 
-        let policy = ChildEnvPolicy::from_session_env(&env).deny_key("CUSTOM_SAFE_VAR");
+        let policy = ChildEnvPolicy::from_session_env(&env)
+            .deny_key("DENIED_A")
+            .deny_keys(["DENIED_B", "DENIED_A"]);
         assert_eq!(
             policy.effective_overrides(),
-            vec![(
-                AQUARIUM_CONTEXT_ENV,
-                r#"{"v":1,"refs":["aq:dolgorae:session:s1"]}"#
-            )]
+            vec![
+                (
+                    AQUARIUM_CONTEXT_ENV,
+                    r#"{"v":1,"refs":["aq:dolgorae:session:s1"]}"#
+                ),
+                ("FOREIGN_PROVIDER_KEY", "kept"),
+            ]
         );
         let removed = policy.keys_to_remove();
-        assert!(removed.contains(&AQUARIUM_CONTEXT_ENV));
-        assert!(removed.contains(&ACTOR_TOKEN_ENV));
-        assert!(removed.contains(&"OPENAI_API_KEY"));
-        assert!(removed.contains(&"CLAUDE_API_KEY"));
-        assert!(removed.contains(&"CUSTOM_SAFE_VAR"));
+        assert_eq!(
+            removed,
+            vec![
+                AQUARIUM_CONTEXT_ENV,
+                ACTOR_TOKEN_ENV,
+                "DENIED_A",
+                "DENIED_B"
+            ]
+        );
     }
 
     #[test]
     fn extra_env_rejects_forbidden_keys() {
         let policy = ChildEnvPolicy::for_probe()
+            .deny_key("OWN_AUTH_OVERRIDE")
             .extra_env("DOLGORAE_TOKEN", "nope")
-            .extra_env("OPENAI_API_KEY", "nope")
+            .extra_env("OWN_AUTH_OVERRIDE", "nope")
             .extra_env("SAFE_OPT", "1");
         assert_eq!(policy.effective_overrides(), vec![("SAFE_OPT", "1")]);
     }
 
     #[tokio::test]
-    async fn apply_to_tokio_strips_seeded_api_keys_and_context_on_child() {
+    async fn apply_to_tokio_strips_denied_keys_and_context_while_preserving_other_vars() {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
-             \"${OPENAI_API_KEY:-}\" \
-             \"${ANTHROPIC_API_KEY:-}\" \
-             \"${GEMINI_API_KEY:-}\" \
-             \"${GOOGLE_API_KEY:-}\" \
-             \"${CLAUDE_API_KEY:-}\" \
-             \"${XAI_API_KEY:-}\" \
-             \"${CURSOR_API_KEY:-}\" \
+            "printf '%s|%s|%s|%s|%s' \
+             \"${DENIED_A:-}\" \
+             \"${DENIED_B:-}\" \
              \"${DOLGORAE_ACTOR_TOKEN:-}\" \
              \"${AQUARIUM_CONTEXT:-}\" \
              \"${KEEP_ME:-}\"",
         ]);
-        for key in DENIED_API_KEY_ENV_VARS {
-            cmd.env(key, "leaked-key");
-        }
+        cmd.env("DENIED_A", "leaked-a");
+        cmd.env("DENIED_B", "leaked-b");
         cmd.env(ACTOR_TOKEN_ENV, "leaked-token");
         cmd.env(AQUARIUM_CONTEXT_ENV, "leaked-context");
         cmd.env("KEEP_ME", "preserved");
 
-        ChildEnvPolicy::for_probe().apply_to_tokio(&mut cmd);
+        ChildEnvPolicy::for_probe()
+            .deny_keys(["DENIED_A", "DENIED_B"])
+            .apply_to_tokio(&mut cmd);
 
         let out = cmd.output().await.expect("run sh");
         assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "|||||||||preserved");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "||||preserved");
     }
 
     #[tokio::test]
@@ -230,23 +193,27 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "printf '%s|%s' \"${AQUARIUM_CONTEXT:-}\" \"${OPENAI_API_KEY:-}\"",
+            "printf '%s|%s|%s' \"${AQUARIUM_CONTEXT:-}\" \"${OWN_KEY:-}\" \"${OTHER_KEY:-}\"",
         ]);
         cmd.env(AQUARIUM_CONTEXT_ENV, "stale-context");
-        cmd.env("OPENAI_API_KEY", "stale-key");
+        cmd.env("OWN_KEY", "stale-key");
+        cmd.env("OTHER_KEY", "foreign-kept");
 
         let mut env = BTreeMap::new();
         env.insert(
             AQUARIUM_CONTEXT_ENV.to_owned(),
             r#"{"v":1,"refs":["aq:dolgorae:session:s-42"]}"#.to_owned(),
         );
-        ChildEnvPolicy::from_session_env(&env).apply_to_tokio(&mut cmd);
+        env.insert("OWN_KEY".to_owned(), "override-key".to_owned());
+        ChildEnvPolicy::from_session_env(&env)
+            .deny_key("OWN_KEY")
+            .apply_to_tokio(&mut cmd);
 
         let out = cmd.output().await.expect("run sh");
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            r#"{"v":1,"refs":["aq:dolgorae:session:s-42"]}|"#
+            r#"{"v":1,"refs":["aq:dolgorae:session:s-42"]}||foreign-kept"#
         );
     }
 }

@@ -9,7 +9,7 @@ mod support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
@@ -535,52 +535,135 @@ fn cli_serve_duplicate_lock_headless_session_scoped_mcp_and_sigterm() {
     assert!(!sock.exists());
 }
 
+fn wrap_with_env_dump(
+    dir: &Path,
+    name: &str,
+    target: &Path,
+    dump_path: &Path,
+    keys: &[&str],
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, os, sys\n\
+         dump = {dump}\n\
+         target = {target}\n\
+         rec = {{'args': sys.argv[1:]}}\n\
+         for k in {keys}:\n    rec[k] = os.environ.get(k)\n\
+         with open(dump, 'a', encoding='utf-8') as fh:\n    fh.write(json.dumps(rec) + '\\n')\n\
+         os.execv(target, [target, *sys.argv[1:]])\n",
+        dump = serde_json::to_string(&dump_path.to_string_lossy()).unwrap(),
+        target = serde_json::to_string(&target.to_string_lossy()).unwrap(),
+        keys = serde_json::to_string(keys).unwrap(),
+    );
+    fs::write(&path, script).expect("write env dump wrapper");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    path
+}
+
 #[test]
 fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
+    const SEEDED_ENV_VARS: [(&str, &str); 21] = [
+        ("OPENAI_API_KEY", "poison-openai"),
+        ("ANTHROPIC_API_KEY", "poison-anthropic"),
+        ("CLAUDE_API_KEY", "poison-claude"),
+        ("ANTHROPIC_AUTH_TOKEN", "poison-anthropic-token"),
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_USE_VERTEX", "1"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+        ("GEMINI_API_KEY", "poison-gemini"),
+        ("GOOGLE_API_KEY", "poison-google"),
+        ("GOOGLE_GENAI_USE_VERTEXAI", "1"),
+        ("XAI_API_KEY", "poison-xai"),
+        ("CURSOR_API_KEY", "poison-cursor"),
+        ("ZCODE_RUNTIME_ENV", "poison-zcode"),
+        ("ZAI_OAUTH_ORIGIN", "http://127.0.0.1:9"),
+        ("BIGMODEL_API_BASE_URL", "http://127.0.0.1:9"),
+        ("NODE_OPTIONS", "--max-old-space-size=4096"),
+        ("VERCEL_OIDC_TOKEN", "keep-vercel-oidc"),
+        ("AI_GATEWAY_API_KEY", "keep-ai-gateway"),
+        ("ZAI_API_KEY", "keep-zai"),
+        ("GLM_API_KEY", "keep-glm"),
+        ("BIGMODEL_API_KEY", "keep-bigmodel"),
+    ];
+
     let home = TestTempDir::new("ctx-e2e-home");
     let ws = TestTempDir::new("ctx-e2e-ws");
     let fake_bin = TestTempDir::new("ctx-e2e-bin");
 
-    let codex_wrap = make_python_wrapper(
-        fake_bin.path(),
-        "fake-codex",
-        "crates/drivers/driver-codex-app/tests/fake_codex.py",
-    );
-    let claude_wrap = make_python_wrapper(
-        fake_bin.path(),
-        "fake-claude",
-        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
-    );
-    let agy_wrap = make_python_wrapper(
-        fake_bin.path(),
-        "fake-agy",
-        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
-    );
-    let grok_wrap = make_python_wrapper(
-        fake_bin.path(),
-        "fake-grok",
-        "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
-    );
+    let mut dump_keys = vec!["AQUARIUM_CONTEXT", "DOLGORAE_ACTOR_TOKEN"];
+    dump_keys.extend(SEEDED_ENV_VARS.iter().map(|(k, _)| *k));
+
     let codex_log = home.path().join("fake_codex.jsonl");
     let codex_env_dump = home.path().join("codex_env.jsonl");
     let claude_env_dump = home.path().join("claude_env.jsonl");
     let agy_env_dump = home.path().join("agy_env.jsonl");
     let grok_env_dump = home.path().join("grok_env.jsonl");
     let zcode_env_dump = home.path().join("zcode_env.jsonl");
+
+    let codex_raw = make_python_wrapper(
+        fake_bin.path(),
+        "fake-codex-raw",
+        "crates/drivers/driver-codex-app/tests/fake_codex.py",
+    );
+    let claude_raw = make_python_wrapper(
+        fake_bin.path(),
+        "fake-claude-raw",
+        "crates/drivers/driver-claude-wire/tests/fake_claude.py",
+    );
+    let agy_raw = make_python_wrapper(
+        fake_bin.path(),
+        "fake-agy-raw",
+        "crates/drivers/driver-agy-acp/tests/fake_agy_acp.py",
+    );
+    let grok_raw = make_python_wrapper(
+        fake_bin.path(),
+        "fake-grok-raw",
+        "crates/drivers/driver-grok-acp/tests/fake_grok_acp.py",
+    );
+    let codex_wrap = wrap_with_env_dump(
+        fake_bin.path(),
+        "fake-codex",
+        &codex_raw,
+        &codex_env_dump,
+        &dump_keys,
+    );
+    let claude_wrap = wrap_with_env_dump(
+        fake_bin.path(),
+        "fake-claude",
+        &claude_raw,
+        &claude_env_dump,
+        &dump_keys,
+    );
+    let agy_wrap = wrap_with_env_dump(
+        fake_bin.path(),
+        "fake-agy",
+        &agy_raw,
+        &agy_env_dump,
+        &dump_keys,
+    );
+    let grok_wrap = wrap_with_env_dump(
+        fake_bin.path(),
+        "fake-grok",
+        &grok_raw,
+        &grok_env_dump,
+        &dump_keys,
+    );
     let zcode_bundle = make_fake_zcode(fake_bin.path(), home.path());
     fs::write(
         zcode_bundle.join("Contents/Resources/fake.json"),
         json!({
             "record": zcode_env_dump,
-            "record_env": ["AQUARIUM_CONTEXT", "DOLGORAE_ACTOR_TOKEN"],
+            "record_env": dump_keys,
         })
         .to_string(),
     )
     .expect("configure the fake ZCode");
     let sock = home.path().join("run").join("dolgorae.sock");
 
-    // Seed poisoned AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN on `dolgorae serve` itself (R3-19).
-    let serve_envs = [
+    // Seed poisoned AQUARIUM_CONTEXT, DOLGORAE_ACTOR_TOKEN, per-driver auth/endpoint overrides,
+    // and runtime vars on `dolgorae serve` itself (R3-19, TASK-163).
+    let mut serve_envs = vec![
         ("DOLGORAE_CODEX_BIN", codex_wrap.as_path()),
         ("DOLGORAE_CLAUDE_BIN", claude_wrap.as_path()),
         ("DOLGORAE_AGY_BIN", agy_wrap.as_path()),
@@ -588,10 +671,6 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
         ("DOLGORAE_ZCODE_APP_BUNDLE", zcode_bundle.as_path()),
         (driver_zcode_app::ACCEPT_UNSIGNED_BUNDLE_ENV, Path::new("1")),
         ("FAKE_CODEX_LOG", codex_log.as_path()),
-        ("FAKE_CODEX_ENV_DUMP", codex_env_dump.as_path()),
-        ("FAKE_CLAUDE_ENV_DUMP", claude_env_dump.as_path()),
-        ("FAKE_AGY_ENV_DUMP", agy_env_dump.as_path()),
-        ("FAKE_GROK_ENV_DUMP", grok_env_dump.as_path()),
         (
             "AQUARIUM_CONTEXT",
             Path::new(r#"{"v":1,"refs":["aq:daemon:poison:must-never-leak"]}"#),
@@ -601,18 +680,69 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
             Path::new("poisoned-daemon-actor-token"),
         ),
     ];
+    for (k, v) in SEEDED_ENV_VARS {
+        serve_envs.push((k, Path::new(v)));
+    }
     let daemon = DaemonHarness::spawn(home.path(), &sock, &serve_envs);
 
     // 1. `dolgorae driver list` triggers probe() across all 5 drivers; every probe must scrub
-    //    inherited AQUARIUM_CONTEXT and DOLGORAE_ACTOR_TOKEN (R3-19).
+    //    inherited AQUARIUM_CONTEXT, DOLGORAE_ACTOR_TOKEN, and its own auth/endpoint overrides
+    //    while preserving foreign provider keys and runtime vars verbatim (R3-19, TASK-163).
+    let assert_scoped_env = |label: &str, r: &Value, denied: &[&str]| {
+        for key in denied {
+            assert!(
+                r[*key].is_null(),
+                "{label} leaked own denied var {key}: {r}"
+            );
+        }
+        for (key, expected) in SEEDED_ENV_VARS {
+            if !denied.contains(&key) {
+                assert_eq!(
+                    r[key], expected,
+                    "{label} failed to preserve foreign/runtime var {key}: {r}"
+                );
+            }
+        }
+    };
     let drv_list = run_cli_json(home.path(), &sock, &["driver", "list"]);
     assert_eq!(drv_list.as_array().unwrap().len(), 5);
-    for (label, dump_path) in [
-        ("codex", &codex_env_dump),
-        ("claude", &claude_env_dump),
-        ("agy", &agy_env_dump),
-        ("grok", &grok_env_dump),
-        ("zcode", &zcode_env_dump),
+    for (label, dump_path, denied) in [
+        ("codex", &codex_env_dump, &["OPENAI_API_KEY"][..]),
+        (
+            "claude",
+            &claude_env_dump,
+            &[
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            ][..],
+        ),
+        (
+            "agy",
+            &agy_env_dump,
+            &[
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_GENAI_USE_VERTEXAI",
+            ][..],
+        ),
+        (
+            "grok",
+            &grok_env_dump,
+            &["XAI_API_KEY", "CURSOR_API_KEY"][..],
+        ),
+        (
+            "zcode",
+            &zcode_env_dump,
+            &[
+                "ZCODE_RUNTIME_ENV",
+                "ZAI_OAUTH_ORIGIN",
+                "BIGMODEL_API_BASE_URL",
+            ][..],
+        ),
     ] {
         let recs: Vec<Value> = fs::read_to_string(dump_path)
             .unwrap_or_else(|e| panic!("read {label} probe dump: {e}"))
@@ -621,7 +751,7 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
             .collect();
         assert!(!recs.is_empty(), "{label} probe did not dump env record");
         for r in &recs {
-            // The ZCode fake records these two variables under one key.
+            // The ZCode fake records env variables under one key.
             let r = r.get("env").unwrap_or(r);
             assert!(
                 r["AQUARIUM_CONTEXT"].is_null(),
@@ -631,6 +761,7 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
                 r["DOLGORAE_ACTOR_TOKEN"].is_null(),
                 "{label} probe leaked DOLGORAE_ACTOR_TOKEN: {r}"
             );
+            assert_scoped_env(&format!("{label} probe"), r, denied);
         }
     }
 
@@ -711,6 +842,7 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
         .expect("codex app-server start env record");
     assert_eq!(start_env["AQUARIUM_CONTEXT"], expected_exported);
     assert!(start_env["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert_scoped_env("codex start", start_env, &["OPENAI_API_KEY"]);
 
     // 5. Verify injected scoped MCP server entry carries the exact same AQUARIUM_CONTEXT.
     let log_text = fs::read_to_string(&codex_log).expect("read fake_codex log");
@@ -747,6 +879,7 @@ fn e2e_context_propagation_filters_probe_resume_and_mcp_injection() {
     );
     assert_eq!(app_server_recs[1]["AQUARIUM_CONTEXT"], expected_exported);
     assert!(app_server_recs[1]["DOLGORAE_ACTOR_TOKEN"].is_null());
+    assert_scoped_env("codex resume", app_server_recs[1], &["OPENAI_API_KEY"]);
 
     // 7. Start two distractor sessions (same workspace + different ref; different workspace +
     //    same ref) to prove --workspace and --context-ref actually narrow results.

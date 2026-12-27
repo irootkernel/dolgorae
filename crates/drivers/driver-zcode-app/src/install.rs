@@ -26,17 +26,6 @@ pub(crate) const RUN_AS_NODE_ENV: &str = "ELECTRON_RUN_AS_NODE";
 const DEFAULT_APP_BUNDLE: &str = "/Applications/ZCode.app";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-const DENIED_ENV_KEYS: [&str; 7] = [
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "OPENAI_BASE_URL",
-    "GOOGLE_GENERATIVE_AI_API_KEY",
-    "AI_GATEWAY_API_KEY",
-    "VERCEL_OIDC_TOKEN",
-    "NODE_OPTIONS",
-];
-const DENIED_ENV_PREFIXES: [&str; 4] = ["ZCODE_", "ZAI_", "BIGMODEL_", "GLM_"];
-
 /// Where to find ZCode. `None` means "not set"; a value that is set but unusable is an error.
 #[derive(Debug, Clone, Default)]
 pub struct ZcodeInstall {
@@ -260,13 +249,16 @@ fn parse_version(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn is_denied_by_prefix(key: &str) -> bool {
-    DENIED_ENV_PREFIXES.iter().any(|p| key.starts_with(p))
+fn is_denied_env_key(key: &str) -> bool {
+    key.starts_with("ZCODE_")
+        || (key.starts_with("ZAI_") && (key.contains("_OAUTH_") || key.ends_with("_BASE_URL")))
+        || (key.starts_with("BIGMODEL_") && key.ends_with("_BASE_URL"))
 }
 
-/// Adds the ZCode-specific rules to `base`. The prefix rule covers inherited variables and
-/// `session_env`, because `ZCODE_RUNTIME_ENV` and similar names change where ZCode reads
-/// configuration and credentials.
+/// Adds the ZCode-specific auth and endpoint override rules to `base` (`ADR-006` Decision 1).
+/// Covers inherited variables and `session_env`, because `ZCODE_*`, `ZAI_*_OAUTH_*`,
+/// `ZAI_*_BASE_URL`, and `BIGMODEL_*_BASE_URL` redirect where ZCode reads configuration,
+/// credentials, or service endpoints, while preserving foreign provider keys and runtime vars.
 fn child_env(
     base: ChildEnvPolicy,
     session_env: Option<&BTreeMap<String, String>>,
@@ -275,14 +267,10 @@ fn child_env(
     let inherited =
         std::env::vars_os().filter_map(|(key, _): (OsString, _)| key.into_string().ok());
     let requested = session_env.into_iter().flat_map(|env| env.keys().cloned());
-    let by_prefix = inherited
+    let denied = inherited
         .chain(requested)
-        .filter(|key| is_denied_by_prefix(key));
-    DENIED_ENV_KEYS
-        .iter()
-        .map(|key| (*key).to_owned())
-        .chain(by_prefix)
-        .fold(base, ChildEnvPolicy::deny_key)
+        .filter(|key| is_denied_env_key(key));
+    base.deny_keys(denied)
         .extra_env(RUN_AS_NODE_ENV, "1")
         .extra_env("HOME", home.to_string_lossy())
 }
@@ -326,20 +314,47 @@ mod tests {
     }
 
     #[test]
-    fn child_env_denies_listed_keys_and_prefixes_from_the_session_env() {
-        let session_env: BTreeMap<String, String> = DENIED_ENV_KEYS
-            .iter()
-            .copied()
-            .chain([
-                "ZCODE_RUNTIME_ENV",
-                "ZAI_OAUTH_ORIGIN",
-                "BIGMODEL_API_BASE_URL",
-                "GLM_ANYTHING",
-            ])
+    fn child_env_denies_zcode_and_scoped_oauth_base_url_vars_while_preserving_foreign_vars() {
+        let denied = [
+            "ZCODE_RUNTIME_ENV",
+            "ZCODE_BASE_URL",
+            "ZAI_OAUTH_ORIGIN",
+            "ZAI_PRODUCTION_OAUTH_CLIENT_ID",
+            "ZAI_BUSINESS_BASE_URL",
+            "ZAI_TEST_BASE_URL",
+            "BIGMODEL_API_BASE_URL",
+            "BIGMODEL_PRODUCTION_API_BASE_URL",
+            "BIGMODEL_TEST_API_BASE_URL",
+        ];
+        let preserved = [
+            ("OPENAI_API_KEY", "sk-openai"),
+            ("OPENAI_BASE_URL", "http://127.0.0.1:9"),
+            ("ANTHROPIC_API_KEY", "sk-ant"),
+            ("ANTHROPIC_AUTH_TOKEN", "ant-tok"),
+            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
+            ("GEMINI_API_KEY", "gem-key"),
+            ("GOOGLE_API_KEY", "goo-key"),
+            ("GOOGLE_GENERATIVE_AI_API_KEY", "ggai-key"),
+            ("XAI_API_KEY", "xai-key"),
+            ("CURSOR_API_KEY", "cur-key"),
+            ("ZAI_API_KEY", "zai-key"),
+            ("GLM_API_KEY", "glm-key"),
+            ("BIGMODEL_API_KEY", "big-key"),
+            ("AI_GATEWAY_API_KEY", "gw-key"),
+            ("VERCEL_OIDC_TOKEN", "oidc-tok"),
+            ("NODE_OPTIONS", "--max-old-space-size=4096"),
+            ("HTTPS_PROXY", "http://proxy"),
+            ("DOTENV_KEY", "kept"),
+        ];
+        let session_env: BTreeMap<String, String> = denied
+            .into_iter()
             .map(|key| (key.to_owned(), "poison".to_owned()))
+            .chain(
+                preserved
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned())),
+            )
             .chain([
-                ("HTTPS_PROXY".to_owned(), "http://proxy".to_owned()),
-                ("DOTENV_KEY".to_owned(), "kept".to_owned()),
                 (RUN_AS_NODE_ENV.to_owned(), "0".to_owned()),
                 ("HOME".to_owned(), "/elsewhere".to_owned()),
             ])
@@ -349,15 +364,16 @@ mod tests {
             Some(&session_env),
             Path::new("/home/u"),
         );
-        assert_eq!(
-            policy.effective_overrides(),
-            vec![
-                ("DOTENV_KEY", "kept"),
-                (RUN_AS_NODE_ENV, "1"),
-                ("HOME", "/home/u"),
-                ("HTTPS_PROXY", "http://proxy"),
-            ]
-        );
-        assert!(policy.keys_to_remove().contains(&"ZCODE_RUNTIME_ENV"));
+        let effective: BTreeMap<&str, &str> = policy.effective_overrides().into_iter().collect();
+        for (key, value) in preserved {
+            assert_eq!(effective.get(key).copied(), Some(value), "{key}");
+        }
+        assert_eq!(effective.get(RUN_AS_NODE_ENV).copied(), Some("1"));
+        assert_eq!(effective.get("HOME").copied(), Some("/home/u"));
+        let removed = policy.keys_to_remove();
+        for key in denied {
+            assert!(removed.contains(&key), "missing {key} in removed");
+            assert!(!effective.contains_key(key), "leaked {key} in effective");
+        }
     }
 }

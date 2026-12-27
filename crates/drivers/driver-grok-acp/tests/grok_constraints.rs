@@ -9,7 +9,7 @@ use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dolgorae_driver_runtime::{DENIED_API_KEY_ENV_VARS, sha256_file};
+use dolgorae_driver_runtime::sha256_file;
 use dolgorae_spi::test_support::TestTempDir;
 use dolgorae_spi::*;
 use driver_grok_acp::GrokAcpDriver;
@@ -1289,6 +1289,9 @@ keys = [
     "GOOGLE_API_KEY",
     "XAI_API_KEY",
     "CURSOR_API_KEY",
+    "NODE_OPTIONS",
+    "VERCEL_OIDC_TOKEN",
+    "AI_GATEWAY_API_KEY",
     "AQUARIUM_CONTEXT",
     "DOLGORAE_ACTOR_TOKEN",
     "DOLGORAE_LEAK",
@@ -1313,8 +1316,20 @@ os.execvp("python3", ["python3", {fake_bin:?}, *sys.argv[1:]])
     wrapper
 }
 
+const GROK_DENIED_ENV_VARS: [&str; 2] = ["XAI_API_KEY", "CURSOR_API_KEY"];
+const GROK_PRESERVED_FOREIGN_ENV_VARS: [&str; 8] = [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "NODE_OPTIONS",
+    "VERCEL_OIDC_TOKEN",
+    "AI_GATEWAY_API_KEY",
+];
+
 #[tokio::test]
-async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_auth_start_and_resume()
+async fn strips_grok_keys_preserves_foreign_vars_and_enforces_aquarium_context_across_probe_auth_start_and_resume()
  {
     if std::env::var("DG_GROK_CONSTRAINTS_ENV_SEEDED").as_deref() != Ok("1") {
         let dir = TempDirGuard::new("api-key-strip");
@@ -1331,12 +1346,15 @@ async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_au
                 r#"{"v":1,"refs":["aq:daemon:poison:inherited"]}"#,
             )
             .env("DOLGORAE_ACTOR_TOKEN", "poison-actor-token");
-        for key in DENIED_API_KEY_ENV_VARS {
+        for key in GROK_DENIED_ENV_VARS {
             cmd.env(key, format!("sk-poison-{key}"));
+        }
+        for key in GROK_PRESERVED_FOREIGN_ENV_VARS {
+            cmd.env(key, format!("keep-{key}"));
         }
         cmd.args([
             "--exact",
-            "strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_auth_start_and_resume",
+            "strips_grok_keys_preserves_foreign_vars_and_enforces_aquarium_context_across_probe_auth_start_and_resume",
             "--nocapture",
         ]);
         let status = cmd.status().expect("spawn seeded child test");
@@ -1350,7 +1368,10 @@ async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_au
         return;
     }
 
-    for key in DENIED_API_KEY_ENV_VARS {
+    for key in GROK_DENIED_ENV_VARS {
+        assert!(std::env::var(key).is_ok(), "parent must have {key}");
+    }
+    for key in GROK_PRESERVED_FOREIGN_ENV_VARS {
         assert!(std::env::var(key).is_ok(), "parent must have {key}");
     }
     assert!(std::env::var("AQUARIUM_CONTEXT").is_ok());
@@ -1367,7 +1388,7 @@ async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_au
     let caps = driver.probe().await.expect("probe");
     assert!(caps.available);
 
-    // 2. start_session() with explicit AQUARIUM_CONTEXT + attempted API-key & DOLGORAE_* injection
+    // 2. start_session() with explicit AQUARIUM_CONTEXT + attempted Grok-key & DOLGORAE_* injection
     let start_ctx =
         r#"{"v":1,"refs":["aq:dolgorae:session:sess-145","aq:dolgorae:root-session:sess-145"]}"#;
     let mut start_spec = base_spec(
@@ -1381,7 +1402,7 @@ async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_au
     start_spec
         .env
         .insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
-    for key in DENIED_API_KEY_ENV_VARS {
+    for key in GROK_DENIED_ENV_VARS {
         start_spec
             .env
             .insert(key.to_owned(), format!("sk-spec-{key}"));
@@ -1406,7 +1427,7 @@ async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_au
     let mut resume_env = BTreeMap::new();
     resume_env.insert("AQUARIUM_CONTEXT".to_owned(), resume_ctx.to_owned());
     resume_env.insert("DOLGORAE_LEAK".to_owned(), "blocked".to_owned());
-    for key in DENIED_API_KEY_ENV_VARS {
+    for key in GROK_DENIED_ENV_VARS {
         resume_env.insert(key.to_owned(), format!("sk-resume-{key}"));
     }
     let s3 = driver
@@ -1454,11 +1475,18 @@ async fn strips_all_seven_api_keys_and_enforces_aquarium_context_across_probe_au
     assert_eq!(records.len(), 13, "expected 13 spawns: {records:?}");
 
     for (idx, rec) in records.iter().enumerate() {
-        for key in DENIED_API_KEY_ENV_VARS {
+        for key in GROK_DENIED_ENV_VARS {
             assert!(
                 rec[key].is_null(),
                 "spawn #{idx} leaked {key}: {}",
                 rec[key]
+            );
+        }
+        for key in GROK_PRESERVED_FOREIGN_ENV_VARS {
+            assert_eq!(
+                rec[key],
+                format!("keep-{key}"),
+                "spawn #{idx} must preserve {key}"
             );
         }
         assert!(

@@ -1,6 +1,6 @@
 //! Subprocess launch, child environment hygiene, constraint wiring, and ACP v1 handshake.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -18,6 +18,16 @@ use crate::{DRIVER_ID, MINIMUM_VERSION};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const AGY_ENV_DENYLIST: [&str; 3] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+];
+
+pub(crate) fn agy_env_policy(session_env: Option<&BTreeMap<String, String>>) -> ChildEnvPolicy {
+    let base = session_env.map_or_else(ChildEnvPolicy::for_probe, ChildEnvPolicy::from_session_env);
+    base.deny_keys(AGY_ENV_DENYLIST)
+}
 
 fn is_mcp_attach_rpc_error(err: &DriverError) -> bool {
     use DriverErrorKind as K;
@@ -115,9 +125,7 @@ pub(crate) async fn launch_session(
         {
             cmd.arg("--sandbox");
         }
-        ChildEnvPolicy::from_session_env(&spec.env)
-            .deny_key("GOOGLE_GENAI_USE_VERTEXAI")
-            .apply_to_tokio(&mut cmd);
+        agy_env_policy(Some(&spec.env)).apply_to_tokio(&mut cmd);
 
         let (process, stdio) = spawn_process_group(&mut cmd)?;
         let (event_tx, event_rx) = event_channel(EVENT_CHANNEL_CAPACITY);

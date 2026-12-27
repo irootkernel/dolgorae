@@ -1,7 +1,7 @@
 //! Subprocess launch, pre-creation auth check, child environment hygiene, constraint wiring,
 //! and ACP v1 handshake for unified Grok Build CLI v2.0.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
@@ -22,6 +22,12 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const DEFAULT_RESUME_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_RESUME_RETRIES: u8 = 60;
+pub(crate) const GROK_ENV_DENYLIST: [&str; 2] = ["XAI_API_KEY", "CURSOR_API_KEY"];
+
+pub(crate) fn grok_env_policy(session_env: Option<&BTreeMap<String, String>>) -> ChildEnvPolicy {
+    let base = session_env.map_or_else(ChildEnvPolicy::for_probe, ChildEnvPolicy::from_session_env);
+    base.deny_keys(GROK_ENV_DENYLIST)
+}
 
 fn is_mcp_attach_rpc_error(err: &DriverError) -> bool {
     use DriverErrorKind as K;
@@ -76,7 +82,7 @@ async fn probe_cli_auth(binary: &Path, ws: &Path) -> (EffectiveAuthMode, Option<
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        ChildEnvPolicy::for_probe().apply_to_tokio(&mut cmd);
+        grok_env_policy(None).apply_to_tokio(&mut cmd);
         let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
             .await
             .ok()?
@@ -115,7 +121,7 @@ pub(crate) async fn launch_session(
         "--no-leader",
         "stdio",
     ]);
-    ChildEnvPolicy::from_session_env(&spec.env).apply_to_tokio(&mut cmd);
+    grok_env_policy(Some(&spec.env)).apply_to_tokio(&mut cmd);
 
     let (process, stdio) = spawn_process_group(&mut cmd)?;
     let (event_tx, event_rx) = event_channel(EVENT_CHANNEL_CAPACITY);

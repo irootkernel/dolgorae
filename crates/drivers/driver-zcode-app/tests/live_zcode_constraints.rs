@@ -36,8 +36,16 @@ const LIVE_MODEL: &str = "GLM-5.3-Flash";
 const EVENT_PAUSE: Duration = Duration::from_secs(120);
 const CHILD_ENV: &str = "DG_LIVE_ZCODE_CHILD";
 
-/// Bogus provider variables. The addresses lead nowhere, also if one of them had an effect.
-const POISON: [(&str, &str); 9] = [
+/// ZCode-owned config, OAuth, and endpoint overrides that must be stripped.
+const POISON_STRIPPED: [(&str, &str); 4] = [
+    ("ZCODE_BASE_URL", "http://127.0.0.1:9"),
+    ("ZAI_OAUTH_ORIGIN", "http://127.0.0.1:9"),
+    ("ZAI_BUSINESS_BASE_URL", "http://127.0.0.1:9"),
+    ("BIGMODEL_API_BASE_URL", "http://127.0.0.1:9"),
+];
+
+/// Foreign provider variables that must survive for workspace commands without overriding Coding Plan auth.
+const POISON_PRESERVED: [(&str, &str); 7] = [
     ("ANTHROPIC_API_KEY", "dolgorae-live-poison"),
     ("ANTHROPIC_AUTH_TOKEN", "dolgorae-live-poison"),
     ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
@@ -45,8 +53,6 @@ const POISON: [(&str, &str); 9] = [
     ("OPENAI_BASE_URL", "http://127.0.0.1:9"),
     ("GOOGLE_GENERATIVE_AI_API_KEY", "dolgorae-live-poison"),
     ("AI_GATEWAY_API_KEY", "dolgorae-live-poison"),
-    ("ZCODE_BASE_URL", "http://127.0.0.1:9"),
-    ("ZAI_OAUTH_ORIGIN", "http://127.0.0.1:9"),
 ];
 
 struct TempDir(PathBuf, #[allow(dead_code)] TestTempDir);
@@ -243,9 +249,13 @@ async fn close(live: OpenSession) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "deploy-tier"]
 async fn deploy_live_zcode_01_identity_login_clean_environment_and_first_turn() {
+    let poisoned: Vec<(&str, &str)> = POISON_STRIPPED
+        .into_iter()
+        .chain(POISON_PRESERVED)
+        .collect();
     if !is_live_child(
         "deploy_live_zcode_01_identity_login_clean_environment_and_first_turn",
-        &POISON,
+        &poisoned,
     ) {
         return;
     }
@@ -302,8 +312,14 @@ async fn deploy_live_zcode_01_identity_login_clean_environment_and_first_turn() 
     );
     let names = fs::read_to_string(workspace.file("names.txt")).expect("the command ran");
     assert!(names.lines().any(|name| name == "PATH"));
-    for (name, _) in POISON {
+    for (name, _) in POISON_STRIPPED {
         assert!(!names.lines().any(|n| n == name), "{name} reached a shell");
+    }
+    for (name, _) in POISON_PRESERVED {
+        assert!(
+            names.lines().any(|n| n == name),
+            "{name} was unexpectedly stripped before reaching shell"
+        );
     }
     close(live).await;
 }

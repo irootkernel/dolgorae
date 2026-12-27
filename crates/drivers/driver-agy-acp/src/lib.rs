@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dolgorae_driver_runtime::{
-    ChildEnvPolicy, absolutize_relative_binary, probe_binary, resolve_binary, split_resume_spec,
+    absolutize_relative_binary, probe_binary, resolve_binary, split_resume_spec,
 };
 use dolgorae_spi::{
     AgentDriver, DriverCapabilities, DriverError, DriverFeatures, DriverSession,
@@ -83,7 +83,7 @@ impl AgentDriver for AgyAcpDriver {
     }
 
     async fn probe(&self) -> Result<DriverCapabilities, DriverError> {
-        let policy = ChildEnvPolicy::for_probe().deny_key("GOOGLE_GENAI_USE_VERTEXAI");
+        let policy = launch::agy_env_policy(None);
         let p = probe_binary(&self.binary, &["--version"], PROBE_TIMEOUT, &policy).await;
         if let Some(ref ver) = p.cli_version {
             *self

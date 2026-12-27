@@ -274,10 +274,12 @@ async fn claude_billing_and_cloud_env_vars_are_stripped_across_all_four_spawn_pa
     );
     let driver = ClaudeWireDriver::with_binary(wrapper);
 
-    // Inject all 4 Claude-specific billing/cloud vars into spec.env as well.
+    // Inject all 6 Claude-specific billing/cloud vars into spec.env as well.
     assert_eq!(
         CLAUDE_ENV_DENYLIST,
         [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",

@@ -73,6 +73,18 @@ impl GrokConformanceFactory {
     }
 }
 
+const GROK_DENIED_ENV_VARS: [&str; 2] = ["XAI_API_KEY", "CURSOR_API_KEY"];
+const GROK_PRESERVED_ENV_VARS: [&str; 8] = [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "NODE_OPTIONS",
+    "VERCEL_OIDC_TOKEN",
+    "AI_GATEWAY_API_KEY",
+];
+
 impl ConformanceDriverFactory for GrokConformanceFactory {
     fn driver_id(&self) -> &'static str {
         DRIVER_ID
@@ -84,6 +96,14 @@ impl ConformanceDriverFactory for GrokConformanceFactory {
 
     fn driver_for_binary(&self, binary: PathBuf) -> Box<dyn AgentDriver> {
         Box::new(GrokAcpDriver::with_binary(binary))
+    }
+
+    fn denied_env_vars(&self) -> &[&'static str] {
+        &GROK_DENIED_ENV_VARS
+    }
+
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        &GROK_PRESERVED_ENV_VARS
     }
 
     fn session_spec(
@@ -252,8 +272,12 @@ impl ConstraintConformanceFactory for GrokConformanceFactory {
 
 #[tokio::test]
 async fn grok_passes_full_shared_base_conformance_suite() {
-    if !run_seeded_env_subtest("grok_passes_full_shared_base_conformance_suite")
-        .expect("seeded env subtest")
+    if !run_seeded_env_subtest(
+        "grok_passes_full_shared_base_conformance_suite",
+        &GROK_DENIED_ENV_VARS,
+        &GROK_PRESERVED_ENV_VARS,
+    )
+    .expect("seeded env subtest")
     {
         return;
     }
@@ -316,6 +340,12 @@ impl ConformanceDriverFactory for SabotagedGrokFactory {
             inner: GrokAcpDriver::with_binary(binary),
             fault: self.fault,
         })
+    }
+    fn denied_env_vars(&self) -> &[&'static str] {
+        self.inner.denied_env_vars()
+    }
+    fn preserved_env_vars(&self) -> &[&'static str] {
+        self.inner.preserved_env_vars()
     }
     fn session_spec(
         &self,

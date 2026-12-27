@@ -124,8 +124,9 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   `output_schema`, `read_roots`, interactive CLI approval + daemon restart
   resume, caller MCP silent allow, `WebSearch`, and non-persistent history).
 - `grok-acp`: offline fake-stdio tests, direct live CLI protocol
-  characterization (`TASK-144`), shared runtime integration and 7-key API-key
-  scrubbing including `XAI_API_KEY` and `CURSOR_API_KEY` (`TASK-145`), all 10
+  characterization (`TASK-144`), shared runtime integration and scoped Grok
+  auth-override scrubbing (`XAI_API_KEY` and `CURSOR_API_KEY`, `TASK-145`,
+  narrowed in `TASK-163`), all 10
   shared base conformance scenarios plus all 8 shared constraint conformance
   scenarios and 8 negative controls (`TASK-145` / `TASK-146`), 4-driver CLI
   parity and E2E wiring, and authorized live `grok >= 2.0.21` verification and
@@ -158,6 +159,22 @@ Current driver verification depth (`docs/protocol/drivers-v2.md`):
   signed app-server.
 
 Use only the drivers that `dolgorae driver list` reports as available.
+
+Child-process environment hygiene (`TASK-163`, `ADR-006` Decision 1): every
+driver strips `DOLGORAE_ACTOR_TOKEN`, `DOLGORAE_*` overrides, inherited
+`AQUARIUM_CONTEXT`, and only its own provider auth/endpoint override variables
+across `probe()`, auth checks, `start_session()`, and `resume_session()`
+(`codex-app`: `OPENAI_API_KEY`; `claude-wire`: `ANTHROPIC_API_KEY`,
+`CLAUDE_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`,
+`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`; `agy-acp`:
+`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`; `grok-acp`:
+`XAI_API_KEY`, `CURSOR_API_KEY`; `zcode-app`: `ZCODE_*`, `ZAI_*` variables
+containing `_OAUTH_` or ending in `_BASE_URL` (covering `ZAI_OAUTH_ORIGIN` and
+`ZAI_PRODUCTION_OAUTH_*`), and `BIGMODEL_*` ending in `_BASE_URL`, while keeping
+`decrypt.rs` on
+`env_clear()`). Foreign provider keys and runtime variables such as
+`NODE_OPTIONS`, `VERCEL_OIDC_TOKEN`, and `AI_GATEWAY_API_KEY` remain available
+to child workspace commands.
 
 Expanded ecosystem workflows (Haeryong and Aquarium playbooks) remain scoped to
 `EPIC-032`.

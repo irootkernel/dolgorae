@@ -538,7 +538,7 @@ pub fn ok() -> u32 { 1 }
 """
         leaking_conformance_file = (
             '#![cfg(feature = "test-support")]\n'
-            'pub const ALLOWED: &str = "CLAUDE_API_KEY";\n'
+            'pub const REJECTED_TOKEN: &str = "CLAUDE_API_KEY";\n'
             'pub const LEAKED: &str = "codex thread/start";\n'
             + "\n".join(f"pub fn case_{i}() {{}}" for i in range(1_600))
             + "\n"
@@ -559,7 +559,7 @@ pub fn ok() -> u32 { 1 }
             self.assertIn("banned term 'thread/' in dolgorae-core", joined)
             self.assertIn("banned term 'codex' in dolgorae-driver-runtime", joined)
             self.assertIn("banned term 'thread/' in dolgorae-driver-runtime", joined)
-            self.assertNotIn("banned term 'claude' in dolgorae-driver-runtime", joined)
+            self.assertIn("banned term 'claude' in dolgorae-driver-runtime", joined)
             # Budget exclusion still holds even when banned-term violations are reported
             self.assertLess(report.crate_prod_lines["dolgorae-core"], 5)
             self.assertEqual(report.driver_runtime_lines, 1)
@@ -750,29 +750,34 @@ mod tests {
             report = guards.check_workspace_guards(manifest, offline=True)
             self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
 
-    def test_driver_runtime_banned_terms_and_exact_claude_api_key_exemption(self) -> None:
-        # Exact canonical env-denylist constant CLAUDE_API_KEY is allowed in dolgorae-driver-runtime
-        allowed_runtime_src = """pub const API_KEY_DENYLIST: &[&str] = &[
+    def test_driver_runtime_banned_terms_reject_claude_api_key(self) -> None:
+        # Provider-neutral env keys remain allowed in dolgorae-driver-runtime.
+        neutral_runtime_src = """pub const ENV_KEYS: &[&str] = &[
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
-    "CLAUDE_API_KEY",
 ];
 """
         with tempfile.TemporaryDirectory() as tmp:
-            manifest = _write_minimal_workspace(Path(tmp), runtime_src=allowed_runtime_src)
+            manifest = _write_minimal_workspace(Path(tmp), runtime_src=neutral_runtime_src)
             report = guards.check_workspace_guards(manifest, offline=True)
             self.assertEqual(report.violations, [], f"unexpected violations: {report.violations}")
 
-        # Same constant in ISOLATED_FROM_DRIVERS (e.g. dolgorae-core) MUST STILL FAIL
-        with tempfile.TemporaryDirectory() as tmp:
-            manifest = _write_minimal_workspace(Path(tmp), core_src=allowed_runtime_src)
-            report = guards.check_workspace_guards(manifest, offline=True)
-            joined = "\n".join(report.violations)
-            self.assertIn("banned term 'claude' in dolgorae-core", joined)
+        # Exact CLAUDE_API_KEY token is now rejected in both dolgorae-driver-runtime and dolgorae-core.
+        claude_key_src = 'pub const KEY: &str = "CLAUDE_API_KEY";\n'
+        for crate_arg, crate_name in (
+            ("runtime_src", "dolgorae-driver-runtime"),
+            ("core_src", "dolgorae-core"),
+        ):
+            with self.subTest(crate=crate_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    manifest = _write_minimal_workspace(Path(tmp), **{crate_arg: claude_key_src})
+                    report = guards.check_workspace_guards(manifest, offline=True)
+                    joined = "\n".join(report.violations)
+                    self.assertIn(f"banned term 'claude' in {crate_name}", joined)
 
-        # Other variants in dolgorae-driver-runtime MUST STILL FAIL (including same-line mixes)
+        # Other variants in dolgorae-driver-runtime MUST ALSO FAIL (including same-line mixes)
         bad_runtime_cases = [
             'pub const A: &str = "claude";\n',
             'pub const B: &str = "CLAUDE_BIN";\n',

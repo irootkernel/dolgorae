@@ -18,7 +18,9 @@ use std::time::Duration;
 use uuid::Uuid;
 pub const DRIVER_ID: &str = "claude-wire";
 pub const CLAUDE_BIN_ENV: &str = "DOLGORAE_CLAUDE_BIN";
-pub const CLAUDE_ENV_DENYLIST: [&str; 4] = [
+pub const CLAUDE_ENV_DENYLIST: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
